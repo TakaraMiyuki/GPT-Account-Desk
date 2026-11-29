@@ -525,6 +525,7 @@ mod tests {
                 windows: vec![],
                 reset_cards: Some(7),
                 next_card_expiry: None,
+                card_expiries: Vec::new(),
                 status: quota::QuotaStatus::Unknown,
             }),
         };

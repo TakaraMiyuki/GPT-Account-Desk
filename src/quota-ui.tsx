@@ -1,5 +1,11 @@
 import { Ticket } from 'lucide-react';
+import { recentUseSeconds } from './account-value';
 import { Account, activeObservation, cardsStale, formatDate, planGroup, positiveResetCards, quotaStale } from './domain';
+
+export function QuotaUseBadge({at, now}: {at: number | undefined; now: number}) {
+  if (!at || now >= at + recentUseSeconds) return null;
+  return <span className="quota-use-badge" title={`最近检测到额度下降 · ${formatDate(at, true)}`}>正在被使用</span>;
+}
 
 export function AccountAvatar({account}: {account: Account}) {
   const gold = positiveResetCards(account) ? ' avatar-gold' : '';

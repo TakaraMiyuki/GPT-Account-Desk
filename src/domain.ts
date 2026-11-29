@@ -28,6 +28,7 @@ export interface Quota {
   windows: QuotaWindow[];
   resetCards: number | null;
   nextCardExpiry: number | null;
+  cardExpiries?: number[];
   status: QuotaStatus;
 }
 

@@ -1,0 +1,94 @@
+import { ChevronRight, RefreshCw } from 'lucide-react';
+import { accountValue } from './account-value';
+import { formatDate, planName, type Account } from './domain';
+import { QuotaMeter, QuotaUseBadge } from './quota-ui';
+import { Button } from './ui';
+
+const labels = {usable: '当前可用额度', weekly: '周额度余量', expiry: '临近重置可消耗', cards: '用卡续航机会', cardExpiry: '卡临期价值'};
+type Ranked = Extract<ReturnType<typeof accountValue>, {kind: 'ranked'}>;
+const points = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
+const byAccountNumber = (a: Account, b: Account) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true});
+
+export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisabled, onRefresh, onOpen}: {
+  accounts: Account[]; now: number; usedAt: ReadonlyMap<string, number>; refreshing: boolean; refreshDisabled: boolean;
+  onRefresh: () => void; onOpen: (id: string) => void;
+}) {
+  const groups = new Map<string, {account: Account; value: Ranked}[]>();
+  const other: {account: Account; state: string; reason: string}[] = [];
+  for (const account of accounts) {
+    const value = accountValue(account, now);
+    if (value.kind === 'ranked') {
+      const group = groups.get(value.plan) ?? [];
+      group.push({account, value});
+      groups.set(value.plan, group);
+    } else {
+      other.push({account, state: value.kind, reason: value.reason});
+    }
+  }
+  const openButton = (account: Account) => <Button className="icon-button" aria-label={`查看 ${account.number} 详情`} onClick={() => onOpen(account.id)}>
+    <ChevronRight size={16}/>
+  </Button>;
+  const identity = (account: Account) => <><strong>{account.number}</strong>
+    <QuotaUseBadge at={usedAt.get(account.id)} now={now}/>
+    <small className="value-email" title={account.email}>{account.email}</small></>;
+  const states = [
+    {key: 'pending', label: '待核验'},
+    {key: 'blocked', label: '暂不可用'},
+  ];
+
+  return <div className="usage-layout">
+    <section className="usage-panel">
+      <div className="usage-toolbar">
+        <div className="usage-heading"><h2>按套餐比较</h2></div>
+        <Button onClick={onRefresh} disabled={refreshDisabled}>
+          <RefreshCw size={16} className={refreshing ? 'spin' : ''}/> {refreshing ? '检查中…' : '刷新 Codex'}
+        </Button>
+      </div>
+      <p className="usage-note">同一套餐内按使用顺序排列。展开分数可查看预计能用掉的额度和用卡机会。续费日仅用于同分排序。</p>
+      <details className="usage-note"><summary>估算依据</summary>
+        <p>试算按一个周窗约等于四个 5 小时窗、每小时可消耗一个满短窗、每天可消耗 35% 周额度估算。用卡收益取决于清完当前周额度后到自然重置的时间，3 天内到期且预计来得及使用的卡额外加分。</p>
+        <p>「正在被使用」表示本次打开客户端后，过去 15 分钟内有一次核验观察到同一窗口的额度下降。</p>
+      </details>
+      {!groups.size && <p className="usage-empty">暂无已核验的推荐账号。</p>}
+    </section>
+    {Array.from(groups, ([plan, rows]) => {
+      const name = planName(plan);
+      rows.sort((a, b) => b.value.score - a.value.score || a.value.renewalOrder - b.value.renewalOrder || byAccountNumber(a.account, b.account));
+      return <section key={plan} className="usage-panel value-panel" aria-label={`${name} 使用价值排行`}>
+        <div className="usage-heading"><h2>{name}</h2></div>
+        <div className="usage-table-scroll"><table className="usage-table value-table" aria-label={`${name} 账号得分`}>
+          <thead><tr><th>账号</th><th>使用价值</th><th>额度与重置</th><th>重置卡</th><th>续费日</th>
+            <th><span className="sr-only">详情</span></th></tr></thead>
+          <tbody>{rows.map(({account, value}, index) => <tr key={account.id} className={index === 0 ? 'value-leading' : undefined}>
+            <td>{identity(account)}</td>
+            <td><details className="value-score">
+              <summary><strong>{points.format(value.score)}</strong> 分{index === 0 && value.score > 0 && <span className="value-first">{value.usable > 0 ? '优先使用' : '用卡后可用'}</span>}</summary>
+              <dl>{Object.entries(value.breakdown).map(([key, value]) => <div key={key}>
+                <dt>{labels[key as keyof typeof labels]}</dt><dd>{points.format(value)} 分</dd>
+              </div>)}</dl>
+            </details><small className="value-reason">{value.reason}</small></td>
+            <td><QuotaMeter account={account} now={now} compact/></td>
+            <td>{value.cards === null ? '待确认' : `${value.cards} 张`}{value.nextExpiry &&
+              <small className="value-reason">最早到期 {formatDate(value.nextExpiry, true)}</small>}</td>
+            <td>{account.renewalDate || '—'}</td>
+            <td>{openButton(account)}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </section>;
+    })}
+    {states.map(({key, label}) => {
+      const rows = other.filter(row => row.state === key).sort((a, b) => byAccountNumber(a.account, b.account));
+      if (!rows.length) return null;
+      return <section key={key} className="usage-panel value-panel" aria-label={label}>
+        <div className="usage-heading"><h2>{label}</h2></div>
+        <div className="usage-table-scroll"><table className="usage-table" aria-label={label + '账号'}>
+          <thead><tr><th>账号</th><th>原因</th><th>上次成功核验</th><th><span className="sr-only">详情</span></th></tr></thead>
+          <tbody>{rows.map(({account, reason}) => <tr key={account.id}>
+            <td>{identity(account)}</td><td>{reason}</td>
+            <td>{formatDate(account.observed?.onlineVerifiedAt, true)}</td><td>{openButton(account)}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </section>;
+    })}
+  </div>;
+}

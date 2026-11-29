@@ -3,7 +3,7 @@ param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','Ranking','Market')]
     [string]$Scenario = 'Offline'
 )
 
@@ -28,7 +28,12 @@ try {
         throw "Another WebView2 debug session is using port $Port. Choose a different -Port."
     }
 
-    $fixture = if ($Scenario -eq 'Offline') { 'fixture' } else { 'empty-fixture' }
+    $fixture = switch ($Scenario) {
+        'Offline' { 'fixture' }
+        'Ranking' { 'ranking-fixture' }
+        'Market' { 'market-fixture' }
+        default { 'empty-fixture' }
+    }
     node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $fixture $data
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the synthetic test vault.' }
 
@@ -60,6 +65,8 @@ try {
         'Offline' { 'desktop' }
         'DefaultLogs' { 'empty' }
         'LivePrice' { 'live' }
+        'Ranking' { 'ranking' }
+        'Market' { 'market' }
     }
     node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $mode $data $endpoint $run
     if ($LASTEXITCODE -ne 0) { throw "Desktop verification failed in scenario $Scenario." }

@@ -24,6 +24,8 @@ pub struct Quota {
     pub windows: Vec<QuotaWindow>,
     pub reset_cards: Option<u32>,
     pub next_card_expiry: Option<u64>,
+    #[serde(default)]
+    pub card_expiries: Vec<u64>,
     pub status: QuotaStatus,
 }
 
@@ -109,14 +111,16 @@ pub fn read(response: &Value) -> Option<QuotaReport> {
     let reset_cards = cards["availableCount"]
         .as_u64()
         .and_then(|count| u32::try_from(count).ok());
-    let next_card_expiry = reset_cards.filter(|count| *count > 0).and_then(|_| {
-        cards["credits"]
-            .as_array()?
-            .iter()
-            .filter(|card| card["status"] == "available")
-            .filter_map(|card| timestamp(&card["expiresAt"]))
-            .min()
-    });
+    let mut card_expiries: Vec<_> = cards["credits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|card| card["status"] == "available")
+        .filter_map(|card| timestamp(&card["expiresAt"]))
+        .collect();
+    card_expiries.sort_unstable();
+    card_expiries.truncate(reset_cards.unwrap_or(0) as usize);
+    let next_card_expiry = card_expiries.first().copied();
 
     let plan = reported_plan(&bucket["planType"]).or_else(|| {
         if fallback["limitId"]
@@ -134,6 +138,7 @@ pub fn read(response: &Value) -> Option<QuotaReport> {
             windows,
             reset_cards,
             next_card_expiry,
+            card_expiries,
             status,
         },
     })
@@ -155,6 +160,7 @@ mod tests {
             },
             "rateLimitResetCredits": {"availableCount":3,"credits":[
                 {"status":"consumed","expiresAt":1800000000},
+                {"status":"available","expiresAt":1950000000},
                 {"status":"available","expiresAt":1900000000}
             ]}
         })).unwrap();
@@ -164,6 +170,7 @@ mod tests {
         assert_eq!(report.quota.status, QuotaStatus::Available);
         assert_eq!(report.quota.reset_cards, Some(3));
         assert_eq!(report.quota.next_card_expiry, Some(1900000000));
+        assert_eq!(report.quota.card_expiries, [1900000000, 1950000000]);
     }
 
     #[test]

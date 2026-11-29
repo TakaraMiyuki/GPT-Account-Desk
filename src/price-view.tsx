@@ -22,6 +22,63 @@ const number = (value: number | null | undefined) => value == null ? '—' : cou
 const time = (value: number) => fullTime.format(value * 1000);
 const pollInterval = 30_000;
 const filterKey = 'account-desk:exclude-self-hosted-prices';
+const pricePeriods = [
+  {seconds: 0, label: '分时'}, {seconds: 900, label: '15 分钟'}, {seconds: 1800, label: '30 分钟'},
+  {seconds: 3600, label: '60 分钟'}, {seconds: 14400, label: '4 小时'}, {seconds: 86400, label: '日 K'},
+];
+
+function bucketTime(at: number, period: number) {
+  const local = new Date(at * 1000);
+  if (period === 86_400) return local.setHours(0, 0, 0, 0) / 1000;
+  const offset = local.getTimezoneOffset() * 60;
+  return Math.floor((at - offset) / period) * period + offset;
+}
+
+function priceCandles(history: Point[], from: number, now: number, period: number, excludeSelfHosted: boolean) {
+  const details = new Map<string, MerchantSource>();
+  const series: UsagePoint[] = [];
+  let low = Infinity, high = -Infinity;
+  let previousPrice: number | null = null;
+  let current: UsagePoint | undefined;
+  const makePoint = (at: number): UsagePoint => ({key: String(at), time: at, label: time(at), value: null});
+  for (const sample of history) {
+    if (sample.time < from || sample.time > now) continue;
+    const at = bucketTime(sample.time, period);
+    if (current?.time !== at) {
+      if (current?.time !== undefined && at - current.time > period * 1.04) {
+        series.push(makePoint(current.time + period));
+        previousPrice = null;
+      }
+      current = makePoint(at);
+      series.push(current);
+    }
+    const value = sample.lowest;
+    if (value !== null) {
+      low = Math.min(low, value);
+      high = Math.max(high, value);
+    }
+    const quote = sample.sources?.overall;
+    if (value === null || excludeSelfHosted && quote?.selfHosted === true) {
+      if (!current.candle && value !== null) { current.value = value; current.hidden = true; }
+      previousPrice = null;
+      continue;
+    }
+    const changes = previousPrice !== null && previousPrice !== value ? 1 : 0;
+    const candle = current.candle ?? {open: value, high: value, low: value, close: value, changes: 0};
+    candle.high = Math.max(candle.high, value);
+    candle.low = Math.min(candle.low, value);
+    candle.close = value;
+    candle.changes += changes;
+    current.candle = candle;
+    current.value = value;
+    current.hidden = false;
+    if (quote?.source) details.set(current.key, quote.source);
+    else details.delete(current.key);
+    previousPrice = value;
+  }
+  const candleRange: [number, number] | undefined = Number.isFinite(low) ? [low, high] : undefined;
+  return {series, details, candleRange};
+}
 
 function observedPrices(history: Point[], from: number, now: number, excludeSelfHosted: boolean) {
   const samples = history.filter(point => point.time <= now);
@@ -81,6 +138,7 @@ function durationLabel(seconds: number | undefined) {
 export function PriceView() {
   const [data, setData] = useState<PriceData>();
   const [windowDays, setWindowDays] = useState(1);
+  const [period, setPeriod] = useState(1800);
   const [excludeSelfHosted, setExcludeSelfHosted] = useState(() => localStorage.getItem(filterKey) === 'true');
   const [minimum, setMinimum] = useState('');
   const [maximum, setMaximum] = useState('');
@@ -129,6 +187,9 @@ export function PriceView() {
   const from = now - windowDays * 86_400;
   const current = data?.current;
   const {series, durations, details, sampleCount} = observedPrices(data?.history ?? [], from, now, excludeSelfHosted);
+  const candles = period ? priceCandles(data?.history ?? [], from, now, period, excludeSelfHosted) : null;
+  const chartPoints = candles?.series ?? series;
+  const chartDetails = candles?.details ?? details;
   const values = Array.from(durations.keys());
   const low = values.length ? Math.min(...values) : null;
   const high = values.length ? Math.max(...values) : null;
@@ -176,16 +237,22 @@ export function PriceView() {
     </section>
 
     <section className="usage-panel">
-      <div className="usage-heading"><h2>最低报价走势</h2></div>
-      <p className="usage-note">最低价或商家变化时标点。峰谷持续时间按区间内最长连续时段计算，统计到最后一份快照。</p>
+      <div className="usage-heading price-chart-heading"><h2>最低报价走势</h2>
+        <div className="market-periods" role="group" aria-label="走势图周期">
+          {pricePeriods.map(choice => <button type="button" key={choice.seconds} aria-pressed={period === choice.seconds}
+            onClick={() => setPeriod(choice.seconds)}>{choice.label}</button>)}
+        </div>
+      </div>
+      <p className="usage-note">{period ? 'K 线按周期内实际报价计算开、高、低、收。' : '最低价或商家变化时标点。'}峰谷持续时间统计到最后一份快照。</p>
       {excludeSelfHosted && <p className="usage-note">原最低价来自自建卡网的时段留空。渠道未知的历史报价仍然显示。</p>}
-      {series.some(point => point.value !== null) ? <UsageCharts key={windowDays} points={series} format={price}
-        axisFormat={price} metric="最低报价" mode="line" hourly={false} step detail={point => {
-          const source = details.get(point.key);
-          return source ? <> · {source.url ? <button type="button" className="price-source-link"
+      {chartPoints.some(point => point.value !== null) ? <UsageCharts key={`${windowDays}:${period}`} points={chartPoints} format={price}
+        axisFormat={price} metric="最低报价" mode="line" hourly={false} step candleRange={candles?.candleRange} detail={point => {
+          const source = chartDetails.get(point.key);
+          return <>{point.candle && <> 收 · 开 {price(point.candle.open)} · 高 {price(point.candle.high)} · 低 {price(point.candle.low)}</>}
+            {source ? <> · {source.url ? <button type="button" className="price-source-link"
             onClick={() => void invoke('open_price_source', {url: source.url}).catch(reason => setError(String(reason)))}>
             {source.name}
-          </button> : source.name}</> : ' · 无商家记录';
+          </button> : source.name}</> : ' · 无商家记录'}</>;
         }}/>: <p className="usage-empty">{sampleCount ? '所选时间内暂无符合条件的报价。' : '所选时间内暂无本地快照。'}</p>}
     </section>
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { argon2Sync, createCipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
@@ -12,7 +12,38 @@ async function fixture() {
   const now = Math.floor(Date.now() / 1000);
   await mkdir(data, {recursive: true});
   const accounts = [];
-  const scenarios = [
+  const scenarios = mode === 'ranking-fixture' ? [
+    {email:'harbor@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
+      short:30, week:20, cards:0, resetMinutes:30},
+    {email:'cedar@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
+      short:0, week:20, cards:0, resetMinutes:240},
+    {email:'orbit@example.com', manualPlan:'pro', manualStatus:'available', plan:'pro',
+      short:0, week:20, cards:1, resetMinutes:240, weekDays:1},
+    {email:'ripple@example.com', manualPlan:'pro', manualStatus:'available', plan:'pro',
+      short:0, week:80, cards:1, resetMinutes:240, weekDays:5},
+    {email:'summit@example.com', manualPlan:'pro', manualStatus:'available', plan:'promax',
+      short:20, week:90, cards:0, resetMinutes:240, weekDays:6},
+    {email:'cliff@example.com', manualPlan:'pro', manualStatus:'available', plan:'promax',
+      short:20, week:70, cards:0, resetMinutes:240, weekDays:6},
+    {email:'fern@example.com', manualPlan:'go', manualStatus:'available', plan:'go',
+      short:20, week:90, cards:0, resetMinutes:240, weekDays:6},
+    {email:'oak@example.com', manualPlan:'go', manualStatus:'available', plan:'go',
+      short:90, week:70, cards:0, resetMinutes:60, weekDays:6},
+    {email:'birch@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
+      short:100, week:70, cards:2, reached:'rate_limit_reached'},
+    {email:'drift@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
+      short:20, week:10, cards:1, network:'503 Service Unavailable'},
+    {email:'rain@example.com', manualPlan:'business', manualStatus:'available', plan:'business',
+      short:92, week:97, cards:1, weekDays:1},
+    {email:'cloud@example.com', manualPlan:'business', manualStatus:'available', plan:'business',
+      short:92, week:97, cards:1, weekDays:2 + 14 / 24},
+    {email:'field@example.com', manualPlan:'business', manualStatus:'available', plan:'business',
+      short:92, week:97, cards:1, weekDays:2 + 14 / 24, cardDays:[1]},
+    {email:'willow@example.com', manualPlan:'edu', manualStatus:'available', plan:'edu',
+      short:25, week:35, cards:2, weekDays:5, cardDays:[0.15,2.5]},
+    {email:'bay@example.com', manualPlan:'edu', manualStatus:'available', plan:'edu',
+      short:25, week:35, cards:0, weekDays:5},
+  ] : [
     {email: 'atlas@example.com', manualPlan:'free', manualStatus:'unavailable', plan:'pro',
       short:32, week:53, cards:2},
     {email: 'lumen@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
@@ -23,6 +54,11 @@ async function fixture() {
       short:0, cards:0, network:'401 Unauthorized'},
     {email: 'haven@example.com', manualPlan:'free', manualStatus:'available'},
   ];
+  const day = (offset) => {
+    const date = new Date();
+    date.setDate(date.getDate() + offset);
+    return [date.getFullYear(), String(date.getMonth()+1).padStart(2,'0'), String(date.getDate()).padStart(2,'0')].join('-');
+  };
   for (const [index, settings] of scenarios.entries()) {
     let link = null;
     if (settings.plan) {
@@ -30,13 +66,9 @@ async function fixture() {
       const root = join(data, 'codex', profile);
       await mkdir(root, {recursive:true});
       await writeFile(join(root,'package.json'), JSON.stringify({type:'commonjs'}));
-      const day = (offset) => {
-        const date = new Date();
-        date.setDate(date.getDate() + offset);
-        return [date.getFullYear(), String(date.getMonth()+1).padStart(2,'0'), String(date.getDate()).padStart(2,'0')].join('-');
-      };
       await writeFile(join(root,'fixture.json'), JSON.stringify({...settings, index, today: day(0), yesterday: day(-1),
-        resetsAt: now + 2 * 3600 + 900, resetsWeek: now + 3 * 86400, expires: now + 4 * 86400}));
+        resetsAt: now + (settings.resetMinutes ?? 135) * 60, resetsWeek: now + Math.round((settings.weekDays ?? 3) * 86400),
+        expiries: (settings.cardDays ?? [4]).map(days => now + Math.round(days * 86400))}));
       await writeFile(join(root,'app-server'), String.raw`
 const fs = require('node:fs');
 const scenario = JSON.parse(fs.readFileSync('fixture.json', 'utf8'));
@@ -66,7 +98,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       rateLimitReachedType:scenario.reached ?? null
     }},
     rateLimitResetCredits: scenario.cards === null ? null : {availableCount:scenario.cards,
-      credits:scenario.cards ? [{status:'available',expiresAt:scenario.expires}] : []}};
+      credits:scenario.cards ? scenario.expiries.map(expiresAt => ({status:'available',expiresAt})) : []}};
   }
   console.log(JSON.stringify({id,result}));
 });
@@ -77,8 +109,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         quota:{status:'unknown',windows:[],resetCards:null,nextCardExpiry:null}}};
     }
     accounts.push({id:randomUUID(),number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
-      previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index],
-      rebindDate:'',renewalDate:'',twoFactor:'none',notes:'用于验证的模拟账号',tags:[],
+      previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
+      rebindDate:'',renewalDate:settings.renewal === undefined ? '' : day(settings.renewal),twoFactor:'none',notes:'用于验证的模拟账号',tags:[],
       verifiedAt:settings.manualStatus==='unchecked'?null:now,updatedAt:now,password:'',totp:'',link});
   }
   const linked = join(data, 'fixture-sessions-atlas');
@@ -149,6 +181,23 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     ];
     await writeFile(join(data,'priceai-snapshots.json'),JSON.stringify({etag:null,snapshot_id:'demo',view:{checkedAt:now,current,history}}));
   }
+  if (mode === 'market-fixture') {
+    const history = [];
+    const start = Math.floor((now - 64 * 900) / 900) * 900;
+    for (let index = 0; index < 64; index += 1) {
+      const baseline = 10 + 10 * Math.exp(-((index - 26) ** 2) / 115) + index * .035 + Math.sin(index * .31) * 1.35;
+      const merchant = index % 5 < 2 ? '模拟渠道甲' : '模拟渠道乙';
+      const source = {id:merchant,name:merchant,url:'https://example.com/quote'};
+      for (let slot = 0; slot < 3 + index % 3; slot += 1) {
+        const lowest = Number((baseline + Math.sin(index * 1.04 + slot * .83) * (slot ? .65 : 1.3)).toFixed(2));
+        history.push({time:start + index * 900 + slot * 170,lowest,sources:{
+          overall:{price:lowest,source,selfHosted:index >= 23 && index < 28}
+        }});
+      }
+    }
+    const current = {...history.at(-1),offers:[],offerCount:0,inStockCount:0,stale:false};
+    await writeFile(join(data,'priceai-snapshots.json'),JSON.stringify({etag:null,snapshot_id:'market-demo',view:{checkedAt:now,current,history}}));
+  }
 }
 
 
@@ -170,6 +219,81 @@ await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('账号枢纽').waitFor();
+if (mode === 'market') {
+  await button('价格监控').click();
+  const chart = page.getByRole('img',{name:'最低报价 K 线图'});
+  await chart.waitFor();
+  await button('15 分钟').click();
+  await page.getByText('MA20',{exact:true}).waitFor();
+  await chart.press('ArrowRight');
+  assert.match(await page.locator('.usage-chart-caption').textContent(), /开.*高.*低.*模拟渠道/);
+  await button('15 分钟').focus();
+  await chart.hover({position:{x:450,y:160}});
+  await chart.locator('..').locator('..').screenshot({path:join(output,'price-market-preview.png'),animations:'disabled'});
+  await button('日 K').click();
+  await chart.waitFor();
+  await page.getByRole('checkbox',{name:'过滤自建卡网'}).check();
+  await chart.waitFor();
+  await button('分时').click();
+  await page.getByRole('img',{name:'最低报价折线图'}).waitFor();
+  console.log('PASS: candlestick periods, moving-average legend, OHLC with merchant, and intraday view');
+  await browser.close();
+  process.exit(0);
+}
+if (mode === 'ranking') {
+  await button('使用价值').click();
+  const plus = page.getByRole('table',{name:'Plus 账号得分',exact:true}).locator('tbody tr');
+  await plus.nth(1).waitFor();
+  const order = name => page.getByRole('table',{name:name + ' 账号得分',exact:true}).locator('tbody td:first-child strong').allTextContents();
+  assert.deepEqual(await order('Plus'),['GPT-001','GPT-002','GPT-009']);
+  await plus.first().locator('summary').click();
+  await plus.first().getByText('优先消耗即将重置的短窗',{exact:true}).waitFor();
+  assert.deepEqual(await order('Pro'),['GPT-004','GPT-003']);
+  const pro = page.getByRole('table',{name:'Pro 账号得分',exact:true}).locator('tbody tr');
+  await pro.first().getByText('优先清周额度 · 有卡可续',{exact:true}).waitFor();
+  await pro.first().locator('summary').click();
+  await pro.first().locator('dl').getByText('25 分',{exact:true}).waitFor();
+  assert.deepEqual(await order('Pro Max'),['GPT-006','GPT-005']);
+  assert.deepEqual(await order('Go'),['GPT-007','GPT-008']);
+  assert.deepEqual(await order('Business'),['GPT-013','GPT-012','GPT-011']);
+  assert.deepEqual(await order('Edu'),['GPT-014','GPT-015']);
+  assert.equal(await page.getByRole('region',{name:'建议等待',exact:true}).count(),0);
+  const breakdown = async (account, label) => {
+    const row = page.getByRole('row').filter({hasText:account});
+    await row.locator('summary').click();
+    return Number.parseFloat(await row.getByText(label,{exact:true}).locator('..').locator('dd').textContent());
+  };
+  assert((await breakdown('GPT-011','用卡续航机会')) < (await breakdown('GPT-012','用卡续航机会')));
+  assert((await breakdown('GPT-013','卡临期价值')) > 0);
+  assert((await breakdown('GPT-014','用卡续航机会')) > 0);
+  assert.equal(await breakdown('GPT-015','用卡续航机会'),0);
+  await page.getByRole('region',{name:'待核验',exact:true}).getByText('检查失败',{exact:true}).waitFor();
+  const profiles = join(data,'codex');
+  for (const profile of await readdir(profiles)) {
+    const path = join(profiles,profile,'fixture.json');
+    const sample = JSON.parse(await readFile(path,'utf8'));
+    if (sample.index < 2) {
+      sample.short += 3;
+      if (sample.index === 1) sample.resetsAt += 60;
+      await writeFile(path,JSON.stringify(sample));
+    }
+  }
+  await new Promise(resolve => setTimeout(resolve,1100));
+  await button('刷新 Codex').click();
+  await plus.filter({hasText:'GPT-001'}).getByText('正在被使用',{exact:true}).waitFor();
+  assert.equal(await plus.filter({hasText:'GPT-002'}).getByText('正在被使用',{exact:true}).count(),0);
+  await screenshot('account-value-preview.png');
+  await button('查看 GPT-001 详情').click();
+  await dialog.waitFor();
+  await button('关闭').click();
+  await button('账号枢纽').click();
+  const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr');
+  await accountRows.filter({hasText:'GPT-001'}).getByText('正在被使用',{exact:true}).waitFor();
+  assert.equal(await accountRows.filter({hasText:'GPT-002'}).getByText('正在被使用',{exact:true}).count(),0);
+  console.log('PASS: quota ranking, multiple card expiries, expiry priority, and recent consumption detection');
+  await browser.close();
+  process.exit(0);
+}
 if (mode === 'live') {
   await button('价格监控').click();
   await page.getByText(/商品快照/).waitFor({timeout:35000});
@@ -318,6 +442,8 @@ assert.equal(await card('Token 消耗').textContent(),'80');
 assert.equal(await logs.count(),2);
 await button('价格监控').click();
 const priceCard = title => page.getByRole('region',{name:'价格概览'}).locator('.stat-card').filter({hasText:title}).locator('strong');
+await page.getByRole('img',{name:'最低报价 K 线图'}).waitFor();
+await button('分时').click();
 const chart = page.getByRole('img',{name:'最低报价折线图'});
 await chart.waitFor();
 assert.match(await priceCard('区间峰价').textContent(), /10/);
@@ -325,7 +451,7 @@ assert.match(await priceCard('区间谷价').textContent(), /6/);
 const duration = title => priceCard(title).locator('..').locator('small');
 assert.equal(await duration('区间峰价').textContent(), '最长持续 1 分钟');
 assert.equal(await duration('区间谷价').textContent(), '最长持续 30 分钟');
-await chart.hover({position:{x:75,y:70}});
+await chart.hover({position:{x:25,y:70}});
 await button('渠道原').waitFor();
 await chart.press('ArrowRight');
 await button('渠道新').waitFor();
@@ -337,23 +463,26 @@ await chart.press('ArrowRight');
 await button('渠道甲').waitFor();
 const offers = page.getByRole('table',{name:'可见报价与库存'});
 await offers.getByText('自建卡网',{exact:true}).waitFor();
-const hasPriceLine = (position, value) => chart.evaluate((canvas, {position,value}) => {
+const priceLinePixels = position => chart.evaluate((canvas, position) => {
   const scale = canvas.width / canvas.clientWidth;
-  const x = Math.round((65 + (canvas.clientWidth - 77) * position) * scale);
-  const bottom = canvas.clientHeight - 26;
-  const y = Math.round((bottom - value / 10 * (bottom - 15)) * scale);
-  const pixels = canvas.getContext('2d').getImageData(x, y - 2, 1, 5).data;
-  return [0,4,8,12,16].some(index =>
-    pixels[index] === 38 && pixels[index + 1] === 113 && pixels[index + 2] === 83 && pixels[index + 3] > 0);
-}, {position,value});
-assert(await hasPriceLine(.4,8));
-assert(await hasPriceLine(.6,6));
+  const x = Math.round((14 + (canvas.clientWidth - 91) * position) * scale);
+  const pixels = canvas.getContext('2d').getImageData(x, 0, 1, canvas.height).data;
+  const ys = [];
+  for (let index = 0; index < pixels.length; index += 4) {
+    if (pixels[index] === 22 && pixels[index + 1] === 129 && pixels[index + 2] === 94 && pixels[index + 3] > 0) {
+      ys.push(index / 4);
+    }
+  }
+  return ys;
+}, position);
+const unchangedLine = await priceLinePixels(.4);
+assert(unchangedLine.length > 0);
+assert((await priceLinePixels(.6)).length > 0);
 const filter = page.getByRole('checkbox',{name:'过滤自建卡网'});
 await filter.check();
 await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-assert(await hasPriceLine(.4,8));
-assert.equal(await hasPriceLine(.6,6),false);
-assert.equal(await hasPriceLine(.6,8),false);
+assert.deepEqual(await priceLinePixels(.4),unchangedLine);
+assert.deepEqual(await priceLinePixels(.6),[]);
 assert.equal(await priceCard('最新最低价').textContent(), '—');
 assert.match(await priceCard('区间谷价').textContent(), /8/);
 assert.match(await priceCard('区间峰价').textContent(), /8/);
@@ -375,6 +504,7 @@ await button('用量统计').click();
 await button('价格监控').click();
 assert(await filter.isChecked());
 await filter.uncheck();
+await button('分时').click();
 await page.getByLabel('最高价').fill('11');
 assert.equal(await page.getByRole('table',{name:'可见报价与库存'}).locator('tbody tr').count(),2);
 await page.getByText('2 条有货 · 已知库存 12 · 1 条有货报价未提供数量',{exact:true}).waitFor();
@@ -382,6 +512,8 @@ await page.getByLabel('最低价').fill('15');
 await page.getByText(/请输入有效的价位范围/).waitFor();
 await page.getByLabel('最低价').fill('');
 await screenshot('price-preview.png');
+await chart.hover({position:{x:25,y:70}});
+await button('渠道原').waitFor();
 await button('锁定').click();
 await heading('解锁账号库').waitFor();
 assert.equal(await page.getByRole('table',{name:'请求日志'}).count(),0);

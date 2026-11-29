@@ -2,7 +2,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
-  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, ListFilter, LockKeyhole, Plus, RefreshCw, Search, Settings2, ShieldCheck, Users, X,
+  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, ListFilter, LockKeyhole, Plus, RefreshCw, Search, Settings2, ShieldCheck, Users, X, ListOrdered,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
@@ -11,19 +11,22 @@ import {
   needsAttention, needsReview, planGroup, plans, rebindLabels, Saved, seconds, Snapshot, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
-import { AccountAvatar, QuotaMeter } from './quota-ui';
+import { AccountAvatar, QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { useRowReorder } from './reorder';
 import { UsageView } from './usage-view';
 import { PriceView } from './price-view';
+import { quotaWasConsumed } from './account-value';
+import { AccountValueView } from './account-value-view';
 import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
 
 const desktop = isTauri();
-type Page = 'accounts' | 'review' | 'usage' | 'prices' | 'settings';
+type Page = 'accounts' | 'value' | 'review' | 'usage' | 'prices' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; stage: LoginStage | null};
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
+  value: {title: '使用价值', subtitle: '优先消耗快重置的额度，并考虑自然重置前能否用卡多跑一轮。'},
   review: {title: '待复核', subtitle: '查看需要确认状态、续费或改绑的账号。'},
   usage: {title: '用量统计', subtitle: '按时间、账号和模型查看 Codex 用量。'},
   prices: {title: '价格监控', subtitle: '追踪 PriceAI 的 ChatGPT Plus 报价和库存。'},
@@ -183,6 +186,23 @@ function App() {
   const attention = current ? accounts.filter(row => needsAttention(row, current.settings.reviewDays)) : [];
   const totalLinked = accounts.filter(row => row.observed).length;
   const [quotaNow, setQuotaNow] = useState(seconds);
+  const previousQuotaAccounts = useRef(new Map<string, Account>());
+  const [usedAt, setUsedAt] = useState<ReadonlyMap<string, number>>(new Map());
+  useEffect(() => {
+    const previous = previousQuotaAccounts.current;
+    const next = new Map((current?.accounts ?? []).map(account => [account.id, account]));
+    previousQuotaAccounts.current = next;
+    setUsedAt(known => {
+      const observed = new Map<string, number>();
+      for (const [id, account] of next) {
+        const old = previous.get(id);
+        if (!old || old.linkProfile !== account.linkProfile) continue;
+        const at = quotaWasConsumed(old, account) ? account.observed?.onlineVerifiedAt : known.get(id);
+        if (at) observed.set(id, at);
+      }
+      return observed.size === known.size && [...observed].every(([id, at]) => known.get(id) === at) ? known : observed;
+    });
+  }, [current]);
   useEffect(() => {
     if (!totalLinked) return;
     setQuotaNow(seconds());
@@ -251,7 +271,7 @@ function App() {
   }, [!!current, !!totalLinked, installReady]);
 
   const displayRows = useMemo(() => {
-    if (!current || page === 'settings' || page === 'usage' || page === 'prices') return [];
+    if (!current || (page !== 'accounts' && page !== 'review')) return [];
     const needle = query.trim().toLocaleLowerCase();
     const rows = current.accounts.filter(row => {
       if (page === 'review' && !needsAttention(row, current.settings.reviewDays)) return false;
@@ -465,6 +485,8 @@ function App() {
       <nav aria-label="主要导航" className="nav-list">
         <button type="button" className={page === 'accounts' ? 'nav-active' : ''} aria-current={page === 'accounts' ? 'page' : undefined}
           onClick={() => go('accounts')}><BookOpen size={18}/> 账号枢纽</button>
+        <button type="button" className={page === 'value' ? 'nav-active' : ''} aria-current={page === 'value' ? 'page' : undefined}
+          onClick={() => go('value')}><ListOrdered size={18}/> 使用价值</button>
         <button type="button" className={page === 'review' ? 'nav-active' : ''} aria-current={page === 'review' ? 'page' : undefined}
           onClick={() => go('review')}><ClipboardCheck size={18}/> 待复核 {attention.length > 0 && <span className="nav-count">{attention.length}</span>}</button>
         <button type="button" className={page === 'usage' ? 'nav-active' : ''} aria-current={page === 'usage' ? 'page' : undefined}
@@ -506,7 +528,9 @@ function App() {
           })}
         </section>}
 
-        {page === 'usage' ? <UsageView book={current} busy={busy}
+        {page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={refreshing}
+          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} onOpen={setActiveId}/>
+        : page === 'usage' ? <UsageView book={current} busy={busy}
           addSource={(account, useDefault) => run<Snapshot | null>('add-usage-source', () => invoke('add_usage_source', {account, useDefault}), result => {
             if (result) applySnapshot(result);
           })}
@@ -568,7 +592,9 @@ function App() {
                   }}><GripVertical size={15}/></button>}
                 <button type="button" className="identity-button" title={`查看 ${row.email}`} onClick={() => { if (!blocksClick(row.id)) setActiveId(row.id); }}>
                 <AccountAvatar account={row}/>
-                <span className="table-id"><strong>{row.email}</strong><small>{row.number}{row.tags[0] ? ' · ' + row.tags[0] : ''}</small></span></button></div></td>
+                <span className="table-id"><strong>{row.email}</strong><small>{row.number}
+                  {page === 'accounts' && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
+                  {row.tags[0] ? ' · ' + row.tags[0] : ''}</small></span></button></div></td>
               <td><PlanPill account={row}/></td><td><StatusPill account={row} now={quotaNow}/></td><td><RebindPill account={row}/></td>
               <td><ConnectionPill account={row}/></td><td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/>
                 {page === 'review' && <small className="review-reason">{needsReview(row, current.settings.reviewDays) ? '需核验' : row.renewalDate < localDay() ? '续费已过期' : '临近续费日'}</small>}</td>
