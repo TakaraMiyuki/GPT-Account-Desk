@@ -318,8 +318,8 @@ export function Detail({account, close, edit, mark, remove, copy, reveal, code, 
 
 function stationTime(time: number) { return formatDate(time, true); }
 
-export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy}:
-  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string;}) {
+export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard}:
+  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;}) {
   const [settings, setSettings] = useState(book.settings);
   const changed = Object.keys(settings).some(key => settings[key as keyof Settings] !== book.settings[key as keyof Settings]);
   const select = (label: string, field: keyof Settings, choices: [number, string][]) => (
@@ -356,5 +356,6 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         <Button disabled={!!busy} onClick={restore}><ArchiveRestore size={16}/> 恢复备份</Button>
       </div></div>
     </section>
+    {updateCard}
   </div>;
 }

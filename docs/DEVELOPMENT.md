@@ -41,10 +41,15 @@ cd F:\GPT-Account-Desk-example
 ```powershell
 ./tools/desktop-smoke.ps1 -Scenario DefaultLogs
 ./tools/desktop-smoke.ps1 -Scenario LivePrice
+./tools/desktop-smoke.ps1 -Scenario Update
+./tools/update-smoke.ps1
+./tools/update-smoke.ps1 -SimulateFailure
 ./tools/codex-login-smoke.ps1 -Executable src-tauri/target/release/account-desk.exe -Output .qa/login
 ```
 
 `DefaultLogs` 验证从模拟的默认 Codex 目录导入。 `LivePrice` 访问 PriceAI 官方数据源，需要联网。登录取消脚本使用模拟 Codex App Server。旧版升级回归脚本 `windows-smoke.ps1` 和 `quota-smoke.ps1` 需额外提供相应的历史可执行文件。
+
+`Update` 场景检查 GitHub 正式版接口和界面反馈，需要联网。`update-smoke.ps1` 用独立模拟库检查 Windows 文件替换和保留 `--data-dir` 参数的重启，加 `-SimulateFailure` 可验证部分替换失败后的回退。发布时在同一 GitHub Release 上传 `Account-Desk-v<版本>-windows-x64.zip`，ZIP 根目录需包含 `Account Desk.exe` 和 `WebView2Loader.dll`。客户端用 GitHub API 返回的附件 SHA-256 校验下载。
 
 ## 代码入口
 

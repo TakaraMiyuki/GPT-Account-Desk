@@ -9,6 +9,7 @@ mod login;
 mod model;
 mod prices;
 mod quota;
+mod updater;
 mod usage;
 mod usage_commands;
 mod vault;
@@ -987,6 +988,7 @@ async fn refresh_accounts(
 
 fn main() {
     let app = tauri::Builder::default()
+        .manage(updater::Updater::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let directory = match std::env::args_os().skip(1).next() {
@@ -1067,6 +1069,9 @@ fn main() {
             prices::read_prices,
             prices::sync_prices,
             prices::open_price_source,
+            updater::check_update,
+            updater::install_update,
+            updater::open_update_page,
             usage_commands::local_usage,
             disconnect_codex,
             refresh_accounts

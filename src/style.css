@@ -193,6 +193,10 @@ tbody tr:last-child td { border-bottom: none; }
   border-top: 1px solid #e8ede4; color: #415649; font-size: 12px; }
 .settings-row .select-wrap { width: 126px; height: 34px; }
 .settings-actions { display: flex; justify-content: flex-end; margin-top: 5px; }
+.update-notes { margin-bottom: 10px; color: var(--muted); font-size: 12px; }
+.update-notes summary { cursor: pointer; }
+.update-notes p { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; }
+.update-progress { display: flex; align-items: center; gap: 9px; padding: 18px; }
 .path-info { display: grid; gap: 5px; min-width: 0; }
 .path-info small { font-size: 11px; overflow-wrap: anywhere; color: #66796e; }
 

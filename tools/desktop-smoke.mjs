@@ -219,6 +219,40 @@ await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('账号枢纽').waitFor();
+if (mode === 'update') {
+  await button('设置与备份').click();
+  const panel = page.getByRole('region',{name:'应用更新',exact:true});
+  const currentVersion = (await panel.getByText(/^当前版本 v/).textContent()).split(' v').at(-1);
+  await panel.getByRole('status').filter({hasText:/已是最新版本|发现新版本/}).waitFor({timeout:24000});
+  await page.evaluate(currentVersion => {
+    const fetch = window.fetch.bind(window);
+    const result = (value, status = 'ok') => new Response(JSON.stringify(value), {
+      headers:{'Content-Type':'application/json','Tauri-Response':status}
+    });
+    window.fetch = async (url, options) => {
+      if (url === 'http://ipc.localhost/check_update') {
+        return result({currentVersion,available:{version:'9.9.9',notes:'模拟版本说明',canInstall:true}});
+      }
+      if (url === 'http://ipc.localhost/install_update') {
+        await new Promise(resolve => setTimeout(resolve,650));
+        if (JSON.parse(options.body).version === '9.9.9') return result('模拟下载中断','error');
+      }
+      return fetch(url,options);
+    };
+  },currentVersion);
+  await panel.getByRole('button',{name:'检查更新'}).click();
+  await panel.getByText('发现新版本 v9.9.9',{exact:true}).waitFor();
+  await button('账号枢纽').click();
+  await button('新版本 v9.9.9').click();
+  await panel.getByRole('button',{name:'更新并重启'}).click();
+  await page.getByRole('dialog',{name:'应用更新'}).waitFor();
+  await panel.getByRole('alert').filter({hasText:'模拟下载中断'}).waitFor();
+  assert.equal(await page.getByRole('dialog',{name:'应用更新'}).count(),0);
+  await screenshot('app-update-preview.png');
+  console.log('PASS: real GitHub check, update notice, download progress, and retry after failure');
+  await browser.close();
+  process.exit(0);
+}
 if (mode === 'market') {
   await button('价格监控').click();
   const chart = page.getByRole('img',{name:'最低报价 K 线图'});

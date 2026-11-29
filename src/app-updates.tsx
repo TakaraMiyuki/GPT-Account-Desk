@@ -1,0 +1,91 @@
+import { invoke } from '@tauri-apps/api/core';
+import { Download, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { version } from '../package.json';
+import { Button } from './ui';
+
+type UpdateInfo = {currentVersion: string; available: {version: string; notes: string; canInstall: boolean} | null};
+const checkInterval = 4 * 60 * 60 * 1000;
+const errorText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
+
+export function useAppUpdates(enabled: boolean) {
+  const [info, setInfo] = useState<UpdateInfo>();
+  const [checking, setChecking] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [error, setError] = useState('');
+  const operation = useRef(false);
+  const check = useCallback(async (manual = false) => {
+    if (operation.current) return;
+    operation.current = true;
+    setChecking(true);
+    if (manual) setError('');
+    try {
+      setInfo(await invoke<UpdateInfo>('check_update'));
+      setError('');
+    } catch (reason) {
+      if (manual) setError(errorText(reason));
+    } finally {
+      setChecking(false);
+      operation.current = false;
+    }
+  }, []);
+  useEffect(() => {
+    if (!enabled) return;
+    const start = window.setTimeout(() => void check(), 1400);
+    const timer = window.setInterval(() => void check(), checkInterval);
+    return () => { window.clearTimeout(start); window.clearInterval(timer); };
+  }, [enabled, check]);
+
+  const install = async () => {
+    if (!info?.available?.canInstall || operation.current) return;
+    operation.current = true;
+    setInstalling(true);
+    setError('');
+    try {
+      await invoke('install_update', {version: info.available.version});
+    } catch (reason) {
+      setError(errorText(reason));
+      operation.current = false;
+      setInstalling(false);
+    }
+  };
+  const openReleasePage = () => void invoke('open_update_page').catch(reason => setError(errorText(reason)));
+  return {info, checking, installing, error, check, install, openReleasePage};
+}
+
+export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppUpdates>; busy: boolean}) {
+  const available = update.info?.available;
+  const current = update.info?.currentVersion ?? version;
+  return <section className="settings-card" aria-label="应用更新">
+    <div className="settings-heading"><div className="section-icon"><Download size={19}/></div>
+      <div><h3>应用更新</h3><p>当前版本 v{current}</p></div></div>
+    <div className="settings-row">
+      <span role="status">{update.checking ? '正在检查更新…' : available ? '发现新版本 v' + available.version
+        : update.info ? '已是最新版本' : '点击检查更新'}</span>
+      <Button disabled={busy || update.checking || update.installing} onClick={() => void update.check(true)}>
+        <RefreshCw size={15} className={update.checking ? 'spin' : ''}/> 检查更新
+      </Button>
+    </div>
+    {available?.notes && <details className="update-notes"><summary>版本说明</summary><p>{available.notes}</p></details>}
+    {update.error && <p className="usage-note text-bad" role="alert">{update.error}</p>}
+    <div className="settings-actions">
+      <Button onClick={update.openReleasePage}>打开 GitHub 发布页</Button>
+      {available?.canInstall && <Button kind="primary" disabled={busy || update.checking || update.installing}
+        onClick={() => void update.install()}>更新并重启</Button>}
+    </div>
+  </section>;
+}
+
+export function UpdateInProgress() {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+  return <dialog ref={dialog} className="modal" aria-label="应用更新" onCancel={event => event.preventDefault()}>
+    <div className="modal-frame"><div className="modal-heading"><h2>应用更新</h2></div>
+      <p className="update-progress" role="status"><RefreshCw size={18} className="spin"/> 正在下载并校验。准备完成后，客户端会重启。</p>
+    </div>
+  </dialog>;
+}

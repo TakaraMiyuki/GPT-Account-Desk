@@ -17,6 +17,7 @@ import { UsageView } from './usage-view';
 import { PriceView } from './price-view';
 import { quotaWasConsumed } from './account-value';
 import { AccountValueView } from './account-value-view';
+import { AppUpdateCard, UpdateInProgress, useAppUpdates } from './app-updates';
 import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
 
@@ -36,6 +37,7 @@ const errText = (reason: unknown) => reason instanceof Error ? reason.message : 
 
 function App() {
   const [book, setBook] = useState<Snapshot | null>(null);
+  const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
   const [page, setPage] = useState<Page>('accounts');
   const [query, setQuery] = useState('');
@@ -465,7 +467,8 @@ function App() {
 
   if (!book) return <p className="loading" role="status">{gateError || '正在打开账号簿…'}</p>;
   if (!current) return <NoticeContext.Provider value={alert}><Gate key={book.phase} create={book.phase === 'new'} working={!!busy} error={gateError} onUnlock={unlock}
-    trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}</NoticeContext.Provider>;
+    trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}
+    {update.installing && <UpdateInProgress/>}</NoticeContext.Provider>;
 
   const countAvailable = accounts.filter(row => effectiveStatus(row, quotaNow).availability === 'available').length;
   const countPaid = accounts.filter(row => ['go', 'plus', 'pro', 'business', 'enterprise', 'edu'].includes(planGroup(row))).length;
@@ -504,7 +507,9 @@ function App() {
     </aside>
     <div className="workspace">
       <header className="topbar"><div className="breadcrumbs"><span>工作台</span><ChevronRight size={14}/><strong>{strings[page].title}</strong></div>
-        <div className="topbar-right"><span className="local-badge"><i/> 已解锁</span>
+        <div className="topbar-right">{update.info?.available && page !== 'settings' &&
+          <Button onClick={() => go('settings')}><ArrowDown size={14}/> 新版本 v{update.info.available.version}</Button>}
+          <span className="local-badge"><i/> 已解锁</span>
         <Button title="锁定账号库" className="icon-button" aria-label="锁定" onClick={() => void lock()}><LockKeyhole size={16}/></Button></div></header>
       <main className="main-content">
         <section className={`hero hero-${page}`}>
@@ -537,6 +542,7 @@ function App() {
           assignSource={(id, account) => run<Snapshot>('assign-usage-source', () => invoke('assign_usage_source', {id, account}), applySnapshot)}
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView/> : page === 'settings' ? <SettingsView book={current} busy={busy}
+          updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           onSave={settings => run<Unlocked>('settings', () => invoke('save_settings', {settings}),
             result => {setBook(result); setNotice({text: '设置已保存。'});})}
           choose={() => void run('choose', () => invoke<Unlocked | null>('choose_codex'), result => { if (result) { setBook(result); setNotice({text: 'Codex CLI 路径已保存。'}); } })}
@@ -628,7 +634,7 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={confirmAction}>{confirmation === 'remove' ? '删除账号' : '断开连接'}</Button></div>
     </Modal>}
-    {restoreModal}{alert}
+    {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
   </div></NoticeContext.Provider>;
 }
 
