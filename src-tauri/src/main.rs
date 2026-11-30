@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod browser;
 mod clipboard;
 mod codex;
+mod credential_window;
 mod device;
 mod import;
 mod login;
@@ -350,13 +352,18 @@ fn import_accounts(
 }
 
 #[tauri::command]
-fn lock(state: State<AppState>) -> Result<Value, String> {
-    let mut inner = state.guard()?;
-    inner.lock();
+async fn lock(app: AppHandle) -> Result<Value, String> {
+    let state = app.state::<AppState>();
+    let view = {
+        let mut inner = state.guard()?;
+        inner.lock();
+        state.view(&inner)
+    };
     state.cancel_active_login();
     state.clear_usage_cache();
     state.clear_clipboard(None);
-    Ok(state.view(&inner))
+    credential_window::close_all(&app);
+    Ok(view)
 }
 
 #[tauri::command]
@@ -524,14 +531,7 @@ fn copy_credential(app: AppHandle, id: Uuid, kind: String) -> Result<(), String>
     let vault = inner.vault()?;
     vault.activity();
     let account = get_account(&vault.book.accounts, id)?;
-    let value = match kind.as_str() {
-        "email" => Zeroizing::new(account.info.email.clone()),
-        "password" if !account.password.is_empty() => account.password.clone(),
-        "totp" if !account.totp.is_empty() => {
-            Zeroizing::new(model::totp_code(&account.totp, now())?)
-        }
-        _ => return Err("该凭据尚未录入。".into()),
-    };
+    let value = credential_window::Kind::from_key(&kind)?.read(account, now())?;
 
     copy_and_clear(app.clone(), &value)
 }
@@ -802,6 +802,7 @@ async fn connect_codex(
             email: expected_email.clone(),
             observation,
             usage: None,
+            quota_history: Vec::new(),
         });
         vault.commit(&state.path, book)?;
         vault.activity();
@@ -916,9 +917,10 @@ async fn refresh_accounts(
                     return None;
                 }
                 if automatic.unwrap_or(false)
-                    && (matches!(link.observation.state, ConnectionState::Reauth)
-                        || (link.observation.quota.is_some()
-                            && time.saturating_sub(link.observation.checked_at) < 60))
+                    && (matches!(
+                        link.observation.state,
+                        ConnectionState::Reauth | ConnectionState::IdentityMismatch
+                    ) || time.saturating_sub(link.observation.checked_at) < 60)
                 {
                     return None;
                 }
@@ -978,6 +980,17 @@ async fn refresh_accounts(
                 continue;
             }
             if let Some(link) = row.link.as_mut().filter(|link| link.profile == profile) {
+                if let Some(sample) = quota::sample(&link.observation) {
+                    if link
+                        .quota_history
+                        .last()
+                        .is_none_or(|last| sample.0.saturating_sub(last.0) >= 1800)
+                    {
+                        link.quota_history.push(sample);
+                    }
+                }
+                let cutoff = now().saturating_sub(7 * 86_400);
+                link.quota_history.retain(|sample| sample.0 >= cutoff);
                 link.observation = observation;
             }
         }
@@ -1032,11 +1045,19 @@ fn main() {
                         state.cancel_active_login();
                         state.clear_usage_cache();
                         state.clear_clipboard(None);
+                        credential_window::close_all(&handle);
                         let _ = handle.emit("vault-locked", ());
                     }
                 }
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::CloseRequested { .. })
+            {
+                credential_window::close_all(window.app_handle());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
@@ -1055,6 +1076,12 @@ fn main() {
             reveal_password,
             read_totp,
             copy_credential,
+            autostart::get_autostart,
+            autostart::set_autostart,
+            credential_window::pin_credential,
+            credential_window::read_pinned_credential,
+            credential_window::copy_pinned_credential,
+            credential_window::close_pinned_credential,
             choose_codex,
             discover_codex,
             export_backup,

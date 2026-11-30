@@ -50,6 +50,8 @@ export interface UsageSource {
   folder: string;
 }
 
+export type QuotaSample = [at: number, shortUsed: number, shortReset: number | null, weekUsed: number, weekReset: number | null];
+
 export interface Account {
   id: string;
   number: string;
@@ -59,7 +61,9 @@ export interface Account {
   availability: Availability;
   rebind: Rebind;
   rebindDate: string;
-  renewalDate: string;
+  subscriptionPurchaseDate?: string;
+  subscriptionPurchaseTime?: string;
+  quotaHistory?: QuotaSample[];
   twoFactor: TwoFactor;
   notes: string;
   tags: string[];
@@ -72,7 +76,7 @@ export interface Account {
   linkProfile: string | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -111,9 +115,33 @@ export function localDay(offset = 0): string {
   return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
 }
 
+export function subscriptionExpiryDate(account: Pick<Account, 'subscriptionPurchaseDate'>): string {
+  if (!account.subscriptionPurchaseDate) return '';
+  const purchase = new Date(`${account.subscriptionPurchaseDate}T00:00:00Z`);
+  purchase.setUTCDate(purchase.getUTCDate() + 30);
+  return Number.isFinite(purchase.getTime()) ? purchase.toISOString().split('T')[0] : '';
+}
+
+export function subscriptionObservationProgress(account: Account, now: number) {
+  if (!account.subscriptionPurchaseDate) return null;
+  const localTime = account.subscriptionPurchaseTime || '00:00';
+  const elapsed = now - Date.parse(`${account.subscriptionPurchaseDate}T${localTime}:00`) / 1000;
+  return elapsed >= 0 && elapsed < 48 * 3600 ? elapsed / (48 * 3600) : null;
+}
+
+export function subscriptionLifetime(account: Account, now: number) {
+  const expiry = subscriptionExpiryDate(account);
+  const time = account.subscriptionPurchaseTime || '00:00';
+  const expiresAt = expiry ? Date.parse(`${expiry}T${time}:00`) / 1000 : NaN;
+  if (!Number.isFinite(expiresAt)) return {label: '未记录', expiresAt: null};
+  if (subscriptionObservationProgress(account, now) !== null) return {label: '观察期', expiresAt};
+  if (now >= expiresAt) return {label: '已到期', expiresAt};
+  return {label: `${Math.ceil((expiresAt - now) / 86400)} 天`, expiresAt};
+}
+
 export function needsAttention(account: Account, days: number): boolean {
-  const renewSoon = !!account.renewalDate && account.renewalDate <= localDay(7);
-  return needsReview(account, days) || renewSoon;
+  const expiry = subscriptionExpiryDate(account);
+  return needsReview(account, days) || (!!expiry && expiry <= localDay(7));
 }
 
 export const formatDate = (value: number | null | undefined, withTime = false) => {

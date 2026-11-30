@@ -1,6 +1,6 @@
 [package]
 name = "account-desk"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Local account vault for Windows"
 
@@ -30,6 +30,7 @@ tokio = { version = "1", features = ["process", "io-util", "time", "sync", "rt",
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = { version = "1", features = ["derive", "serde"] }
+winreg = "0.56"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [profile.release]

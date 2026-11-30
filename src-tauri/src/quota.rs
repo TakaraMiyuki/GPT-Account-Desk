@@ -29,6 +29,38 @@ pub struct Quota {
     pub status: QuotaStatus,
 }
 
+// Timestamp, window percentages used, and window reset timestamps.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct QuotaSample(pub u64, pub f64, pub Option<u64>, pub f64, pub Option<u64>);
+
+pub fn sample(observation: &crate::model::Observation) -> Option<QuotaSample> {
+    let at = observation.online_verified_at?;
+    let quota = observation.quota.as_ref()?;
+    if !matches!(observation.state, crate::model::ConnectionState::Connected)
+        || !matches!(
+            quota.status,
+            QuotaStatus::Available | QuotaStatus::LimitReached
+        )
+    {
+        return None;
+    }
+    let short = quota
+        .windows
+        .iter()
+        .find(|window| window.duration_minutes == Some(300))?;
+    let week = quota
+        .windows
+        .iter()
+        .find(|window| window.duration_minutes == Some(10_080))?;
+    Some(QuotaSample(
+        at,
+        short.used_percent,
+        short.resets_at,
+        week.used_percent,
+        week.resets_at,
+    ))
+}
+
 pub struct QuotaReport {
     pub plan: Option<String>,
     pub quota: Quota,

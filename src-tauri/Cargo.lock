@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "account-desk"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -28,6 +28,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "winreg",
  "zeroize",
  "zip",
 ]

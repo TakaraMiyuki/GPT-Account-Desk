@@ -1,4 +1,4 @@
-import { activeObservation, cardsStale, connectionState, connectionLabels, quotaStale, type Account } from './domain';
+import { activeObservation, cardsStale, connectionState, connectionLabels, quotaStale, subscriptionExpiryDate, subscriptionObservationProgress, type Account } from './domain';
 
 const daySeconds = 86_400;
 const hourSeconds = 3600;
@@ -78,13 +78,20 @@ export function accountValue(account: Account, now: number) {
     ? Math.min(100, Math.max(0, (weeklyDays - daysToUseWeekly) * weeklyBurnPerDay)) : 0;
   const cardUrgency = reachableExpiry === undefined ? 0
     : Math.max(0, 1 - (reachableExpiry - now) / (cardUrgencyDays * daySeconds));
-  const days = daysUntil(account.renewalDate, now);
+  const days = daysUntil(subscriptionExpiryDate(account), now);
+  const progress = subscriptionObservationProgress(account, now);
+  const lowQuota = Math.min(1, short / 20, weekly / 10);
+  const availabilityWeight = quota.status === 'available' ? lowQuota ** 2 : 0;
+  const observationBonus = progress === null ? 0
+    : 40 * Math.expm1(3 * (1 - progress)) / Math.expm1(3) * availabilityWeight;
+  const cardWeight = .25 + .75 * availabilityWeight;
   const breakdown = {
     usable: usable * .35,
     weekly: weekly * .10 * Math.min(1, usable / 12),
     expiry: Math.max(shortExpiry, weeklyExpiry) * .30,
-    cards: cardGain * .25,
-    cardExpiry: cardGain * .08 * cardUrgency,
+    cards: cardGain * .25 * cardWeight,
+    cardExpiry: cardGain * .08 * cardUrgency * cardWeight,
+    observation: observationBonus,
   };
   const score = Object.values(breakdown).reduce((sum, value) => sum + value, 0);
   const reason = cardGain > 0 && (usable <= 10 || breakdown.cards + breakdown.cardExpiry >= breakdown.expiry)
@@ -96,5 +103,5 @@ export function accountValue(account: Account, now: number) {
     : breakdown.expiry >= 1 ? (shortExpiry >= weeklyExpiry ? '优先消耗即将重置的短窗' : '优先消耗即将重置的周额度')
     : short === weeklyAsShort ? '两窗可用量接近' : short < weeklyAsShort ? '5 小时额度较紧' : '周额度较紧';
   return {kind: 'ranked', plan: observation.plan.toLowerCase(), score, breakdown, cards, nextExpiry, usable, reason,
-    renewalOrder: days !== null && days >= 0 && days <= 7 ? days : Infinity} as const;
+    expiryOrder: days !== null && days >= 0 && days <= 7 ? days : Infinity} as const;
 }

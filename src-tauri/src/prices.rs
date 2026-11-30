@@ -51,6 +51,7 @@ impl PriceStore {
                         }
                     }
                 }
+                disk.restore_current_marketplace();
                 Ok(disk)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Disk::default()),
@@ -174,6 +175,31 @@ struct Disk {
 }
 
 impl Disk {
+    fn restore_current_marketplace(&mut self) {
+        let Some(current) = &mut self.view.current else {
+            return;
+        };
+        let Some(sources) = &mut current.sources else {
+            return;
+        };
+        if sources.marketplace.is_some() {
+            return;
+        }
+        let Some(quote) = marketplace_quote(&current.offers) else {
+            return;
+        };
+        sources.marketplace = Some(quote.clone());
+        if let Some(point) = self
+            .view
+            .history
+            .iter_mut()
+            .find(|point| point.time == current.time)
+        {
+            let history_sources = point.sources.get_or_insert_with(|| sources.clone());
+            history_sources.marketplace.get_or_insert(quote);
+        }
+    }
+
     fn accept(&mut self, current: Current, now: i64) {
         let cutoff = now.saturating_sub(RETENTION_SECONDS);
         self.view
@@ -245,6 +271,8 @@ struct Offer {
 #[derive(Clone, Serialize, Deserialize)]
 struct PriceSources {
     overall: Option<PriceQuote>,
+    #[serde(default)]
+    marketplace: Option<PriceQuote>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -387,6 +415,24 @@ fn valid_price(price: f64) -> bool {
     price.is_finite() && price >= 0.0
 }
 
+fn marketplace_quote(offers: &[Offer]) -> Option<PriceQuote> {
+    let offer = offers
+        .iter()
+        .filter(|offer| {
+            offer.available && offer.self_hosted == Some(false) && valid_price(offer.price)
+        })
+        .min_by(|a, b| a.price.total_cmp(&b.price))?;
+    Some(PriceQuote {
+        price: offer.price,
+        source: offer.source.clone().unwrap_or_else(|| MerchantSource {
+            id: offer.merchant.clone(),
+            name: offer.merchant.clone(),
+            url: None,
+        }),
+        self_hosted: Some(false),
+    })
+}
+
 fn current_snapshot(product: Product, stale: bool) -> Result<Current, String> {
     let time = product
         .snapshot_generated_at
@@ -426,6 +472,7 @@ fn current_snapshot(product: Product, stale: bool) -> Result<Current, String> {
         }
     }
     offers.sort_by(|a, b| a.price.total_cmp(&b.price));
+    let marketplace = marketplace_quote(&offers);
     Ok(Current {
         time,
         lowest,
@@ -433,7 +480,10 @@ fn current_snapshot(product: Product, stale: bool) -> Result<Current, String> {
         in_stock_count: product.in_stock_count,
         offers,
         stale,
-        sources: Some(PriceSources { overall }),
+        sources: Some(PriceSources {
+            overall,
+            marketplace,
+        }),
     })
 }
 
@@ -513,6 +563,8 @@ mod tests {
             "top_offers": [
                 {"id": "market-out", "source_id": "16688-s1", "source_name": "平台缺货",
                     "title": "Plus", "price": 7, "currency": "CNY", "status": "sold_out"},
+                {"id": "direct-next", "source_name": "另一家独立商家", "title": "Plus",
+                    "price": 7.5, "currency": "CNY", "status": "in_stock", "url": "https://direct.example.com/"},
                 {"id": "market", "source_id": "nodebits-1", "source_name": "平台商家",
                     "title": "Plus", "price": 9, "currency": "CNY", "status": "in_stock",
                     "url": "https://www.wzyp.cn/item/9"},
@@ -524,7 +576,8 @@ mod tests {
         let current = current_snapshot(product, false).unwrap();
         assert_eq!(current.offers[0].self_hosted, Some(true));
         assert_eq!(current.offers[1].self_hosted, Some(false));
-        assert_eq!(current.offers[2].self_hosted, None);
+        assert_eq!(current.offers[2].self_hosted, Some(true));
+        assert_eq!(current.offers[3].self_hosted, None);
         let mut disk = Disk::default();
         disk.accept(current, 0);
         let sources = disk.view.history[0].sources.as_ref().unwrap();
@@ -536,7 +589,59 @@ mod tests {
             overall.source.url.as_deref(),
             Some("https://shop.example.com/item/1")
         );
+        let marketplace = sources.marketplace.as_ref().unwrap();
+        assert_eq!(marketplace.price, 9.0);
+        assert_eq!(marketplace.source.name, "平台商家");
+        assert_eq!(
+            marketplace.source.url.as_deref(),
+            Some("https://www.wzyp.cn/item/9")
+        );
         let legacy: PricePoint = serde_json::from_str(r#"{"time":1,"lowest":17}"#).unwrap();
         assert!(legacy.sources.is_none());
+    }
+
+    #[test]
+    fn restores_only_the_matching_cached_snapshot_when_older_history_has_no_quotes() {
+        let mut disk: Disk = serde_json::from_value(serde_json::json!({
+            "view": {
+                "current": {
+                    "time": 200, "lowest": 6.8, "stale": false,
+                    "sources": {"overall": null},
+                    "offers": [{
+                        "id": "fallback", "merchant": "平台商家", "title": "Plus", "price": 9.05,
+                        "available": true, "selfHosted": false
+                    }]
+                },
+                "history": [
+                    {"time": 100, "lowest": 6, "sources": {"overall": null}},
+                    {"time": 200, "lowest": 6.8, "sources": {"overall": null}}
+                ]
+            }
+        }))
+        .unwrap();
+        disk.restore_current_marketplace();
+        let candidate = |point: &PricePoint| {
+            point
+                .sources
+                .as_ref()
+                .unwrap()
+                .marketplace
+                .as_ref()
+                .map(|quote| quote.price)
+        };
+        assert_eq!(candidate(&disk.view.history[0]), None);
+        assert_eq!(candidate(&disk.view.history[1]), Some(9.05));
+        assert_eq!(
+            disk.view
+                .current
+                .unwrap()
+                .sources
+                .unwrap()
+                .marketplace
+                .unwrap()
+                .source
+                .name,
+            "平台商家"
+        );
     }
 }

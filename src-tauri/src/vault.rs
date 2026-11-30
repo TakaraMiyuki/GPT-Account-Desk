@@ -74,8 +74,16 @@ impl Vault {
                 )
                 .map_err(|_| "主密码不正确，或文件已损坏。")?,
         );
-        let book: Book = serde_json::from_slice(&clear).map_err(|_| "加密库内的资料无法读取。")?;
+        let mut book: Book =
+            serde_json::from_slice(&clear).map_err(|_| "加密库内的资料无法读取。")?;
         book.settings.validate()?;
+        for account in &mut book.accounts {
+            let info = &mut account.info;
+            let legacy_date = std::mem::take(&mut info.renewal_date);
+            if info.subscription_purchase_date.is_empty() {
+                info.subscription_purchase_date = legacy_date;
+            }
+        }
         Ok(Self {
             book,
             key,
@@ -197,7 +205,8 @@ mod tests {
                 availability: Availability::Available,
                 rebind: Rebind::Changed,
                 rebind_date: "2024-02-29".into(),
-                renewal_date: "2026-12-01".into(),
+                subscription_purchase_date: "2026-12-01".into(),
+                subscription_purchase_time: "15:30".into(),
                 two_factor: TwoFactor::Authenticator,
                 notes: "Synthetic personal note".into(),
                 tags: vec!["personal".into()],
@@ -208,10 +217,30 @@ mod tests {
             .into_account(None)
             .unwrap(),
         );
+        let mut legacy = book.accounts[0].clone();
+        legacy.info.id = uuid::Uuid::new_v4();
+        legacy.info.renewal_date = "2026-11-26".into();
+        legacy.info.subscription_purchase_date.clear();
+        legacy.info.subscription_purchase_time.clear();
+        book.accounts[0].info.renewal_date = "2026-11-27".into();
+        book.accounts.push(legacy);
         vault.commit(&path, book).unwrap();
 
         let restored = Vault::from_file(&path, password).unwrap();
-        assert_eq!(restored.book.accounts.len(), 1);
+        assert_eq!(restored.book.accounts.len(), 2);
+        assert_eq!(
+            restored.book.accounts[1].info.subscription_purchase_date,
+            "2026-11-26"
+        );
+        assert!(restored
+            .book
+            .accounts
+            .iter()
+            .all(|account| account.info.renewal_date.is_empty()));
+        assert_eq!(
+            restored.book.accounts[0].info.subscription_purchase_date,
+            "2026-12-01"
+        );
         assert_eq!(
             restored.book.accounts[0].password.as_str(),
             "account-secret"

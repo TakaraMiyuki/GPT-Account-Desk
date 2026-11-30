@@ -2,33 +2,37 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
-  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, ListFilter, LockKeyhole, Plus, RefreshCw, Search, Settings2, ShieldCheck, Users, X, ListOrdered,
+  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, ListFilter, LockKeyhole, Plus, RefreshCw, Search, Settings2, ShieldCheck, Users, X, ListOrdered,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Account, AccountInput, Availability, availabilityLabels, Changed, Code, connectionState, effectiveStatus, ImportResult, localDay, LoginStage,
-  needsAttention, needsReview, planGroup, plans, rebindLabels, Saved, seconds, Snapshot, Unlocked,
+  needsAttention, needsReview, planGroup, plans, rebindLabels, Saved, seconds, Snapshot, subscriptionExpiryDate, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { AccountAvatar, QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { useRowReorder } from './reorder';
 import { UsageView } from './usage-view';
 import { PriceView } from './price-view';
+import { usePriceFeed } from './price-feed';
 import { quotaWasConsumed } from './account-value';
 import { AccountValueView } from './account-value-view';
+import { PoolView } from './pool-view';
+import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, useAppUpdates } from './app-updates';
 import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
 
 const desktop = isTauri();
-type Page = 'accounts' | 'value' | 'review' | 'usage' | 'prices' | 'settings';
+type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; stage: LoginStage | null};
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
+  pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
   value: {title: '使用价值', subtitle: '优先消耗快重置的额度，并考虑自然重置前能否用卡多跑一轮。'},
-  review: {title: '待复核', subtitle: '查看需要确认状态、续费或改绑的账号。'},
+  review: {title: '待复核', subtitle: '查看需要确认状态、订阅到期或改绑的账号。'},
   usage: {title: '用量统计', subtitle: '按时间、账号和模型查看 Codex 用量。'},
   prices: {title: '价格监控', subtitle: '追踪 PriceAI 的 ChatGPT Plus 报价和库存。'},
   settings: {title: '设置与备份', subtitle: '管理加密库、Codex 连接和账号备份。'},
@@ -39,7 +43,7 @@ function App() {
   const [book, setBook] = useState<Snapshot | null>(null);
   const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
-  const [page, setPage] = useState<Page>('accounts');
+  const [page, setPage] = useState<Page>('pool');
   const [query, setQuery] = useState('');
   const [plan, setPlan] = useState('');
   const [availability, setAvailability] = useState('');
@@ -72,7 +76,7 @@ function App() {
   }
 
   function resetView() {
-    setPage('accounts'); clearFilters(); setSelected(new Set()); setActiveId(null);
+    setPage('pool'); clearFilters(); setSelected(new Set()); setActiveId(null);
     setEditing(null); setImportOpen(false); setConfirmation(null); setBackupPassword(''); setNotice(null); setGateError('');
   }
 
@@ -183,6 +187,7 @@ function App() {
 
   const current = book?.phase === 'unlocked' ? book : null;
   const accounts = current?.accounts ?? [];
+  const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
   const active = accounts.find(account => account.id === activeId) ?? null;
   const editingAccount = accounts.find(account => account.id === editing) ?? null;
   const attention = current ? accounts.filter(row => needsAttention(row, current.settings.reviewDays)) : [];
@@ -206,11 +211,11 @@ function App() {
     });
   }, [current]);
   useEffect(() => {
-    if (!totalLinked) return;
+    if (!current) return;
     setQuotaNow(seconds());
     const timer = setInterval(() => setQuotaNow(seconds()), 30_000);
     return () => clearInterval(timer);
-  }, [!!totalLinked]);
+  }, [!!current]);
   const refreshMinutes = current?.settings.autoRefreshMinutes || 5;
   const installReady = Boolean(current?.codexPath);
   const tags = Array.from(new Set(accounts.flatMap(row => row.tags))).sort((a, b) => a.localeCompare(b, 'zh-CN'));
@@ -232,7 +237,7 @@ function App() {
         const updated = observations.get(row.id);
         return updated?.linkProfile && row.linkProfile === updated.linkProfile && updated.observed &&
           row.observed && updated.observed.checkedAt >= row.observed.checkedAt
-          ? {...row, observed: updated.observed} : row;
+          ? {...row, observed: updated.observed, quotaHistory: updated.quotaHistory} : row;
       })});
       setQuotaNow(seconds());
       if (!automatic) setNotice({text: 'Codex 刷新完成，可在详情查看结果。'});
@@ -251,10 +256,10 @@ function App() {
       const observation = row.observed;
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
       const age = now - observation.checkedAt;
-      return age >= refreshMinutes * 60 ||
-        (!observation.quota && observation.state === 'connected') ||
-        (age >= 60 && !!observation.quota?.windows.some(window => window.resetsAt &&
-          window.resetsAt > (observation.onlineVerifiedAt ?? 0) && window.resetsAt <= now));
+      if (age < 60) return false;
+      return observation.state === 'unreachable' || !observation.quota || age >= refreshMinutes * 60 ||
+        observation.quota.windows.some(window => window.resetsAt &&
+          window.resetsAt > (observation.onlineVerifiedAt ?? 0) && window.resetsAt <= now);
     }).map(row => row.id);
     if (due.length) void refresh(due, true);
   };
@@ -264,11 +269,16 @@ function App() {
     const check = () => refreshDue.current();
     const initial = window.setTimeout(check, 350);
     const timer = window.setInterval(check, 15_000);
+    const onVisible = () => { if (!document.hidden) check(); };
     window.addEventListener('focus', check);
+    window.addEventListener('online', check);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       window.clearTimeout(initial);
       window.clearInterval(timer);
       window.removeEventListener('focus', check);
+      window.removeEventListener('online', check);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [!!current, !!totalLinked, installReady]);
 
@@ -486,6 +496,8 @@ function App() {
     <aside className="rail">
       <div className="rail-top"><Brand/></div>
       <nav aria-label="主要导航" className="nav-list">
+        <button type="button" className={page === 'pool' ? 'nav-active' : ''} aria-current={page === 'pool' ? 'page' : undefined}
+          onClick={() => go('pool')}><LayoutDashboard size={18}/> 仪表盘</button>
         <button type="button" className={page === 'accounts' ? 'nav-active' : ''} aria-current={page === 'accounts' ? 'page' : undefined}
           onClick={() => go('accounts')}><BookOpen size={18}/> 账号枢纽</button>
         <button type="button" className={page === 'value' ? 'nav-active' : ''} aria-current={page === 'value' ? 'page' : undefined}
@@ -512,7 +524,7 @@ function App() {
           <span className="local-badge"><i/> 已解锁</span>
         <Button title="锁定账号库" className="icon-button" aria-label="锁定" onClick={() => void lock()}><LockKeyhole size={16}/></Button></div></header>
       <main className="main-content">
-        <section className={`hero hero-${page}`}>
+        {page !== 'pool' && <section className={`hero hero-${page}`}>
           <div className="hero-copy"><h1>{strings[page].title}</h1><p>{strings[page].subtitle}</p>
             {page === 'accounts' && <div className="hero-actions">
               <Button kind="primary" className="hero-button" onClick={() => setEditing('new')}><Plus size={18}/> 新增账号</Button>
@@ -522,7 +534,7 @@ function App() {
             <div className="art-orbit orbit-three"/><div className="art-card art-card-back"/><div className="art-card art-card-front">
               <div className="art-key"><KeyRound size={25} strokeWidth={1.45}/></div><div className="art-lines"><i/><i/><i/></div></div>
             <i className="art-star star-one"/><i className="art-star star-two"/><i className="art-star star-three"/></div>
-        </section>
+        </section>}
 
         {page === 'accounts' && <section aria-label="账号概览" className="stats-grid">
           {stats.map(({label, count, icon: Icon, tone, action}) => {
@@ -535,13 +547,15 @@ function App() {
 
         {page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={refreshing}
           refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} onOpen={setActiveId}/>
+        : page === 'pool' ? <PoolView accounts={accounts} now={quotaNow} refreshing={refreshing} feed={priceFeed}
+          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} openPrices={() => go('prices')}/>
         : page === 'usage' ? <UsageView book={current} busy={busy}
           addSource={(account, useDefault) => run<Snapshot | null>('add-usage-source', () => invoke('add_usage_source', {account, useDefault}), result => {
             if (result) applySnapshot(result);
           })}
           assignSource={(id, account) => run<Snapshot>('assign-usage-source', () => invoke('assign_usage_source', {id, account}), applySnapshot)}
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
-        : page === 'prices' ? <PriceView/> : page === 'settings' ? <SettingsView book={current} busy={busy}
+        : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/> : page === 'settings' ? <SettingsView book={current} busy={busy}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           onSave={settings => run<Unlocked>('settings', () => invoke('save_settings', {settings}),
             result => {setBook(result); setNotice({text: '设置已保存。'});})}
@@ -553,7 +567,7 @@ function App() {
           exportBackup={() => void run('export', () => invoke<boolean>('export_backup'), result => { if (result) setNotice({text: '加密备份已导出。'}); })}
           restore={() => setConfirmation('restore')}/> : <section className="table-card" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
           <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{displayRows.length}</span></h2>
-            <p>{page === 'review' ? '包含到期未核验和 7 天内续费（含已过期）的记录。' : hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可上下拖动排序。'}</p></div>
+            <p>{page === 'review' ? '包含需核验、订阅已过期或将在 7 天内到期的账号。' : hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可上下拖动排序。'}</p></div>
             <Button onClick={() => refresh()} disabled={!totalLinked || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
               {refreshing ? '检查中…' : '刷新 Codex'}</Button></header>
           <div className="toolbar">
@@ -603,7 +617,7 @@ function App() {
                   {row.tags[0] ? ' · ' + row.tags[0] : ''}</small></span></button></div></td>
               <td><PlanPill account={row}/></td><td><StatusPill account={row} now={quotaNow}/></td><td><RebindPill account={row}/></td>
               <td><ConnectionPill account={row}/></td><td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/>
-                {page === 'review' && <small className="review-reason">{needsReview(row, current.settings.reviewDays) ? '需核验' : row.renewalDate < localDay() ? '续费已过期' : '临近续费日'}</small>}</td>
+                {page === 'review' && <small className="review-reason">{needsReview(row, current.settings.reviewDays) ? '需核验' : subscriptionExpiryDate(row) < localDay() ? '订阅已过期' : '订阅即将到期'}</small>}</td>
               <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>)}</tbody>
           </table></div>
           {!displayRows.length && <div className="empty"><div className="section-icon">{hasFilters ? <Search size={22}/> : <BookOpen size={22}/>}</div>
@@ -620,6 +634,7 @@ function App() {
     {active && editing === null && !confirmation && <Detail key={active.id} account={active}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
       remove={() => setConfirmation('remove')} copy={kind => void copy(active.id, kind)}
+      pin={() => invoke('pin_credential', {id: active.id})}
       reveal={() => invoke('reveal_password', {id: active.id})}
       code={() => readCode(active.id)} connect={() => connect(active)} disconnect={() => setConfirmation('disconnect')}
       privateWindow={privateWindow} setPrivateWindow={setPrivateWindow}
@@ -645,4 +660,5 @@ function Filter({label, value, options, onChange}: {label: string; value: string
     </select><ChevronDown size={13}/></label>;
 }
 
-createRoot(document.getElementById('root')!).render(<App/>);
+const isCredentialWindow = window.location.hash === '#pinned-credential';
+createRoot(document.getElementById('root')!).render(isCredentialWindow ? <PinnedCredential/> : <App/>);

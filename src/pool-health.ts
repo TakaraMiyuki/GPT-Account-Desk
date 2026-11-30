@@ -1,0 +1,178 @@
+import { activeObservation, planGroup, planName, subscriptionLifetime, type Account, type QuotaSample } from './domain';
+
+const hour = 3600;
+const day = 24 * hour;
+const historyDays = 7;
+const windowSpecs = [
+  {used: 1, reset: 2, duration: 5 * hour, bucket: 15 * 60, peakHours: 2},
+  {used: 3, reset: 4, duration: 7 * day, bucket: 3 * hour, peakHours: 72},
+] as const;
+
+function currentQuota(account: Account, now: number) {
+  const observation = activeObservation(account);
+  const quota = observation?.quota;
+  const at = observation?.onlineVerifiedAt;
+  if (!at || !quota || observation?.state !== 'connected' || now - at >= hour ||
+      (quota.status !== 'available' && quota.status !== 'limitReached')) return null;
+  const window = (duration: number) => quota.windows.find(item => item.durationMinutes === duration &&
+    (item.resetsAt === null || item.resetsAt > now));
+  const short = window(300);
+  const week = window(10_080);
+  const usable = quota.status === 'available' && !!short && !!week && short.usedPercent < 100 && week.usedPercent < 100;
+  return {at, short, week, usable};
+}
+
+function peakDemand(histories: QuotaSample[][], now: number, spec: typeof windowSpecs[number]) {
+  const slots = historyDays * day / spec.bucket;
+  const start = now - slots * spec.bucket;
+  const buckets = Array<number>(slots).fill(0);
+  let measured = false;
+  for (const samples of histories) {
+    for (let i = 1; i < samples.length; i++) {
+      const before = samples[i - 1], after = samples[i];
+      const elapsed = after[0] - before[0];
+      const reset = before[spec.reset];
+      if (elapsed <= 0 || elapsed > spec.duration || reset === null ||
+          reset !== after[spec.reset] || reset < after[0] || after[spec.used] < before[spec.used]) continue;
+      measured = true;
+      const perSecond = (after[spec.used] - before[spec.used]) / 100 / elapsed;
+      for (let slot = Math.max(0, Math.floor((before[0] - start) / spec.bucket));
+        slot < slots && start + slot * spec.bucket < after[0]; slot++) {
+        const from = Math.max(before[0], start + slot * spec.bucket);
+        const to = Math.min(after[0], start + (slot + 1) * spec.bucket);
+        buckets[slot] += (to - from) * perSecond;
+      }
+    }
+  }
+  if (!measured) return null;
+  const width = spec.peakHours * hour / spec.bucket;
+  let peak = 0, rolling = 0;
+  for (let slot = 0; slot < slots; slot++) {
+    rolling += buckets[slot] - (buckets[slot - width] ?? 0);
+    peak = Math.max(peak, rolling);
+  }
+  return peak / spec.peakHours;
+}
+
+function measurePool(accounts: Account[], now: number) {
+  const lives = accounts.map(account => ({account, life: subscriptionLifetime(account, now)}));
+  const active = lives.filter(({life}) => life.expiresAt === null || life.expiresAt > now);
+  const live = active.flatMap(({account, life}) => {
+    const check = currentQuota(account, now);
+    return check ? [{...check, expiresAt: life.expiresAt, history: account.quotaHistory ?? []}] : [];
+  });
+  const rated = live.flatMap(({short, week, at, usable, expiresAt, history}) => {
+    if (!short || !week) return [];
+    const sample: QuotaSample = [at, short.usedPercent, short.resetsAt, week.usedPercent, week.resetsAt];
+    return [{sample, usable, expiresAt, history}];
+  });
+  const available = rated.filter(item => item.usable).length;
+  const expiring = rated.filter(item => item.expiresAt !== null && item.expiresAt <= now + 7 * day).length;
+  const unverified = active.length - rated.length;
+  const lifeKnown = rated.filter(item => item.expiresAt !== null).length;
+  const liveWindow = (key: 'short' | 'week') => ({
+    reported: live.filter(item => item[key]).length,
+    remaining: live.reduce((sum, item) => sum + (item[key] ? 100 - item[key].usedPercent : 0), 0),
+  });
+  const short = liveWindow('short');
+  const week = liveWindow('week');
+  const usableShort = rated.reduce((sum, item) => sum + (item.usable ? 100 - item.sample[1] : 0), 0);
+  const usableWeek = rated.reduce((sum, item) => sum + (item.usable ? 100 - item.sample[3] : 0), 0);
+  const cap = rated.length;
+  const histories = rated.map(({history, sample}) => [
+    ...history.filter(entry => entry[0] >= now - historyDays * day && entry[0] < sample[0]), sample,
+  ].sort((a, b) => a[0] - b[0]));
+  const checks = new Map<number, {seen: number; empty: number}>();
+  for (const history of histories) {
+    const lastBySlot = new Map(history.map(sample => [Math.floor(sample[0] / 1800), sample]));
+    for (const [slot, sample] of lastBySlot) {
+      const state = checks.get(slot) ?? {seen: 0, empty: 0};
+      state.seen++;
+      if (sample[1] >= 100 || sample[3] >= 100) state.empty++;
+      checks.set(slot, state);
+    }
+  }
+  const fullChecks = [...checks].filter(([, sample]) => sample.seen === cap);
+  const emptyChecks = fullChecks.filter(([, sample]) => sample.empty === cap).length;
+  const emptyRate = fullChecks.length ? emptyChecks / fullChecks.length : null;
+  const sampleSpan = fullChecks.length > 1
+    ? (Math.max(...fullChecks.map(([slot]) => slot)) - Math.min(...fullChecks.map(([slot]) => slot))) * 1800 : 0;
+  const shortRate = peakDemand(histories, now, windowSpecs[0]);
+  const weekRate = peakDemand(histories, now, windowSpecs[1]);
+  const enough = fullChecks.length >= 12 && sampleSpan >= 3 * day && shortRate !== null && weekRate !== null && unverified === 0;
+  const demand = Math.max((shortRate ?? 0) * 5, (weekRate ?? 0) * 168);
+  const target = Math.ceil(demand - 1e-6);
+  const emptyDays = new Set(fullChecks.filter(([, sample]) => sample.empty === cap)
+    .map(([slot]) => Math.floor(slot * 1800 / day))).size;
+  const recurringOutage = unverified === 0 && fullChecks.length >= 12 && emptyChecks >= 3 &&
+    emptyDays >= 2 && (emptyRate ?? 0) >= 0.15;
+  const demandGap = Math.max(0, target - (cap - expiring));
+  const gap = Math.max(demandGap - unverified, recurringOutage ? 1 : 0);
+  const urgent = gap > 0;
+  const score = cap ? Math.round(
+    35 * (demand > 0 ? Math.min(1, cap / demand) : 1) +
+    25 * (1 - (emptyRate ?? 0)) +
+    20 * (0.5 * available / cap + 0.5 * Math.min(1, usableShort / (cap * 30))) +
+    15 * (1 - expiring / cap) +
+    5 * Math.min(1, cap / 3),
+  ) : null;
+
+  const resets = new Map<number, {short: number; week: number; unlocked: number}>();
+  for (const {at, short, week, expiresAt, usable} of live) {
+    const shortUsed = short?.usedPercent ?? 0;
+    const weekUsed = week?.usedPercent ?? 0;
+    const resetTimes = [short?.resetsAt ?? null, week?.resetsAt ?? null].map(reset => reset !== null && reset > at && reset > now &&
+      (expiresAt === null || reset < expiresAt) ? Math.floor(reset / 60) * 60 : null);
+    const [shortAt, weekAt] = resetTimes;
+    for (const [batch, used, key] of [[shortAt, shortUsed, 'short'], [weekAt, weekUsed, 'week']] as const) {
+      if (batch === null || used === 0) continue;
+      const entry = resets.get(batch) ?? {short: 0, week: 0, unlocked: 0};
+      entry[key] += used;
+      resets.set(batch, entry);
+    }
+    if (short && week && !usable && (shortUsed >= 100 || weekUsed >= 100) &&
+        (shortUsed < 100 || shortAt !== null) && (weekUsed < 100 || weekAt !== null)) {
+      const batch = Math.max(shortUsed >= 100 ? shortAt! : 0, weekUsed >= 100 ? weekAt! : 0);
+      resets.get(batch)!.unlocked++;
+    }
+  }
+  const batches = [...resets].sort(([a], [b]) => a - b).map(([at, batch]) => ({at, ...batch}));
+  return {count: accounts.length, expired: lives.length - active.length, expiring, unverified, rated: cap, available, lifeKnown,
+    short, week, usableShort, usableWeek, shortRate, weekRate, fullChecks: fullChecks.length, emptyChecks, emptyRate,
+    enough, urgent, recurringOutage, score, gap, batches};
+}
+
+export function accountPool(accounts: Account[], now: number) {
+  const groups = new Map<string, Account[]>();
+  for (const account of accounts) {
+    const observation = activeObservation(account);
+    const code = observation?.plan?.toLowerCase();
+    const plan = code && code !== 'unknown' ? code : planGroup(account);
+    const group = groups.get(plan) ?? [];
+    group.push(account);
+    groups.set(plan, group);
+  }
+  const pools = [...groups].map(([plan, members]) => ({
+    plan, label: planName(plan), ...measurePool(members, now),
+  })).sort((a, b) => b.rated - a.rated || a.label.localeCompare(b.label, 'zh-CN'));
+  const totals = (key: 'short' | 'week') => pools.reduce((sum, pool) => ({
+    reported: sum.reported + pool[key].reported, remaining: sum.remaining + pool[key].remaining,
+  }), {reported: 0, remaining: 0});
+  const batches = new Map<number, {at: number; short: number; week: number; unlocked: number; plans: string[]}>();
+  for (const pool of pools) for (const batch of pool.batches) {
+    const entry = batches.get(batch.at) ?? {at: batch.at, short: 0, week: 0, unlocked: 0, plans: []};
+    entry.short += batch.short;
+    entry.week += batch.week;
+    entry.unlocked += batch.unlocked;
+    entry.plans.push(pool.label);
+    batches.set(batch.at, entry);
+  }
+  return {
+    pools, short: totals('short'), week: totals('week'),
+    batches: [...batches.values()].sort((a, b) => a.at - b.at),
+    count: accounts.length,
+    rated: pools.reduce((total, pool) => total + pool.rated, 0),
+    available: pools.reduce((total, pool) => total + pool.available, 0),
+    expiring: pools.reduce((total, pool) => total + pool.expiring, 0),
+  };
+}

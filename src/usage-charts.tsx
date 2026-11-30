@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { drawMarketChart, marketAverages, marketBounds, type PriceCandle } from './market-chart';
 
-export type UsagePoint = {key: string; value: number | null; time?: number; label?: string; endpoint?: boolean; hidden?: boolean; candle?: PriceCandle};
+export type UsagePoint = {key: string; value: number | null; time?: number; label?: string; endpoint?: boolean; candle?: PriceCandle};
 
 const shortNumber = new Intl.NumberFormat('zh-CN', {notation: 'compact', maximumFractionDigits: 2});
 const shortKey = (key: string) => key.includes('T') ? key.slice(-5) : key.slice(5);
@@ -19,7 +19,7 @@ export function UsageCharts({points, format, metric, hourly, mode, axisFormat, s
   step?: boolean; detail?: (point: UsagePoint) => ReactNode; candleRange?: [number, number];
 }) {
   const [picked, setPicked] = useState<string | null>(null);
-  const point = points.find(item => item.key === picked && !item.hidden) ??
+  const point = points.find(item => item.key === picked) ??
     (candleRange && points.at(-1)?.candle ? points.at(-1) : undefined);
   if (!points.some(item => item.value !== null)) return <p className="usage-empty">所选范围暂无可绘制的用量数据。</p>;
   const show = (item: UsagePoint) => (item.label ?? item.key.replace('T', ' ')) + ' · ' + (item.value === null ? '无记录' : format(item.value));
@@ -87,7 +87,7 @@ function Plot({points, mode, title, pick, axisFormat, step, picked, candleRange}
       let prior: {x: number; y: number} | null = null;
       points.forEach((item, index) => {
         const x = left + (right - left) * xPosition(points, index);
-        if (item.value === null || item.hidden) { prior = null; return; }
+        if (item.value === null) { prior = null; return; }
         const y = bottom - item.value / ceiling * (bottom - top);
         if (mode === 'bar') {
           const size = Math.min(25, spacing * .68);
@@ -122,7 +122,7 @@ function Plot({points, mode, title, pick, axisFormat, step, picked, candleRange}
     return () => observer.disconnect();
   }, [mode, points, axisFormat, step, step ? picked : null, candleRange]);
 
-  const selectable = step ? points.filter(point => !point.hidden && !point.endpoint && point.value !== null) : points;
+  const selectable = step ? points.filter(point => !point.endpoint && point.value !== null) : points;
   return <figure className={step ? 'usage-plot market-plot' : 'usage-plot'}>
     <figcaption>{title}{candleRange && <span className="market-averages">
       {marketAverages.map(({size, color}) => <small key={size} style={{color}}>MA{size}</small>)}
@@ -142,11 +142,11 @@ function Plot({points, mode, title, pick, axisFormat, step, picked, candleRange}
       let closest = Infinity;
       let selected: UsagePoint | undefined;
       points.forEach((item, index) => {
-        if (step && (item.endpoint || item.value === null)) return;
+        if (step && item.endpoint) return;
         const distance = Math.abs(xPosition(points, index) - position);
         if (distance < closest) { selected = item; closest = distance; }
       });
-      if (selected) pick(selected.hidden ? null : selected.key);
+      if (selected) pick(step && selected.value === null ? null : selected.key);
     }}/>
   </figure>;
 }

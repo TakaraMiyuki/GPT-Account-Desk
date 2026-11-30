@@ -1,12 +1,13 @@
 import {
   ArchiveRestore, ArrowDownToLine, ArrowRight, BookOpen, Check, ChevronDown, CircleAlert, Clipboard,
-  Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Plus, RefreshCw, ShieldCheck,
+  Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Pin, Plus, RefreshCw, ShieldCheck,
   Trash2, Unlink, X,
 } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import {
   Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, LoginStage,
-  planGroup, planName, plans, rebindLabels, seconds, Settings, Unlocked,
+  planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, Unlocked,
 } from './domain';
 import { AccountAvatar, QuotaMeter, ResetCard } from './quota-ui';
 
@@ -136,7 +137,8 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
   const [availability, setAvailability] = useState(account?.availability ?? 'unchecked');
   const [rebind, setRebind] = useState(account?.rebind ?? 'unchanged');
   const [rebindDate, setRebindDate] = useState(account?.rebindDate ?? '');
-  const [renewalDate, setRenewalDate] = useState(account?.renewalDate ?? '');
+  const [subscriptionPurchaseDate, setSubscriptionPurchaseDate] = useState(account?.subscriptionPurchaseDate ?? '');
+  const [subscriptionPurchaseTime, setSubscriptionPurchaseTime] = useState(account?.subscriptionPurchaseTime ?? '');
   const [factor, setFactor] = useState(account?.twoFactor ?? 'unknown');
   const [notes, setNotes] = useState(account?.notes ?? '');
   const [tags, setTags] = useState(account?.tags.join('，') ?? '');
@@ -151,7 +153,8 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
     setError('');
     try {
       await onSave({
-        id: account?.id ?? null, number, email, previousEmail, plan, availability, rebind, rebindDate, renewalDate,
+        id: account?.id ?? null, number, email, previousEmail, plan, availability, rebind, rebindDate,
+        subscriptionPurchaseDate, subscriptionPurchaseTime: subscriptionPurchaseDate ? subscriptionPurchaseTime : '',
         twoFactor: factor, notes, tags: tags.split(/[,，]/), verifiedAt: account?.availability === availability ? account.verifiedAt : null,
         password: removePassword ? '' : password || undefined, totp: removeTotp ? '' : totp || undefined,
       });
@@ -168,10 +171,16 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
           <SelectField label="套餐" value={plan} options={plans} onChange={setPlan}/>
           <SelectField label="手动状态" value={availability} options={availabilityLabels} onChange={setAvailability}/>
           <SelectField label="邮箱改绑" value={rebind} options={rebindLabels} onChange={setRebind}/>
-          <label className="field"><span>订阅续费日</span><input type="date" value={renewalDate} onChange={e => setRenewalDate(e.target.value)}/></label>
+          <div className="field">
+            <label className="field"><span>订阅购买日</span><input type="date" value={subscriptionPurchaseDate}
+              onChange={e => setSubscriptionPurchaseDate(e.target.value)}/></label>
+            <small>{subscriptionPurchaseDate ? `到期日 ${subscriptionExpiryDate({subscriptionPurchaseDate})}` : '购买后 30 天到期'}</small>
+          </div>
           <label className="field"><span>原邮箱</span><input value={previousEmail} maxLength={320} inputMode="email" autoComplete="off"
             onChange={e => setPreviousEmail(e.target.value)} placeholder="选填"/></label>
           <label className="field"><span>邮箱改绑日期</span><input type="date" value={rebindDate} onChange={e => setRebindDate(e.target.value)}/></label>
+          {subscriptionPurchaseDate && <label className="field"><span>订阅购买时间</span><input type="time" value={subscriptionPurchaseTime}
+            onChange={e => setSubscriptionPurchaseTime(e.target.value)}/><small>选填，留空按当天 00:00 计算</small></label>}
         </div></div>
         <div className="form-section"><h3>登录凭据</h3><div className="field-grid">
           <label className="field"><span>密码</span><input type="password" autoComplete="new-password" maxLength={4096}
@@ -196,9 +205,9 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
   </Modal>;
 }
 
-export function Detail({account, close, edit, mark, remove, copy, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, cancelLogin, copyLoginLink}:
+export function Detail({account, close, edit, mark, remove, copy, pin, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, cancelLogin, copyLoginLink}:
   {account: Account; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
-    remove: () => void; copy: (kind: string) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
+    remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: () => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null;
     cancelLogin: () => void; copyLoginLink: () => void;}) {
@@ -242,8 +251,9 @@ export function Detail({account, close, edit, mark, remove, copy, reveal, code, 
       <div className="detail-identity"><AccountAvatar account={account}/>
         <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/></div></div>
       </div>
-      <div className="detail-section"><h4><KeyRound size={15}/> 登录凭据</h4>
-        <div className="credential-item"><div><span>邮箱</span><strong>{account.email}</strong></div><Button className="icon-button" aria-label="复制邮箱" onClick={() => copy('email')}><Clipboard size={15}/></Button></div>
+      <div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
+        <Button onClick={() => {setError(''); void pin().catch(reason => setError(String(reason)));}}><Pin size={15}/> 置顶登录凭据</Button></div>
+        <div className="credential-item"><div><span>邮箱</span><strong>{account.email}</strong></div><div className="icon-group"><Button className="icon-button" aria-label="复制邮箱" onClick={() => copy('email')}><Clipboard size={15}/></Button></div></div>
         <div className="credential-item"><div><span>密码</span><strong className={password ? 'revealed' : ''}>{account.hasPassword ? password || '••••••••••' : '未保存'}</strong></div>
           {account.hasPassword && <div className="icon-group"><Button aria-label={password ? '隐藏密码' : '显示密码'} className="icon-button" onClick={() => {
             setError('');
@@ -273,6 +283,7 @@ export function Detail({account, close, edit, mark, remove, copy, reveal, code, 
 
           </dl>}
           {observation?.detail && <p className="connection-note">{observation.detail}</p>}
+          {observation?.state === 'unreachable' && <p className="connection-note">账号库解锁期间会在约 1 分钟后自动重试。</p>}
           {observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
           {codexReady && !signingIn && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
@@ -297,7 +308,8 @@ export function Detail({account, close, edit, mark, remove, copy, reveal, code, 
         <dl className="details-list">
           {observation && <div><dt>手填套餐 / 状态</dt><dd>{plans[account.plan]} · {availabilityLabels[account.availability]}</dd></div>}
           <div><dt>最后人工核验</dt><dd>{formatDate(account.verifiedAt, true)}</dd></div>
-          <div><dt>订阅续费日</dt><dd>{account.renewalDate || '—'}</dd></div>
+          <div><dt>订阅购买日</dt><dd>{account.subscriptionPurchaseDate || '—'}{account.subscriptionPurchaseTime && ` ${account.subscriptionPurchaseTime}`}</dd></div>
+          <div><dt>订阅到期日</dt><dd>{subscriptionExpiryDate(account) || '—'}{account.subscriptionPurchaseTime && ` ${account.subscriptionPurchaseTime}`}</dd></div>
           <div><dt>原登录邮箱</dt><dd>{account.previousEmail || '—'}</dd></div>
           <div><dt>邮箱改绑日期</dt><dd>{account.rebindDate || '—'}</dd></div>
         </dl>
@@ -318,6 +330,32 @@ export function Detail({account, close, edit, mark, remove, copy, reveal, code, 
 
 function stationTime(time: number) { return formatDate(time, true); }
 
+function StartupSetting({busy}: {busy: boolean}) {
+  const [enabled, setEnabled] = useState<boolean | null>();
+  const [changing, setChanging] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    void invoke<boolean | null>('get_autostart').then(value => {
+      if (active) setEnabled(value);
+    }).catch(reason => { if (active) setError(String(reason)); });
+    return () => { active = false; };
+  }, []);
+  async function change(next: boolean) {
+    setChanging(true);
+    setError('');
+    try { setEnabled(await invoke<boolean>('set_autostart', {enabled: next})); }
+    catch (reason) { setError(String(reason)); }
+    finally { setChanging(false); }
+  }
+  return <div className="settings-row"><label className="path-info" htmlFor="start-with-windows"><strong>开机自启动</strong>
+    <small>{enabled === null ? '默认账号库支持此选项。' : '在当前 Windows 用户登录时打开账号簿。'}</small></label>
+    <input id="start-with-windows" type="checkbox" role="switch" checked={enabled === true}
+      disabled={enabled == null || busy || changing} onChange={event => void change(event.target.checked)}/>
+    {error && <p className="form-error" role="alert">{error}</p>}
+  </div>;
+}
+
 export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard}:
   {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;}) {
   const [settings, setSettings] = useState(book.settings);
@@ -336,6 +374,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
       <div className="settings-row"><span className="path-info"><strong>信任此设备，记住主密码</strong>
         <small>同一 Windows 用户重新打开应用时自动解锁。</small></span>
         <Button disabled={!!busy} onClick={() => trust(!book.deviceTrusted)}>{book.deviceTrusted ? '撤销信任' : '信任此设备'}</Button></div>
+      <StartupSetting busy={!!busy}/>
       <div className="settings-actions"><Button kind="primary" disabled={!changed || !!busy} onClick={() => void onSave(settings)}><Check size={16}/> 保存设置</Button></div>
     </section>
     <section className="settings-card"><div className="settings-heading"><div className="section-icon"><Code2 size={21}/></div><div><h3>Codex CLI</h3><p>读取连接状态需要本机的 Codex CLI。</p></div></div>

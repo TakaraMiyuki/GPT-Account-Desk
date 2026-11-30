@@ -75,6 +75,8 @@ pub struct Link {
     pub observation: Observation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::usage::AccountUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_history: Vec<crate::quota::QuotaSample>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -88,7 +90,12 @@ pub struct AccountInfo {
     pub availability: Availability,
     pub rebind: Rebind,
     pub rebind_date: String,
+    #[serde(default)]
     pub renewal_date: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subscription_purchase_date: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subscription_purchase_time: String,
     pub two_factor: TwoFactor,
     pub notes: String,
     pub tags: Vec<String>,
@@ -147,6 +154,7 @@ pub struct AccountView<'a> {
     pub observed: Option<&'a Observation>,
     pub linked_email: Option<&'a str>,
     pub link_profile: Option<Uuid>,
+    pub quota_history: &'a [crate::quota::QuotaSample],
 }
 
 impl Account {
@@ -158,6 +166,10 @@ impl Account {
             observed: self.link.as_ref().map(|link| &link.observation),
             linked_email: self.link.as_ref().map(|link| link.email.as_str()),
             link_profile: self.link.as_ref().map(|link| link.profile),
+            quota_history: self
+                .link
+                .as_ref()
+                .map_or(&[], |link| link.quota_history.as_slice()),
         }
     }
 }
@@ -173,7 +185,10 @@ pub struct AccountInput {
     pub availability: Availability,
     pub rebind: Rebind,
     pub rebind_date: String,
-    pub renewal_date: String,
+    #[serde(default)]
+    pub subscription_purchase_date: String,
+    #[serde(default)]
+    pub subscription_purchase_time: String,
     pub two_factor: TwoFactor,
     pub notes: String,
     pub tags: Vec<String>,
@@ -265,6 +280,17 @@ fn valid_date(text: &str) -> bool {
     year > 0 && (1..=days).contains(&day)
 }
 
+fn valid_time(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 5
+        && bytes[2] == b':'
+        && [bytes[0], bytes[1], bytes[3], bytes[4]]
+            .iter()
+            .all(u8::is_ascii_digit)
+        && bytes[..2] < b"24"[..]
+        && bytes[3..] < b"60"[..]
+}
+
 impl AccountInput {
     pub fn into_account(self, existing: Option<&Account>) -> Result<Account, String> {
         let number = self.number.trim().to_string();
@@ -282,8 +308,13 @@ impl AccountInput {
         if self.notes.chars().count() > 2000 {
             return Err("备注最多 2000 字。".into());
         }
-        if !valid_date(&self.rebind_date) || !valid_date(&self.renewal_date) {
-            return Err("请检查改绑日期和续费日期。".into());
+        if !valid_date(&self.rebind_date)
+            || !valid_date(&self.subscription_purchase_date)
+            || (!self.subscription_purchase_time.is_empty()
+                && (self.subscription_purchase_date.is_empty()
+                    || !valid_time(&self.subscription_purchase_time)))
+        {
+            return Err("请检查改绑日期和订阅日期。".into());
         }
         let mut tags = Vec::new();
         for tag in self.tags {
@@ -337,7 +368,9 @@ impl AccountInput {
                 availability: self.availability,
                 rebind: self.rebind,
                 rebind_date: self.rebind_date,
-                renewal_date: self.renewal_date,
+                renewal_date: String::new(),
+                subscription_purchase_date: self.subscription_purchase_date,
+                subscription_purchase_time: self.subscription_purchase_time,
                 two_factor,
                 notes: self.notes.trim().to_string(),
                 tags,

@@ -20,7 +20,6 @@ export function drawMarketChart(
   const changesTop = timeAxis - 49;
   const bottom = candleRange ? changesTop - 12 : timeAxis;
   if (right <= left || bottom <= top) return;
-  // Hidden quotes still define the scale, so toggling the filter leaves visible points in place.
   const values = points.flatMap(point => point.value === null ? [] : [point.value]);
   const [low, high] = candleRange ?? [Math.min(...values), Math.max(...values)];
   const pad = Math.max(.02, (high - low) * .08, high * .008);
@@ -34,8 +33,7 @@ export function drawMarketChart(
   const xAt = (fraction: number) => left + (right - left) * fraction;
   const yAt = (value: number) => bottom - (value - floor) / (ceiling - floor) * (bottom - top);
   const tail = points.at(-1);
-  const axisPrice = points.find(point => !point.hidden && point.key === picked)?.value ??
-    (tail?.hidden ? null : tail?.value);
+  const axisPrice = points.find(point => point.key === picked)?.value ?? tail?.value;
   const line = (x1: number, y1: number, x2: number, y2: number) => {
     ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
   };
@@ -99,7 +97,7 @@ export function drawMarketChart(
       ctx.strokeStyle = ink;
       line(prior.x, prior.y, x, prior.y);
     }
-    if (point.hidden || point.value === null) { prior = null; continue; }
+    if (point.value === null) { prior = null; continue; }
     const y = yAt(point.value);
     const color = prior && y < prior.y ? rise : ink;
     ctx.strokeStyle = color;

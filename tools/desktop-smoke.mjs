@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { argon2Sync, createCipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
-const [mode, dataDir, endpoint, output] = process.argv.slice(2);
+const [mode, dataDir, endpoint, output, appPid] = process.argv.slice(2);
 const data = resolve(dataDir);
 const master = 'Synthetic quota regression vault!42';
 
@@ -12,7 +13,11 @@ async function fixture() {
   const now = Math.floor(Date.now() / 1000);
   await mkdir(data, {recursive: true});
   const accounts = [];
-  const scenarios = mode === 'ranking-fixture' ? [
+  const scenarios = mode === 'pool-fixture' ? Array.from({length:8}, (_, index) => ({
+    email:`pool${index}@example.com`,manualPlan:index < 3 ? 'plus' : 'pro',manualStatus:'available',
+    plan:index < 3 ? 'plus' : 'pro',purchase:[0,-3,-12][index],short:index < 3 ? 100 : 0,week:index < 3 ? 100 : 0,
+    cards:0,reached:index < 3 ? 'rate_limit_reached' : null,resetMinutes:180,weekDays:4,
+  })) : mode === 'ranking-fixture' ? [
     {email:'harbor@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
       short:30, week:20, cards:0, resetMinutes:30},
     {email:'cedar@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
@@ -45,14 +50,14 @@ async function fixture() {
       short:25, week:35, cards:0, weekDays:5},
   ] : [
     {email: 'atlas@example.com', manualPlan:'free', manualStatus:'unavailable', plan:'pro',
-      short:32, week:53, cards:2},
+      short:32, week:53, cards:2, renewal:-27},
     {email: 'lumen@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
       short:100, week:23, cards:0, reached:'rate_limit_reached'},
     {email: 'poppy@example.com', manualPlan:'unknown', manualStatus:'unchecked', plan:'go',
       short:90, week:96, cards:null},
     {email: 'mira@example.com', manualPlan:'free', manualStatus:'available', plan:'free',
       short:0, cards:0, network:'401 Unauthorized'},
-    {email: 'haven@example.com', manualPlan:'free', manualStatus:'available'},
+    {email: 'haven@example.com', manualPlan:'free', manualStatus:'available', purchase:-28},
   ];
   const day = (offset) => {
     const date = new Date();
@@ -107,11 +112,26 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       link = {profile,email:settings.email,online:false,observation:{state:'connected',checkedAt:old,
         lastSuccessAt:old,onlineVerifiedAt:old,email:settings.email,plan:'unknown',detail:null,
         quota:{status:'unknown',windows:[],resetCards:null,nextCardExpiry:null}}};
+      if (mode === 'fixture' && index === 0) {
+        link.observation.state = 'unreachable';
+        link.observation.checkedAt = now - 75;
+        link.observation.detail = '模拟上一次额度检查超时。';
+      }
+      if (mode === 'pool-fixture' && index < 3) {
+        const shortReset = now + 3 * 3600;
+        const weekReset = now + 4 * 86400;
+        link.quotaHistory = [[now - 3 * 86400 + 60, 0, null, 0, weekReset],
+          [now - 2 * 3600 + 60, 0, shortReset, 95, weekReset]];
+      }
     }
     accounts.push({id:randomUUID(),number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
       previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
-      rebindDate:'',renewalDate:settings.renewal === undefined ? '' : day(settings.renewal),twoFactor:'none',notes:'用于验证的模拟账号',tags:[],
-      verifiedAt:settings.manualStatus==='unchecked'?null:now,updatedAt:now,password:'',totp:'',link});
+      rebindDate:'',renewalDate:settings.renewal === undefined ? '' : day(settings.renewal),
+      ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
+      twoFactor:'none',notes:'用于验证的模拟账号',tags:[],
+      verifiedAt:settings.manualStatus==='unchecked'?null:now,updatedAt:now,
+      password:mode === 'fixture' && index === 0 ? 'mock-login-password' : '',
+      totp:mode === 'fixture' && index === 0 ? 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' : '',link});
   }
   const linked = join(data, 'fixture-sessions-atlas');
   const mixed = join(data, 'fixture-sessions-mixed');
@@ -157,15 +177,21 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   await writeFile(join(data,'accounts.vault'),encrypted);
   await writeFile(join(data,'codex-path.txt'),process.execPath);
   await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
+  if (mode === 'pool-fixture') {
+    const quote = {price:6.50,source:{id:'16688-demo',name:'模拟商家',url:'https://example.com/'},selfHosted:false};
+    const sample = {time:now-60,lowest:quote.price,sources:{overall:quote,marketplace:quote}};
+    const current = {...sample,stale:false,offers:[],offerCount:1,inStockCount:1};
+    await writeFile(join(data,'priceai-snapshots.json'),JSON.stringify({etag:null,snapshot_id:'pool-demo',view:{checkedAt:now,current,history:[sample]}}));
+  }
   if (mode === 'fixture') {
     const quote = (price, id, name) => ({price,source:{id,name,url:'https://example.com/' + id}});
-    const initial = {overall:quote(8,'16688-old','渠道原'),marketplace:quote(9,'16688-board','平台商家')};
+    const initial = {overall:quote(8,'16688-old','渠道原')};
     const switched = {...initial,overall:quote(8,'16688-new','渠道新')};
-    const gap = {...initial,overall:quote(6,'direct-gap','卡网渠道')};
-    const latest = {overall:quote(10,'a','渠道甲'),marketplace:quote(11,'b','渠道乙')};
+    const gap = {overall:quote(6,'direct-gap','卡网渠道'),marketplace:quote(9,'16688-board','平台商家')};
+    const latest = {overall:quote(10,'a','渠道甲')};
     const current = {time:now - 60,lowest:10,sources:latest,offerCount:18,inStockCount:13,stale:false,offers:[
       {id:'a',merchant:'渠道甲',title:'模拟 Plus 商品一',price:10,available:true,stock:12,selfHosted:true},
-      {id:'b',merchant:'渠道乙',title:'模拟 Plus 商品二',price:11,available:true,stock:null,selfHosted:false},
+      {id:'b',merchant:'渠道乙',title:'模拟 Plus 商品二',price:11,available:true,stock:null,selfHosted:false,source:quote(11,'b','渠道乙').source},
       {id:'c',merchant:'渠道丙',title:'模拟 Plus 商品三',price:20,available:true,stock:4,selfHosted:false},
       {id:'d',merchant:'渠道丁',title:'模拟 Plus 商品四',price:12,available:false,stock:0,selfHosted:false}
     ]};
@@ -176,7 +202,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       {time:now-5400,lowest:8,sources:switched},
       {time:now-3600,lowest:6,sources:gap},
       {time:now-1800,lowest:8,sources:switched},
-      {time:now-120,lowest:10,sources:latest},
+      {time:now-120,lowest:10,sources:{...latest,marketplace:quote(11,'b','渠道乙')}},
       {time:current.time,lowest:10,sources:latest}
     ];
     await writeFile(join(data,'priceai-snapshots.json'),JSON.stringify({etag:null,snapshot_id:'demo',view:{checkedAt:now,current,history}}));
@@ -218,7 +244,10 @@ const screenshot = name => page.screenshot({path:join(output,name),fullPage:true
 await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
-await heading('账号枢纽').waitFor();
+await heading('仪表盘').waitFor();
+const firstNavigation = page.getByRole('navigation',{name:'主要导航'}).getByRole('button').first();
+assert.equal((await firstNavigation.textContent()).trim(),'仪表盘');
+assert.equal(await firstNavigation.getAttribute('aria-current'),'page');
 if (mode === 'update') {
   await button('设置与备份').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
@@ -271,6 +300,43 @@ if (mode === 'market') {
   await button('分时').click();
   await page.getByRole('img',{name:'最低报价折线图'}).waitFor();
   console.log('PASS: candlestick periods, moving-average legend, OHLC with merchant, and intraday view');
+  await browser.close();
+  process.exit(0);
+}
+if (mode === 'pool') {
+  await button('使用价值').click();
+  const plus = page.getByRole('table',{name:'Plus 账号得分',exact:true});
+  await plus.getByRole('row').filter({hasText:'GPT-001'}).getByText('观察期',{exact:true}).waitFor();
+  await plus.getByRole('row').filter({hasText:'GPT-002'}).getByText(/^\d+ 天$/).waitFor();
+  const observedRow = plus.getByRole('row').filter({hasText:'GPT-001'});
+  await observedRow.locator('summary').click();
+  assert.equal(Number.parseFloat(await observedRow.getByText('观察期加分',{exact:true}).locator('..').locator('dd').textContent()),0);
+  assert(Number.parseFloat(await observedRow.locator('summary strong').textContent()) <= 10);
+  await button('仪表盘').click();
+  const plusStatus = page.locator('details.pool-plan[aria-label="Plus 账号池"]');
+  await plusStatus.getByText('建议扩容',{exact:true}).click();
+  await plusStatus.getByText(/建议先增配 2–3 个 Plus 账号/).waitFor();
+  const proStatus = page.locator('details.pool-plan[aria-label="Pro 账号池"]');
+  await proStatus.getByText('采集中',{exact:true}).waitFor();
+  assert.equal(await proStatus.getByText('500%',{exact:true}).count(),2);
+  const resets = page.getByRole('region',{name:'额度重置预报'});
+  await resets.getByText('五小时窗 +300%',{exact:true}).waitFor();
+  await resets.getByText('3 个账号预计恢复可用',{exact:true}).waitFor();
+  const meter = page.getByRole('meter',{name:'五小时窗额度余量'});
+  await meter.waitFor();
+  assert.deepEqual(await meter.evaluate(el => [el.value, el.max]),[500,800]);
+  const rating = page.getByRole('region',{name:'Plus 大盘评级'});
+  await rating.getByText(/补仓机会 · \d+ \/ 100/).waitFor();
+  await rating.getByText(/6\.50/).waitFor();
+  await screenshot('pool-dashboard.png');
+  await page.setViewportSize({width:770,height:850});
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await screenshot('pool-dashboard-narrow.png');
+  await button('查看价格监控').click();
+  await heading('价格监控').waitFor();
+  await button('查看仪表盘大盘评级').click();
+  await heading('仪表盘').waitFor();
+  console.log('PASS: observation bonus, 500% live quota, staged reset recovery, and shared PriceAI market rating');
   await browser.close();
   process.exit(0);
 }
@@ -342,7 +408,13 @@ if (mode === 'live') {
   await page.getByRole('checkbox',{name:'过滤自建卡网'}).check();
   assert.equal(await offers.locator('tbody tr').count(),current.offers.filter(offer => offer.selfHosted !== true).length);
   assert.equal(await offers.getByText('自建卡网',{exact:true}).count(),0);
-  console.log('PASS: real PriceAI snapshot, storefront labels, filtering and local history', saved.snapshot_id);
+  const market = current.offers.filter(offer => offer.available && offer.selfHosted === false)
+    .sort((a,b) => a.price - b.price)[0];
+  assert.equal(current.sources.marketplace?.price,market?.price);
+  const expected = current.sources.overall?.selfHosted || current.lowest === null ? market?.price : current.lowest;
+  const latestPrice = page.getByRole('region',{name:'价格概览'}).locator('.stat-card').filter({hasText:'最新最低价'}).locator('strong');
+  assert.equal(await latestPrice.textContent(),expected == null ? '—' : new Intl.NumberFormat('zh-CN',{style:'currency',currency:'CNY'}).format(expected));
+  console.log('PASS: real PriceAI snapshot, storefront labels, fallback price and local history', saved.snapshot_id);
   await screenshot('price-live.png');
   await browser.close();
   process.exit(0);
@@ -359,17 +431,68 @@ if (mode === 'empty') {
   process.exit(0);
 }
 
+await button('账号枢纽').click();
 await page.getByText('Codex 可用',{exact:true}).first().waitFor();
+await page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('Codex 可用',{exact:true}).waitFor();
 const warning = page.locator('tbody tr').filter({hasText:'poppy@example.com'}).getByText('额度不足',{exact:true});
 await warning.waitFor();
 assert(await warning.evaluate(el => el.classList.contains('tone-warm')));
 await page.getByRole('navigation').getByRole('button',{name:/^待复核/}).click();
 assert.equal(await button('新增账号').count(),0);
+for (const email of ['atlas@example.com', 'haven@example.com']) {
+  await page.locator('tbody tr').filter({hasText:email}).getByText('订阅即将到期',{exact:true}).waitFor();
+}
 await button('账号枢纽').click();
 await button('查看 GPT-001 详情').click();
 await reset.getByText('2',{exact:false}).first().waitFor();
 assert.equal(await reset.locator('.reset-card-count').textContent(),'2张');
+const [pinned] = await Promise.all([
+  page.context().waitForEvent('page'), dialog.getByRole('button',{name:'置顶登录凭据',exact:true}).click(),
+]);
+await pinned.getByRole('heading',{name:'置顶登录凭据',exact:true}).waitFor();
+await pinned.getByText('atlas@example.com',{exact:true}).waitFor();
+await pinned.getByText('mock-login-password',{exact:true}).waitFor();
+await pinned.getByText(/^\d{6}$/).waitFor();
+await pinned.screenshot({path:join(output,'pinned-credentials.png')});
+const pinnedLayout = await pinned.evaluate(() => ({height:innerHeight, content:document.documentElement.scrollHeight, inner:document.querySelector('main').getBoundingClientRect().height}));
+assert(pinnedLayout.content <= pinnedLayout.height, JSON.stringify(pinnedLayout));
+assert.match(appPid,/^\d+$/);
+const pinCheck = `
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class FloatingWindowCheck {
+    public delegate bool WindowVisitor(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(WindowVisitor visitor, IntPtr data);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr window, int index);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    public static bool HasTopmost(uint appProcess) {
+        bool found = false;
+        EnumWindows((window, _) => {
+            uint process;
+            GetWindowThreadProcessId(window, out process);
+            found = process == appProcess && IsWindowVisible(window) && (GetWindowLong(window, -20) & 8) != 0;
+            return !found;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
+if (![FloatingWindowCheck]::HasTopmost(${appPid})) { exit 1 }
+`;
+execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')]);
+for (const target of ['邮箱','密码','2FA 验证码']) {
+  await pinned.getByRole('button',{name:'复制'+target,exact:true}).click();
+  await pinned.getByRole('status').filter({hasText:'已复制'+target}).waitFor();
+}
 await button('关闭').click();
+assert(!pinned.isClosed());
+await Promise.all([pinned.waitForEvent('close'), button('锁定账号库').click()]);
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await heading('仪表盘').waitFor();
+await button('账号枢纽').click();
 for (const id of ['GPT-002','GPT-003','GPT-005']) {
   await button('查看 '+id+' 详情').click();
   await dialog.waitFor();
@@ -382,7 +505,15 @@ const rebind = page.getByLabel('邮箱改绑',{exact:true});
 assert.deepEqual(await rebind.locator('option').allTextContents(),['未改绑','已改绑','原生']);
 assert.equal(await rebind.inputValue(),'unchanged');
 await rebind.selectOption({label:'原生'});
+const purchase = page.getByLabel('订阅购买日',{exact:true});
+const legacyDay = new Date();
+legacyDay.setDate(legacyDay.getDate() - 27);
+assert.equal(await purchase.inputValue(), `${legacyDay.getFullYear()}-${String(legacyDay.getMonth()+1).padStart(2,'0')}-${String(legacyDay.getDate()).padStart(2,'0')}`);
+await purchase.fill('2028-02-01');
+await page.getByText('到期日 2028-03-02',{exact:true}).waitFor();
 await button('保存账号').click();
+await dialog.getByText('2028-02-01',{exact:true}).waitFor();
+await dialog.getByText('2028-03-02',{exact:true}).waitFor();
 const nativePill = page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('原生',{exact:true});
 await nativePill.waitFor();
 assert(await nativePill.evaluate(el => el.classList.contains('tone-blue')));
@@ -391,6 +522,10 @@ await page.locator('tbody tr').filter({hasText:'lumen@example.com'}).getByText('
 await button('关闭').click();
 await button('关闭提示').click();
 await button('设置与备份').click();
+const startup = page.getByRole('switch',{name:/开机自启动/});
+await startup.waitFor();
+await page.getByText('默认账号库支持此选项。',{exact:true}).waitFor();
+assert(await startup.isDisabled());
 await page.setViewportSize({width:1420,height:900});
 const wide = await page.locator('.settings-card').evaluateAll(cards => cards.map(card => {
   const box = card.getBoundingClientRect();
@@ -497,41 +632,29 @@ await chart.press('ArrowRight');
 await button('渠道甲').waitFor();
 const offers = page.getByRole('table',{name:'可见报价与库存'});
 await offers.getByText('自建卡网',{exact:true}).waitFor();
-const priceLinePixels = position => chart.evaluate((canvas, position) => {
-  const scale = canvas.width / canvas.clientWidth;
-  const x = Math.round((14 + (canvas.clientWidth - 91) * position) * scale);
-  const pixels = canvas.getContext('2d').getImageData(x, 0, 1, canvas.height).data;
-  const ys = [];
-  for (let index = 0; index < pixels.length; index += 4) {
-    if (pixels[index] === 22 && pixels[index + 1] === 129 && pixels[index + 2] === 94 && pixels[index + 3] > 0) {
-      ys.push(index / 4);
-    }
-  }
-  return ys;
-}, position);
-const unchangedLine = await priceLinePixels(.4);
-assert(unchangedLine.length > 0);
-assert((await priceLinePixels(.6)).length > 0);
 const filter = page.getByRole('checkbox',{name:'过滤自建卡网'});
 await filter.check();
-await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-assert.deepEqual(await priceLinePixels(.4),unchangedLine);
-assert.deepEqual(await priceLinePixels(.6),[]);
-assert.equal(await priceCard('最新最低价').textContent(), '—');
-assert.match(await priceCard('区间谷价').textContent(), /8/);
-assert.match(await priceCard('区间峰价').textContent(), /8/);
+assert.equal(await priceCard('最新最低价').textContent(), '¥11.00');
+assert.equal(await priceCard('区间谷价').textContent(), '¥8.00');
+assert.equal(await priceCard('区间峰价').textContent(), '¥11.00');
 assert.equal(await duration('区间谷价').textContent(), '最长持续 1 小时');
 assert.equal(await offers.getByText('渠道甲',{exact:true}).count(),0);
 await chart.press('ArrowRight');
 await button('渠道原').waitFor();
 await chart.press('ArrowRight');
-const firstVisibleChange = await page.locator('.usage-chart-caption').textContent();
 await button('渠道新').waitFor();
 await chart.press('ArrowRight');
-await button('渠道新').waitFor();
-assert.notEqual(await page.locator('.usage-chart-caption').textContent(),firstVisibleChange);
+await button('平台商家').waitFor();
+assert.match(await page.locator('.usage-chart-caption').textContent(), /9\.00/);
 await chart.press('ArrowRight');
 await button('渠道新').waitFor();
+await chart.press('ArrowRight');
+await button('渠道乙').waitFor();
+assert.match(await page.locator('.usage-chart-caption').textContent(), /11\.00/);
+await button('15 分钟').click();
+await page.getByRole('img',{name:'最低报价 K 线图'}).waitFor();
+await button('渠道乙').waitFor();
+assert.match(await page.locator('.usage-chart-caption').textContent(), /11\.00 收/);
 await button('近 7 天').click();
 assert.match(await priceCard('区间峰价').textContent(), /17/);
 await button('用量统计').click();
@@ -551,5 +674,5 @@ await button('渠道原').waitFor();
 await button('锁定').click();
 await heading('解锁账号库').waitFor();
 assert.equal(await page.getByRole('table',{name:'请求日志'}).count(),0);
-console.log('PASS: legacy rebind migration, native status save, positive-only reset cards, responsive settings, usage attribution and charts, price ranges and inventory');
+console.log('PASS: combined floating credentials, vault lock, automatic Codex retry, isolated startup settings, quota, usage and prices');
 await browser.close();
