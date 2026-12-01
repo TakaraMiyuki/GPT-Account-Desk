@@ -13,9 +13,9 @@
 
 ## 安装与升级
 
-1. 下载 Windows x64 ZIP。 [下载 v0.2.2](https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/download/v0.2.2/Account-Desk-v0.2.2-windows-x64.zip) · [发布说明与 SHA-256](https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/tag/v0.2.2)
+1. 从 [最新正式版](https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/latest) 下载 Windows x64 ZIP。同页提供版本说明与 SHA-256。
 2. 解压后双击 **Account Desk.exe**。请将随附的 `WebView2Loader.dll` 与程序放在同一目录。运行需要 Microsoft Edge WebView2 Runtime。
-3. 首次启动时设置主密码。使用 Codex 额度功能时，在「设置与备份」中配置 Codex CLI。
+3. 首次启动时设置主密码。使用 Codex 额度功能时，在「设置与备份」中配置 Codex CLI。需要在原有 Windows Codex 客户端换号时，先结束其中正在运行的任务，再在目标账号详情选择「自动切换 Codex 账号」。确认后，账号簿尝试退出旧账号，将 Codex 的登录链接交给默认浏览器的无痕窗口，在那里填写登录凭据并核对登录邮箱。遇到额外验证时，可以在登录页继续。
 
 升级时先关闭旧版，再运行新版。默认数据目录为 `%LOCALAPPDATA%\local.accountdesk.vault`，新版会读取原有账号、设置和本机 Codex 连接。若旧版使用了 `--data-dir`，新版也使用同一个路径，例如 `--data-dir "D:\我的账号库"`。
 

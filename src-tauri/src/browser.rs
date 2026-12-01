@@ -159,6 +159,10 @@ pub fn open_authorization(url: &str, private_window: bool) -> bool {
     private_command(url).is_some_and(|mut command| command.spawn().is_ok())
 }
 
+pub fn private_browser_available() -> bool {
+    private_command("").is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

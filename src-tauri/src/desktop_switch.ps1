@@ -1,0 +1,322 @@
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class SwitchClipboard {
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] public static extern IntPtr GetClipboardOwner();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+}
+'@
+
+function Send-Step([string]$step) { [Console]::WriteLine($step) }
+function New-Condition($property, $value) {
+    [System.Windows.Automation.PropertyCondition]::new($property, $value)
+}
+function Find-Controls($root, $type) {
+    if ($null -eq $root) { return }
+    $condition = New-Condition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty) $type
+    $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) |
+        Where-Object { $_.Current.IsEnabled -and !$_.Current.IsOffscreen }
+}
+function Find-Control($root, [string]$name, $types) {
+    $matchesFound = @(foreach ($type in $types) {
+        Find-Controls $root $type | Where-Object { ([string]$_.Current.Name).Trim() -match $name }
+    })
+    if ($matchesFound.Count -eq 1) { $matchesFound[0] }
+}
+function Invoke-Control($control) {
+    if ($null -eq $control) { return $false }
+    $pattern = $null
+    if ($control.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Invoke()
+        return $true
+    }
+    if ($control.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+        $pattern.Select()
+        return $true
+    }
+    $false
+}
+function Open-ProfileMenu($root) {
+    $profile = Find-Control $root $profileName $button
+    if (!$profile) { return $false }
+    $pattern = $null
+    if ($profile.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+        if ($pattern.Current.ExpandCollapseState -ne [System.Windows.Automation.ExpandCollapseState]::Expanded) {
+            $pattern.Expand()
+        }
+        return $true
+    }
+    Invoke-Control $profile
+}
+function Get-ValuePattern($control) {
+    $pattern = $null
+    if ($control -and $control.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+        $pattern
+    }
+}
+function Get-Root($process) {
+    try {
+        $process.Refresh()
+        if ($process.MainWindowHandle -ne 0) {
+            [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+        }
+    } catch [InvalidOperationException] {}
+}
+function Wait-For([int]$seconds, [scriptblock]$find) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    do {
+        try {
+            $result = & $find
+            if ($result) { return $result }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        Start-Sleep -Milliseconds 300
+    } while ((Get-Date) -lt $deadline)
+}
+function Get-CodexPage {
+    Get-Root $desktop
+}
+function Get-SignInButton($root) {
+    Find-Control $root '^(Use another account|使用其他账户|使用其他账号|Continue with ChatGPT|Sign in with ChatGPT|继续使用 ChatGPT|使用 ChatGPT (登录|登入))$' $button
+}
+function Read-AuthUrl($control) {
+    $pattern = Get-ValuePattern $control
+    if ($pattern) { $pattern.Current.Value }
+}
+function Test-AuthUrl([string]$value) {
+    $uri = $null
+    [Uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri) -and
+        $uri.Scheme -eq 'https' -and $uri.IsDefaultPort -and !$uri.UserInfo -and
+        $uri.IdnHost -in @('auth.openai.com', 'auth0.openai.com')
+}
+function Test-AuthorizationLink([string]$value) {
+    $uri = $null
+    if (![Uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri)) { return $false }
+    if ($uri.Scheme -ne 'https' -or !$uri.IsDefaultPort -or $uri.UserInfo) { return $false }
+    ($uri.IdnHost -in @('auth.openai.com', 'auth0.openai.com') -and $uri.AbsolutePath -ceq '/oauth/authorize') -or
+        ($uri.IdnHost -eq 'chatgpt.com' -and $uri.AbsolutePath -ceq '/codex/desktop-auth')
+}
+function Test-PrivateWindow($root) {
+    $marker = '^(InPrivate|Incognito|Private Browsing|Private Window|无痕浏览|无痕模式|无痕式窗口|隐身模式|隐身浏览|隐私浏览|私密浏览)$'
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    foreach ($control in @(Find-Controls $root $button) + @(Find-Controls $root $textType)) {
+        if ($control.Current.Name -notmatch $marker) { continue }
+        $parent = $walker.GetParent($control)
+        while ($parent -and $parent.Current.ControlType -ne $document) {
+            if ($parent.Equals($root)) { return $true }
+            $parent = $walker.GetParent($parent)
+        }
+    }
+    $false
+}
+function Get-AuthDocuments([switch]$PrivateOnly, [switch]$AuthorizationLinks) {
+    $browsers = @(Get-Process -Name msedge,chrome,firefox,brave -ErrorAction SilentlyContinue |
+        Where-Object SessionId -eq $desktop.SessionId)
+    $ids = @($browsers.Id)
+    if (!$PrivateOnly) { $ids += $desktop.Id }
+    $top = [System.Windows.Automation.AutomationElement]::RootElement
+    $windows = $top.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($root in $windows) {
+        $pidOfWindow = $root.Current.ProcessId
+        if ($pidOfWindow -notin $ids -or $root.Current.IsOffscreen) { continue }
+        if ($PrivateOnly -and !(Test-PrivateWindow $root)) { continue }
+        foreach ($doc in @(Find-Controls $root $document)) {
+            $url = Read-AuthUrl $doc
+            if ($AuthorizationLinks) {
+                if (!(Test-AuthorizationLink $url)) { continue }
+            } elseif (!(Test-AuthUrl $url)) { continue }
+            [pscustomobject]@{
+                Root = $doc
+                Key = "${pidOfWindow}:$($root.Current.NativeWindowHandle):$($doc.GetRuntimeId() -join '.'):$url"
+                Url = $url
+                Path = ([Uri]$url).AbsolutePath
+            }
+        }
+    }
+}
+function Read-CodexSignInLink {
+    $copy = Find-Control (Get-CodexPage) '^(Copy (sign-in|login) link|复制(登录|登入)(链接|連結))$' $button
+    if ($copy -and !$script:copyAttempted) {
+        $script:copyAttempted = $true
+        $sequence = [SwitchClipboard]::GetClipboardSequenceNumber()
+        if (Invoke-Control $copy) {
+            $handoff = Wait-For 2 {
+                [uint32]$owner = 0
+                [void][SwitchClipboard]::GetWindowThreadProcessId([SwitchClipboard]::GetClipboardOwner(), [ref]$owner)
+                $current = [SwitchClipboard]::GetClipboardSequenceNumber()
+                if ($sequence -eq $current -or $owner -ne $desktop.Id) { return }
+                $value = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+                if ($current -eq [SwitchClipboard]::GetClipboardSequenceNumber() -and (Test-AuthorizationLink $value)) {
+                    [pscustomobject]@{ Url = $value; ClipboardSequence = $current }
+                }
+            }
+            if ($handoff) { return $handoff }
+        }
+    }
+    $links = @(Get-AuthDocuments -AuthorizationLinks | Where-Object { !$existing.Contains($_.Key) })
+    if ($links.Count -eq 1) { $links[0] }
+}
+function Get-LoginAction {
+    $candidates = @(Get-AuthDocuments -PrivateOnly | Where-Object { !$privateExisting.Contains($_.Key) })
+    if ($candidates.Count -ne 1) { return }
+    $view = $candidates[0]
+    foreach ($step in @('otp', 'password', 'email')) {
+        if ($submitted.Contains($step)) { continue }
+        if ($step -eq 'otp' -and !$submitted.Contains('password')) { continue }
+        $mfaPage = $view.Path -match '/(?:mfa|totp|authenticator)(?:[/_-]|$)'
+        if ($step -eq 'otp' -and $view.Path -match '(?:[/_-])(?:email|sms|passkey|recovery|backup)(?:[/_-]|$)') { continue }
+        $fields = @(Find-Controls $view.Root $edit | Where-Object {
+            $props = $_.Current
+            switch ($step) {
+                'email' { $props.Name -match '^(Email( address)?|邮箱(地址)?|电子邮件(地址)?)(\s*\*)?$' -or $props.AutomationId -in @('email','username','email-input') }
+                'password' { $props.IsPassword -and ($props.Name -match '^(Password|密码)(\s*\*)?$' -or $props.AutomationId -in @('password','password-input')) }
+                'otp' {
+                    $props.Name -match '^(Authentication code|Authenticator code|身份验证器验证码|验证器验证码)(\s*\*)?$' -or
+                    ($mfaPage -and
+                        ($props.Name -match '^(Code|[\w -]*(?:verification|one.time|security) code|一次性(密码|验证码|代码)|验证码|验证代码|身份验证代码|身份验证码|安全验证码|[第 ]*\d+\s*位.*|Digit \d+.*)(\s*\*)?$' -or
+                            $props.AutomationId -match '^(?:code|otp|totp|verification[-_]?code)(?:[-_].*)?$'))
+                }
+            }
+        })
+        if (!$fields.Count -and $step -eq 'otp' -and $mfaPage) {
+            $fields = @(Find-Controls $view.Root $edit)
+        }
+        if ($fields.Count -ne 1 -and ($step -ne 'otp' -or $fields.Count -ne 6)) { continue }
+        $values = @(foreach ($field in $fields) {
+            $pattern = Get-ValuePattern $field
+            if ($pattern -and !$pattern.Current.IsReadOnly) { $pattern }
+        })
+        if ($values.Count -eq $fields.Count) {
+            return [pscustomobject]@{ View = $view; Step = $step; Values = $values }
+        }
+    }
+    if (!$submitted.Count) {
+        $different = Find-Control $view.Root '^(Use another account|Use a different account|使用其他账号|使用其他账户|使用其他帐户)$' @($button, $link)
+        if ($different) { return [pscustomobject]@{ View = $view; Step = 'other'; Next = $different } }
+    }
+}
+function Confirm-Target {
+    $root = Get-CodexPage
+    if (!(Open-ProfileMenu $root)) { return $false }
+    $entry = Wait-For 3 {
+        $pattern = '(?i)(?<![\w.+-])' + [regex]::Escape($target.email) + '(?![\w.+-])'
+        $menus = @(Find-Controls (Get-CodexPage) $menuType)
+        if ($menus.Count -eq 1) { Find-Control $menus[0] $pattern @($textType, $menuItem) }
+    }
+    $null -ne $entry
+}
+
+$button = [System.Windows.Automation.ControlType]::Button
+$edit = [System.Windows.Automation.ControlType]::Edit
+$menuItem = [System.Windows.Automation.ControlType]::MenuItem
+$menuType = [System.Windows.Automation.ControlType]::Menu
+$document = [System.Windows.Automation.ControlType]::Document
+$link = [System.Windows.Automation.ControlType]::Hyperlink
+$textType = [System.Windows.Automation.ControlType]::Text
+$profileName = '^(Open profile menu|打开个人资料菜单|打开个人档案菜单|打开个人信息菜单)$'
+$logoutName = '^(Log out|Sign out|退出登录|退出登入|注销|登出)$'
+$continueName = '^(Continue|Log in|Sign in|Verify|Submit|Confirm|继续|登录|登入|验证|提交|确认)$'
+
+try {
+    $target = [Console]::ReadLine() | ConvertFrom-Json
+    $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
+    if (!$package) { Send-Step 'window'; exit }
+    $image = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
+    $windows = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -eq $image -and $_.MainWindowHandle -ne 0 -and
+            $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId
+    })
+    if ($windows.Count -ne 1) { Send-Step 'window'; exit }
+    $desktop = $windows[0]
+    $existing = [Collections.Generic.HashSet[string]]::new()
+    foreach ($view in @(Get-AuthDocuments -AuthorizationLinks)) { [void]$existing.Add($view.Key) }
+    foreach ($view in @(Get-AuthDocuments)) { [void]$existing.Add($view.Key) }
+
+    $root = Get-CodexPage
+    if (!(Get-SignInButton $root)) {
+        if (!(Open-ProfileMenu $root)) { Send-Step 'profile'; exit }
+        $logout = Wait-For 6 { Find-Control (Get-CodexPage) $logoutName @($menuItem, $button) }
+        if (!(Invoke-Control $logout)) { Send-Step 'menu'; exit }
+        $next = Wait-For 15 {
+            $root = Get-CodexPage
+            $signIn = Get-SignInButton $root
+            if ($signIn) { return @{ SignIn = $signIn } }
+            $confirm = Find-Control $root $logoutName $button
+            if ($confirm) { return @{ Confirm = $confirm } }
+        }
+        if (!$next) { Send-Step 'signout'; exit }
+        if ($next.Confirm -and !(Invoke-Control $next.Confirm)) { Send-Step 'signout'; exit }
+    }
+    $start = Wait-For 25 { Get-SignInButton (Get-CodexPage) }
+    if (!(Invoke-Control $start)) { Send-Step 'signout'; exit }
+
+    $handoff = Wait-For 18 { Read-CodexSignInLink }
+    if (!$handoff) { Send-Step 'link'; exit }
+    $privateExisting = [Collections.Generic.HashSet[string]]::new()
+    foreach ($view in @(Get-AuthDocuments -PrivateOnly)) { [void]$privateExisting.Add($view.Key) }
+    Send-Step ('authorize ' + $handoff.Url)
+    $opened = [Console]::ReadLine() -eq 'true'
+    if ($handoff.ClipboardSequence) { Send-Step ('clipboard ' + $handoff.ClipboardSequence) }
+    if (!$opened) { Send-Step 'private'; exit }
+
+    $submitted = [Collections.Generic.HashSet[string]]::new()
+    $selectedOther = $false
+    $deadline = (Get-Date).AddSeconds(70)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $action = Get-LoginAction
+            if ($action) {
+                if ($action.Step -eq 'other') {
+                    if (!$selectedOther) { $selectedOther = Invoke-Control $action.Next }
+                } else {
+                    $value = $target.email
+                    if ($action.Step -ne 'email') {
+                        Send-Step $action.Step
+                        $value = [Console]::ReadLine() | ConvertFrom-Json
+                    }
+                    $current = Get-LoginAction
+                    if (!$current -or $current.View.Key -ne $action.View.Key -or $current.Step -ne $action.Step) {
+                        Send-Step 'page'; exit
+                    }
+                    if ($current.Values.Count -eq 6) {
+                        if ($value -notmatch '^\d{6}$') { Send-Step 'challenge'; exit }
+                        for ($index = 0; $index -lt 6; $index++) {
+                            $current = Get-LoginAction
+                            if (!$current -or $current.View.Key -ne $action.View.Key -or $current.Values.Count -ne 6) {
+                                Send-Step 'challenge'; exit
+                            }
+                            $current.Values[$index].SetValue([string]$value[$index])
+                        }
+                    } else {
+                        $current.Values[0].SetValue([string]$value)
+                    }
+                    $value = $null
+                    [void]$submitted.Add($action.Step)
+                    $next = Wait-For 3 {
+                        $same = @(Get-AuthDocuments -PrivateOnly | Where-Object Key -eq $action.View.Key)
+                        if (!$same.Count) { return @{ Advanced = $true } }
+                        $submit = Find-Control $same[0].Root $continueName $button
+                        if ($submit) { return @{ Submit = $submit } }
+                    }
+                    if ($next.Submit -and !(Invoke-Control $next.Submit)) { Send-Step 'challenge'; exit }
+                    if (!$next -and $action.Step -ne 'otp') { Send-Step 'challenge'; exit }
+                }
+            } elseif ($submitted.Contains('password') -and
+                (Find-Control (Get-CodexPage) $profileName $button)) {
+                if (Confirm-Target) { Send-Step 'ok' } else { Send-Step 'identity' }
+                exit
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        Start-Sleep -Milliseconds 350
+    }
+    if (!$submitted.Count) { Send-Step 'page' }
+    elseif ($submitted.Contains('otp')) { Send-Step 'identity' }
+    else { Send-Step 'challenge' }
+} catch {
+    Send-Step 'unsupported'
+}

@@ -8,7 +8,7 @@ const weeklyToShort = 4;
 const shortBurnPerHour = 100;
 const weeklyBurnPerDay = 35;
 const cardUrgencyDays = 3;
-export const recentUseSeconds = 15 * 60;
+export const recentUseSeconds = 30 * 60;
 
 export function quotaWasConsumed(previous: Account, current: Account) {
   if (!current.linkProfile || previous.linkProfile !== current.linkProfile) return false;
@@ -68,9 +68,7 @@ export function accountValue(account: Account, now: number) {
     ? Math.min(usable, shortHours * shortBurnPerHour) * (1 - shortHours / 4) : 0;
   const weeklyExpiry = weeklyDays !== null && weeklyDays > 0 && weeklyDays < 1
     ? Math.min(usable, weeklyDays * weeklyBurnPerDay * weeklyToShort) * (1 - weeklyDays) : 0;
-  const weeklyAfterShort = Math.max(0, weekly - usable / weeklyToShort);
-  const daysToUseWeekly = Math.max(weekly / weeklyBurnPerDay,
-    weeklyAfterShort && shortHours !== null ? shortHours / 24 + weeklyAfterShort / weeklyBurnPerDay : 0);
+  const daysToUseWeekly = weekly / weeklyBurnPerDay;
   const earliestRedemption = now + daysToUseWeekly * daySeconds;
   const reachableExpiry = expiries.find(at => at > earliestRedemption);
   const canReachCard = Boolean(cards && (reachableExpiry !== undefined || cards > expiries.length));
@@ -84,13 +82,12 @@ export function accountValue(account: Account, now: number) {
   const availabilityWeight = quota.status === 'available' ? lowQuota ** 2 : 0;
   const observationBonus = progress === null ? 0
     : 40 * Math.expm1(3 * (1 - progress)) / Math.expm1(3) * availabilityWeight;
-  const cardWeight = .25 + .75 * availabilityWeight;
   const breakdown = {
     usable: usable * .35,
     weekly: weekly * .10 * Math.min(1, usable / 12),
     expiry: Math.max(shortExpiry, weeklyExpiry) * .30,
-    cards: cardGain * .25 * cardWeight,
-    cardExpiry: cardGain * .08 * cardUrgency * cardWeight,
+    cards: cardGain * .25,
+    cardExpiry: cardGain * .08 * cardUrgency,
     observation: observationBonus,
   };
   const score = Object.values(breakdown).reduce((sum, value) => sum + value, 0);

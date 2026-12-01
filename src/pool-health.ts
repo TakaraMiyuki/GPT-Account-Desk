@@ -3,10 +3,15 @@ import { activeObservation, planGroup, planName, subscriptionLifetime, type Acco
 const hour = 3600;
 const day = 24 * hour;
 const historyDays = 7;
+export const shortPerWeeklyPercent = 6.4;
 const windowSpecs = [
   {used: 1, reset: 2, duration: 5 * hour, bucket: 15 * 60, peakHours: 2},
   {used: 3, reset: 4, duration: 7 * day, bucket: 3 * hour, peakHours: 72},
 ] as const;
+
+function usableShortQuota(shortRemaining: number, weeklyRemaining: number) {
+  return Math.min(shortRemaining, weeklyRemaining * shortPerWeeklyPercent);
+}
 
 function currentQuota(account: Account, now: number) {
   const observation = activeObservation(account);
@@ -54,6 +59,10 @@ function peakDemand(histories: QuotaSample[][], now: number, spec: typeof window
   return peak / spec.peakHours;
 }
 
+function resetMinute(reset: number | null | undefined, after: number, expiresAt: number | null) {
+  return reset != null && reset > after && (expiresAt === null || reset < expiresAt) ? Math.floor(reset / 60) * 60 : null;
+}
+
 function measurePool(accounts: Account[], now: number) {
   const lives = accounts.map(account => ({account, life: subscriptionLifetime(account, now)}));
   const active = lives.filter(({life}) => life.expiresAt === null || life.expiresAt > now);
@@ -76,7 +85,8 @@ function measurePool(accounts: Account[], now: number) {
   });
   const short = liveWindow('short');
   const week = liveWindow('week');
-  const usableShort = rated.reduce((sum, item) => sum + (item.usable ? 100 - item.sample[1] : 0), 0);
+  const usableShort = rated.reduce((sum, {sample, usable}) =>
+    sum + (usable ? usableShortQuota(100 - sample[1], 100 - sample[3]) : 0), 0);
   const usableWeek = rated.reduce((sum, item) => sum + (item.usable ? 100 - item.sample[3] : 0), 0);
   const cap = rated.length;
   const histories = rated.map(({history, sample}) => [
@@ -121,8 +131,7 @@ function measurePool(accounts: Account[], now: number) {
   for (const {at, short, week, expiresAt, usable} of live) {
     const shortUsed = short?.usedPercent ?? 0;
     const weekUsed = week?.usedPercent ?? 0;
-    const resetTimes = [short?.resetsAt ?? null, week?.resetsAt ?? null].map(reset => reset !== null && reset > at && reset > now &&
-      (expiresAt === null || reset < expiresAt) ? Math.floor(reset / 60) * 60 : null);
+    const resetTimes = [short?.resetsAt, week?.resetsAt].map(reset => resetMinute(reset, Math.max(at, now), expiresAt));
     const [shortAt, weekAt] = resetTimes;
     for (const [batch, used, key] of [[shortAt, shortUsed, 'short'], [weekAt, weekUsed, 'week']] as const) {
       if (batch === null || used === 0) continue;
@@ -138,8 +147,31 @@ function measurePool(accounts: Account[], now: number) {
   }
   const batches = [...resets].sort(([a], [b]) => a - b).map(([at, batch]) => ({at, ...batch}));
   return {count: accounts.length, expired: lives.length - active.length, expiring, unverified, rated: cap, available, lifeKnown,
-    short, week, usableShort, usableWeek, shortRate, weekRate, fullChecks: fullChecks.length, emptyChecks, emptyRate,
+    live, short, week, usableShort, usableWeek, shortRate, weekRate, fullChecks: fullChecks.length, emptyChecks, emptyRate,
     enough, urgent, recurringOutage, score, gap, batches};
+}
+
+export function previewQuota(data: ReturnType<typeof accountPool>, through: number) {
+  const result = {short: {...data.short}, week: {...data.week}, usableShort: 0};
+  for (const batch of data.batches) {
+    if (batch.at > through) break;
+    result.short.remaining += batch.short;
+    result.week.remaining += batch.week;
+  }
+  for (const pool of data.pools) for (const {short, week, at, expiresAt, usable} of pool.live) {
+    const remaining = (window: typeof short) => {
+      if (!window) return null;
+      const reset = resetMinute(window.resetsAt, at, expiresAt);
+      return reset !== null && reset <= through ? 100 : 100 - window.usedPercent;
+    };
+    const shortLeft = remaining(short);
+    const weekLeft = remaining(week);
+    const knownLimit = short?.usedPercent === 100 || week?.usedPercent === 100;
+    if ((usable || knownLimit) && shortLeft !== null && weekLeft !== null) {
+      result.usableShort += usableShortQuota(shortLeft, weekLeft);
+    }
+  }
+  return result;
 }
 
 export function accountPool(accounts: Account[], now: number) {
@@ -169,6 +201,7 @@ export function accountPool(accounts: Account[], now: number) {
   }
   return {
     pools, short: totals('short'), week: totals('week'),
+    usableShort: pools.reduce((sum, pool) => sum + pool.usableShort, 0),
     batches: [...batches.values()].sort((a, b) => a.at - b.at),
     count: accounts.length,
     rated: pools.reduce((total, pool) => total + pool.rated, 0),

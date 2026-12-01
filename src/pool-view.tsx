@@ -1,6 +1,7 @@
+import { useState, type CSSProperties } from 'react';
 import { Activity, ArrowUpRight, Clock3, Gauge, RefreshCw, ShieldCheck, Users, Zap } from 'lucide-react';
 import { formatDate, type Account } from './domain';
-import { accountPool } from './pool-health';
+import { accountPool, previewQuota, shortPerWeeklyPercent } from './pool-health';
 import { plusMarket, plusPriceReference } from './pool-market';
 import type { PriceFeed } from './price-feed';
 import { Button } from './ui';
@@ -11,16 +12,20 @@ type Pool = ReturnType<typeof accountPool>['pools'][number];
 const percent = (value: number) => number.format(value) + '%';
 const healthScore = (pool: Pool | undefined) => pool && (pool.enough || pool.urgent) ? pool.score : null;
 
-function QuotaCard({title, window, count, weekly = false}: {
-  title: string; window: Pool['short']; count: number; weekly?: boolean;
+function QuotaCard({title, window, usable, count, preview, weekly = false}: {
+  title: string; window: Pool['short']; usable: number | null; count: number; preview: boolean; weekly?: boolean;
 }) {
   const {reported, remaining} = window;
   const total = reported * 100;
-  return <section className={`pool-capacity ${weekly ? 'pool-capacity-week' : ''}`} aria-label={title}>
+  return <section className={`pool-capacity ${weekly ? 'pool-capacity-week' : ''}`} data-preview={preview} aria-label={title}>
     <header>{weekly ? <Gauge size={19}/> : <Zap size={19}/>}<h2>{title}</h2></header>
     <p className="pool-capacity-value"><strong>{reported ? percent(remaining) : '—'}</strong><span> / {reported ? percent(total) : '—'}</span></p>
-    {reported > 0 && <meter aria-label={title + '余量'} min={0} max={total} value={remaining}/>}
-    <footer><span>剩余 / 核验总量</span><span>{reported} / {count} 个账号已核验</span></footer>
+    {reported > 0 && <div className="pool-gauge" style={{'--fill': `${remaining / total * 100}%`, '--usable': `${(usable ?? 0) / total * 100}%`} as CSSProperties}>
+      <meter className="sr-only" aria-label={title + '余量'} min={0} max={total} value={remaining}/>
+      <span aria-hidden="true"/><i aria-hidden="true"/>
+    </div>}
+    <footer><span>账面余量 / 核验总量</span><span>{reported} / {count} 个账号已核验</span></footer>
+    {!weekly && <p className="pool-usable"><span>{preview ? '预计实际可用' : '实际可用'}</span><strong>{usable === null ? '—' : percent(usable)}</strong></p>}
   </section>;
 }
 
@@ -63,7 +68,10 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
   const health = healthScore(plus);
   const {quote, rating} = plusMarket(feed.data?.current, health, now);
   const grades = ['D', 'C', 'B', 'A'];
-  const nextUnlock = data.batches.find(batch => batch.unlocked > 0);
+  const [selectedAt, setSelectedAt] = useState<number | null>(null);
+  const batches = data.batches.slice(0, 6);
+  const selected = batches.find(batch => batch.at === selectedAt);
+  const quota = selected ? previewQuota(data, selected.at) : data;
   return <div className="pool-dashboard">
     <header className="pool-title">
       <div><h1>仪表盘</h1><p>额度余量、重置预报与扩容机会</p></div>
@@ -71,16 +79,21 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
         <RefreshCw size={16} className={refreshing ? 'spin' : ''}/> {refreshing ? '检查中…' : '刷新 Codex'}
       </Button>
     </header>
-    <section className="pool-instruments" aria-label="额度实时概览">
-      <QuotaCard title="五小时窗额度" window={data.short} count={data.count}/>
-      <QuotaCard title="周窗额度" window={data.week} count={data.count} weekly/>
+    <div className="pool-preview-status">
+      <p role="status">{selected ? `重置预览 · ${formatDate(selected.at, true)}` : '实时额度'}</p>
+      {selected && <Button kind="ghost" onClick={() => setSelectedAt(null)}>返回实时</Button>}
+    </div>
+    <section className="pool-instruments" aria-label={selected ? '额度重置预览' : '额度实时概览'}>
+      <QuotaCard title="五小时窗额度" window={quota.short} usable={data.rated ? quota.usableShort : null} count={data.count} preview={!!selected}/>
+      <QuotaCard title="周窗额度" window={quota.week} usable={null} count={data.count} preview={!!selected} weekly/>
       <div className="pool-counts">
         <div><Users size={17}/><span>账号总数</span><strong>{data.count}</strong></div>
         <div><ShieldCheck size={17}/><span>当前可用</span><strong>{data.rated ? data.available : '—'}</strong></div>
         <div><Clock3 size={17}/><span>7 天内到期</span><strong>{data.expiring}</strong></div>
       </div>
     </section>
-    <p className="pool-footnote">额度按最新核验结果相加。每个满窗计 100%，五小时窗与周窗分别统计，跨套餐百分比仅用于比较余量。</p>
+    <p className="pool-footnote">每个账号的五小时实际可用额度以五小时余量为上限，按 1% 周额度可支撑 {shortPerWeeklyPercent}% 五小时额度折算后汇总。
+      {selected && ' 预览计入截至所选节点的已知重置，假设期间没有新增消耗。'}</p>
     <div className="pool-panels">
       <section className="pool-surface pool-market" aria-label="Plus 大盘评级">
         <header className="pool-panel-title"><Activity size={18}/><h2>Plus 大盘评级</h2></header>
@@ -100,8 +113,9 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
       </section>
       <section className="pool-surface pool-resets" aria-label="额度重置预报">
         <header className="pool-panel-title"><Clock3 size={18}/><h2>额度重置预报</h2></header>
-        {data.batches.length ? <ol>
-          {data.batches.slice(0, 3).map((batch, index) => <li key={batch.at}>
+        {batches.length ? <><p className="pool-reset-hint">点击节点预览累计恢复{batches.length > 3 && ' · 向下滚动查看更多'}</p><ol>
+          {batches.map((batch, index) => <li key={batch.at}><button type="button" aria-pressed={selected?.at === batch.at}
+            onClick={() => setSelectedAt(selected?.at === batch.at ? null : batch.at)}>
             <div className="pool-reset-date">
               <strong>{formatDate(batch.at, true)}</strong><span>{index === 0 && '下一批 · '}{batch.plans.join('、')}</span>
             </div>
@@ -109,11 +123,8 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
               <span>周窗 <b>+{percent(batch.week)}</b></span>
               {batch.unlocked > 0 && <small>{batch.unlocked} 个账号预计恢复可用</small>}
             </div>
-          </li>)}
-        </ol> : <p className="pool-footnote">暂无可预估的额度重置。</p>}
-        {nextUnlock && nextUnlock.at > (data.batches[2]?.at ?? Infinity) && <p className="pool-footnote">
-          下一批恢复可用账号 · {formatDate(nextUnlock.at, true)} · 预计 {nextUnlock.unlocked} 个
-        </p>}
+          </button></li>)}
+        </ol></> : <p className="pool-footnote">暂无可预估的额度重置。</p>}
       </section>
     </div>
     <section className="pool-surface pool-plan-list" aria-label="各套餐容量">

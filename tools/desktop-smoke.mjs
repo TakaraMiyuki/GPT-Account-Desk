@@ -15,8 +15,8 @@ async function fixture() {
   const accounts = [];
   const scenarios = mode === 'pool-fixture' ? Array.from({length:8}, (_, index) => ({
     email:`pool${index}@example.com`,manualPlan:index < 3 ? 'plus' : 'pro',manualStatus:'available',
-    plan:index < 3 ? 'plus' : 'pro',purchase:[0,-3,-12][index],short:index < 3 ? 100 : 0,week:index < 3 ? 100 : 0,
-    cards:0,reached:index < 3 ? 'rate_limit_reached' : null,resetMinutes:180,weekDays:4,
+    plan:index < 3 ? 'plus' : 'pro',purchase:[0,-3,-12][index],short:[40,100,100][index] ?? 0,week:[100,100,100,99][index] ?? 0,
+    cards:0,reached:index < 3 ? 'rate_limit_reached' : null,resetMinutes:180 + index * 10,weekDays:4 + (index === 3 ? 2 : index) / 24,
   })) : mode === 'ranking-fixture' ? [
     {email:'harbor@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
       short:30, week:20, cards:0, resetMinutes:30},
@@ -118,8 +118,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         link.observation.detail = '模拟上一次额度检查超时。';
       }
       if (mode === 'pool-fixture' && index < 3) {
-        const shortReset = now + 3 * 3600;
-        const weekReset = now + 4 * 86400;
+        const shortReset = now + settings.resetMinutes * 60;
+        const weekReset = now + Math.round(settings.weekDays * 86400);
         link.quotaHistory = [[now - 3 * 86400 + 60, 0, null, 0, weekReset],
           [now - 2 * 3600 + 60, 0, shortReset, 95, weekReset]];
       }
@@ -241,6 +241,7 @@ const dialog = page.getByRole('dialog',{name:'账号详情'});
 const reset = dialog.getByRole('region',{name:'重置卡'});
 const screenshot = name => page.screenshot({path:join(output,name),fullPage:true,animations:'disabled'});
 
+if (mode === 'ranking') await page.clock.install();
 await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
@@ -306,7 +307,7 @@ if (mode === 'market') {
 if (mode === 'pool') {
   await button('使用价值').click();
   const plus = page.getByRole('table',{name:'Plus 账号得分',exact:true});
-  await plus.getByRole('row').filter({hasText:'GPT-001'}).getByText('观察期',{exact:true}).waitFor();
+  await plus.getByRole('row').filter({hasText:'GPT-001'}).getByText(/观察期.*剩/).waitFor();
   await plus.getByRole('row').filter({hasText:'GPT-002'}).getByText(/^\d+ 天$/).waitFor();
   const observedRow = plus.getByRole('row').filter({hasText:'GPT-001'});
   await observedRow.locator('summary').click();
@@ -318,13 +319,34 @@ if (mode === 'pool') {
   await plusStatus.getByText(/建议先增配 2–3 个 Plus 账号/).waitFor();
   const proStatus = page.locator('details.pool-plan[aria-label="Pro 账号池"]');
   await proStatus.getByText('采集中',{exact:true}).waitFor();
-  assert.equal(await proStatus.getByText('500%',{exact:true}).count(),2);
+  await proStatus.getByText('500%',{exact:true}).waitFor();
+  await proStatus.getByText('401%',{exact:true}).waitFor();
   const resets = page.getByRole('region',{name:'额度重置预报'});
-  await resets.getByText('五小时窗 +300%',{exact:true}).waitFor();
-  await resets.getByText('3 个账号预计恢复可用',{exact:true}).waitFor();
+  const nodes = resets.getByRole('button');
+  assert.equal(await nodes.count(),6);
+  const list = resets.getByRole('list');
+  assert(await list.evaluate(el => el.scrollHeight === el.clientHeight * 2));
   const meter = page.getByRole('meter',{name:'五小时窗额度余量'});
   await meter.waitFor();
-  assert.deepEqual(await meter.evaluate(el => [el.value, el.max]),[500,800]);
+  assert.deepEqual(await meter.evaluate(el => [el.value, el.max]),[560,800]);
+  const weekMeter = page.getByRole('meter',{name:'周窗额度余量'});
+  const shortCard = page.getByRole('region',{name:'五小时窗额度',exact:true});
+  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'406.4%');
+  await nodes.first().click();
+  assert.equal(await meter.evaluate(el => el.value),600);
+  assert.equal(await weekMeter.evaluate(el => el.value),401);
+  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'406.4%');
+  await list.hover();
+  await page.mouse.wheel(0,500);
+  await page.waitForFunction(() => document.querySelector('.pool-resets ol').scrollTop > 0);
+  await nodes.last().click();
+  assert.equal(await nodes.last().getAttribute('aria-pressed'),'true');
+  assert.equal(await meter.evaluate(el => el.value),800);
+  assert.equal(await weekMeter.evaluate(el => el.value),800);
+  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'800%');
+  await screenshot('pool-reset-preview.png');
+  await button('返回实时').click();
+  assert.equal(await meter.evaluate(el => el.value),560);
   const rating = page.getByRole('region',{name:'Plus 大盘评级'});
   await rating.getByText(/补仓机会 · \d+ \/ 100/).waitFor();
   await rating.getByText(/6\.50/).waitFor();
@@ -336,7 +358,7 @@ if (mode === 'pool') {
   await heading('价格监控').waitFor();
   await button('查看仪表盘大盘评级').click();
   await heading('仪表盘').waitFor();
-  console.log('PASS: observation bonus, 500% live quota, staged reset recovery, and shared PriceAI market rating');
+  console.log('PASS: observation countdown, effective 5-hour quota, six scrollable reset nodes, cumulative preview, and PriceAI rating');
   await browser.close();
   process.exit(0);
 }
@@ -381,6 +403,7 @@ if (mode === 'ranking') {
   await new Promise(resolve => setTimeout(resolve,1100));
   await button('刷新 Codex').click();
   await plus.filter({hasText:'GPT-001'}).getByText('正在被使用',{exact:true}).waitFor();
+  await plus.filter({hasText:'GPT-001'}).getByText('刚刚消耗',{exact:true}).waitFor();
   assert.equal(await plus.filter({hasText:'GPT-002'}).getByText('正在被使用',{exact:true}).count(),0);
   await screenshot('account-value-preview.png');
   await button('查看 GPT-001 详情').click();
@@ -388,7 +411,13 @@ if (mode === 'ranking') {
   await button('关闭').click();
   await button('账号枢纽').click();
   const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr');
-  await accountRows.filter({hasText:'GPT-001'}).getByText('正在被使用',{exact:true}).waitFor();
+  const activeRow = accountRows.filter({hasText:'GPT-001'});
+  await activeRow.getByText('正在被使用',{exact:true}).waitFor();
+  await activeRow.getByText('刚刚消耗',{exact:true}).waitFor();
+  await page.clock.fastForward(20 * 60 * 1000);
+  await activeRow.getByText(/^2[01] 分钟前消耗$/).waitFor();
+  await page.clock.fastForward(11 * 60 * 1000);
+  await activeRow.getByText('正在被使用',{exact:true}).waitFor({state:'hidden'});
   assert.equal(await accountRows.filter({hasText:'GPT-002'}).getByText('正在被使用',{exact:true}).count(),0);
   console.log('PASS: quota ranking, multiple card expiries, expiry priority, and recent consumption detection');
   await browser.close();
@@ -486,6 +515,13 @@ for (const target of ['邮箱','密码','2FA 验证码']) {
   await pinned.getByRole('button',{name:'复制'+target,exact:true}).click();
   await pinned.getByRole('status').filter({hasText:'已复制'+target}).waitFor();
 }
+await dialog.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).click();
+const switchConfirm = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
+await switchConfirm.getByText('atlas@example.com',{exact:true}).waitFor();
+await switchConfirm.getByText(/无痕窗口/).waitFor();
+assert(await switchConfirm.getByRole('button',{name:'退出并自动登录',exact:true}).isEnabled());
+await switchConfirm.getByRole('button',{name:'取消',exact:true}).click();
+await dialog.waitFor();
 await button('关闭').click();
 assert(!pinned.isClosed());
 await Promise.all([pinned.waitForEvent('close'), button('锁定账号库').click()]);
@@ -497,6 +533,7 @@ for (const id of ['GPT-002','GPT-003','GPT-005']) {
   await button('查看 '+id+' 详情').click();
   await dialog.waitFor();
   assert.equal(await reset.count(),0);
+  assert(await dialog.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).isDisabled());
   await button('关闭').click();
 }
 await button('查看 GPT-001 详情').click();

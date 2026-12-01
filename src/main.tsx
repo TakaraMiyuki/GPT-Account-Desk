@@ -55,7 +55,7 @@ function App() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [activeId, setActiveId] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | null>(null);
+  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [refreshing, setRefreshing] = useState(false);
@@ -461,6 +461,11 @@ function App() {
         applySnapshot(result); setNotice({text: 'Codex 连接已断开。'});
       });
     }
+    if (action === 'switch-desktop') {
+      setNotice(null);
+      void run('switch-desktop', () => invoke('switch_desktop_account', {id: account.id}),
+        () => setNotice({text: '已核对 Codex 桌面客户端的目标账号。'}));
+    }
   }
 
   const alert = notice && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}>
@@ -635,6 +640,7 @@ function App() {
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
       remove={() => setConfirmation('remove')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}
+      switchDesktop={() => setConfirmation('switch-desktop')}
       reveal={() => invoke('reveal_password', {id: active.id})}
       code={() => readCode(active.id)} connect={() => connect(active)} disconnect={() => setConfirmation('disconnect')}
       privateWindow={privateWindow} setPrivateWindow={setPrivateWindow}
@@ -649,6 +655,12 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={confirmAction}>{confirmation === 'remove' ? '删除账号' : '断开连接'}</Button></div>
     </Modal>}
+    {confirmation === 'switch-desktop' && active && <Modal title="自动切换 Codex 账号" close={() => setConfirmation(null)}>
+      <div className="modal-body small-modal-body"><p>将退出当前 Windows Codex 客户端，随后用无痕窗口和已保存的凭据登录下方账号。请先结束 Codex 中正在运行的任务。</p>
+        <strong className="confirm-email">{active.email}</strong></div>
+      <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
+        <Button kind="danger" onClick={confirmAction}>退出并自动登录</Button></div>
+    </Modal>}
     {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
   </div></NoticeContext.Provider>;
 }
@@ -660,5 +672,5 @@ function Filter({label, value, options, onChange}: {label: string; value: string
     </select><ChevronDown size={13}/></label>;
 }
 
-const isCredentialWindow = window.location.hash === '#pinned-credential';
-createRoot(document.getElementById('root')!).render(isCredentialWindow ? <PinnedCredential/> : <App/>);
+const credentialHash = window.location.hash;
+createRoot(document.getElementById('root')!).render(credentialHash === '#pinned-credential' ? <PinnedCredential/> : <App/>);

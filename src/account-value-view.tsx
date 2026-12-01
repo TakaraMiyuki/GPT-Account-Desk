@@ -1,6 +1,6 @@
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { accountValue } from './account-value';
-import { formatDate, planName, subscriptionLifetime, type Account } from './domain';
+import { formatDate, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
 import { QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { Button } from './ui';
 
@@ -8,6 +8,13 @@ const labels = {usable: '当前可用额度', weekly: '周额度余量', expiry:
 type Ranked = Extract<ReturnType<typeof accountValue>, {kind: 'ranked'}>;
 const points = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
 const byAccountNumber = (a: Account, b: Account) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true});
+
+function Lifetime({account, now}: {account: Account; now: number}) {
+  const progress = subscriptionObservationProgress(account, now);
+  if (progress === null) return subscriptionLifetime(account, now).label;
+  const hours = (1 - progress) * 48;
+  return <>观察期 <small className="value-observation-time">{hours < 1 ? '剩不到 1 小时' : `剩 ${points.format(Math.floor(hours * 10) / 10)} 小时`}</small></>;
+}
 
 export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisabled, onRefresh, onOpen}: {
   accounts: Account[]; now: number; usedAt: ReadonlyMap<string, number>; refreshing: boolean; refreshDisabled: boolean;
@@ -44,10 +51,10 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
           <RefreshCw size={16} className={refreshing ? 'spin' : ''}/> {refreshing ? '检查中…' : '刷新 Codex'}
         </Button>
       </div>
-      <p className="usage-note">同一套餐内按使用顺序排列。展开分数可查看预计能用掉的额度和用卡机会。同分时优先使用即将到期的账号。购买后 48 小时为观察期，额外加分最高 40 分，随时间指数衰减。额度偏低时会下调观察期和重置卡加分。</p>
+      <p className="usage-note">同一套餐内按使用顺序排列。展开分数可查看预计能用掉的额度和用卡机会。同分时优先使用即将到期的账号。购买后 48 小时为观察期，额外加分最高 40 分，随时间指数衰减。额度偏低时会下调观察期加分。</p>
       <details className="usage-note"><summary>估算依据</summary>
-        <p>试算按一个周窗约等于四个 5 小时窗、每小时可消耗一个满短窗、每天可消耗 35% 周额度估算。用卡收益取决于清完当前周额度后到自然重置的时间，3 天内到期且预计来得及使用的卡额外加分。</p>
-        <p>「正在被使用」表示本次打开客户端后，过去 15 分钟内有一次核验观察到同一窗口的额度下降。</p>
+        <p>试算按一个周窗约等于四个 5 小时窗、每小时可消耗一个满短窗、每天可消耗 35% 周额度估算。用卡收益按剩余周额度和自然周重置时间估算，越临近周重置收益越低，3 天内到期且预计来得及使用的卡额外加分。</p>
+        <p>「正在被使用」表示本次打开客户端后，过去 30 分钟内有一次核验观察到同一窗口的额度下降。旁边显示距最近一次检测的时间。</p>
       </details>
       {!groups.size && <p className="usage-empty">暂无已核验的推荐账号。</p>}
     </section>
@@ -70,7 +77,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
             <td><QuotaMeter account={account} now={now} compact/></td>
             <td>{value.cards === null ? '待确认' : `${value.cards} 张`}{value.nextExpiry &&
               <small className="value-reason">最早到期 {formatDate(value.nextExpiry, true)}</small>}</td>
-            <td>{subscriptionLifetime(account, now).label}</td>
+            <td><Lifetime account={account} now={now}/></td>
             <td>{openButton(account)}</td>
           </tr>)}</tbody>
         </table></div>
@@ -85,7 +92,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
           <thead><tr><th>账号</th><th>原因</th><th>上次成功核验</th><th>剩余寿命</th><th><span className="sr-only">详情</span></th></tr></thead>
           <tbody>{rows.map(({account, reason}) => <tr key={account.id}>
             <td>{identity(account)}</td><td>{reason}</td>
-            <td>{formatDate(account.observed?.onlineVerifiedAt, true)}</td><td>{subscriptionLifetime(account, now).label}</td><td>{openButton(account)}</td>
+            <td>{formatDate(account.observed?.onlineVerifiedAt, true)}</td><td><Lifetime account={account} now={now}/></td><td>{openButton(account)}</td>
           </tr>)}</tbody>
         </table></div>
       </section>;

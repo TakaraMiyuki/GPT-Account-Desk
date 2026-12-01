@@ -1,0 +1,262 @@
+use crate::{browser, get_account, model, AppState};
+use serde_json::json;
+use std::num::NonZeroU32;
+use std::process::Stdio;
+use std::time::Duration;
+use tauri::{State, WebviewWindow};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    sync::Mutex,
+};
+use url::Url;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+static SWITCH: Mutex<()> = Mutex::const_new(());
+
+#[tauri::command]
+pub async fn switch_desktop_account(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: Uuid,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在账号详情中发起换号。".into());
+    }
+    let _switch = SWITCH
+        .try_lock()
+        .map_err(|_| "已有一个 Codex 桌面换号正在进行。")?;
+    let (email, generation) = {
+        let mut inner = state.guard()?;
+        let vault = inner.vault()?;
+        let account = get_account(&vault.book.accounts, id)?;
+        if account.password.is_empty() {
+            return Err("请先保存目标账号的登录密码。".into());
+        }
+        let email = account.info.email.clone();
+        vault.activity();
+        (email, inner.generation)
+    };
+
+    let system = std::env::var_os("SystemRoot").ok_or("找不到 Windows PowerShell。")?;
+    let powershell =
+        std::path::PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    if !browser::private_browser_available() {
+        return Err(
+            "默认浏览器不支持自动打开无痕窗口，或无痕模式已被禁用。请检查默认浏览器设置后重试。"
+                .into(),
+        );
+    }
+    let bootstrap: Vec<u8> = r"$source = $env:ACCOUNT_DESK_SWITCH_SOURCE; Remove-Item Env:ACCOUNT_DESK_SWITCH_SOURCE; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($source))))"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut child = Command::new(powershell)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &data_encoding::BASE64.encode(&bootstrap),
+        ])
+        .env(
+            "ACCOUNT_DESK_SWITCH_SOURCE",
+            data_encoding::BASE64.encode(include_bytes!("desktop_switch.ps1")),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "无法启动 Codex 桌面换号。")?;
+    let mut input = child.stdin.take().ok_or("无法连接换号程序。")?;
+    let mut output = BufReader::new(child.stdout.take().ok_or("无法连接换号程序。")?).lines();
+    let mut request =
+        serde_json::to_vec(&json!({ "email": email })).map_err(|_| "无法准备换号。")?;
+    request.push(b'\n');
+    input
+        .write_all(&request)
+        .await
+        .map_err(|_| "无法连接换号程序。")?;
+
+    let mut timer = tokio::time::interval(Duration::from_millis(400));
+    let mut password_sent = false;
+    let mut otp_sent = false;
+    let mut private_opened = false;
+    let flow = async {
+        loop {
+            let line = tokio::select! {
+                line = output.next_line() => line.map_err(|_| "无法读取换号状态。")?,
+                _ = timer.tick() => {
+                    let mut inner = state.guard()?;
+                    if inner.generation != generation || inner.vault().is_err() {
+                        return Err("账号库已锁定，自动换号已停止。".into());
+                    }
+                    continue;
+                }
+            };
+            if let Some(url) = line
+                .as_deref()
+                .and_then(|line| line.strip_prefix("authorize "))
+            {
+                let opened = !private_opened
+                    && is_authorization_link(url)
+                    && browser::open_authorization(url, true);
+                private_opened |= opened;
+                input
+                    .write_all(if opened { b"true\n" } else { b"false\n" })
+                    .await
+                    .map_err(|_| "登录程序已结束。")?;
+                continue;
+            }
+            if let Some(sequence) = line
+                .as_deref()
+                .and_then(|line| line.strip_prefix("clipboard "))
+                .and_then(|value| value.parse::<NonZeroU32>().ok())
+            {
+                crate::clipboard::clear(sequence);
+                continue;
+            }
+            match line.as_deref() {
+                Some("password" | "otp") => {
+                    if !private_opened {
+                        return Err("尚未打开无痕登录窗口。".into());
+                    }
+                    let is_password = line.as_deref() == Some("password");
+                    let sent = if is_password {
+                        &mut password_sent
+                    } else {
+                        &mut otp_sent
+                    };
+                    if *sent {
+                        return Err("登录页重复请求凭据，自动换号已停止。".into());
+                    }
+                    *sent = true;
+                    if !is_password {
+                        let remaining = 30 - model::now() % 30;
+                        if remaining <= 5 {
+                            tokio::time::sleep(Duration::from_secs(remaining)).await;
+                        }
+                    }
+                    let mut value = {
+                        let mut inner = state.guard()?;
+                        if inner.generation != generation {
+                            return Err("账号库已锁定，自动换号已停止。".into());
+                        }
+                        let account = get_account(&inner.vault()?.book.accounts, id)?;
+                        if is_password {
+                            account.password.clone()
+                        } else {
+                            if account.totp.is_empty() {
+                                return Err(
+                                    "目标账号未保存验证器密钥，请在登录页完成二次验证。".into()
+                                );
+                            }
+                            Zeroizing::new(model::totp_code(&account.totp, model::now())?)
+                        }
+                    };
+                    // A JSON string keeps whitespace and newlines in passwords on one IPC line.
+                    let mut wire = Zeroizing::new(
+                        serde_json::to_vec(&*value).map_err(|_| "无法准备登录凭据。")?,
+                    );
+                    zeroize::Zeroize::zeroize(&mut *value);
+                    wire.push(b'\n');
+                    input
+                        .write_all(&wire)
+                        .await
+                        .map_err(|_| "登录程序已结束。")?;
+                }
+                Some("ok") => return Ok(()),
+                Some("window") => {
+                    return Err("请保持一个已打开的 Codex 桌面主窗口，再重试。".into())
+                }
+                Some("profile") => {
+                    return Err(
+                        "无法打开 Codex 个人资料菜单。请在 Codex 中显示左侧边栏后重试。".into(),
+                    )
+                }
+                Some("menu") => {
+                    return Err(
+                        "已打开 Codex 个人资料菜单，但未找到退出登录。请检查菜单中是否有该选项。"
+                            .into(),
+                    )
+                }
+                Some("signout") => {
+                    return Err("未能确认 Codex 已进入登录界面，请检查客户端。".into())
+                }
+                Some("page") => return Err("未在无痕窗口中找到可确认来源的 OpenAI 登录页。".into()),
+                Some("link") => {
+                    return Err("无法从 Codex 取得登录链接，请检查 Codex 显示的登录提示。".into())
+                }
+                Some("private") => return Err("无法用默认浏览器打开无痕登录窗口。".into()),
+                Some("challenge") => {
+                    return Err("登录页需要额外验证或未识别到输入框，请查看登录页。".into())
+                }
+                Some("identity") => {
+                    return Err(
+                        "登录流程已提交，尚未在 Codex 菜单核对到目标邮箱。请确认当前账号。".into(),
+                    )
+                }
+                Some("unsupported") | None => {
+                    return Err("自动换号提前结束，请查看 Codex 当前的登录状态。".into())
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(140), flow)
+        .await
+        .map_err(|_| "自动换号已超时，请检查 Codex 或浏览器的登录状态。")?
+}
+
+fn is_authorization_link(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    if (url.host_str(), url.path()) == (Some("chatgpt.com"), "/codex/desktop-auth") {
+        return url.query_pairs().any(|(key, value)| {
+            key == "authorize_url"
+                && Url::parse(&value).is_ok_and(|issuer| is_oauth_issuer(&issuer))
+        });
+    }
+    is_oauth_issuer(&url)
+}
+
+fn is_oauth_issuer(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("auth.openai.com" | "auth0.openai.com"))
+        && url.path() == "/oauth/authorize"
+        && url
+            .query_pairs()
+            .any(|(key, value)| key == "state" && !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_authorization_link;
+
+    #[test]
+    fn checks_the_desktop_handoff_and_its_nested_oauth_origin() {
+        assert!(is_authorization_link(
+            "https://auth.openai.com/oauth/authorize?state=synthetic"
+        ));
+        assert!(is_authorization_link("https://chatgpt.com/codex/desktop-auth?authorize_url=https%3A%2F%2Fauth.openai.com%2Foauth%2Fauthorize%3Fstate%3Dsynthetic"));
+        assert!(!is_authorization_link("https://auth.openai.com/log-in"));
+        assert!(!is_authorization_link(
+            "https://auth.openai.com/oauth/authorize"
+        ));
+        assert!(!is_authorization_link("https://chatgpt.com/codex/desktop-auth?authorize_url=https%3A%2F%2Fexample.test%2Foauth%2Fauthorize%3Fstate%3Dsynthetic"));
+    }
+}

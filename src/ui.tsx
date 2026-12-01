@@ -205,9 +205,9 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
   </Modal>;
 }
 
-export function Detail({account, close, edit, mark, remove, copy, pin, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, cancelLogin, copyLoginLink}:
+export function Detail({account, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, cancelLogin, copyLoginLink}:
   {account: Account; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
-    remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; reveal: () => Promise<string>; code: () => Promise<Code>;
+    remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: () => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null;
     cancelLogin: () => void; copyLoginLink: () => void;}) {
@@ -290,7 +290,12 @@ export function Detail({account, close, edit, mark, remove, copy, pin, reveal, c
             用无痕窗口打开授权
           </label>}
           {signingIn && <p className="login-progress" role="status">{loginText}</p>}
+          {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
           <div className="connection-actions">
+            {!signingIn && <Button kind="primary" disabled={busyAny || !account.hasPassword} onClick={switchDesktop}
+              title={account.hasPassword ? undefined : '请先保存登录密码'}>
+              <Code2 size={15}/> 自动切换 Codex 账号
+            </Button>}
             {signingIn ? <>
               <Button disabled={!canCancel} onClick={cancelLogin}><X size={15}/> 取消登录</Button>
               {canCopyLink && <Button onClick={copyLoginLink}><Clipboard size={15}/> 复制授权链接</Button>}

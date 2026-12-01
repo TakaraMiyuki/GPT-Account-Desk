@@ -5,6 +5,7 @@ mod browser;
 mod clipboard;
 mod codex;
 mod credential_window;
+mod desktop_switch;
 mod device;
 mod import;
 mod login;
@@ -1079,6 +1080,7 @@ fn main() {
             autostart::get_autostart,
             autostart::set_autostart,
             credential_window::pin_credential,
+            desktop_switch::switch_desktop_account,
             credential_window::read_pinned_credential,
             credential_window::copy_pinned_credential,
             credential_window::close_pinned_credential,
