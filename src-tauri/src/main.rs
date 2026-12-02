@@ -12,6 +12,7 @@ mod login;
 mod model;
 mod prices;
 mod quota;
+mod radar;
 mod updater;
 mod usage;
 mod usage_commands;
@@ -71,6 +72,7 @@ struct AppState {
     login_attempt: Mutex<Option<(Uuid, Arc<login::Attempt>)>>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
     prices: prices::PriceStore,
+    radar: radar::RadarStore,
     clipboard: Mutex<Clipboard>,
     _instance: File,
 }
@@ -121,6 +123,7 @@ impl AppState {
             login_attempt: Mutex::new(None),
             usage_cache: Mutex::new(None),
             prices: prices::PriceStore::new(directory.join("priceai-snapshots.json")),
+            radar: radar::RadarStore::new(directory.join("prodclub-radar.json")),
             clipboard: Mutex::new(Clipboard::default()),
             _instance: file,
         })
@@ -1098,6 +1101,9 @@ fn main() {
             prices::read_prices,
             prices::sync_prices,
             prices::open_price_source,
+            radar::read_radar,
+            radar::sync_radar,
+            radar::open_radar_source,
             updater::check_update,
             updater::install_update,
             updater::open_update_page,

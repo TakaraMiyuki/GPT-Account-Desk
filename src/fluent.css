@@ -1,0 +1,134 @@
+:root[data-theme="fluent"] {
+  color: #20242b;
+  background: #f3f5f8;
+  --ink: #20242b;
+  --paper: #fff;
+  --canvas: #f3f5f8;
+  --line: #e1e5eb;
+  --muted: #586474;
+  --accent: #005fb8;
+  --accent-hover: #125496;
+  --accent-soft: #e9f2fc;
+  --surface-hover: #edf2f8;
+  --chrome: #edf1f6;
+  --green: var(--accent);
+  --green-deep: #163d66;
+  --ring: #0067c0;
+  --surface-shadow: 0 1px 2px #1825380a, 0 4px 12px #18253808;
+}
+:where(:root[data-theme="fluent"]) .rail-top { padding: 0 10px 30px; }
+:where(:root[data-theme="fluent"]) .brand-symbol { border: 0; border-radius: 10px;
+  color: #fff; background: linear-gradient(145deg, #1478cf, #0055a9); box-shadow: 0 2px 5px #003e731f; }
+:where(:root[data-theme="fluent"]) .brand span { color: var(--muted); font-weight: 500; }
+:where(:root[data-theme="fluent"]) .nav-list button, :where(:root[data-theme="fluent"]) .rail-exit { position: relative; border-radius: 6px; padding: 0 12px; height: 40px; color: #384454; font-weight: 500; }
+:where(:root[data-theme="fluent"]) .nav-list button:hover, :where(:root[data-theme="fluent"]) .rail-exit:hover { color: var(--ink); background: #e1e7f0; }
+:where(:root[data-theme="fluent"]) .nav-list .nav-active { color: var(--ink); background: #e1e8f2; border-color: #dce4ee; font-weight: 650; }
+:where(:root[data-theme="fluent"]) .nav-count { background: #e2e7ef; color: var(--muted); }
+:where(:root[data-theme="fluent"]) .nav-active .nav-count { background: #d3e5f9; color: var(--accent); }
+
+:where(:root[data-theme="fluent"]) .workspace { background: var(--canvas); }
+:where(:root[data-theme="fluent"]) .topbar { min-height: 54px;
+  border-bottom: 1px solid var(--line); background: #f8fafd; }
+
+:where(:root[data-theme="fluent"]) .hero { min-height: 160px;
+  background: linear-gradient(115deg, #fff 12%, #f4f8fd 55%, #e4effc);
+  color: var(--ink); border: 1px solid var(--line); border-radius: 10px; }
+:where(:root[data-theme="fluent"]) .hero h1 { font-weight: 680; letter-spacing: normal; }
+:where(:root[data-theme="fluent"]) .hero p { color: var(--muted); }
+:where(:root[data-theme="fluent"]) .hero-art { opacity: .66; }
+
+:where(:root[data-theme="fluent"]) .button { border-radius: 6px; }
+:where(:root[data-theme="fluent"]) .button-secondary { background: var(--paper); color: var(--ink); border-color: #dce1e8; border-bottom-color: #cdd5df; }
+:where(:root[data-theme="fluent"]) .button-secondary:not(:disabled):hover { background: var(--surface-hover); border-color: #ced9e6; }
+:where(:root[data-theme="fluent"]) .button-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+:where(:root[data-theme="fluent"]) .button-primary:not(:disabled):hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+:where(:root[data-theme="fluent"]) .button-ghost { color: var(--accent); }
+:where(:root[data-theme="fluent"]) .button-ghost:not(:disabled):hover { background: var(--accent-soft); color: var(--accent-hover); }
+
+:where(:root[data-theme="fluent"]) .window-frame {
+  background: var(--chrome); color: var(--ink); border-bottom: 1px solid #e4e9f0; }
+:where(:root[data-theme="fluent"]) .window-controls button:hover { background: #dfe6ef; }
+:where(:root[data-theme="fluent"]) .window-controls .window-close:hover { background: #c42b1c; }
+:where(:root[data-theme="fluent"]) .rail {
+  background: linear-gradient(155deg, #edf1f6, #e9edf3); border-right: 1px solid #e0e6ee; padding: 24px 13px 18px; }
+:where(:root[data-theme="fluent"]) .nav-list .nav-active::before { content: ""; position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+  height: 16px; width: 3px; border-radius: 3px; background: var(--accent); }
+:where(:root[data-theme="fluent"]) .nav-list .nav-active svg { color: var(--accent); }
+:where(:root[data-theme="fluent"]) .hero .hero-button:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+
+:where(:root[data-theme="fluent"]) .table-card, :where(:root[data-theme="fluent"]) .stat-card, :where(:root[data-theme="fluent"]) .settings-card, :where(:root[data-theme="fluent"]) .usage-panel, :where(:root[data-theme="fluent"]) .pool-surface, :where(:root[data-theme="fluent"]) .pool-counts {
+  border-radius: 9px; box-shadow: var(--surface-shadow);
+}
+:where(:root[data-theme="fluent"]) .breadcrumbs, :where(:root[data-theme="fluent"]) .local-card span, :where(:root[data-theme="fluent"]) .stat-copy span, :where(:root[data-theme="fluent"]) .table-id small, :where(:root[data-theme="fluent"]) .pinned-credential-item > span { color: var(--muted); }
+:where(:root[data-theme="fluent"]) .breadcrumbs strong, :where(:root[data-theme="fluent"]) .local-card strong, :where(:root[data-theme="fluent"]) .table-id strong, :where(:root[data-theme="fluent"]) .identity-button, :where(:root[data-theme="fluent"]) .pinned-credential h1 { color: var(--ink); }
+:where(:root[data-theme="fluent"]) .local-card { background: #f6f8fc; border-color: var(--line); border-radius: 8px; }
+:where(:root[data-theme="fluent"]) .local-icon, :where(:root[data-theme="fluent"]) .stat-arrow, :where(:root[data-theme="fluent"]) .gate-actions button, :where(:root[data-theme="fluent"]) .identity-button:hover strong { color: var(--accent); }
+:where(:root[data-theme="fluent"]) .stat-icon, :where(:root[data-theme="fluent"]) .section-icon { background: var(--accent-soft); color: var(--accent); border-radius: 8px; }
+:where(:root[data-theme="fluent"]) .stat-gold { background: #f8f1dc; color: #826522; }
+:where(:root[data-theme="fluent"]) .stat-button:hover { border-color: #bdd2eb; background: #f8fbff; }
+:where(:root[data-theme="fluent"]) .hero .hero-import { background: var(--paper); color: var(--ink); border-color: #dce1e8; }
+:where(:root[data-theme="fluent"]) .hero .hero-import:hover { background: var(--accent-soft); border-color: #c7d9ef; }
+:where(:root[data-theme="fluent"]) .hero .hero-button { background: var(--accent); border-color: var(--accent); color: #fff; box-shadow: none; }
+:where(:root[data-theme="fluent"]) .art-orbit { border-color: #91b2d78a; }
+:where(:root[data-theme="fluent"]) .art-card-back { background: #b9d1f1; border-color: #a2bfdf; }
+:where(:root[data-theme="fluent"]) .art-card-front { background: linear-gradient(130deg, #a9cbef, #4b83b9); border-color: #9abdde; box-shadow: 0 8px 18px #1f589936; }
+:where(:root[data-theme="fluent"]) .art-key { background: #e6f1fd55; border-color: #edf6ffc0; color: #fff; }
+:where(:root[data-theme="fluent"]) .art-lines i, :where(:root[data-theme="fluent"]) .art-star { background: #edf6ff; }
+
+:where(:root[data-theme="fluent"]) .search-box, :where(:root[data-theme="fluent"]) .filter-select select, :where(:root[data-theme="fluent"]) .select-wrap select, :where(:root[data-theme="fluent"]) .field input:not([type="checkbox"]), :where(:root[data-theme="fluent"]) .field textarea {
+  background: var(--paper); border-color: #d8dfe8; color: var(--ink); border-radius: 6px;
+}
+:where(:root[data-theme="fluent"]) .search-box:focus-within { border-color: var(--accent); box-shadow: inset 0 -1px var(--accent); }
+:where(:root[data-theme="fluent"]) .search-box input::placeholder, :where(:root[data-theme="fluent"]) .filter-select svg, :where(:root[data-theme="fluent"]) .select-wrap svg { color: var(--muted); }
+:where(:root[data-theme="fluent"]) .filter-active select, :where(:root[data-theme="fluent"]) .bulk-bar { background: var(--accent-soft); border-color: #d6e4f6; }
+:where(:root[data-theme="fluent"]) th, :where(:root[data-theme="fluent"]) .usage-table th { background: #f3f6fa; border-color: var(--line); color: var(--muted); }
+:where(:root[data-theme="fluent"]) td { color: #364253; border-color: #edf0f4; }
+:where(:root[data-theme="fluent"]) tbody tr:hover, :where(:root[data-theme="fluent"]) .selected-row, :where(:root[data-theme="fluent"]) .value-leading { background: #f2f7ff; }
+:where(:root[data-theme="fluent"]) .table-heading h2 span, :where(:root[data-theme="fluent"]) .value-first { background: var(--accent-soft); color: var(--accent-hover); }
+:where(:root[data-theme="fluent"]) .table-footer, :where(:root[data-theme="fluent"]) .market-plot + .usage-chart-caption, :where(:root[data-theme="fluent"]) .usage-switch { background: #f4f6fa; }
+:where(:root[data-theme="fluent"]) .usage-switch button[aria-pressed="true"] { color: var(--accent); box-shadow: 0 1px 2px #18253814; }
+:where(:root[data-theme="fluent"]) .usage-stat[aria-pressed="true"] { border-color: #8eb9e7; background: #f4f9ff; }
+
+:where(:root[data-theme="fluent"]) .gate { background: #f8fafd; }
+:where(:root[data-theme="fluent"]) .gate-illustration { background: radial-gradient(ellipse at 72% 90%, #234e80, transparent 68%), #133253; }
+:where(:root[data-theme="fluent"]) .gate-illustration .brand-symbol { background: #086ec3; border-color: #77aee0; }
+:where(:root[data-theme="fluent"]) .gate-illustration .brand span, :where(:root[data-theme="fluent"]) .gate-caption > span:last-child { color: #d6e6f8; }
+:where(:root[data-theme="fluent"]) .gate-chip { background: #dbeaff1e; border-color: #b7d4fa58; color: #e9f4ff; }
+:where(:root[data-theme="fluent"]) .gate-rings div { border-color: #a5c9f366; }
+:where(:root[data-theme="fluent"]) .modal { border-color: #d7dfea; border-radius: 10px; box-shadow: 0 18px 48px #18263d42; }
+:where(:root[data-theme="fluent"]) .modal::backdrop { background: #17253775; }
+:where(:root[data-theme="fluent"]) .modal-heading { border-color: var(--line); }
+:where(:root[data-theme="fluent"]) .modal-footer { background: #f5f7fa; border-color: var(--line); }
+:where(:root[data-theme="fluent"]) .detail-modal { border-radius: 10px 0 0 10px; }
+:where(:root[data-theme="fluent"]) .connection-panel, :where(:root[data-theme="fluent"]) .pinned-credential-value { background: #f7f9fc; border-color: var(--line); }
+
+:where(:root[data-theme="fluent"]) .pool-capacity { --instrument: #0067c0; background: #fff; color: var(--ink); border: 1px solid var(--line); border-radius: 9px; box-shadow: var(--surface-shadow); }
+:where(:root[data-theme="fluent"]) .pool-capacity-week { --instrument: #6750a4; background: #fdfcff; }
+:where(:root[data-theme="fluent"]) .pool-capacity[data-preview="true"] { box-shadow: inset 0 0 0 1px var(--instrument), var(--surface-shadow); }
+:where(:root[data-theme="fluent"]) .pool-capacity-value span, :where(:root[data-theme="fluent"]) .pool-capacity footer, :where(:root[data-theme="fluent"]) .pool-preview-status, :where(:root[data-theme="fluent"]) .pool-counts > div { color: var(--muted); }
+:where(:root[data-theme="fluent"]) .pool-counts strong { color: var(--ink); }
+:where(:root[data-theme="fluent"]) .pool-counts svg, :where(:root[data-theme="fluent"]) .pool-panel-title, :where(:root[data-theme="fluent"]) .pool-market-grade strong, :where(:root[data-theme="fluent"]) .pool-plan-name strong::before { color: var(--accent); }
+:where(:root[data-theme="fluent"]) .pool-gauge { background: #e9edf3; height: 6px; }
+:where(:root[data-theme="fluent"]) .pool-usable { border-color: var(--line); }
+:where(:root[data-theme="fluent"]) .pool-grade-scale span { color: var(--muted); border-color: #dde5ef; }
+:where(:root[data-theme="fluent"]) .pool-grade-scale span[data-active="true"] { color: var(--accent); border-color: var(--accent); }
+:where(:root[data-theme="fluent"]) .pool-resets li[data-kind="account"] button { border-left-color: #cbd9e9; }
+:where(:root[data-theme="fluent"]) .pool-resets li[data-kind="account"]:first-child button { border-left-color: var(--accent); }
+:where(:root[data-theme="fluent"]) .pool-resets li[data-kind="account"] button:hover, :where(:root[data-theme="fluent"]) .pool-plan summary:hover, :where(:root[data-theme="fluent"]) .pool-plan-detail { background: #f2f6fc; }
+:where(:root[data-theme="fluent"]) .pool-resets li[data-kind="account"] button[aria-pressed="true"] { background: var(--accent-soft); border-color: #cbdcf0; border-left-color: var(--accent); }
+:where(:root[data-theme="fluent"]) .pool-reset-delta b { color: var(--accent); }
+:where(:root[data-theme="fluent"]) .radar-primary { background: #edf5ff; border-color: #d7e7f9; }
+:where(:root[data-theme="fluent"]) .radar-primary[data-state="overdue"] { background: #faf5e9; border-color: #eee2c5; }
+:where(:root[data-theme="fluent"]) .radar-day { background: #e8edf4; }
+:where(:root[data-theme="fluent"]) .radar-day[data-type="regular"], :where(:root[data-theme="fluent"]) .radar-legend i[data-type="regular"] { background: #286fae; }
+:where(:root[data-theme="fluent"]) .radar-day[data-type="both"] { background: linear-gradient(135deg, #286fae 50%, var(--reset-gold) 50%); }
+
+@media (max-width: 1000px) {
+  :where(:root[data-theme="fluent"]) .rail { padding-inline: 10px; }
+}
+@media (max-width: 650px) {
+  :where(:root[data-theme="fluent"]) .rail { padding: 10px; }
+  :where(:root[data-theme="fluent"]) .rail-top { padding: 0 0 8px; }
+  :where(:root[data-theme="fluent"]) .nav-list button { height: 37px; }
+  :where(:root[data-theme="fluent"]) .hero-art { opacity: .3; }
+}

@@ -20,9 +20,12 @@ import { quotaWasConsumed } from './account-value';
 import { AccountValueView } from './account-value-view';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
-import { AppUpdateCard, UpdateInProgress, useAppUpdates } from './app-updates';
+import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
+import { WindowFrame } from './window-frame';
+import { useTheme } from './theme';
 import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
+import './fluent.css';
 
 const desktop = isTauri();
 type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'settings';
@@ -41,6 +44,7 @@ const errText = (reason: unknown) => reason instanceof Error ? reason.message : 
 
 function App() {
   const [book, setBook] = useState<Snapshot | null>(null);
+  const [theme, setTheme] = useTheme();
   const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
   const [page, setPage] = useState<Page>('pool');
@@ -480,8 +484,9 @@ function App() {
     </form>
   </Modal>;
 
-  if (!book) return <p className="loading" role="status">{gateError || '正在打开账号簿…'}</p>;
-  if (!current) return <NoticeContext.Provider value={alert}><Gate key={book.phase} create={book.phase === 'new'} working={!!busy} error={gateError} onUnlock={unlock}
+  const frame = desktop ? <WindowFrame unlocked={!!current}/> : null;
+  if (!book) return <>{frame}<p className="loading" role="status">{gateError || '正在打开账号簿…'}</p></>;
+  if (!current) return <NoticeContext.Provider value={alert}>{frame}<Gate key={book.phase} create={book.phase === 'new'} working={!!busy} error={gateError} onUnlock={unlock}
     trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}
     {update.installing && <UpdateInProgress/>}</NoticeContext.Provider>;
 
@@ -497,7 +502,7 @@ function App() {
     {label: '待复核', count: attention.length, icon: Hourglass, tone: 'gold', action: () => go('review')},
   ];
 
-  return <NoticeContext.Provider value={alert}><div className="shell">
+  return <NoticeContext.Provider value={alert}>{frame}<div className="shell">
     <aside className="rail">
       <div className="rail-top"><Brand/></div>
       <nav aria-label="主要导航" className="nav-list">
@@ -524,10 +529,8 @@ function App() {
     </aside>
     <div className="workspace">
       <header className="topbar"><div className="breadcrumbs"><span>工作台</span><ChevronRight size={14}/><strong>{strings[page].title}</strong></div>
-        <div className="topbar-right">{update.info?.available && page !== 'settings' &&
-          <Button onClick={() => go('settings')}><ArrowDown size={14}/> 新版本 v{update.info.available.version}</Button>}
-          <span className="local-badge"><i/> 已解锁</span>
-        <Button title="锁定账号库" className="icon-button" aria-label="锁定" onClick={() => void lock()}><LockKeyhole size={16}/></Button></div></header>
+        {update.info?.available && page !== 'settings' &&
+          <Button onClick={() => go('settings')}><ArrowDown size={14}/> 新版本 v{update.info.available.version}</Button>}</header>
       <main className="main-content">
         {page !== 'pool' && <section className={`hero hero-${page}`}>
           <div className="hero-copy"><h1>{strings[page].title}</h1><p>{strings[page].subtitle}</p>
@@ -562,6 +565,7 @@ function App() {
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/> : page === 'settings' ? <SettingsView book={current} busy={busy}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
+          theme={theme} setTheme={setTheme}
           onSave={settings => run<Unlocked>('settings', () => invoke('save_settings', {settings}),
             result => {setBook(result); setNotice({text: '设置已保存。'});})}
           choose={() => void run('choose', () => invoke<Unlocked | null>('choose_codex'), result => { if (result) { setBook(result); setNotice({text: 'Codex CLI 路径已保存。'}); } })}
@@ -662,6 +666,8 @@ function App() {
         <Button kind="danger" onClick={confirmAction}>退出并自动登录</Button></div>
     </Modal>}
     {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
+    {!update.installing && !busy && !active && editing === null && !confirmation && !importOpen &&
+      <UpdateReminder update={update} view={() => go('settings')}/>}
   </div></NoticeContext.Provider>;
 }
 
@@ -673,4 +679,8 @@ function Filter({label, value, options, onChange}: {label: string; value: string
 }
 
 const credentialHash = window.location.hash;
-createRoot(document.getElementById('root')!).render(credentialHash === '#pinned-credential' ? <PinnedCredential/> : <App/>);
+function CredentialsWindow() {
+  useTheme();
+  return <PinnedCredential/>;
+}
+createRoot(document.getElementById('root')!).render(credentialHash === '#pinned-credential' ? <CredentialsWindow/> : <App/>);

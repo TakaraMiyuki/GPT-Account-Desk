@@ -1,6 +1,6 @@
 import {
   ArchiveRestore, ArrowDownToLine, ArrowRight, BookOpen, Check, ChevronDown, CircleAlert, Clipboard,
-  Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Pin, Plus, RefreshCw, ShieldCheck,
+  Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Palette, Pin, Plus, RefreshCw, ShieldCheck,
   Trash2, Unlink, X,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
@@ -10,6 +10,7 @@ import {
   planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, Unlocked,
 } from './domain';
 import { AccountAvatar, QuotaMeter, ResetCard } from './quota-ui';
+import type { Theme } from './theme';
 
 export function Brand() {
   return <div className="brand"><div className="brand-symbol"><BookOpen size={23} strokeWidth={1.8} /></div>
@@ -361,8 +362,9 @@ function StartupSetting({busy}: {busy: boolean}) {
   </div>;
 }
 
-export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard}:
-  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;}) {
+export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard, theme, setTheme}:
+  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
+    theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
   const changed = Object.keys(settings).some(key => settings[key as keyof Settings] !== book.settings[key as keyof Settings]);
   const select = (label: string, field: keyof Settings, choices: [number, string][]) => (
@@ -399,6 +401,14 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         <Button disabled={!!busy} onClick={exportBackup}><ArrowDownToLine size={16}/> 导出备份</Button>
         <Button disabled={!!busy} onClick={restore}><ArchiveRestore size={16}/> 恢复备份</Button>
       </div></div>
+    </section>
+    <section className="settings-card" aria-label="外观">
+      <div className="settings-heading"><div className="section-icon"><Palette size={19}/></div><h3>外观</h3></div>
+      <label className="settings-row"><span>界面主题</span><span className="select-wrap">
+        <select value={theme} onChange={event => setTheme(event.target.value === 'green' ? 'green' : 'fluent')}>
+          <option value="fluent">Fluent 蓝灰</option>
+          <option value="green">经典绿色</option>
+        </select><ChevronDown size={14}/></span></label>
     </section>
     {updateCard}
   </div>;

@@ -182,6 +182,13 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     const sample = {time:now-60,lowest:quote.price,sources:{overall:quote,marketplace:quote}};
     const current = {...sample,stale:false,offers:[],offerCount:1,inStockCount:1};
     await writeFile(join(data,'priceai-snapshots.json'),JSON.stringify({etag:null,snapshot_id:'pool-demo',view:{checkedAt:now,current,history:[sample]}}));
+    const instant = offset => new Date((now + offset) * 1000).toISOString();
+    const latest = {id:'radar-fixture',type:'regular',announced_at:instant(-300),observed:true,text:'模拟 Radar 额度重置',url:'https://x.com/example/status/123'};
+    const card = {...latest,id:'radar-card-fixture',type:'banked',text:'模拟 Radar 重置卡'};
+    await writeFile(join(data,'prodclub-radar.json'),JSON.stringify({checked_at:now,data:{
+      fetched_at:instant(-10),latest_reset:latest,scheduled_reset:{...latest,url:null,scheduled_for:instant(185 * 60)},
+      resets:[latest,card],stats:{total:2,avg_interval_days:6},watch:null,
+    }}));
   }
   if (mode === 'fixture') {
     const quote = (price, id, name) => ({price,source:{id,name,url:'https://example.com/' + id}});
@@ -254,6 +261,17 @@ if (mode === 'update') {
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
   const currentVersion = (await panel.getByText(/^当前版本 v/).textContent()).split(' v').at(-1);
   await panel.getByRole('status').filter({hasText:/已是最新版本|发现新版本/}).waitFor({timeout:24000});
+  const frame = page.getByRole('banner',{name:'账号簿窗口'});
+  assert.equal(await frame.locator('[data-tauri-drag-region]').count(),1);
+  assert.equal(await frame.locator('[data-tauri-drag-region]').textContent(),'');
+  await frame.locator('.window-controls').getByText('已解锁',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'锁定',exact:true}).count(),0);
+  assert.equal(await page.getByRole('button',{name:'锁定账号库',exact:true}).count(),1);
+  await frame.getByRole('button',{name:'最大化窗口'}).click();
+  await frame.getByRole('button',{name:'还原窗口'}).click();
+  await frame.getByRole('button',{name:'最大化窗口'}).waitFor();
+  await frame.getByRole('button',{name:'最小化窗口'}).waitFor();
+  await frame.getByRole('button',{name:'关闭账号簿'}).waitFor();
   await page.evaluate(currentVersion => {
     const fetch = window.fetch.bind(window);
     const result = (value, status = 'ok') => new Response(JSON.stringify(value), {
@@ -271,7 +289,13 @@ if (mode === 'update') {
     };
   },currentVersion);
   await panel.getByRole('button',{name:'检查更新'}).click();
+  const reminder = page.getByRole('dialog',{name:'发现新版本 v9.9.9',exact:true});
+  await reminder.getByRole('button',{name:'稍后再说'}).click();
+  await reminder.waitFor({state:'hidden'});
   await panel.getByText('发现新版本 v9.9.9',{exact:true}).waitFor();
+  await panel.getByRole('button',{name:'检查更新'}).click();
+  await panel.getByText('发现新版本 v9.9.9',{exact:true}).waitFor();
+  assert.equal(await reminder.count(),0);
   await button('账号枢纽').click();
   await button('新版本 v9.9.9').click();
   await panel.getByRole('button',{name:'更新并重启'}).click();
@@ -279,7 +303,20 @@ if (mode === 'update') {
   await panel.getByRole('alert').filter({hasText:'模拟下载中断'}).waitFor();
   assert.equal(await page.getByRole('dialog',{name:'应用更新'}).count(),0);
   await screenshot('app-update-preview.png');
-  console.log('PASS: real GitHub check, update notice, download progress, and retry after failure');
+  console.log('PASS: window maximize and restore, dismissible update reminder, download progress, and retry after failure');
+  await browser.close();
+  process.exit(0);
+}
+if (mode === 'live-radar') {
+  const radar = page.getByRole('region',{name:'Codex 重置雷达'});
+  await radar.getByText(/来源更新于/).waitFor({timeout:20_000});
+  const saved = JSON.parse(await readFile(join(data,'prodclub-radar.json'),'utf8'));
+  assert(saved.data.resets.length > 0);
+  assert(saved.data.resets.every(entry => entry.id && Number.isFinite(Date.parse(entry.announced_at))));
+  assert(saved.data.resets.every(entry => !Object.hasOwn(entry,'text')));
+  await radar.getByRole('region',{name:'重置点阵日历'}).waitFor();
+  await radar.getByText('历史平均间隔',{exact:true}).waitFor();
+  console.log(`PASS: loaded and cached ${saved.data.resets.length} live ProdClub entries`);
   await browser.close();
   process.exit(0);
 }
@@ -322,7 +359,9 @@ if (mode === 'pool') {
   await proStatus.getByText('500%',{exact:true}).waitFor();
   await proStatus.getByText('401%',{exact:true}).waitFor();
   const resets = page.getByRole('region',{name:'额度重置预报'});
-  const nodes = resets.getByRole('button');
+  const globalNode = resets.getByRole('button',{name:/全员重置预告/});
+  await globalNode.waitFor();
+  const nodes = resets.getByRole('list').getByRole('button');
   assert.equal(await nodes.count(),6);
   const list = resets.getByRole('list');
   assert(await list.evaluate(el => el.scrollHeight === el.clientHeight * 2));
@@ -332,6 +371,13 @@ if (mode === 'pool') {
   const weekMeter = page.getByRole('meter',{name:'周窗额度余量'});
   const shortCard = page.getByRole('region',{name:'五小时窗额度',exact:true});
   assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'406.4%');
+  await globalNode.click();
+  assert.equal(await globalNode.getAttribute('aria-pressed'),'true');
+  assert.equal(await meter.evaluate(el => el.value),800);
+  assert.equal(await weekMeter.evaluate(el => el.value),800);
+  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'800%');
+  await button('返回实时').click();
+  assert.equal(await meter.evaluate(el => el.value),560);
   await nodes.first().click();
   assert.equal(await meter.evaluate(el => el.value),600);
   assert.equal(await weekMeter.evaluate(el => el.value),401);
@@ -350,15 +396,48 @@ if (mode === 'pool') {
   const rating = page.getByRole('region',{name:'Plus 大盘评级'});
   await rating.getByText(/补仓机会 · \d+ \/ 100/).waitFor();
   await rating.getByText(/6\.50/).waitFor();
+  const radar = page.getByRole('region',{name:'Codex 重置雷达'});
+  const resetTime = radar.locator('.radar-primary');
+  await resetTime.getByText('全员重置预告',{exact:true}).waitFor();
+  await resetTime.getByText(/^距预告时间 /).waitFor();
+  await radar.getByText('距上次重置',{exact:true}).waitFor();
+  await radar.getByText('6 天',{exact:true}).waitFor();
+  const calendar = radar.getByRole('region',{name:'重置点阵日历'});
+  const eventDay = calendar.getByRole('button',{name:/2 条重置记录/});
+  await eventDay.click();
+  assert.equal(await eventDay.getAttribute('data-type'),'both');
+  assert.equal(await calendar.locator('.radar-week').count(),53);
+  assert(await calendar.locator('.radar-week').evaluateAll(weeks => weeks.every((week, index) => {
+    const cell = week.querySelector('.radar-day').getBoundingClientRect();
+    if (Math.abs(cell.width - week.getBoundingClientRect().width) > .1) return false;
+    return index === weeks.length - 1 || weeks[index + 1].getBoundingClientRect().left - cell.right >= 2;
+  })));
+  assert.equal(await calendar.getByRole('button',{name:'查看原文'}).count(),2);
+  assert.equal(await radar.getByText('模拟 Radar 额度重置',{exact:true}).count(),0);
+  assert.equal(await radar.getByText('模拟 Radar 重置卡',{exact:true}).count(),0);
   await screenshot('pool-dashboard.png');
   await page.setViewportSize({width:770,height:850});
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert(await calendar.locator('.radar-calendar-scroll').evaluate(el => el.scrollWidth > el.clientWidth));
   await screenshot('pool-dashboard-narrow.png');
   await button('查看价格监控').click();
   await heading('价格监控').waitFor();
+  const radarCache = join(data,'prodclub-radar.json');
+  const snapshot = JSON.parse(await readFile(radarCache,'utf8'));
+  snapshot.data.scheduled_reset.scheduled_for = new Date(Date.now() - 3600_000).toISOString();
+  await writeFile(radarCache, JSON.stringify(snapshot));
   await button('查看仪表盘大盘评级').click();
   await heading('仪表盘').waitFor();
-  console.log('PASS: observation countdown, effective 5-hour quota, six scrollable reset nodes, cumulative preview, and PriceAI rating');
+  await resetTime.getByText('预告时间已过 · 等待确认',{exact:true}).waitFor();
+  await resets.getByText('预告时间已过 · 等待确认',{exact:true}).waitFor();
+  await button('查看价格监控').click();
+  snapshot.data.scheduled_reset = null;
+  await writeFile(radarCache, JSON.stringify(snapshot));
+  await button('查看仪表盘大盘评级').click();
+  await resetTime.getByText('已重置',{exact:true}).waitFor();
+  await resetTime.getByText(/\d+ 分钟前/).waitFor();
+  assert.equal(await resets.getByText('全员重置预告',{exact:true}).count(),0);
+  console.log('PASS: quota forecast, PriceAI rating, 53-week radar grid, upcoming, overdue, and completed reset states');
   await browser.close();
   process.exit(0);
 }
@@ -560,6 +639,14 @@ await button('关闭').click();
 await button('关闭提示').click();
 await button('设置与备份').click();
 const startup = page.getByRole('switch',{name:/开机自启动/});
+const appearance = page.getByRole('combobox',{name:'界面主题',exact:true});
+assert.equal(await appearance.inputValue(),'fluent');
+const backdrop = () => page.locator('html').evaluate(el => getComputedStyle(el).backgroundColor);
+assert.equal(await backdrop(),'rgb(243, 245, 248)');
+await appearance.selectOption('green');
+assert.equal(await backdrop(),'rgb(247, 248, 243)');
+await appearance.selectOption('fluent');
+assert.equal(await backdrop(),'rgb(243, 245, 248)');
 await startup.waitFor();
 await page.getByText('默认账号库支持此选项。',{exact:true}).waitFor();
 assert(await startup.isDisabled());
@@ -708,8 +795,14 @@ await page.getByLabel('最低价').fill('');
 await screenshot('price-preview.png');
 await chart.hover({position:{x:25,y:70}});
 await button('渠道原').waitFor();
-await button('锁定').click();
+await button('设置与备份').click();
+await appearance.selectOption('green');
+await button('锁定账号库').click();
 await heading('解锁账号库').waitFor();
+assert.equal(await page.locator('.window-frame .local-badge').count(),0);
+await page.reload();
+await heading('解锁账号库').waitFor();
+assert.equal(await backdrop(),'rgb(247, 248, 243)');
 assert.equal(await page.getByRole('table',{name:'请求日志'}).count(),0);
 console.log('PASS: combined floating credentials, vault lock, automatic Codex retry, isolated startup settings, quota, usage and prices');
 await browser.close();

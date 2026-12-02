@@ -194,6 +194,19 @@ pub async fn switch_desktop_account(
                 Some("challenge") => {
                     return Err("登录页需要额外验证或未识别到输入框，请查看登录页。".into())
                 }
+                Some("password-field") => {
+                    return Err("未能在无痕登录页识别或填写密码框。请在当前页面继续登录。".into())
+                }
+                Some("password-submit") => {
+                    return Err(
+                        "已找到密码框，但未能确认提交。请在无痕登录页检查密码和登录按钮。".into(),
+                    )
+                }
+                Some("password-next") => {
+                    return Err(
+                        "已尝试提交密码，但未进入验证码或完成登录。请检查登录页显示的提示。".into(),
+                    )
+                }
                 Some("identity") => {
                     return Err(
                         "登录流程已提交，尚未在 Codex 菜单核对到目标邮箱。请确认当前账号。".into(),

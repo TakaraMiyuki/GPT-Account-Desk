@@ -1,9 +1,10 @@
 import { useState, type CSSProperties } from 'react';
 import { Activity, ArrowUpRight, Clock3, Gauge, RefreshCw, ShieldCheck, Users, Zap } from 'lucide-react';
 import { formatDate, type Account } from './domain';
-import { accountPool, previewQuota, shortPerWeeklyPercent } from './pool-health';
+import { accountPool, previewGlobalReset, previewQuota, shortPerWeeklyPercent } from './pool-health';
 import { plusMarket, plusPriceReference } from './pool-market';
 import type { PriceFeed } from './price-feed';
+import { activeRadarSchedule, RadarForecast, RadarPanel, useRadarFeed } from './radar-panel';
 import { Button } from './ui';
 
 const number = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
@@ -68,10 +69,18 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
   const health = healthScore(plus);
   const {quote, rating} = plusMarket(feed.data?.current, health, now);
   const grades = ['D', 'C', 'B', 'A'];
-  const [selectedAt, setSelectedAt] = useState<number | null>(null);
-  const batches = data.batches.slice(0, 6);
-  const selected = batches.find(batch => batch.at === selectedAt);
-  const quota = selected ? previewQuota(data, selected.at) : data;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const radar = useRadarFeed();
+  const announced = activeRadarSchedule(radar.data);
+  const announcedAt = announced?.type === 'regular' ? Date.parse(announced.scheduled_for ?? '') / 1000 : NaN;
+  const global = Number.isFinite(announcedAt) ? {at: announcedAt, id: `radar-${announced?.id}-${announcedAt}`, kind: 'global' as const} : null;
+  const batches = [
+    ...data.batches.slice(0, global ? 5 : 6).map(batch => ({...batch, id: `account-${batch.at}`, kind: 'account' as const})),
+    ...(global ? [global] : []),
+  ].sort((left, right) => left.at - right.at);
+  const selected = batches.find(batch => batch.id === selectedId);
+  const globalPreview = selected && global && global.at <= selected.at;
+  const quota = selected ? (globalPreview ? previewGlobalReset(data, selected.at) : previewQuota(data, selected.at)) : data;
   return <div className="pool-dashboard">
     <header className="pool-title">
       <div><h1>仪表盘</h1><p>额度余量、重置预报与扩容机会</p></div>
@@ -80,8 +89,8 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
       </Button>
     </header>
     <div className="pool-preview-status">
-      <p role="status">{selected ? `重置预览 · ${formatDate(selected.at, true)}` : '实时额度'}</p>
-      {selected && <Button kind="ghost" onClick={() => setSelectedAt(null)}>返回实时</Button>}
+      <p role="status">{selected ? `${globalPreview ? '全员重置预览' : '重置预览'} · ${formatDate(selected.at, true)}` : '实时额度'}</p>
+      {selected && <Button kind="ghost" onClick={() => setSelectedId(null)}>返回实时</Button>}
     </div>
     <section className="pool-instruments" aria-label={selected ? '额度重置预览' : '额度实时概览'}>
       <QuotaCard title="五小时窗额度" window={quota.short} usable={data.rated ? quota.usableShort : null} count={data.count} preview={!!selected}/>
@@ -93,7 +102,8 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
       </div>
     </section>
     <p className="pool-footnote">每个账号的五小时实际可用额度以五小时余量为上限，按 1% 周额度可支撑 {shortPerWeeklyPercent}% 五小时额度折算后汇总。
-      {selected && ' 预览计入截至所选节点的已知重置，假设期间没有新增消耗。'}</p>
+      {globalPreview ? ' 预览假设全员重置按预告发生，届时未到期的已核验额度窗恢复至 100%，期间没有新增消耗。'
+        : selected && ' 预览计入截至所选节点的已知重置，假设期间没有新增消耗。'}</p>
     <div className="pool-panels">
       <section className="pool-surface pool-market" aria-label="Plus 大盘评级">
         <header className="pool-panel-title"><Activity size={18}/><h2>Plus 大盘评级</h2></header>
@@ -113,20 +123,26 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
       </section>
       <section className="pool-surface pool-resets" aria-label="额度重置预报">
         <header className="pool-panel-title"><Clock3 size={18}/><h2>额度重置预报</h2></header>
+        {announced?.type === 'regular' && !global && <RadarForecast scheduled={announced} now={now}/>}
         {batches.length ? <><p className="pool-reset-hint">点击节点预览累计恢复{batches.length > 3 && ' · 向下滚动查看更多'}</p><ol>
-          {batches.map((batch, index) => <li key={batch.at}><button type="button" aria-pressed={selected?.at === batch.at}
-            onClick={() => setSelectedAt(selected?.at === batch.at ? null : batch.at)}>
+          {batches.map((batch, index) => <li key={batch.id} data-kind={batch.kind}><button type="button" aria-pressed={selected?.id === batch.id}
+            onClick={() => setSelectedId(selected?.id === batch.id ? null : batch.id)}>
             <div className="pool-reset-date">
-              <strong>{formatDate(batch.at, true)}</strong><span>{index === 0 && '下一批 · '}{batch.plans.join('、')}</span>
+              <strong>{formatDate(batch.at, true)}</strong>
+              <span>{batch.kind === 'global' ? '全员重置预告' : <>{index === 0 && '下一批 · '}{batch.plans.join('、')}</>}</span>
             </div>
-            <div className="pool-reset-delta"><span>五小时窗 <b>+{percent(batch.short)}</b></span>
+            {batch.kind === 'global' ? <div className="pool-reset-delta">
+              <span><b>五小时窗和周窗恢复满额</b></span>
+              <small>{batch.at <= now ? '预告时间已过 · 等待确认' : 'ProdClub 预告'}</small>
+            </div> : <div className="pool-reset-delta"><span>五小时窗 <b>+{percent(batch.short)}</b></span>
               <span>周窗 <b>+{percent(batch.week)}</b></span>
               {batch.unlocked > 0 && <small>{batch.unlocked} 个账号预计恢复可用</small>}
-            </div>
+            </div>}
           </button></li>)}
         </ol></> : <p className="pool-footnote">暂无可预估的额度重置。</p>}
       </section>
     </div>
+    <RadarPanel now={now} feed={radar}/>
     <section className="pool-surface pool-plan-list" aria-label="各套餐容量">
       <header className="pool-panel-title"><Gauge size={18}/><h2>各套餐容量</h2></header>
       {data.pools.map(pool => <PoolRow key={pool.plan} pool={pool}/>)}

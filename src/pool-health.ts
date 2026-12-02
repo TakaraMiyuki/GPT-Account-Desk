@@ -174,6 +174,19 @@ export function previewQuota(data: ReturnType<typeof accountPool>, through: numb
   return result;
 }
 
+export function previewGlobalReset(data: ReturnType<typeof accountPool>, through: number) {
+  const result = {short: {reported: 0, remaining: 0}, week: {reported: 0, remaining: 0}, usableShort: 0};
+  for (const pool of data.pools) for (const {short, week, expiresAt} of pool.live) {
+    if (expiresAt !== null && expiresAt <= through) continue;
+    if (short) result.short.reported++;
+    if (week) result.week.reported++;
+    if (short && week) result.usableShort += 100;
+  }
+  result.short.remaining = result.short.reported * 100;
+  result.week.remaining = result.week.reported * 100;
+  return result;
+}
+
 export function accountPool(accounts: Account[], now: number) {
   const groups = new Map<string, Account[]>();
   for (const account of accounts) {

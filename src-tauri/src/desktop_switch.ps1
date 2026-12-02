@@ -17,11 +17,11 @@ function Send-Step([string]$step) { [Console]::WriteLine($step) }
 function New-Condition($property, $value) {
     [System.Windows.Automation.PropertyCondition]::new($property, $value)
 }
-function Find-Controls($root, $type) {
+function Find-Controls($root, $type, [switch]$IncludeDisabled) {
     if ($null -eq $root) { return }
     $condition = New-Condition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty) $type
     $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) |
-        Where-Object { $_.Current.IsEnabled -and !$_.Current.IsOffscreen }
+        Where-Object { !$_.Current.IsOffscreen -and ($IncludeDisabled -or $_.Current.IsEnabled) }
 }
 function Find-Control($root, [string]$name, $types) {
     $matchesFound = @(foreach ($type in $types) {
@@ -168,13 +168,15 @@ function Get-LoginAction {
     foreach ($step in @('otp', 'password', 'email')) {
         if ($submitted.Contains($step)) { continue }
         if ($step -eq 'otp' -and !$submitted.Contains('password')) { continue }
+        if ($step -eq 'password' -and (!$submitted.Contains('email') -or
+            $view.Path -match '(?:^|[/_-])(?:signup|sign-up|register|reset|forgot|recovery|change|new-password)(?:[/_-]|$)')) { continue }
         $mfaPage = $view.Path -match '/(?:mfa|totp|authenticator)(?:[/_-]|$)'
         if ($step -eq 'otp' -and $view.Path -match '(?:[/_-])(?:email|sms|passkey|recovery|backup)(?:[/_-]|$)') { continue }
         $fields = @(Find-Controls $view.Root $edit | Where-Object {
             $props = $_.Current
             switch ($step) {
                 'email' { $props.Name -match '^(Email( address)?|邮箱(地址)?|电子邮件(地址)?)(\s*\*)?$' -or $props.AutomationId -in @('email','username','email-input') }
-                'password' { $props.IsPassword -and ($props.Name -match '^(Password|密码)(\s*\*)?$' -or $props.AutomationId -in @('password','password-input')) }
+                'password' { $props.IsPassword }
                 'otp' {
                     $props.Name -match '^(Authentication code|Authenticator code|身份验证器验证码|验证器验证码)(\s*\*)?$' -or
                     ($mfaPage -and
@@ -185,6 +187,12 @@ function Get-LoginAction {
         })
         if (!$fields.Count -and $step -eq 'otp' -and $mfaPage) {
             $fields = @(Find-Controls $view.Root $edit)
+        }
+        if ($step -eq 'password' -and $fields.Count -gt 1) {
+            $fields = @($fields | Where-Object {
+                $_.Current.Name -match '^(?:Password|Your password|Enter (?:your )?password|密码|账户密码|账号密码|请输入密码|输入密码)[\s*：:]*$' -or
+                    $_.Current.AutomationId -in @('password','password-input','current-password')
+            })
         }
         if ($fields.Count -ne 1 -and ($step -ne 'otp' -or $fields.Count -ne 6)) { continue }
         $values = @(foreach ($field in $fields) {
@@ -199,6 +207,14 @@ function Get-LoginAction {
         $different = Find-Control $view.Root '^(Use another account|Use a different account|使用其他账号|使用其他账户|使用其他帐户)$' @($button, $link)
         if ($different) { return [pscustomobject]@{ View = $view; Step = 'other'; Next = $different } }
     }
+}
+function Find-LoginSubmit($root, [string]$step) {
+    $names = if ($step -eq 'password') { $passwordContinueName } else { $continueName }
+    $candidates = @(Find-Controls $root $button -IncludeDisabled | Where-Object { ([string]$_.Current.Name).Trim() -match $names })
+    if ($candidates.Count -gt 1 -and $step -eq 'password') {
+        $candidates = @($candidates | Where-Object { ([string]$_.Current.Name).Trim() -match $passwordSignInName })
+    }
+    if ($candidates.Count -eq 1 -and $candidates[0].Current.IsEnabled) { $candidates[0] }
 }
 function Confirm-Target {
     $root = Get-CodexPage
@@ -220,7 +236,9 @@ $link = [System.Windows.Automation.ControlType]::Hyperlink
 $textType = [System.Windows.Automation.ControlType]::Text
 $profileName = '^(Open profile menu|打开个人资料菜单|打开个人档案菜单|打开个人信息菜单)$'
 $logoutName = '^(Log out|Sign out|退出登录|退出登入|注销|登出)$'
-$continueName = '^(Continue|Log in|Sign in|Verify|Submit|Confirm|继续|登录|登入|验证|提交|确认)$'
+$continueName = '^(Continue|Log ?in|Sign ?in|Next|Verify|Submit|Confirm|继续|下一步|登录|登入|验证|提交|确认)[\s…：:]*$'
+$passwordSignInName = '^(Log ?in|Sign ?in|登录|登入|确认登录|登录账号)[\s…：:]*$'
+$passwordContinueName = "$continueName|$passwordSignInName"
 
 try {
     $target = [Console]::ReadLine() | ConvertFrom-Json
@@ -266,6 +284,7 @@ try {
 
     $submitted = [Collections.Generic.HashSet[string]]::new()
     $selectedOther = $false
+    $lastStep = ''
     $deadline = (Get-Date).AddSeconds(70)
     while ((Get-Date) -lt $deadline) {
         try {
@@ -274,14 +293,21 @@ try {
                 if ($action.Step -eq 'other') {
                     if (!$selectedOther) { $selectedOther = Invoke-Control $action.Next }
                 } else {
+                    $lastStep = $action.Step
                     $value = $target.email
                     if ($action.Step -ne 'email') {
                         Send-Step $action.Step
                         $value = [Console]::ReadLine() | ConvertFrom-Json
                     }
-                    $current = Get-LoginAction
-                    if (!$current -or $current.View.Key -ne $action.View.Key -or $current.Step -ne $action.Step) {
-                        Send-Step 'page'; exit
+                    $current = Wait-For 4 {
+                        $candidate = Get-LoginAction
+                        if ($candidate -and $candidate.View.Key -eq $action.View.Key -and $candidate.Step -eq $action.Step) {
+                            $candidate
+                        }
+                    }
+                    if (!$current) {
+                        if ($lastStep -eq 'password') { Send-Step 'password-field' } else { Send-Step 'page' }
+                        exit
                     }
                     if ($current.Values.Count -eq 6) {
                         if ($value -notmatch '^\d{6}$') { Send-Step 'challenge'; exit }
@@ -297,26 +323,37 @@ try {
                     }
                     $value = $null
                     [void]$submitted.Add($action.Step)
-                    $next = Wait-For 3 {
-                        $same = @(Get-AuthDocuments -PrivateOnly | Where-Object Key -eq $action.View.Key)
-                        if (!$same.Count) { return @{ Advanced = $true } }
-                        $submit = Find-Control $same[0].Root $continueName $button
+                    $next = Wait-For 8 {
+                        $visible = @(Get-AuthDocuments -PrivateOnly | Where-Object { !$privateExisting.Contains($_.Key) })
+                        if ($visible.Count -ne 1) { return }
+                        if ($visible[0].Key -ne $action.View.Key) { return @{ Advanced = $true } }
+                        $submit = Find-LoginSubmit $visible[0].Root $action.Step
                         if ($submit) { return @{ Submit = $submit } }
                     }
-                    if ($next.Submit -and !(Invoke-Control $next.Submit)) { Send-Step 'challenge'; exit }
-                    if (!$next -and $action.Step -ne 'otp') { Send-Step 'challenge'; exit }
+                    if (($next.Submit -and !(Invoke-Control $next.Submit)) -or (!$next -and $action.Step -ne 'otp')) {
+                        if ($lastStep -eq 'password') { Send-Step 'password-submit' } else { Send-Step 'challenge' }
+                        exit
+                    }
                 }
             } elseif ($submitted.Contains('password') -and
                 (Find-Control (Get-CodexPage) $profileName $button)) {
                 if (Confirm-Target) { Send-Step 'ok' } else { Send-Step 'identity' }
                 exit
             }
-        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            if ($lastStep -eq 'password' -and !$submitted.Contains('password')) { Send-Step 'password-field'; exit }
+        }
         Start-Sleep -Milliseconds 350
     }
     if (!$submitted.Count) { Send-Step 'page' }
     elseif ($submitted.Contains('otp')) { Send-Step 'identity' }
+    elseif ($lastStep -eq 'password') { Send-Step 'password-next' }
+    elseif ($submitted.Contains('email')) { Send-Step 'password-field' }
     else { Send-Step 'challenge' }
 } catch {
-    Send-Step 'unsupported'
+    if ($lastStep -eq 'password') {
+        if ($submitted.Contains('password')) { Send-Step 'password-submit' } else { Send-Step 'password-field' }
+    } else {
+        Send-Step 'unsupported'
+    }
 }

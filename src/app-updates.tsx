@@ -2,10 +2,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { Download, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { version } from '../package.json';
-import { Button } from './ui';
+import { Button, Modal } from './ui';
 
 type UpdateInfo = {currentVersion: string; available: {version: string; notes: string; canInstall: boolean} | null};
 const checkInterval = 4 * 60 * 60 * 1000;
+const dismissedUpdateKey = 'account-desk.dismissed-update';
 const errorText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
 
 export function useAppUpdates(enabled: boolean) {
@@ -13,6 +14,9 @@ export function useAppUpdates(enabled: boolean) {
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState('');
+  const [dismissed, setDismissed] = useState(() => {
+    try { return localStorage.getItem(dismissedUpdateKey); } catch { return null; }
+  });
   const operation = useRef(false);
   const check = useCallback(async (manual = false) => {
     if (operation.current) return;
@@ -50,9 +54,29 @@ export function useAppUpdates(enabled: boolean) {
     }
   };
   const openReleasePage = () => void invoke('open_update_page').catch(reason => setError(errorText(reason)));
-  return {info, checking, installing, error, check, install, openReleasePage};
+  const reminder = enabled && info?.available?.version !== dismissed ? info?.available : null;
+  const dismissReminder = () => {
+    if (!info?.available) return;
+    const next = info.available.version;
+    setDismissed(next);
+    try { localStorage.setItem(dismissedUpdateKey, next); } catch {}
+  };
+  return {info, checking, installing, error, check, install, openReleasePage, reminder, dismissReminder};
 }
 
+export function UpdateReminder({update, view}: {update: ReturnType<typeof useAppUpdates>; view: () => void}) {
+  const release = update.reminder;
+  if (!release) return null;
+  return <Modal title={`发现新版本 v${release.version}`} close={update.dismissReminder}>
+    <div className="modal-body small-modal-body">
+      <p>当前版本 v{update.info?.currentVersion ?? version}。可以查看版本说明并选择何时更新。</p>
+    </div>
+    <div className="modal-footer">
+      <Button onClick={update.dismissReminder} autoFocus>稍后再说</Button>
+      <Button kind="primary" onClick={() => { update.dismissReminder(); view(); }}>查看更新</Button>
+    </div>
+  </Modal>;
+}
 export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppUpdates>; busy: boolean}) {
   const available = update.info?.available;
   const current = update.info?.currentVersion ?? version;

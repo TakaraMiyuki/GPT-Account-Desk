@@ -3,7 +3,7 @@ param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','Ranking','Market','Update','Pool')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','Pool')]
     [string]$Scenario = 'Offline'
 )
 
@@ -66,6 +66,7 @@ try {
         'Offline' { 'desktop' }
         'DefaultLogs' { 'empty' }
         'LivePrice' { 'live' }
+        'LiveRadar' { 'live-radar' }
         'Ranking' { 'ranking' }
         'Pool' { 'pool' }
         'Market' { 'market' }
