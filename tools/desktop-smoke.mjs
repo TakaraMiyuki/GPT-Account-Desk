@@ -594,7 +594,10 @@ for (const target of ['邮箱','密码','2FA 验证码']) {
   await pinned.getByRole('button',{name:'复制'+target,exact:true}).click();
   await pinned.getByRole('status').filter({hasText:'已复制'+target}).waitFor();
 }
-await dialog.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).click();
+const credentialSection = dialog.locator('.detail-section').filter({has:page.getByRole('heading',{name:'登录凭据',exact:true})});
+const connectionSection = dialog.locator('.detail-section').filter({has:page.getByRole('heading',{name:'Codex 连接',exact:true})});
+assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isEnabled());
+await credentialSection.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).click();
 const switchConfirm = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
 await switchConfirm.getByText('atlas@example.com',{exact:true}).waitFor();
 await switchConfirm.getByText(/无痕窗口/).waitFor();
@@ -613,6 +616,7 @@ for (const id of ['GPT-002','GPT-003','GPT-005']) {
   await dialog.waitFor();
   assert.equal(await reset.count(),0);
   assert(await dialog.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).isDisabled());
+  assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isDisabled());
   await button('关闭').click();
 }
 await button('查看 GPT-001 详情').click();

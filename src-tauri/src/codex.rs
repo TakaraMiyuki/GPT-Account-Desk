@@ -2,6 +2,7 @@ use crate::model::{now, ConnectionState, Observation};
 use crate::{browser, login, quota};
 use serde_json::{json, Value};
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -11,6 +12,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
+use zeroize::Zeroizing;
 
 pub enum Failure {
     Auth,
@@ -37,7 +39,7 @@ pub struct Identity {
 }
 
 struct Connection {
-    _child: Child,
+    child: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
     next_id: u32,
@@ -72,7 +74,7 @@ impl Connection {
         let input = child.stdin.take().ok_or(Failure::Unsupported)?;
         let output = BufReader::new(child.stdout.take().ok_or(Failure::Unsupported)?).lines();
         let mut server = Self {
-            _child: child,
+            child,
             input,
             output,
             next_id: 1,
@@ -150,11 +152,12 @@ impl Connection {
         })
     }
 
-    async fn login(
+    async fn login<F: Future<Output = ()>>(
         &mut self,
         attempt: &login::Attempt,
         signal: &mut tokio::sync::watch::Receiver<bool>,
         open_browser: impl FnOnce(&str) -> bool,
+        autofill: Option<impl FnOnce(Zeroizing<String>) -> F>,
     ) -> Result<(), login::Error> {
         let result = tokio::select! {
             biased;
@@ -174,17 +177,34 @@ impl Connection {
         {
             return Err("授权链接的来源无法确认。".into());
         }
-        if !attempt.open(uri.as_str(), || open_browser(uri.as_str())) {
+        if !attempt.open(uri.as_str(), || {
+            if autofill.is_some() {
+                login::Stage::Automating
+            } else if open_browser(uri.as_str()) {
+                login::Stage::Waiting
+            } else {
+                login::Stage::Manual
+            }
+        }) {
             self.cancel_login(login_id).await;
             return Err(login::Error::Cancelled);
         }
 
+        let fill_browser = async {
+            if let Some(autofill) = autofill {
+                autofill(Zeroizing::new(uri.to_string())).await;
+                attempt.manual();
+            }
+            // Only the app-server callback can establish that authorization succeeded.
+            std::future::pending::<std::convert::Infallible>().await
+        };
         let result = tokio::select! {
             biased;
             _ = login::cancelled(signal) => Err(login::Error::Cancelled),
             response = timeout(Duration::from_secs(180), self.wait_for_login(login_id)) => {
                 response.unwrap_or_else(|_| Err("授权已超时，请重新连接。".into()))
             }
+            never = fill_browser => match never {},
         };
         attempt.finishing();
         if result.is_err() {
@@ -278,12 +298,13 @@ pub async fn discover_executable() -> Option<PathBuf> {
     (path.is_absolute() && path.is_file()).then_some(path)
 }
 
-pub async fn authorize(
+pub async fn authorize<F: Future<Output = ()>>(
     executable: &Path,
     home: &Path,
     expected_email: &str,
     attempt: &login::Attempt,
     private_window: bool,
+    autofill: Option<impl FnOnce(Zeroizing<String>) -> F>,
 ) -> Result<Observation, login::Error> {
     let mut signal = attempt.subscribe();
     let mut server = tokio::select! {
@@ -292,9 +313,12 @@ pub async fn authorize(
         result = Connection::start(executable, home) => result.map_err(|error| error.message())?,
     };
     server
-        .login(attempt, &mut signal, |url| {
-            browser::open_authorization(url, private_window)
-        })
+        .login(
+            attempt,
+            &mut signal,
+            |url| browser::open_authorization(url, private_window),
+            autofill,
+        )
         .await?;
     tokio::select! {
         biased;
@@ -407,11 +431,10 @@ pub async fn logout(executable: &Path, home: &Path) -> Result<(), String> {
     let mut server = Connection::start(executable, home)
         .await
         .map_err(|err| err.message())?;
-    server
-        .request("account/logout", Value::Null)
-        .await
-        .map_err(|err| err.message())?;
-    Ok(())
+    let result = server.request("account/logout", Value::Null).await;
+    // Windows can hold the profile directory open until the server has exited.
+    let _ = server.child.kill().await;
+    result.map(|_| ()).map_err(|err| err.message().into())
 }
 
 #[cfg(test)]
@@ -452,10 +475,17 @@ mod tests {
         let attempt = login::Attempt::new();
         let mut signal = attempt.subscribe();
         let (result, _) = tokio::join!(
-            server.login(&attempt, &mut signal, |url| {
-                assert_eq!(url, "https://auth.openai.com/fixture?state=synthetic");
-                false
-            }),
+            server.login(
+                &attempt,
+                &mut signal,
+                |_| panic!("automatic login must not use the manual browser opener"),
+                Some(|url: Zeroizing<String>| async move {
+                    assert_eq!(
+                        url.as_str(),
+                        "https://auth.openai.com/fixture?state=synthetic"
+                    );
+                }),
+            ),
             async {
                 timeout(Duration::from_secs(5), async {
                     while attempt.stage() != login::Stage::Manual {

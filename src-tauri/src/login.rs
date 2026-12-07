@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 #[serde(rename_all = "camelCase")]
 pub enum Stage {
     Starting,
+    Automating,
     Waiting,
     Manual,
     Finishing,
@@ -49,18 +50,21 @@ impl Attempt {
         self.progress().stage
     }
 
-    pub fn open(&self, url: &str, open_browser: impl FnOnce() -> bool) -> bool {
+    pub fn open(&self, url: &str, handoff: impl FnOnce() -> Stage) -> bool {
         let mut progress = self.progress();
         if progress.stage == Stage::Cancelling {
             return false;
         }
-        progress.stage = if open_browser() {
-            Stage::Waiting
-        } else {
-            Stage::Manual
-        };
+        progress.stage = handoff();
         progress.url = Some(Zeroizing::new(url.to_owned()));
         true
+    }
+
+    pub fn manual(&self) {
+        let mut progress = self.progress();
+        if progress.stage == Stage::Automating {
+            progress.stage = Stage::Manual;
+        }
     }
 
     pub fn url(&self) -> Option<Zeroizing<String>> {
@@ -129,7 +133,7 @@ mod tests {
         let attempt = Attempt::new();
         let mut signal = attempt.subscribe();
         let url = "https://auth.openai.com/fixture";
-        assert!(attempt.open(url, || false));
+        assert!(attempt.open(url, || Stage::Manual));
         assert!(attempt.stage() == Stage::Manual);
         assert_eq!(attempt.url().as_deref().map(String::as_str), Some(url));
         assert!(attempt.cancel());

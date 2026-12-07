@@ -117,7 +117,7 @@ fn registry_disables_private_mode(mode: &PrivateMode) -> bool {
     })
 }
 
-fn private_command(url: &str) -> Option<Command> {
+fn private_command(url: &str, fresh_window: bool) -> Option<Command> {
     let executable = default_browser()?;
     let mode = private_mode(&executable)?;
     if registry_disables_private_mode(&mode) {
@@ -142,8 +142,13 @@ fn private_command(url: &str) -> Option<Command> {
         }
     }
     let mut command = Command::new(executable);
+    command.arg(mode.flag);
+    if fresh_window && mode.flag != "--private-window" {
+        // Autofill must not reuse an existing Chromium private window.
+        command.arg("--new-window");
+    }
     command
-        .args([mode.flag, url])
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -156,11 +161,15 @@ pub fn open_authorization(url: &str, private_window: bool) -> bool {
         return open::that_detached(url).is_ok();
     }
     // A direct process call sends the URL as one argument and avoids the shell and ordinary-mode fallback.
-    private_command(url).is_some_and(|mut command| command.spawn().is_ok())
+    private_command(url, false).is_some_and(|mut command| command.spawn().is_ok())
+}
+
+pub fn open_fresh_private_window(url: &str) -> bool {
+    private_command(url, true).is_some_and(|mut command| command.spawn().is_ok())
 }
 
 pub fn private_browser_available() -> bool {
-    private_command("").is_some()
+    private_command("", false).is_some()
 }
 
 #[cfg(test)]
@@ -187,7 +196,7 @@ mod tests {
                 resolved.as_deref().and_then(Path::file_name),
                 Some(wanted.as_os_str())
             );
-            assert!(private_command("https://auth.openai.com/fixture").is_some());
+            assert!(private_command("https://auth.openai.com/fixture", false).is_some());
         }
         let Some(executable) = resolved else {
             return;
@@ -196,9 +205,17 @@ mod tests {
             return;
         };
         let url = "https://auth.openai.com/fixture?example=a%20b&mode=test";
-        if let Some(command) = private_command(url) {
+        if let Some(command) = private_command(url, false) {
             assert_eq!(command.get_program(), executable.as_os_str());
             assert_eq!(command.get_args().collect::<Vec<_>>(), [mode.flag, url]);
+        }
+        if let Some(command) = private_command(url, true) {
+            let mut expected = vec![mode.flag];
+            if mode.flag != "--private-window" {
+                expected.push("--new-window");
+            }
+            expected.push(url);
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
         }
     }
 }

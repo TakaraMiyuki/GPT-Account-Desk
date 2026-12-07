@@ -36,7 +36,7 @@ try {
     }
     if (!$connected) { throw 'Local WebView2 debugger unavailable.' }
     node tools/codex-login-smoke.mjs run $data $endpoint $Output
-    if ($LASTEXITCODE -ne 0) { throw 'Desktop login cancellation verification failed.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Desktop Codex login verification failed.' }
 } finally {
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $oldBrowserArgs
     $env:WEBVIEW2_USER_DATA_FOLDER = $oldBrowserDir

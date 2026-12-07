@@ -102,28 +102,40 @@ function Test-AuthorizationLink([string]$value) {
         ($uri.IdnHost -eq 'chatgpt.com' -and $uri.AbsolutePath -ceq '/codex/desktop-auth')
 }
 function Test-PrivateWindow($root) {
-    $marker = '^(InPrivate|Incognito|Private Browsing|Private Window|无痕浏览|无痕模式|无痕式窗口|隐身模式|隐身浏览|隐私浏览|私密浏览)$'
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $marker = '^(InPrivate(?:\s+(?:Browsing|浏览))?|Incognito|Private Browsing|Private Window|无痕浏览|无痕模式|无痕式窗口|隐身模式|隐身浏览|隐私浏览|私密浏览)$'
+    $handle = $root.Current.NativeWindowHandle
+    if (!$handle) { return $false }
+    # The raw tree keeps the document boundary between page controls and browser chrome.
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
     foreach ($control in @(Find-Controls $root $button) + @(Find-Controls $root $textType)) {
-        if ($control.Current.Name -notmatch $marker) { continue }
+        if (([string]$control.Current.Name).Trim() -notmatch $marker) { continue }
         $parent = $walker.GetParent($control)
         while ($parent -and $parent.Current.ControlType -ne $document) {
-            if ($parent.Equals($root)) { return $true }
+            if ($parent.Current.NativeWindowHandle -eq $handle) { return $true }
             $parent = $walker.GetParent($parent)
         }
     }
     $false
 }
-function Get-AuthDocuments([switch]$PrivateOnly, [switch]$AuthorizationLinks) {
+function Get-AuthWindows([switch]$PrivateOnly) {
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $browsers = @(Get-Process -Name msedge,chrome,firefox,brave -ErrorAction SilentlyContinue |
-        Where-Object SessionId -eq $desktop.SessionId)
+        Where-Object SessionId -eq $sessionId)
     $ids = @($browsers.Id)
-    if (!$PrivateOnly) { $ids += $desktop.Id }
+    if (!$PrivateOnly -and $desktop) { $ids += $desktop.Id }
     $top = [System.Windows.Automation.AutomationElement]::RootElement
     $windows = $top.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
-    foreach ($root in $windows) {
-        $pidOfWindow = $root.Current.ProcessId
-        if ($pidOfWindow -notin $ids -or $root.Current.IsOffscreen) { continue }
+    $windows | Where-Object { $_.Current.ProcessId -in $ids }
+}
+function Get-WindowKey($root) {
+    "$($root.Current.ProcessId):$($root.Current.NativeWindowHandle)"
+}
+function Get-AuthDocuments([switch]$PrivateOnly, [switch]$AuthorizationLinks, [switch]$NewWindowOnly) {
+    foreach ($root in @(Get-AuthWindows -PrivateOnly:$PrivateOnly)) {
+        if ($root.Current.IsOffscreen) { continue }
+        $windowKey = Get-WindowKey $root
+        if ($NewWindowOnly -and ($root.Current.NativeWindowHandle -eq 0 -or
+            $existingWindows.Contains($windowKey) -or ($loginWindow -and $windowKey -ne $loginWindow))) { continue }
         if ($PrivateOnly -and !(Test-PrivateWindow $root)) { continue }
         foreach ($doc in @(Find-Controls $root $document)) {
             $url = Read-AuthUrl $doc
@@ -132,7 +144,8 @@ function Get-AuthDocuments([switch]$PrivateOnly, [switch]$AuthorizationLinks) {
             } elseif (!(Test-AuthUrl $url)) { continue }
             [pscustomobject]@{
                 Root = $doc
-                Key = "${pidOfWindow}:$($root.Current.NativeWindowHandle):$($doc.GetRuntimeId() -join '.'):$url"
+                Window = $windowKey
+                Key = "${windowKey}:$($doc.GetRuntimeId() -join '.'):$url"
                 Url = $url
                 Path = ([Uri]$url).AbsolutePath
             }
@@ -161,8 +174,12 @@ function Read-CodexSignInLink {
     $links = @(Get-AuthDocuments -AuthorizationLinks | Where-Object { !$existing.Contains($_.Key) })
     if ($links.Count -eq 1) { $links[0] }
 }
+function Get-LoginViews {
+    Get-AuthDocuments -PrivateOnly -NewWindowOnly:([bool]$target.authorization_url) |
+        Where-Object { !$privateExisting.Contains($_.Key) }
+}
 function Get-LoginAction {
-    $candidates = @(Get-AuthDocuments -PrivateOnly | Where-Object { !$privateExisting.Contains($_.Key) })
+    $candidates = @(Get-LoginViews)
     if ($candidates.Count -ne 1) { return }
     $view = $candidates[0]
     foreach ($step in @('otp', 'password', 'email')) {
@@ -242,41 +259,53 @@ $passwordContinueName = "$continueName|$passwordSignInName"
 
 try {
     $target = [Console]::ReadLine() | ConvertFrom-Json
-    $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
-    if (!$package) { Send-Step 'window'; exit }
-    $image = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
-    $windows = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -eq $image -and $_.MainWindowHandle -ne 0 -and
-            $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId
-    })
-    if ($windows.Count -ne 1) { Send-Step 'window'; exit }
-    $desktop = $windows[0]
-    $existing = [Collections.Generic.HashSet[string]]::new()
-    foreach ($view in @(Get-AuthDocuments -AuthorizationLinks)) { [void]$existing.Add($view.Key) }
-    foreach ($view in @(Get-AuthDocuments)) { [void]$existing.Add($view.Key) }
-
-    $root = Get-CodexPage
-    if (!(Get-SignInButton $root)) {
-        if (!(Open-ProfileMenu $root)) { Send-Step 'profile'; exit }
-        $logout = Wait-For 6 { Find-Control (Get-CodexPage) $logoutName @($menuItem, $button) }
-        if (!(Invoke-Control $logout)) { Send-Step 'menu'; exit }
-        $next = Wait-For 15 {
-            $root = Get-CodexPage
-            $signIn = Get-SignInButton $root
-            if ($signIn) { return @{ SignIn = $signIn } }
-            $confirm = Find-Control $root $logoutName $button
-            if ($confirm) { return @{ Confirm = $confirm } }
+    $desktop = $null
+    $loginWindow = $null
+    $existingWindows = [Collections.Generic.HashSet[string]]::new()
+    if ($target.authorization_url) {
+        foreach ($window in @(Get-AuthWindows -PrivateOnly)) {
+            [void]$existingWindows.Add((Get-WindowKey $window))
         }
-        if (!$next) { Send-Step 'signout'; exit }
-        if ($next.Confirm -and !(Invoke-Control $next.Confirm)) { Send-Step 'signout'; exit }
-    }
-    $start = Wait-For 25 { Get-SignInButton (Get-CodexPage) }
-    if (!(Invoke-Control $start)) { Send-Step 'signout'; exit }
+        $handoff = @{ Url = $target.authorization_url }
+    } else {
+        $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
+        if (!$package) { Send-Step 'window'; exit }
+        $image = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
+        $windows = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -eq $image -and $_.MainWindowHandle -ne 0 -and
+                $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId
+        })
+        if ($windows.Count -ne 1) { Send-Step 'window'; exit }
+        $desktop = $windows[0]
+        $existing = [Collections.Generic.HashSet[string]]::new()
+        foreach ($view in @(Get-AuthDocuments -AuthorizationLinks)) { [void]$existing.Add($view.Key) }
+        foreach ($view in @(Get-AuthDocuments)) { [void]$existing.Add($view.Key) }
 
-    $handoff = Wait-For 18 { Read-CodexSignInLink }
-    if (!$handoff) { Send-Step 'link'; exit }
+        $root = Get-CodexPage
+        if (!(Get-SignInButton $root)) {
+            if (!(Open-ProfileMenu $root)) { Send-Step 'profile'; exit }
+            $logout = Wait-For 6 { Find-Control (Get-CodexPage) $logoutName @($menuItem, $button) }
+            if (!(Invoke-Control $logout)) { Send-Step 'menu'; exit }
+            $next = Wait-For 15 {
+                $root = Get-CodexPage
+                $signIn = Get-SignInButton $root
+                if ($signIn) { return @{ SignIn = $signIn } }
+                $confirm = Find-Control $root $logoutName $button
+                if ($confirm) { return @{ Confirm = $confirm } }
+            }
+            if (!$next) { Send-Step 'signout'; exit }
+            if ($next.Confirm -and !(Invoke-Control $next.Confirm)) { Send-Step 'signout'; exit }
+        }
+        $start = Wait-For 25 { Get-SignInButton (Get-CodexPage) }
+        if (!(Invoke-Control $start)) { Send-Step 'signout'; exit }
+
+        $handoff = Wait-For 18 { Read-CodexSignInLink }
+        if (!$handoff) { Send-Step 'link'; exit }
+    }
     $privateExisting = [Collections.Generic.HashSet[string]]::new()
-    foreach ($view in @(Get-AuthDocuments -PrivateOnly)) { [void]$privateExisting.Add($view.Key) }
+    if (!$target.authorization_url) {
+        foreach ($view in @(Get-AuthDocuments -PrivateOnly)) { [void]$privateExisting.Add($view.Key) }
+    }
     Send-Step ('authorize ' + $handoff.Url)
     $opened = [Console]::ReadLine() -eq 'true'
     if ($handoff.ClipboardSequence) { Send-Step ('clipboard ' + $handoff.ClipboardSequence) }
@@ -290,6 +319,7 @@ try {
         try {
             $action = Get-LoginAction
             if ($action) {
+                if ($target.authorization_url -and !$loginWindow) { $loginWindow = $action.View.Window }
                 if ($action.Step -eq 'other') {
                     if (!$selectedOther) { $selectedOther = Invoke-Control $action.Next }
                 } else {
@@ -324,7 +354,7 @@ try {
                     $value = $null
                     [void]$submitted.Add($action.Step)
                     $next = Wait-For 8 {
-                        $visible = @(Get-AuthDocuments -PrivateOnly | Where-Object { !$privateExisting.Contains($_.Key) })
+                        $visible = @(Get-LoginViews)
                         if ($visible.Count -ne 1) { return }
                         if ($visible[0].Key -ne $action.View.Key) { return @{ Advanced = $true } }
                         $submit = Find-LoginSubmit $visible[0].Root $action.Step
@@ -335,7 +365,7 @@ try {
                         exit
                     }
                 }
-            } elseif ($submitted.Contains('password') -and
+            } elseif ($desktop -and $submitted.Contains('password') -and
                 (Find-Control (Get-CodexPage) $profileName $button)) {
                 if (Confirm-Target) { Send-Step 'ok' } else { Send-Step 'identity' }
                 exit

@@ -1,5 +1,5 @@
 use crate::{browser, get_account, model, AppState};
-use serde_json::json;
+use serde::Serialize;
 use std::num::NonZeroU32;
 use std::process::Stdio;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-static SWITCH: Mutex<()> = Mutex::const_new(());
+static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
 
 #[tauri::command]
 pub async fn switch_desktop_account(
@@ -24,9 +24,6 @@ pub async fn switch_desktop_account(
     if window.label() != "main" {
         return Err("请在账号详情中发起换号。".into());
     }
-    let _switch = SWITCH
-        .try_lock()
-        .map_err(|_| "已有一个 Codex 桌面换号正在进行。")?;
     let (email, generation) = {
         let mut inner = state.guard()?;
         let vault = inner.vault()?;
@@ -38,6 +35,22 @@ pub async fn switch_desktop_account(
         vault.activity();
         (email, inner.generation)
     };
+    fill_browser_login(&state, id, &email, generation, None).await
+}
+
+pub async fn fill_browser_login(
+    state: &AppState,
+    id: Uuid,
+    email: &str,
+    generation: u64,
+    authorization_url: Option<&str>,
+) -> Result<(), String> {
+    let _browser = BROWSER_LOGIN
+        .try_lock()
+        .map_err(|_| "已有一个 Codex 自动登录正在进行。")?;
+    if authorization_url.is_some_and(|url| !is_oauth_issuer_url(url)) {
+        return Err("授权链接的来源无法确认。".into());
+    }
 
     let system = std::env::var_os("SystemRoot").ok_or("找不到 Windows PowerShell。")?;
     let powershell =
@@ -73,13 +86,24 @@ pub async fn switch_desktop_account(
         .map_err(|_| "无法启动 Codex 桌面换号。")?;
     let mut input = child.stdin.take().ok_or("无法连接换号程序。")?;
     let mut output = BufReader::new(child.stdout.take().ok_or("无法连接换号程序。")?).lines();
-    let mut request =
-        serde_json::to_vec(&json!({ "email": email })).map_err(|_| "无法准备换号。")?;
+    #[derive(Serialize)]
+    struct Request<'a> {
+        email: &'a str,
+        authorization_url: Option<&'a str>,
+    }
+    let mut request = Zeroizing::new(
+        serde_json::to_vec(&Request {
+            email,
+            authorization_url,
+        })
+        .map_err(|_| "无法准备自动登录。")?,
+    );
     request.push(b'\n');
     input
         .write_all(&request)
         .await
         .map_err(|_| "无法连接换号程序。")?;
+    drop(request);
 
     let mut timer = tokio::time::interval(Duration::from_millis(400));
     let mut password_sent = false;
@@ -92,7 +116,7 @@ pub async fn switch_desktop_account(
                 _ = timer.tick() => {
                     let mut inner = state.guard()?;
                     if inner.generation != generation || inner.vault().is_err() {
-                        return Err("账号库已锁定，自动换号已停止。".into());
+                        return Err("账号库已锁定，自动登录已停止。".into());
                     }
                     continue;
                 }
@@ -102,8 +126,14 @@ pub async fn switch_desktop_account(
                 .and_then(|line| line.strip_prefix("authorize "))
             {
                 let opened = !private_opened
-                    && is_authorization_link(url)
-                    && browser::open_authorization(url, true);
+                    && match authorization_url {
+                        Some(expected) => {
+                            expected == url && browser::open_fresh_private_window(url)
+                        }
+                        None => {
+                            is_authorization_link(url) && browser::open_authorization(url, true)
+                        }
+                    };
                 private_opened |= opened;
                 input
                     .write_all(if opened { b"true\n" } else { b"false\n" })
@@ -131,7 +161,7 @@ pub async fn switch_desktop_account(
                         &mut otp_sent
                     };
                     if *sent {
-                        return Err("登录页重复请求凭据，自动换号已停止。".into());
+                        return Err("登录页重复请求凭据，自动登录已停止。".into());
                     }
                     *sent = true;
                     if !is_password {
@@ -143,10 +173,16 @@ pub async fn switch_desktop_account(
                     let mut value = {
                         let mut inner = state.guard()?;
                         if inner.generation != generation {
-                            return Err("账号库已锁定，自动换号已停止。".into());
+                            return Err("账号库已锁定，自动登录已停止。".into());
                         }
                         let account = get_account(&inner.vault()?.book.accounts, id)?;
+                        if !account.info.email.eq_ignore_ascii_case(email) {
+                            return Err("账号邮箱已更改，自动登录已停止。".into());
+                        }
                         if is_password {
+                            if account.password.is_empty() {
+                                return Err("请先保存目标账号的登录密码。".into());
+                            }
                             account.password.clone()
                         } else {
                             if account.totp.is_empty() {
@@ -254,6 +290,10 @@ fn is_oauth_issuer(url: &Url) -> bool {
         && url
             .query_pairs()
             .any(|(key, value)| key == "state" && !value.is_empty())
+}
+
+fn is_oauth_issuer_url(value: &str) -> bool {
+    Url::parse(value).is_ok_and(|url| is_oauth_issuer(&url))
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ mod updater;
 mod usage;
 mod usage_commands;
 mod vault;
+mod window_behavior;
 
 use fs2::FileExt;
 use model::{now, Account, AccountInput, Availability, ConnectionState, Link, Settings};
@@ -747,7 +748,9 @@ async fn connect_codex(
     id: Uuid,
     attempt: Uuid,
     private_window: bool,
+    automatic: Option<bool>,
 ) -> Result<Value, String> {
+    let automatic = automatic.unwrap_or(false);
     let _job = state
         .codex_jobs
         .try_lock()
@@ -765,6 +768,9 @@ async fn connect_codex(
         let vault = inner.vault()?;
         vault.activity();
         let row = get_account(&vault.book.accounts, id)?;
+        if automatic && row.password.is_empty() {
+            return Err("请先保存目标账号的登录密码。".into());
+        }
         *state
             .login_attempt
             .lock()
@@ -777,12 +783,25 @@ async fn connect_codex(
         )
     };
     let profile = Uuid::new_v4();
+    let app_state = state.inner();
+    let email = expected_email.as_str();
     let authorized = codex::authorize(
         &exe,
         &state.profile(profile),
         &expected_email,
         &pending,
         private_window,
+        automatic.then_some(move |url: Zeroizing<String>| async move {
+            // If autofill stops, the same OAuth attempt stays available for manual completion.
+            let _ = desktop_switch::fill_browser_login(
+                app_state,
+                id,
+                email,
+                generation,
+                Some(url.as_str()),
+            )
+            .await;
+        }),
     )
     .await;
     let result = (|| -> Result<(), login::Error> {
@@ -1021,6 +1040,7 @@ fn main() {
             };
             let state = AppState::new(&directory)?;
             app.manage(state);
+            app.manage(window_behavior::ClosePreference::load(&directory));
             let price_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -1057,10 +1077,8 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main"
-                && matches!(event, tauri::WindowEvent::CloseRequested { .. })
-            {
-                credential_window::close_all(window.app_handle());
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                window_behavior::close_requested(window, api);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1082,6 +1100,8 @@ fn main() {
             copy_credential,
             autostart::get_autostart,
             autostart::set_autostart,
+            window_behavior::get_close_action,
+            window_behavior::set_close_action,
             credential_window::pin_credential,
             desktop_switch::switch_desktop_account,
             credential_window::read_pinned_credential,

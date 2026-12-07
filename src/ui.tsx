@@ -1,6 +1,6 @@
 import {
   ArchiveRestore, ArrowDownToLine, ArrowRight, BookOpen, Check, ChevronDown, CircleAlert, Clipboard,
-  Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Palette, Pin, Plus, RefreshCw, ShieldCheck,
+  Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Monitor, Palette, Pin, Plus, RefreshCw, ShieldCheck,
   Trash2, Unlink, X,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
@@ -206,11 +206,11 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
   </Modal>;
 }
 
-export function Detail({account, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, cancelLogin, copyLoginLink}:
+export function Detail({account, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
   {account: Account; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
-    connect: () => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
-    privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null;
+    connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
+    privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
     cancelLogin: () => void; copyLoginLink: () => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
@@ -222,6 +222,8 @@ export function Detail({account, close, edit, mark, remove, copy, pin, switchDes
   const canCopyLink = loginStage === 'waiting' || loginStage === 'manual';
   const loginText = loginStage === 'cancelling' ? '正在取消登录…'
     : loginStage === 'finishing' || loginStage === 'committing' ? '正在确认授权并读取额度…'
+    : loginStage === 'automating' ? '正在无痕窗口自动登录。若浏览器要求额外验证或授权，请在页面继续。'
+    : loginStage === 'manual' && automaticLogin ? '请在无痕窗口继续授权。若窗口未打开，可以复制链接。'
     : loginStage === 'manual' ? (privateWindow ? '请打开浏览器的无痕窗口，复制授权链接并粘贴到地址栏。' : '请复制授权链接并在浏览器中打开。')
     : loginStage === 'waiting' ? (privateWindow ? '请在浏览器的无痕窗口完成授权。若窗口未打开，可以复制链接。' : '请在浏览器中完成授权。')
     : '正在准备 Codex 授权…';
@@ -270,6 +272,13 @@ export function Detail({account, close, edit, mark, remove, copy, pin, switchDes
           }}>{otp ? <EyeOff size={16}/> : <Fingerprint size={16}/>}</Button>
           <Button aria-label="复制验证码" className="icon-button" onClick={() => copy('totp')}><Clipboard size={15}/></Button></div>}
         </div>
+        {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
+        <div className="connection-actions">
+          <Button kind="primary" disabled={busyAny || !account.hasPassword} onClick={switchDesktop}
+            title={account.hasPassword ? '切换已打开的 Windows Codex 客户端账号' : '请先保存登录密码'}>
+            <Code2 size={15}/> 自动切换 Codex 账号
+          </Button>
+        </div>
         {error && <p className="form-error" role="alert">{error}</p>}
       </div>
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
@@ -291,16 +300,15 @@ export function Detail({account, close, edit, mark, remove, copy, pin, switchDes
             用无痕窗口打开授权
           </label>}
           {signingIn && <p className="login-progress" role="status">{loginText}</p>}
-          {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
           <div className="connection-actions">
-            {!signingIn && <Button kind="primary" disabled={busyAny || !account.hasPassword} onClick={switchDesktop}
-              title={account.hasPassword ? undefined : '请先保存登录密码'}>
-              <Code2 size={15}/> 自动切换 Codex 账号
+            {codexReady && !signingIn && <Button kind="primary" disabled={busyAny || !account.hasPassword} onClick={() => connect(true)}
+              title={account.hasPassword ? '使用已保存的登录凭据在无痕窗口完成授权' : '请先保存登录密码'}>
+              <Code2 size={15}/> 自动连接 Codex CLI
             </Button>}
             {signingIn ? <>
               <Button disabled={!canCancel} onClick={cancelLogin}><X size={15}/> 取消登录</Button>
               {canCopyLink && <Button onClick={copyLoginLink}><Clipboard size={15}/> 复制授权链接</Button>}
-            </> : <Button disabled={busyAny} onClick={codexReady ? connect : jumpSettings}>
+            </> : <Button disabled={busyAny} onClick={codexReady ? () => connect(false) : jumpSettings}>
               <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : observation ? '重新连接' : '连接 Codex'}
             </Button>}
             {observation && !signingIn && <Button disabled={busyAny || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
@@ -362,6 +370,44 @@ function StartupSetting({busy}: {busy: boolean}) {
   </div>;
 }
 
+type CloseAction = 'exit' | 'tray';
+
+function WindowSettings({busy}: {busy: boolean}) {
+  const [action, setAction] = useState<CloseAction>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let mounted = true;
+    void invoke<CloseAction>('get_close_action').then(value => {
+      if (mounted) setAction(value);
+    }).catch(reason => { if (mounted) setError(String(reason)); });
+    return () => { mounted = false; };
+  }, []);
+
+  async function change(next: CloseAction) {
+    setSaving(true);
+    setError('');
+    try { setAction(await invoke<CloseAction>('set_close_action', {action: next})); }
+    catch (reason) { setError(String(reason)); }
+    finally { setSaving(false); }
+  }
+
+  return <section className="settings-card" aria-label="窗口">
+    <div className="settings-heading"><div className="section-icon"><Monitor size={19}/></div><h3>窗口</h3></div>
+    <label className="settings-row"><span className="path-info">
+      <strong>关闭窗口时</strong>
+      {action === 'tray' && <small>点击托盘图标恢复窗口，右键菜单可退出。</small>}
+    </span><span className="select-wrap">
+      <select aria-label="关闭窗口时" value={action ?? ''} disabled={!action || busy || saving}
+        onChange={event => void change(event.target.value === 'tray' ? 'tray' : 'exit')}>
+        {!action && <option value="">载入设置…</option>}
+        <option value="exit">直接退出</option>
+        <option value="tray">最小化到系统托盘</option>
+      </select><ChevronDown size={14}/></span></label>
+    {error && <p className="form-error" role="alert">{error}</p>}
+  </section>;
+}
+
 export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard, theme, setTheme}:
   {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
@@ -384,6 +430,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
       <StartupSetting busy={!!busy}/>
       <div className="settings-actions"><Button kind="primary" disabled={!changed || !!busy} onClick={() => void onSave(settings)}><Check size={16}/> 保存设置</Button></div>
     </section>
+    <WindowSettings busy={!!busy}/>
     <section className="settings-card"><div className="settings-heading"><div className="section-icon"><Code2 size={21}/></div><div><h3>Codex CLI</h3><p>读取连接状态需要本机的 Codex CLI。</p></div></div>
       <div className="settings-row"><span className="path-info"><strong>{book.codexPath ? '已找到 Codex CLI' : '当前未找到 Codex CLI'}</strong>
         {book.codexPath && <small>{book.codexPath}</small>}</span>

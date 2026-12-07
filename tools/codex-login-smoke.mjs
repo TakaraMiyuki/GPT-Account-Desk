@@ -12,15 +12,31 @@ if (mode === 'preload') {
   const fixture = String.raw`
 import('node:fs').then(async fs => {
   const {createInterface} = await import('node:readline');
+  let loginTimer;
   createInterface({input:process.stdin}).on('line', line => {
     const {id,method} = JSON.parse(line);
     if (!id) return;
     if (method === 'account/login/start') {
       fs.writeFileSync('request-received.txt', 'pending');
-      // Keep login/start pending so this desktop test never opens a user browser.
+      if (!fs.existsSync('../simulate-automatic-login')) return;
+      // Accepted as an authorization link, but outside the browser autofill path.
+      console.log(JSON.stringify({id,result:{loginId:'synthetic-login',authUrl:'https://auth.openai.com/fixture?state=synthetic'}}));
+      loginTimer = setInterval(() => {
+        if (!fs.existsSync('complete-login.txt')) return;
+        clearInterval(loginTimer);
+        console.log(JSON.stringify({method:'account/login/completed',params:{loginId:'synthetic-login',success:true}}));
+      }, 100);
       return;
     }
-    console.log(JSON.stringify({id,result:{}}));
+    if (method === 'account/login/cancel') clearInterval(loginTimer);
+    let result = {};
+    if (method === 'account/read') {
+      result = {account:{type:'chatgpt',email:fs.readFileSync('complete-login.txt','utf8'),planType:'plus'}};
+    }
+    if (method === 'account/rateLimits/read') {
+      result = {rateLimits:{limitId:'codex',planType:'plus',primary:{usedPercent:10,windowDurationMins:300}}};
+    }
+    console.log(JSON.stringify({id,result}));
   });
 });
 `;
@@ -50,14 +66,15 @@ const accounts = await readdir(profileRoot);
 await page.getByRole('heading',{name:'解锁账号库'}).waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
-await page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('Codex 可用',{exact:true}).waitFor();
+await button('账号枢纽').click();
+await page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('已连接',{exact:true}).waitFor();
 
 async function waitForRequest() {
   await page.locator('button:enabled').filter({hasText:'取消登录'}).waitFor();
   for (let i = 0; i < 50; i++) {
     const profiles = (await readdir(profileRoot)).filter(name => !accounts.includes(name));
     for (const profile of profiles) {
-      if ((await readdir(join(profileRoot,profile)).catch(() => [])).includes('request-received.txt')) return;
+      if ((await readdir(join(profileRoot,profile)).catch(() => [])).includes('request-received.txt')) return join(profileRoot,profile);
     }
     await new Promise(resolve => setTimeout(resolve,100));
   }
@@ -66,6 +83,8 @@ async function waitForRequest() {
 
 await button('查看 GPT-001 详情').click();
 assert(await details.getByLabel('用无痕窗口打开授权').isChecked());
+await details.getByRole('button',{name:'刷新',exact:true}).click();
+await card.waitFor();
 assert(await card.evaluate(el => {
   const section = el.previousElementSibling;
   return Boolean(section?.querySelector('h4')?.textContent.includes('Codex 连接'));
@@ -78,8 +97,11 @@ await details.getByText('正在准备 Codex 授权…',{exact:true}).waitFor();
 await page.screenshot({path:join(output,'cancel-codex-login.png'),animations:'disabled'});
 await button('取消登录').click();
 await button('取消登录').waitFor({state:'hidden'});
-await details.getByText('已取消 Codex 登录。',{exact:true}).waitFor();
-await details.getByText('Codex 可用',{exact:true}).waitFor();
+await details.getByText('已取消 Codex 登录。',{exact:true}).waitFor().catch(async error => {
+  console.error('Cancellation result:', await details.locator('.toast').allTextContents());
+  throw error;
+});
+await details.getByText('已连接',{exact:true}).waitFor();
 assert.equal(await card.locator('.reset-card-count').textContent(),'2张');
 assert.deepEqual((await readdir(profileRoot)).sort(),accounts.sort());
 await page.keyboard.press('Escape');
@@ -95,5 +117,35 @@ await details.getByText('未连接',{exact:true}).waitFor();
 assert.equal(await details.getByRole('region',{name:'重置卡'}).count(),0);
 assert.deepEqual((await readdir(profileRoot)).sort(),accounts.sort());
 
-console.log('PASS: packaged app reset-card placement, private-by-default preference, button and Escape cancellation, retained old binding, cleaned new profiles');
+const automatic = button('自动连接 Codex CLI');
+assert(await automatic.isDisabled());
+await button('编辑账号').click();
+await page.getByLabel('密码',{exact:true}).fill('synthetic CLI fixture password');
+await button('保存账号').click();
+await automatic.waitFor();
+assert(await automatic.isEnabled());
+await writeFile(join(profileRoot,'simulate-automatic-login'),'');
+
+await automatic.click();
+await waitForRequest();
+await details.getByText('请在无痕窗口继续授权。若窗口未打开，可以复制链接。',{exact:true}).waitFor();
+await button('复制授权链接').waitFor();
+await button('取消登录').click();
+await details.getByText('已取消 Codex 登录。',{exact:true}).waitFor();
+assert.deepEqual((await readdir(profileRoot)).filter(name => name !== 'simulate-automatic-login').sort(),accounts.sort());
+
+await automatic.click();
+const rejectedProfile = await waitForRequest();
+await writeFile(join(rejectedProfile,'complete-login.txt'),'wrong@example.com');
+await details.getByText(/浏览器授权邮箱为 wrong@example.com/).waitFor();
+await details.getByText('未连接',{exact:true}).waitFor();
+assert.deepEqual((await readdir(profileRoot)).filter(name => name !== 'simulate-automatic-login').sort(),accounts.sort());
+
+await automatic.click();
+const linkedProfile = await waitForRequest();
+await writeFile(join(linkedProfile,'complete-login.txt'),'haven@example.com');
+await details.getByText('已绑定 Codex 账号，请查看额度与连接状态。',{exact:true}).waitFor();
+await details.getByText('已连接',{exact:true}).waitFor();
+
+console.log('PASS: packaged app manual cancellation, automatic CLI fallback and cancellation, mismatched identity rejection, matching identity link');
 process.exit(0);

@@ -30,7 +30,7 @@ import './fluent.css';
 const desktop = isTauri();
 type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'settings';
 type Notice = {text: string; error?: boolean};
-type PendingLogin = {attempt: string; account: string; stage: LoginStage | null};
+type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
@@ -408,13 +408,13 @@ function App() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [loginId]);
 
-  function connect(account: Account) {
+  function connect(account: Account, automatic: boolean) {
     if (!installReady) { setNotice({text: '请先在设置与备份中选择 Codex CLI。', error: true}); return; }
     if (busyRef.current) return;
     const attempt = crypto.randomUUID();
-    setLogin({attempt, account: account.id, stage: null});
+    setLogin({attempt, account: account.id, automatic, stage: null});
     void run('connect', () => invoke<Changed & {cancelled: boolean}>('connect_codex', {
-      id: account.id, attempt, privateWindow,
+      id: account.id, attempt, privateWindow, automatic,
     }), result => {
       setQuotaNow(seconds());
       updateChanged(result, result.cancelled ? '已取消 Codex 登录。' : '已绑定 Codex 账号，请查看额度与连接状态。');
@@ -434,7 +434,7 @@ function App() {
     if (!login) return;
     try {
       await invoke('copy_codex_login_url', {attempt: login.attempt});
-      setNotice({text: privateWindow ? '授权链接已复制，请粘贴到无痕窗口。' : '授权链接已复制。'});
+      setNotice({text: privateWindow || login.automatic ? '授权链接已复制，请粘贴到无痕窗口。' : '授权链接已复制。'});
     } catch (reason) { setNotice({text: errText(reason), error: true}); }
   }
 
@@ -646,9 +646,10 @@ function App() {
       pin={() => invoke('pin_credential', {id: active.id})}
       switchDesktop={() => setConfirmation('switch-desktop')}
       reveal={() => invoke('reveal_password', {id: active.id})}
-      code={() => readCode(active.id)} connect={() => connect(active)} disconnect={() => setConfirmation('disconnect')}
+      code={() => readCode(active.id)} connect={automatic => connect(active, automatic)} disconnect={() => setConfirmation('disconnect')}
       privateWindow={privateWindow} setPrivateWindow={setPrivateWindow}
-      loginStage={login?.account === active.id ? login.stage : null} cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
+      loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
+      cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
       refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}/>}
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
       inspect={input => quickImport(input, false)} commit={input => quickImport(input, true)}/>}

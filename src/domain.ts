@@ -13,7 +13,7 @@ export type Plan = keyof typeof plans;
 export type Availability = keyof typeof availabilityLabels;
 export type Rebind = keyof typeof rebindLabels;
 export type TwoFactor = keyof typeof factorLabels;
-export type LoginStage = 'starting' | 'waiting' | 'manual' | 'finishing' | 'cancelling' | 'committing';
+export type LoginStage = 'starting' | 'automating' | 'waiting' | 'manual' | 'finishing' | 'cancelling' | 'committing';
 export type ConnectionState = keyof typeof connectionLabels;
 
 export type QuotaStatus = 'available' | 'limitReached' | 'workspaceLimited' | 'unknown';
