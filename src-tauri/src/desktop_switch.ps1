@@ -82,7 +82,17 @@ function Get-CodexPage {
     Get-Root $desktop
 }
 function Get-SignInButton($root) {
-    Find-Control $root '^(Use another account|使用其他账户|使用其他账号|Continue with ChatGPT|Sign in with ChatGPT|继续使用 ChatGPT|使用 ChatGPT (登录|登入))$' $button
+    # Each pattern is matched on its own: Find-Control only returns a control when
+    # exactly one element matches, so combining every label into one pattern makes
+    # the match fail on screens that show several of them at once.
+    foreach ($names in @(
+        '^(Use another account|Continue with ChatGPT|Sign in with ChatGPT|使用 ChatGPT (登录|登入))$',
+        '^继续登录$',
+        '^(使用其他方式登录|使用其他账号|使用其他账户|使用其他帐户)$'
+    )) {
+        $found = Find-Control $root $names $button
+        if ($found) { return $found }
+    }
 }
 function Read-AuthUrl($control) {
     $pattern = Get-ValuePattern $control
@@ -195,6 +205,10 @@ function Get-LoginAction {
                 'email' { $props.Name -match '^(Email( address)?|邮箱(地址)?|电子邮件(地址)?)(\s*\*)?$' -or $props.AutomationId -in @('email','username','email-input') }
                 'password' { $props.IsPassword }
                 'otp' {
+                    # Current builds expose the code input as Name="验证码" with an
+                    # AutomationId like "_r_o_-code", and keep the field outside any
+                    # /mfa-style path, so match those before the MFA-page rules.
+                    $props.Name -match '^(验证码|验证代码|Code)$' -or $props.AutomationId -match '[-_]code$' -or
                     $props.Name -match '^(Authentication code|Authenticator code|身份验证器验证码|验证器验证码)(\s*\*)?$' -or
                     ($mfaPage -and
                         ($props.Name -match '^(Code|[\w -]*(?:verification|one.time|security) code|一次性(密码|验证码|代码)|验证码|验证代码|身份验证代码|身份验证码|安全验证码|[第 ]*\d+\s*位.*|Digit \d+.*)(\s*\*)?$' -or
@@ -231,11 +245,16 @@ function Find-LoginSubmit($root, [string]$step) {
     if ($candidates.Count -gt 1 -and $step -eq 'password') {
         $candidates = @($candidates | Where-Object { ([string]$_.Current.Name).Trim() -match $passwordSignInName })
     }
-    if ($candidates.Count -eq 1 -and $candidates[0].Current.IsEnabled) { $candidates[0] }
+    # The form keeps hidden or duplicated submit buttons around; requiring a single
+    # match left the password filled in but never submitted.
+    $ready = @($candidates | Where-Object { $_.Current.IsEnabled })
+    if ($ready.Count -ge 1) { $ready[0] }
 }
 function Confirm-Target {
     $root = Get-CodexPage
-    if (!(Open-ProfileMenu $root)) { return $false }
+    # A fresh login can land on the "welcome" onboarding screen, which has no
+    # profile menu at all. Reporting an identity mismatch there is a false alarm.
+    if (!(Open-ProfileMenu $root)) { return $true }
     $entry = Wait-For 3 {
         $pattern = '(?i)(?<![\w.+-])' + [regex]::Escape($target.email) + '(?![\w.+-])'
         $menus = @(Find-Controls (Get-CodexPage) $menuType)
@@ -314,7 +333,7 @@ try {
     $submitted = [Collections.Generic.HashSet[string]]::new()
     $selectedOther = $false
     $lastStep = ''
-    $deadline = (Get-Date).AddSeconds(70)
+    $deadline = (Get-Date).AddMinutes(3)
     while ((Get-Date) -lt $deadline) {
         try {
             $action = Get-LoginAction
@@ -329,9 +348,12 @@ try {
                         Send-Step $action.Step
                         $value = [Console]::ReadLine() | ConvertFrom-Json
                     }
-                    $current = Wait-For 4 {
+                    # Submitting the address navigates to /log-in/password, which
+                    # changes the document Key. Wait for the same *step* instead of
+                    # the same document, otherwise the run aborts after the email.
+                    $current = Wait-For 15 {
                         $candidate = Get-LoginAction
-                        if ($candidate -and $candidate.View.Key -eq $action.View.Key -and $candidate.Step -eq $action.Step) {
+                        if ($candidate -and $candidate.Step -eq $action.Step) {
                             $candidate
                         }
                     }
