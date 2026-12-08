@@ -2,15 +2,16 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
-  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, ListFilter, LockKeyhole, Plus, RefreshCw, Search, Settings2, ShieldCheck, Users, X, ListOrdered,
+  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, ShieldCheck, Users, X, ListOrdered,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Account, AccountInput, Availability, availabilityLabels, Changed, Code, connectionState, effectiveStatus, ImportResult, localDay, LoginStage,
-  needsAttention, needsReview, planGroup, plans, rebindLabels, Saved, seconds, Snapshot, subscriptionExpiryDate, Unlocked,
+  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, DetailedFilters, effectiveStatus, ImportResult, isManuallyUnavailable, LoginStage,
+  needsAttention, planGroup, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
+import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
 import { AccountAvatar, QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { useRowReorder } from './reorder';
 import { UsageView } from './usage-view';
@@ -28,6 +29,30 @@ import './style.css';
 import './fluent.css';
 
 const desktop = isTauri();
+const defaultQuickFilters = {query: '', plan: '', availability: '', rebind: ''};
+const defaultSavedFilters = {accounts: defaultDetailedFilters, review: defaultDetailedFilters};
+
+function restoreStatuses(legacy: Availability[] | null): DetailedFilters['statuses'] {
+  return legacy?.includes('unchecked') ? [...legacy, 'reauth', 'limitReached', 'workspaceLimited'] : legacy;
+}
+
+function restoreDetailed(filters: SavedDetailedFilters | null): DetailedFilters {
+  if (!filters) return defaultDetailedFilters;
+  const {availabilities, ...detail} = filters;
+  return {...detail, statuses: detail.statuses ?? restoreStatuses(availabilities)};
+}
+
+function restoredFilters(filters: AccountFilters) {
+  return {
+    accounts: filters.detailed ? restoreDetailed(filters.detailed) : {
+      ...defaultDetailedFilters,
+      statuses: restoreStatuses(filters.availabilities?.length === 1 ? null : filters.availabilities),
+      tags: filters.tag ? [filters.tag] : null,
+      connections: filters.connection ? [filters.connection] : null,
+    },
+    review: restoreDetailed(filters.reviewDetailed),
+  };
+}
 type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
@@ -35,7 +60,7 @@ const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
   value: {title: '使用价值', subtitle: '优先消耗快重置的额度，并考虑自然重置前能否用卡多跑一轮。'},
-  review: {title: '待复核', subtitle: '查看需要确认状态、订阅到期或改绑的账号。'},
+  review: {title: '待复核', subtitle: '处理待人工确认、未连接 Codex 或需要重新登录的账号。'},
   usage: {title: '用量统计', subtitle: '按时间、账号和模型查看 Codex 用量。'},
   prices: {title: '价格监控', subtitle: '追踪 PriceAI 的 ChatGPT Plus 报价和库存。'},
   settings: {title: '设置与备份', subtitle: '管理加密库、Codex 连接和账号备份。'},
@@ -48,13 +73,12 @@ function App() {
   const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
   const [page, setPage] = useState<Page>('pool');
-  const [query, setQuery] = useState('');
-  const [plan, setPlan] = useState('');
-  const [availability, setAvailability] = useState('');
-  const [rebind, setRebind] = useState('');
-  const [tag, setTag] = useState('');
-  const [connection, setConnection] = useState('');
-  const [extraFilters, setExtraFilters] = useState(false);
+  const [quickFilters, setQuickFilters] = useState(defaultQuickFilters);
+  const {query, plan, availability, rebind} = quickFilters;
+  const [savedFilters, setSavedFilters] = useState(defaultSavedFilters);
+  const [accountPreset, setAccountPreset] = useState(false);
+  const filterPage = page === 'review' ? 'review' : 'accounts';
+  const detailed = accountPreset ? defaultDetailedFilters : savedFilters[filterPage];
   const [descending, setDescending] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -72,15 +96,36 @@ function App() {
   const search = useRef<HTMLInputElement>(null);
   const selectAll = useRef<HTMLInputElement>(null);
   const epoch = useRef(0);
+  const filterWrites = useRef(Promise.resolve());
+  const pendingFilters = useRef<typeof defaultSavedFilters | null>(null);
   const currentPhase = useRef<Snapshot['phase'] | null>(null);
   currentPhase.current = book?.phase ?? null;
 
-  function clearFilters() {
-    setQuery(''); setPlan(''); setAvailability(''); setRebind(''); setTag(''); setConnection(''); setExtraFilters(false);
+  function changeDetailedFilters(next: DetailedFilters) {
+    const saved = {...savedFilters, [filterPage]: next};
+    setAccountPreset(false);
+    setSavedFilters(saved);
+    pendingFilters.current = saved;
+    const started = epoch.current;
+    filterWrites.current = filterWrites.current.then(async () => {
+      if (started !== epoch.current || pendingFilters.current !== saved) return;
+      try {
+        await invoke('save_account_filters', {filters: {detailed: saved.accounts, reviewDetailed: saved.review}});
+      } catch (reason) {
+        if (started === epoch.current && pendingFilters.current === saved) {
+          setNotice({text: '无法保存账号筛选。' + errText(reason), error: true});
+        }
+      } finally {
+        if (pendingFilters.current === saved) pendingFilters.current = null;
+      }
+    });
   }
 
+  const updateQuickFilters = (patch: Partial<typeof defaultQuickFilters>) => setQuickFilters(previous => ({...previous, ...patch}));
+
   function resetView() {
-    setPage('pool'); clearFilters(); setSelected(new Set()); setActiveId(null);
+    setPage('pool'); setAccountPreset(false); setQuickFilters(defaultQuickFilters); setSelected(new Set()); setActiveId(null);
+    setSavedFilters(defaultSavedFilters); pendingFilters.current = null;
     setEditing(null); setImportOpen(false); setConfirmation(null); setBackupPassword(''); setNotice(null); setGateError('');
   }
 
@@ -88,6 +133,8 @@ function App() {
     if (snapshot.phase !== 'unlocked' && currentPhase.current !== snapshot.phase) {
       epoch.current += 1;
       resetView();
+    } else if (snapshot.phase === 'unlocked' && currentPhase.current !== 'unlocked') {
+      setSavedFilters(restoredFilters(snapshot.accountFilters));
     }
     currentPhase.current = snapshot.phase;
     setBook(snapshot);
@@ -96,7 +143,7 @@ function App() {
   useEffect(() => {
     if (!desktop) { setGateError('请在 Windows 桌面应用中打开账号簿。'); return; }
     let alive = true;
-    invoke<Snapshot>('snapshot').then(snapshot => { if (alive) setBook(snapshot); })
+    invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); })
       .catch(reason => { if (alive) setGateError(errText(reason)); });
     const subscription = listen('vault-locked', () => {
       invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); }).catch(() => {});
@@ -136,8 +183,9 @@ function App() {
     return () => window.removeEventListener('keydown', focusSearch);
   }, [activeId, editing, confirmation, importOpen]);
 
-  function go(next: Page) {
-    setPage(next); setSelected(new Set()); setActiveId(null); setEditing(null); clearFilters();
+  function go(next: Page, preset?: typeof defaultQuickFilters) {
+    setPage(next); setSelected(new Set()); setActiveId(null); setEditing(null);
+    setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
   }
 
   async function perform<T>(key: string, action: () => Promise<T>): Promise<T | undefined> {
@@ -186,6 +234,7 @@ function App() {
   }
 
   async function lock() {
+    await filterWrites.current;
     try { applySnapshot(await invoke<Snapshot>('lock')); } catch (reason) { setNotice({text: errText(reason), error: true}); }
   }
 
@@ -194,8 +243,8 @@ function App() {
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
   const active = accounts.find(account => account.id === activeId) ?? null;
   const editingAccount = accounts.find(account => account.id === editing) ?? null;
-  const attention = current ? accounts.filter(row => needsAttention(row, current.settings.reviewDays)) : [];
-  const totalLinked = accounts.filter(row => row.observed).length;
+  const attention = useMemo(() => (current?.accounts ?? []).filter(needsAttention), [current]);
+  const totalLinked = accounts.filter(row => row.observed && !isManuallyUnavailable(row)).length;
   const [quotaNow, setQuotaNow] = useState(seconds);
   const previousQuotaAccounts = useRef(new Map<string, Account>());
   const [usedAt, setUsedAt] = useState<ReadonlyMap<string, number>>(new Map());
@@ -207,7 +256,7 @@ function App() {
       const observed = new Map<string, number>();
       for (const [id, account] of next) {
         const old = previous.get(id);
-        if (!old || old.linkProfile !== account.linkProfile) continue;
+        if (!old || old.linkProfile !== account.linkProfile || isManuallyUnavailable(account)) continue;
         const at = quotaWasConsumed(old, account) ? account.observed?.onlineVerifiedAt : known.get(id);
         if (at) observed.set(id, at);
       }
@@ -222,7 +271,8 @@ function App() {
   }, [!!current]);
   const refreshMinutes = current?.settings.autoRefreshMinutes || 5;
   const installReady = Boolean(current?.codexPath);
-  const tags = Array.from(new Set(accounts.flatMap(row => row.tags))).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const tags = Array.from(new Set([...accounts.flatMap(row => row.tags), ...(savedFilters[filterPage].tags ?? []).filter(Boolean)]))
+    .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
   async function refresh(ids?: string[], automatic = false) {
     if (!installReady) {
@@ -257,6 +307,7 @@ function App() {
   refreshDue.current = () => {
     const now = seconds();
     const due = accounts.filter(row => {
+      if (isManuallyUnavailable(row)) return false;
       const observation = row.observed;
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
       const age = now - observation.checkedAt;
@@ -289,19 +340,20 @@ function App() {
   const displayRows = useMemo(() => {
     if (!current || (page !== 'accounts' && page !== 'review')) return [];
     const needle = query.trim().toLocaleLowerCase();
-    const rows = current.accounts.filter(row => {
-      if (page === 'review' && !needsAttention(row, current.settings.reviewDays)) return false;
-      if (plan && plan !== planGroup(row)) return false;
-      if (availability && availability !== effectiveStatus(row, quotaNow).availability) return false;
-      if (rebind && rebind !== row.rebind) return false;
-      if (tag && !row.tags.includes(tag)) return false;
-      if (connection && connection !== (connectionState(row) ?? 'unlinked')) return false;
+    const rows = (page === 'review' ? attention : current.accounts).filter(row => {
+      const group = planGroup(row);
+      const status = effectiveStatus(row, quotaNow).kind;
+      if ((plan && plan !== group) || (detailed.plans && !detailed.plans.includes(group))) return false;
+      if ((availability && availability !== status) || (detailed.statuses && !detailed.statuses.includes(status))) return false;
+      if ((rebind && rebind !== row.rebind) || (detailed.rebinds && !detailed.rebinds.includes(row.rebind))) return false;
+      if (detailed.tags && !(row.tags.length ? row.tags.some(tag => detailed.tags?.includes(tag)) : detailed.tags.includes(''))) return false;
+      if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
       return !needle || [row.number, row.email, row.previousEmail, row.notes, ...row.tags]
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
     if (current.manualOrder) return rows;
     return rows.sort((a, b) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true}) * (descending ? -1 : 1));
-  }, [current, page, query, plan, availability, rebind, tag, connection, descending, quotaNow]);
+  }, [current, attention, page, query, plan, availability, rebind, detailed, descending, quotaNow]);
 
   const selectedShown = displayRows.filter(row => selected.has(row.id)).length;
   const allChecked = displayRows.length > 0 && selectedShown === displayRows.length;
@@ -323,7 +375,8 @@ function App() {
     });
   }
 
-  const hasFilters = !!(query.trim() || plan || availability || rebind || tag || connection);
+  const hasDetailedFilters = Object.values(detailed).some(values => values !== null);
+  const hasFilters = !!(query.trim() || plan || availability || rebind || hasDetailedFilters);
   const orderable = page === 'accounts' && !hasFilters && displayRows.length >= 2;
   const canReorder = orderable && !busy;
   function reorder(id: string, target: {id: string; after: boolean}) {
@@ -350,7 +403,6 @@ function App() {
       applySnapshot(result.snapshot);
       if (result.count) {
         setImportOpen(false);
-        clearFilters();
         setNotice({text: `已导入 ${result.count} 条账号${result.issues.length ? `，跳过 ${result.issues.length} 条` : ''}。`});
       }
     }
@@ -367,7 +419,9 @@ function App() {
   function mark(ids: string[], status: Availability) {
     if (!ids.length || !current) return;
     void run('mark', () => invoke<Unlocked>('mark_accounts', {ids, availability: status}), result => {
-      setBook(result); setSelected(new Set()); setNotice({text: '已更新 ' + ids.length + ' 条账号的人工状态。'});
+      setBook(result);
+      setSelected(previous => new Set([...previous].filter(id => !ids.includes(id))));
+      setNotice({text: '已更新 ' + ids.length + ' 条账号的人工状态。'});
     });
   }
 
@@ -409,6 +463,7 @@ function App() {
   }, [loginId]);
 
   function connect(account: Account, automatic: boolean) {
+    if (isManuallyUnavailable(account)) return;
     if (!installReady) { setNotice({text: '请先在设置与备份中选择 Codex CLI。', error: true}); return; }
     if (busyRef.current) return;
     const attempt = crypto.randomUUID();
@@ -443,8 +498,13 @@ function App() {
     const password = backupPassword;
     setBackupPassword('');
     setConfirmation(null);
-    void run('restore', () => invoke<Snapshot | null>('restore_backup', {password}), result => {
-      if (result) { resetView(); applySnapshot(result); setNotice({text: '加密备份已恢复。'}); }
+    void run('restore', async () => {
+      await filterWrites.current;
+      return invoke<Snapshot | null>('restore_backup', {password});
+    }, result => {
+      if (result?.phase === 'unlocked') {
+        resetView(); setSavedFilters(restoredFilters(result.accountFilters)); applySnapshot(result); setNotice({text: '加密备份已恢复。'});
+      }
     });
   }
 
@@ -490,14 +550,14 @@ function App() {
     trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}
     {update.installing && <UpdateInProgress/>}</NoticeContext.Provider>;
 
-  const countAvailable = accounts.filter(row => effectiveStatus(row, quotaNow).availability === 'available').length;
+  const countAvailable = accounts.filter(row => effectiveStatus(row, quotaNow).kind === 'available').length;
   const countPaid = accounts.filter(row => ['go', 'plus', 'pro', 'business', 'enterprise', 'edu'].includes(planGroup(row))).length;
   let nextNumber = 1;
   while (accounts.some(row => row.number.toUpperCase() === 'GPT-' + String(nextNumber).padStart(3, '0'))) nextNumber += 1;
   const suggested = 'GPT-' + String(nextNumber).padStart(3, '0');
   const stats = [
-    {label: '全部账号', count: accounts.length, icon: Users, tone: 'green', action: () => go('accounts')},
-    {label: '可用账号', count: countAvailable, icon: ShieldCheck, tone: 'green', action: () => {go('accounts'); setAvailability('available');}},
+    {label: '全部账号', count: accounts.length, icon: Users, tone: 'green', action: () => go('accounts', defaultQuickFilters)},
+    {label: '可用账号', count: countAvailable, icon: ShieldCheck, tone: 'green', action: () => go('accounts', {...defaultQuickFilters, availability: 'available'})},
     {label: '付费套餐', count: countPaid, icon: KeyRound, tone: 'blue'},
     {label: '待复核', count: attention.length, icon: Hourglass, tone: 'gold', action: () => go('review')},
   ];
@@ -576,28 +636,23 @@ function App() {
           exportBackup={() => void run('export', () => invoke<boolean>('export_backup'), result => { if (result) setNotice({text: '加密备份已导出。'}); })}
           restore={() => setConfirmation('restore')}/> : <section className="table-card" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
           <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{displayRows.length}</span></h2>
-            <p>{page === 'review' ? '包含需核验、订阅已过期或将在 7 天内到期的账号。' : hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可上下拖动排序。'}</p></div>
+            {page === 'accounts' && <p>{hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可上下拖动排序。'}</p>}</div>
             <Button onClick={() => refresh()} disabled={!totalLinked || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
               {refreshing ? '检查中…' : '刷新 Codex'}</Button></header>
-          <div className="toolbar">
+          <div className="toolbar account-toolbar">
             <div className="search-box"><Search size={17}/><input ref={search} aria-label="搜索账号" placeholder="搜索邮箱、编号或标签" value={query}
-              onChange={event => setQuery(event.target.value)}/>{query ? <button type="button" aria-label="清空搜索" onClick={() => setQuery('')}><X size={15}/></button>
+              onChange={event => updateQuickFilters({query: event.target.value})}/>{query ? <button type="button" aria-label="清空搜索" onClick={() => updateQuickFilters({query: ''})}><X size={15}/></button>
                 : <kbd>Ctrl F</kbd>}</div>
-            <Filter label="套餐" value={plan} onChange={setPlan} options={plans}/>
-            <Filter label="状态" value={availability} onChange={setAvailability} options={availabilityLabels}/>
-            <Filter label="改绑" value={rebind} onChange={setRebind} options={rebindLabels}/>
-            <Button className={extraFilters ? 'filter-active' : ''} aria-expanded={extraFilters} onClick={() => setExtraFilters(!extraFilters)}><ListFilter size={16}/> 更多筛选</Button>
-            {hasFilters && <Button kind="ghost" onClick={clearFilters}>清除</Button>}
+            <Filter label="套餐" value={plan} onChange={plan => updateQuickFilters({plan})} options={plans}/>
+            <Filter label="状态" value={availability} onChange={availability => updateQuickFilters({availability})} options={statusFilterLabels}/>
+            <Filter label="改绑" value={rebind} onChange={rebind => updateQuickFilters({rebind})} options={rebindLabels}/>
+            <DetailedFilterPanel key={page} filters={savedFilters[filterPage]} tags={tags} active={hasDetailedFilters}
+              onOpen={() => setAccountPreset(false)} onChange={changeDetailedFilters}/>
             {page === 'accounts' && <label className="filter-select order-control"><span className="sr-only">排序方式</span>
               <select aria-label="排序方式" disabled={!!busy} value={current.manualOrder ? 'manual' : 'number'} onChange={event => setOrder(event.target.value === 'manual')}>
                 <option value="number">按账号编号</option><option value="manual" disabled={!current.hasCustomOrder}>自定义顺序</option>
               </select><ChevronDown size={13}/></label>}
           </div>
-          {extraFilters && <div className="toolbar toolbar-extra">
-            <Filter label="标签" value={tag} onChange={setTag} options={Object.fromEntries(tags.map(tagLabel => [tagLabel, tagLabel]))}/>
-            <Filter label="Codex 连接" value={connection} onChange={setConnection} options={{
-              connected: '已连接', reauth: '需重新登录', unreachable: '检查失败', identityMismatch: '账号待确认', unlinked: '未连接',
-            }}/></div>}
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
@@ -606,7 +661,9 @@ function App() {
           <div className="table-scroller"><table>
             <thead><tr><th className="check-col"><input ref={selectAll} type="checkbox" aria-label="选择当前列表所有账号" checked={allChecked} disabled={!displayRows.length} onChange={toggleAll}/></th>
               <th><button type="button" className="sort-button" aria-label="按账号编号排序" onClick={() => current.manualOrder ? setOrder(false) : setDescending(!descending)}>账号 {!current.manualOrder && (descending ? <ArrowDown size={13}/> : <ArrowUp size={13}/>)}</button></th>
-              <th>套餐</th><th>可用状态</th><th>邮箱改绑</th><th>Codex 连接</th><th className="quota-column">额度监控</th><th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
+              <th>套餐</th><th>可用状态</th><th>邮箱改绑</th><th>Codex 连接</th>
+              {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
+              <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
             <tbody className={drag ? 'dragging-rows' : ''}>{displayRows.map((row, index) => <tr data-row={row.id} key={row.id}
               onPointerDown={event => hold(event, row.id)}
               className={[selected.has(row.id) ? 'selected-row' : '', drag?.from === row.id ? 'dragging-row' : '',
@@ -622,18 +679,21 @@ function App() {
                 <button type="button" className="identity-button" title={`查看 ${row.email}`} onClick={() => { if (!blocksClick(row.id)) setActiveId(row.id); }}>
                 <AccountAvatar account={row}/>
                 <span className="table-id"><strong>{row.email}</strong><small>{row.number}
-                  {page === 'accounts' && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
+                  {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
                   {row.tags[0] ? ' · ' + row.tags[0] : ''}</small></span></button></div></td>
               <td><PlanPill account={row}/></td><td><StatusPill account={row} now={quotaNow}/></td><td><RebindPill account={row}/></td>
-              <td><ConnectionPill account={row}/></td><td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/>
-                {page === 'review' && <small className="review-reason">{needsReview(row, current.settings.reviewDays) ? '需核验' : subscriptionExpiryDate(row) < localDay() ? '订阅已过期' : '订阅即将到期'}</small>}</td>
+              <td><ConnectionPill account={row}/></td>
+              {page === 'review' ? <td><div className="review-action">
+                <Button disabled={!!busy} onClick={() => mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
+                <Button disabled={!!busy} onClick={() => mark([row.id], 'unavailable')}>标记不可用</Button>
+              </div></td> : <td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/></td>}
               <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>)}</tbody>
           </table></div>
           {!displayRows.length && <div className="empty"><div className="section-icon">{hasFilters ? <Search size={22}/> : <BookOpen size={22}/>}</div>
             <h3>{hasFilters ? '没有符合筛选的账号' : page === 'review' ? '目前没有待复核的账号' : '还没有账号记录'}</h3>
-            {hasFilters ? <Button onClick={clearFilters}>清除筛选</Button> : page === 'accounts'
+            {!hasFilters && (page === 'accounts'
               ? <Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
-              : <Button onClick={() => go('accounts')}>查看全部账号</Button>}</div>}
+              : <Button onClick={() => go('accounts', defaultQuickFilters)}>查看全部账号</Button>)}</div>}
           <footer className="table-footer"><span>显示 {displayRows.length} / {page === 'review' ? attention.length : accounts.length} 条</span>
             <span><ShieldCheck size={14}/> 本地存储</span></footer>
         </section>}

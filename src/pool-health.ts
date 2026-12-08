@@ -1,4 +1,4 @@
-import { activeObservation, planGroup, planName, subscriptionLifetime, type Account, type QuotaSample } from './domain';
+import { activeObservation, isManuallyUnavailable, planGroup, planName, subscriptionLifetime, type Account, type QuotaSample } from './domain';
 
 const hour = 3600;
 const day = 24 * hour;
@@ -190,6 +190,7 @@ export function previewGlobalReset(data: ReturnType<typeof accountPool>, through
 export function accountPool(accounts: Account[], now: number) {
   const groups = new Map<string, Account[]>();
   for (const account of accounts) {
+    if (isManuallyUnavailable(account)) continue;
     const observation = activeObservation(account);
     const code = observation?.plan?.toLowerCase();
     const plan = code && code !== 'unknown' ? code : planGroup(account);
@@ -216,7 +217,7 @@ export function accountPool(accounts: Account[], now: number) {
     pools, short: totals('short'), week: totals('week'),
     usableShort: pools.reduce((sum, pool) => sum + pool.usableShort, 0),
     batches: [...batches.values()].sort((a, b) => a.at - b.at),
-    count: accounts.length,
+    count: pools.reduce((total, pool) => total + pool.count, 0),
     rated: pools.reduce((total, pool) => total + pool.rated, 0),
     available: pools.reduce((total, pool) => total + pool.available, 0),
     expiring: pools.reduce((total, pool) => total + pool.expiring, 0),

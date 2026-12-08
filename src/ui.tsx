@@ -6,7 +6,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import {
-  Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, LoginStage,
+  Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage,
   planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, Unlocked,
 } from './domain';
 import { AccountAvatar, QuotaMeter, ResetCard } from './quota-ui';
@@ -35,7 +35,8 @@ export function PlanPill({account}: {account: Account}) {
 
 export function StatusPill({account, now}: {account: Account; now: number}) {
   const status = effectiveStatus(account, now);
-  return <Pill dot tone={status.tone} title={account.observed ? 'Codex 核验状态' : '手动状态'}>{status.label}</Pill>;
+  const manual = isManuallyUnavailable(account) || !account.observed;
+  return <Pill dot tone={status.tone} title={manual ? '手动状态' : 'Codex 核验状态'}>{status.label}</Pill>;
 }
 
 export function RebindPill({account}: {account: Account}) {
@@ -248,6 +249,7 @@ export function Detail({account, close, edit, mark, remove, copy, pin, switchDes
   }, [clock, otp, code]);
 
   const observation = account.observed;
+  const unavailable = isManuallyUnavailable(account);
   const reported = detectedPlan(account);
   return <Modal title="账号详情" close={close} variant="detail-modal">
     <div className="modal-body detail-body">
@@ -285,33 +287,34 @@ export function Detail({account, close, edit, mark, remove, copy, pin, switchDes
         <div className="connection-panel">
           <div className="connection-title"><ConnectionPill account={account}/>
             {observation && <span>{stationTime(observation.checkedAt)}</span>}</div>
-          {!observation && <p>使用与本条记录相同的邮箱在浏览器登录 ChatGPT，授权后回到此页面。</p>}
+          {unavailable ? <p className="connection-note">账号已手动标记为不可用。可在下方「确认可用」后恢复 Codex 连接和额度检查。</p>
+            : !observation && <p>使用与本条记录相同的邮箱在浏览器登录 ChatGPT，授权后回到此页面。</p>}
           {observation && <dl>
             <div><dt>授权邮箱</dt><dd>{observation.email || '—'}</dd></div>
             <div><dt>检测到的套餐</dt><dd>{reported ? planName(reported) : '—'}</dd></div>
             <div><dt>上次成功检查</dt><dd>{formatDate(observation.lastSuccessAt, true)}</dd></div>
 
           </dl>}
-          {observation?.detail && <p className="connection-note">{observation.detail}</p>}
-          {observation?.state === 'unreachable' && <p className="connection-note">账号库解锁期间会在约 1 分钟后自动重试。</p>}
-          {observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
-          {codexReady && !signingIn && <label className="checkbox-text browser-preference">
+          {!unavailable && observation?.detail && <p className="connection-note">{observation.detail}</p>}
+          {!unavailable && observation?.state === 'unreachable' && <p className="connection-note">账号库解锁期间会在约 1 分钟后自动重试。</p>}
+          {!unavailable && observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
+          {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
             用无痕窗口打开授权
           </label>}
           {signingIn && <p className="login-progress" role="status">{loginText}</p>}
           <div className="connection-actions">
-            {codexReady && !signingIn && <Button kind="primary" disabled={busyAny || !account.hasPassword} onClick={() => connect(true)}
-              title={account.hasPassword ? '使用已保存的登录凭据在无痕窗口完成授权' : '请先保存登录密码'}>
+            {codexReady && !signingIn && <Button kind="primary" disabled={busyAny || unavailable || !account.hasPassword} onClick={() => connect(true)}
+              title={unavailable ? undefined : account.hasPassword ? '使用已保存的登录凭据在无痕窗口完成授权' : '请先保存登录密码'}>
               <Code2 size={15}/> 自动连接 Codex CLI
             </Button>}
             {signingIn ? <>
               <Button disabled={!canCancel} onClick={cancelLogin}><X size={15}/> 取消登录</Button>
               {canCopyLink && <Button onClick={copyLoginLink}><Clipboard size={15}/> 复制授权链接</Button>}
-            </> : <Button disabled={busyAny} onClick={codexReady ? () => connect(false) : jumpSettings}>
+            </> : <Button disabled={busyAny || (codexReady && unavailable)} onClick={codexReady ? () => connect(false) : jumpSettings}>
               <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : observation ? '重新连接' : '连接 Codex'}
             </Button>}
-            {observation && !signingIn && <Button disabled={busyAny || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
+            {observation && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
             {observation && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>
@@ -420,9 +423,8 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
       </select><ChevronDown size={14}/></span></label>
   );
   return <div className="settings-view">
-    <section className="settings-card settings-lock"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><div><h3>锁定与复核</h3><p>设置锁定时间、人工复核周期和应用内刷新频率。</p></div></div>
+    <section className="settings-card settings-lock"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><div><h3>锁定与刷新</h3><p>设置自动锁定时间和 Codex 刷新频率。</p></div></div>
       {select('闲置后自动锁定', 'lockMinutes', [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [30, '30 分钟'], [0, '永不']])}
-      {select('人工状态复核周期', 'reviewDays', [[7, '7 天'], [14, '14 天'], [30, '30 天'], [60, '60 天'], [90, '90 天']])}
       {select('Codex 自动刷新', 'autoRefreshMinutes', [[0, '智能（每 5 分钟）'], [15, '每 15 分钟'], [30, '每 30 分钟'], [60, '每 60 分钟']])}
       <div className="settings-row"><span className="path-info"><strong>信任此设备，记住主密码</strong>
         <small>同一 Windows 用户重新打开应用时自动解锁。</small></span>

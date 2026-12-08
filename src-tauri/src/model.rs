@@ -16,7 +16,7 @@ pub enum Plan {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Availability {
     Unchecked,
@@ -88,6 +88,8 @@ pub struct AccountInfo {
     pub previous_email: String,
     pub plan: Plan,
     pub availability: Availability,
+    #[serde(default)]
+    pub review_confirmed: bool,
     pub rebind: Rebind,
     pub rebind_date: String,
     #[serde(default)]
@@ -131,6 +133,32 @@ impl Default for Settings {
     }
 }
 
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AccountFilters {
+    pub query: String,
+    pub plan: String,
+    pub availability: String,
+    pub availabilities: Option<Vec<Availability>>,
+    pub rebind: String,
+    pub tag: String,
+    pub connection: String,
+    pub extra_filters: bool,
+    pub detailed: Option<DetailedFilters>,
+    pub review_detailed: Option<DetailedFilters>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DetailedFilters {
+    pub plans: Option<Vec<Plan>>,
+    pub availabilities: Option<Vec<Availability>>,
+    pub statuses: Option<Vec<String>>,
+    pub rebinds: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
+    pub connections: Option<Vec<String>>,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Book {
@@ -140,6 +168,8 @@ pub struct Book {
     #[serde(default)]
     pub has_custom_order: bool,
     pub settings: Settings,
+    #[serde(default)]
+    pub account_filters: AccountFilters,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_sources: Vec<crate::usage::Source>,
 }
@@ -158,6 +188,10 @@ pub struct AccountView<'a> {
 }
 
 impl Account {
+    pub fn is_manually_unavailable(&self) -> bool {
+        matches!(self.info.availability, Availability::Unavailable)
+    }
+
     pub fn view(&self) -> AccountView<'_> {
         AccountView {
             info: &self.info,
@@ -358,6 +392,10 @@ impl AccountInput {
                 .map(|date| date.min(updated_at))
                 .or(Some(updated_at))
         };
+        let review_confirmed = matches!(self.availability, Availability::Available)
+            && existing.is_some_and(|account| {
+                account.info.review_confirmed && account.info.email.eq_ignore_ascii_case(&email)
+            });
         Ok(Account {
             info: AccountInfo {
                 id: existing.map(|e| e.info.id).unwrap_or_else(Uuid::new_v4),
@@ -366,6 +404,7 @@ impl AccountInput {
                 previous_email,
                 plan: self.plan,
                 availability: self.availability,
+                review_confirmed,
                 rebind: self.rebind,
                 rebind_date: self.rebind_date,
                 renewal_date: String::new(),

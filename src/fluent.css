@@ -80,7 +80,7 @@
 }
 :where(:root[data-theme="fluent"]) .search-box:focus-within { border-color: var(--accent); box-shadow: inset 0 -1px var(--accent); }
 :where(:root[data-theme="fluent"]) .search-box input::placeholder, :where(:root[data-theme="fluent"]) .filter-select svg, :where(:root[data-theme="fluent"]) .select-wrap svg { color: var(--muted); }
-:where(:root[data-theme="fluent"]) .filter-active select, :where(:root[data-theme="fluent"]) .bulk-bar { background: var(--accent-soft); border-color: #d6e4f6; }
+:where(:root[data-theme="fluent"]) .filter-active select, :where(:root[data-theme="fluent"]) .detailed-filters-active summary, :where(:root[data-theme="fluent"]) .bulk-bar { background: var(--accent-soft); border-color: #d6e4f6; }
 :where(:root[data-theme="fluent"]) th, :where(:root[data-theme="fluent"]) .usage-table th { background: #f3f6fa; border-color: var(--line); color: var(--muted); }
 :where(:root[data-theme="fluent"]) td { color: #364253; border-color: #edf0f4; }
 :where(:root[data-theme="fluent"]) tbody tr:hover, :where(:root[data-theme="fluent"]) .selected-row, :where(:root[data-theme="fluent"]) .value-leading { background: #f2f7ff; }

@@ -8,9 +8,13 @@ export const factorLabels = { unknown: '未记录', none: '未启用', authentic
 export const connectionLabels = {
   connected: '已连接', reauth: '需重新登录', unreachable: '检查失败', identityMismatch: '账号待确认',
 } as const;
+export const statusFilterLabels = {
+  ...availabilityLabels, reauth: connectionLabels.reauth, limitReached: '额度用尽', workspaceLimited: '工作区受限',
+} as const;
 
 export type Plan = keyof typeof plans;
 export type Availability = keyof typeof availabilityLabels;
+export type StatusFilter = keyof typeof statusFilterLabels;
 export type Rebind = keyof typeof rebindLabels;
 export type TwoFactor = keyof typeof factorLabels;
 export type LoginStage = 'starting' | 'automating' | 'waiting' | 'manual' | 'finishing' | 'cancelling' | 'committing';
@@ -59,6 +63,7 @@ export interface Account {
   previousEmail: string;
   plan: Plan;
   availability: Availability;
+  reviewConfirmed?: boolean;
   rebind: Rebind;
   rebindDate: string;
   subscriptionPurchaseDate?: string;
@@ -76,7 +81,7 @@ export interface Account {
   linkProfile: string | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'reviewConfirmed'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -88,10 +93,29 @@ export interface Settings {
   autoRefreshMinutes: number;
 }
 
+export interface AccountFilters {
+  availabilities: Availability[] | null;
+  tag: string;
+  connection: string;
+  detailed: SavedDetailedFilters | null;
+  reviewDetailed: SavedDetailedFilters | null;
+}
+
+export interface DetailedFilters {
+  plans: string[] | null;
+  statuses: StatusFilter[] | null;
+  rebinds: string[] | null;
+  tags: string[] | null;
+  connections: string[] | null;
+}
+
+export type SavedDetailedFilters = DetailedFilters & {availabilities: Availability[] | null};
+
 export interface Unlocked {
   phase: 'unlocked';
   accounts: Account[];
   settings: Settings;
+  accountFilters: AccountFilters;
   codexPath: string | null;
   deviceTrusted: boolean;
   manualOrder: boolean;
@@ -106,8 +130,6 @@ export type ImportResult = { count: number; issues: {line: number; reason: strin
 export type Code = { code: string; expiresAt: number };
 
 export const seconds = () => Math.floor(Date.now() / 1000);
-export const needsReview = (account: Account, days: number) =>
-  account.verifiedAt === null || seconds() - account.verifiedAt >= days * 86400;
 
 export function localDay(offset = 0): string {
   const date = new Date();
@@ -139,11 +161,6 @@ export function subscriptionLifetime(account: Account, now: number) {
   return {label: `${Math.ceil((expiresAt - now) / 86400)} 天`, expiresAt};
 }
 
-export function needsAttention(account: Account, days: number): boolean {
-  const expiry = subscriptionExpiryDate(account);
-  return needsReview(account, days) || (!!expiry && expiry <= localDay(7));
-}
-
 export const formatDate = (value: number | null | undefined, withTime = false) => {
   if (!value) return '—';
   const date = new Date(value * 1000);
@@ -169,12 +186,22 @@ export function connectionState(account: Account): ConnectionState | undefined {
     ? 'identityMismatch' : account.observed.state;
 }
 
+export const isManuallyUnavailable = (account: Account) => account.availability === 'unavailable';
+export const isManuallyConfirmed = (account: Account) => account.reviewConfirmed && account.availability === 'available';
+
+export function needsAttention(account: Account): boolean {
+  if (isManuallyUnavailable(account) || isManuallyConfirmed(account)) return false;
+  const connection = connectionState(account);
+  return account.availability === 'unchecked' || !connection || connection === 'reauth';
+}
+
 export function activeObservation(account: Account): Observation | null {
-  return connectionState(account) === 'identityMismatch' ? null : account.observed;
+  if (isManuallyUnavailable(account) || connectionState(account) === 'identityMismatch') return null;
+  return account.observed;
 }
 
 export function detectedPlan(account: Account) {
-  const plan = activeObservation(account)?.plan;
+  const plan = connectionState(account) === 'identityMismatch' ? null : account.observed?.plan;
   return plan && plan.toLowerCase() !== 'unknown' ? plan : null;
 }
 
@@ -201,23 +228,23 @@ export function positiveResetCards(account: Account) {
   return (activeObservation(account)?.quota?.resetCards ?? 0) > 0;
 }
 
-export type AccountStatus = {label: string; availability: Availability; tone: 'good' | 'bad' | 'warm'};
+export type AccountStatus = {label: string; kind: StatusFilter; tone: 'good' | 'bad' | 'warm'};
 
 export function effectiveStatus(account: Account, time: number): AccountStatus {
   const connection = connectionState(account);
-  if (!connection) {
+  if (isManuallyUnavailable(account) || !connection) {
     const value = account.availability;
-    return {label: availabilityLabels[value], availability: value,
+    return {label: availabilityLabels[value], kind: value,
       tone: value === 'available' ? 'good' : value === 'unavailable' ? 'bad' : 'warm'};
   }
   switch (connection) {
-    case 'reauth': return {label: '需重新登录', availability: 'unavailable', tone: 'warm'};
-    case 'unreachable': return {label: '暂无法核验', availability: 'unchecked', tone: 'warm'};
-    case 'identityMismatch': return {label: '账号待确认', availability: 'unchecked', tone: 'warm'};
+    case 'reauth': return {label: statusFilterLabels.reauth, kind: 'reauth', tone: 'warm'};
+    case 'unreachable': return {label: '暂无法核验', kind: 'unchecked', tone: 'warm'};
+    case 'identityMismatch': return {label: '账号待确认', kind: 'unchecked', tone: 'warm'};
   }
   const observation = account.observed!;
   const quota = observation.quota;
-  if (!quota || quotaStale(observation, time)) return {label: '额度待刷新', availability: 'unchecked', tone: 'warm'};
+  if (!quota || quotaStale(observation, time)) return {label: '额度待刷新', kind: 'unchecked', tone: 'warm'};
   switch (quota.status) {
     case 'available': {
       const low = quota.windows.some(window => {
@@ -225,12 +252,12 @@ export function effectiveStatus(account: Account, time: number): AccountStatus {
         return (window.durationMinutes === 300 && remaining < 10) ||
           (window.durationMinutes === 10080 && remaining < 5);
       });
-      return low ? {label: '额度不足', availability: 'available', tone: 'warm'} :
-        {label: 'Codex 可用', availability: 'available', tone: 'good'};
+      return low ? {label: '额度不足', kind: 'available', tone: 'warm'} :
+        {label: 'Codex 可用', kind: 'available', tone: 'good'};
     }
-    case 'limitReached': return {label: '额度用尽', availability: 'unavailable', tone: 'bad'};
-    case 'workspaceLimited': return {label: '工作区受限', availability: 'unavailable', tone: 'bad'};
-    default: return {label: '待确认', availability: 'unchecked', tone: 'warm'};
+    case 'limitReached':
+    case 'workspaceLimited': return {label: statusFilterLabels[quota.status], kind: quota.status, tone: 'bad'};
+    default: return {label: '待确认', kind: 'unchecked', tone: 'warm'};
   }
 }
 

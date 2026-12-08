@@ -20,7 +20,9 @@ mod vault;
 mod window_behavior;
 
 use fs2::FileExt;
-use model::{now, Account, AccountInput, Availability, ConnectionState, Link, Settings};
+use model::{
+    now, Account, AccountFilters, AccountInput, Availability, ConnectionState, Link, Settings,
+};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
@@ -35,6 +37,7 @@ use vault::Vault;
 use zeroize::Zeroizing;
 
 const LOCKED: &str = "账号库已锁定，请先解锁。";
+const CODEX_ACCOUNT_UNAVAILABLE: &str = "此账号已手动标记为不可用，无法连接 Codex。";
 
 struct Inner {
     current: Option<Vault>,
@@ -70,12 +73,18 @@ struct AppState {
     device_token: PathBuf,
     inner: Mutex<Inner>,
     codex_jobs: tokio::sync::Mutex<()>,
-    login_attempt: Mutex<Option<(Uuid, Arc<login::Attempt>)>>,
+    login_attempt: Mutex<Option<PendingLogin>>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
     prices: prices::PriceStore,
     radar: radar::RadarStore,
     clipboard: Mutex<Clipboard>,
     _instance: File,
+}
+
+struct PendingLogin {
+    id: Uuid,
+    account: Uuid,
+    attempt: Arc<login::Attempt>,
 }
 
 #[derive(Default)]
@@ -143,7 +152,7 @@ impl AppState {
         match &inner.current {
             Some(vault) => json!({
                 "phase": "unlocked", "accounts": vault.book.accounts.iter().map(Account::view).collect::<Vec<_>>(),
-                "settings": vault.book.settings, "codexPath": executable,
+                "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
                 "usageSources": vault.book.usage_sources, "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order
             }),
             None => json!({
@@ -164,14 +173,17 @@ impl AppState {
             .lock()
             .ok()?
             .as_ref()
-            .filter(|(id, _)| *id == attempt)
-            .map(|(_, login)| Arc::clone(login))
+            .filter(|login| login.id == attempt)
+            .map(|login| Arc::clone(&login.attempt))
     }
 
-    fn cancel_active_login(&self) {
+    fn cancel_active_login(&self, accounts: Option<&[Uuid]>) {
         if let Ok(slot) = self.login_attempt.lock() {
-            if let Some((_, login)) = slot.as_ref() {
-                login.cancel();
+            if let Some(login) = slot
+                .as_ref()
+                .filter(|login| accounts.is_none_or(|ids| ids.contains(&login.account)))
+            {
+                login.attempt.cancel();
             }
         }
     }
@@ -364,7 +376,7 @@ async fn lock(app: AppHandle) -> Result<Value, String> {
         inner.lock();
         state.view(&inner)
     };
-    state.cancel_active_login();
+    state.cancel_active_login(None);
     state.clear_usage_cache();
     state.clear_clipboard(None);
     credential_window::close_all(&app);
@@ -394,6 +406,7 @@ fn save_account(state: State<AppState>, account: AccountInput) -> Result<Value, 
         return Err("该账号编号已存在。".into());
     }
     let id = updated.info.id;
+    let unavailable = updated.is_manually_unavailable();
     if let Some(row) = book.accounts.iter_mut().find(|e| e.info.id == id) {
         *row = updated;
     } else {
@@ -401,6 +414,9 @@ fn save_account(state: State<AppState>, account: AccountInput) -> Result<Value, 
     }
     vault.commit(&state.path, book)?;
     vault.activity();
+    if unavailable {
+        state.cancel_active_login(Some(&[id]));
+    }
     Ok(json!({ "id": id, "snapshot": state.view(&inner) }))
 }
 
@@ -417,9 +433,10 @@ fn mark_accounts(
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let time = now();
-    for id in ids {
-        let row = get_account_mut(&mut book.accounts, id)?;
+    for id in &ids {
+        let row = get_account_mut(&mut book.accounts, *id)?;
         row.info.availability = availability;
+        row.info.review_confirmed = matches!(availability, Availability::Available);
         row.info.verified_at = if matches!(availability, Availability::Unchecked) {
             None
         } else {
@@ -429,6 +446,9 @@ fn mark_accounts(
     }
     vault.commit(&state.path, book)?;
     vault.activity();
+    if matches!(availability, Availability::Unavailable) {
+        state.cancel_active_login(Some(&ids));
+    }
     Ok(state.view(&inner))
 }
 
@@ -503,6 +523,18 @@ fn save_settings(state: State<AppState>, settings: Settings) -> Result<Value, St
     vault.commit(&state.path, book)?;
     vault.activity();
     Ok(state.view(&inner))
+}
+
+#[tauri::command]
+fn save_account_filters(state: State<AppState>, filters: AccountFilters) -> Result<(), String> {
+    let mut inner = state.guard()?;
+    let vault = inner.vault()?;
+    if vault.book.account_filters != filters {
+        let mut book = vault.book.clone();
+        book.account_filters = filters;
+        vault.commit(&state.path, book)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -768,13 +800,20 @@ async fn connect_codex(
         let vault = inner.vault()?;
         vault.activity();
         let row = get_account(&vault.book.accounts, id)?;
+        if row.is_manually_unavailable() {
+            return Err(CODEX_ACCOUNT_UNAVAILABLE.into());
+        }
         if automatic && row.password.is_empty() {
             return Err("请先保存目标账号的登录密码。".into());
         }
         *state
             .login_attempt
             .lock()
-            .map_err(|_| "无法开始 Codex 登录。")? = Some((attempt, Arc::clone(&pending)));
+            .map_err(|_| "无法开始 Codex 登录。")? = Some(PendingLogin {
+            id: attempt,
+            account: id,
+            attempt: Arc::clone(&pending),
+        });
         (
             exe,
             row.info.email.clone(),
@@ -814,12 +853,16 @@ async fn connect_codex(
         let vault = inner.vault()?;
         let mut book = vault.book.clone();
         let row = get_account_mut(&mut book.accounts, id)?;
+        if row.is_manually_unavailable() {
+            return Err(CODEX_ACCOUNT_UNAVAILABLE.into());
+        }
         if !row.info.email.eq_ignore_ascii_case(&expected_email) {
             return Err("授权期间账号邮箱发生变化，请重新连接。".into());
         }
         if !pending.begin_commit() {
             return Err(login::Error::Cancelled);
         }
+        row.info.review_confirmed = false;
         row.link = Some(Link {
             profile,
             email: expected_email.clone(),
@@ -899,7 +942,9 @@ async fn disconnect_codex(state: State<'_, AppState>, id: Uuid) -> Result<Value,
     }
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
-    get_account_mut(&mut book.accounts, id)?.link = None;
+    let row = get_account_mut(&mut book.accounts, id)?;
+    row.link = None;
+    row.info.review_confirmed = false;
     vault.commit(&state.path, book)?;
     vault.activity();
     Ok(state.view(&inner))
@@ -931,6 +976,7 @@ async fn refresh_accounts(
             .book
             .accounts
             .iter()
+            .filter(|row| !row.is_manually_unavailable())
             .filter_map(|row| {
                 let link = row.link.as_ref()?;
                 if requested
@@ -999,7 +1045,7 @@ async fn refresh_accounts(
             let Some((email, profile, observation)) = results.remove(&row.info.id) else {
                 continue;
             };
-            if !row.info.email.eq_ignore_ascii_case(&email) {
+            if row.is_manually_unavailable() || !row.info.email.eq_ignore_ascii_case(&email) {
                 continue;
             }
             if let Some(link) = row.link.as_mut().filter(|link| link.profile == profile) {
@@ -1014,6 +1060,11 @@ async fn refresh_accounts(
                 }
                 let cutoff = now().saturating_sub(7 * 86_400);
                 link.quota_history.retain(|sample| sample.0 >= cutoff);
+                if matches!(observation.state, ConnectionState::Reauth)
+                    && !matches!(link.observation.state, ConnectionState::Reauth)
+                {
+                    row.info.review_confirmed = false;
+                }
                 link.observation = observation;
             }
         }
@@ -1066,7 +1117,7 @@ fn main() {
                         std::mem::take(&mut inner.notify_lock)
                     });
                     if expired {
-                        state.cancel_active_login();
+                        state.cancel_active_login(None);
                         state.clear_usage_cache();
                         state.clear_clipboard(None);
                         credential_window::close_all(&handle);
@@ -1095,6 +1146,7 @@ fn main() {
             mark_accounts,
             remove_account,
             save_settings,
+            save_account_filters,
             reveal_password,
             read_totp,
             copy_credential,

@@ -82,6 +82,30 @@ async function waitForRequest() {
 }
 
 await button('查看 GPT-001 详情').click();
+const accountId = email => page.evaluate(async email => {
+  const snapshot = await window.__TAURI_INTERNALS__.invoke('snapshot');
+  return snapshot.accounts.find(account => account.email === email).id;
+}, email);
+const atlasId = await accountId('atlas@example.com');
+assert(await button('重新连接').isDisabled());
+for (const automatic of [false,true]) {
+  const error = await page.evaluate(async ({id, automatic}) => {
+    try {
+      await window.__TAURI_INTERNALS__.invoke('connect_codex', {id,attempt:crypto.randomUUID(),privateWindow:true,automatic});
+      return '';
+    } catch (reason) { return String(reason); }
+  }, {id:atlasId,automatic});
+  assert.match(error,/手动标记为不可用/);
+}
+assert.deepEqual((await readdir(profileRoot)).sort(),accounts.sort());
+const paused = await page.evaluate(async id => {
+  const snapshot = await window.__TAURI_INTERNALS__.invoke('refresh_accounts', {ids:[id],automatic:false});
+  return snapshot.accounts.find(account => account.id === id);
+}, atlasId);
+assert(paused.linkProfile);
+assert.equal(paused.observed.quota,null);
+await button('确认可用').click();
+await details.getByLabel('用无痕窗口打开授权').waitFor();
 assert(await details.getByLabel('用无痕窗口打开授权').isChecked());
 await details.getByRole('button',{name:'刷新',exact:true}).click();
 await card.waitFor();
@@ -128,6 +152,17 @@ await writeFile(join(profileRoot,'simulate-automatic-login'),'');
 
 await automatic.click();
 await waitForRequest();
+const havenId = await accountId('haven@example.com');
+await page.evaluate(id => window.__TAURI_INTERNALS__.invoke('mark_accounts', {ids:[id],availability:'unavailable'}),havenId);
+await automatic.waitFor();
+await details.getByText('不可用',{exact:true}).waitFor();
+assert(await automatic.isDisabled());
+assert(await button('连接 Codex').isDisabled());
+assert.deepEqual((await readdir(profileRoot)).filter(name => name !== 'simulate-automatic-login').sort(),accounts.sort());
+await button('确认可用').click();
+
+await automatic.click();
+await waitForRequest();
 await details.getByText('请在无痕窗口继续授权。若窗口未打开，可以复制链接。',{exact:true}).waitFor();
 await button('复制授权链接').waitFor();
 await button('取消登录').click();
@@ -147,5 +182,5 @@ await writeFile(join(linkedProfile,'complete-login.txt'),'haven@example.com');
 await details.getByText('已绑定 Codex 账号，请查看额度与连接状态。',{exact:true}).waitFor();
 await details.getByText('已连接',{exact:true}).waitFor();
 
-console.log('PASS: packaged app manual cancellation, automatic CLI fallback and cancellation, mismatched identity rejection, matching identity link');
+console.log('PASS: unavailable accounts reject CLI login and cancel pending authorization, manual and automatic login cancellation, identity checks');
 process.exit(0);

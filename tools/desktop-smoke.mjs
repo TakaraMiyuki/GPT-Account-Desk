@@ -49,7 +49,7 @@ async function fixture() {
     {email:'bay@example.com', manualPlan:'edu', manualStatus:'available', plan:'edu',
       short:25, week:35, cards:0, weekDays:5},
   ] : [
-    {email: 'atlas@example.com', manualPlan:'free', manualStatus:'unavailable', plan:'pro',
+    {email: 'atlas@example.com', manualPlan:'free', manualStatus:'available', plan:'pro',
       short:32, week:53, cards:2, renewal:-27},
     {email: 'lumen@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
       short:100, week:23, cards:0, reached:'rate_limit_reached'},
@@ -128,7 +128,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
       rebindDate:'',renewalDate:settings.renewal === undefined ? '' : day(settings.renewal),
       ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
-      twoFactor:'none',notes:'用于验证的模拟账号',tags:[],
+      twoFactor:'none',notes:'用于验证的模拟账号',tags:mode === 'fixture' && index === 0 ? ['筛选测试'] : [],
       verifiedAt:settings.manualStatus==='unchecked'?null:now,updatedAt:now,
       password:mode === 'fixture' && index === 0 ? 'mock-login-password' : '',
       totp:mode === 'fixture' && index === 0 ? 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' : '',link});
@@ -166,6 +166,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     {id:randomUUID(),accountId:null,folder:mixed}
   ];
   const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
+    ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
+      detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
     settings:{lockMinutes:5,reviewDays:30,autoRefreshMinutes:0}}));
   const nonce = randomBytes(12);
   const salt = randomBytes(16);
@@ -540,17 +542,79 @@ if (mode === 'empty') {
 }
 
 await button('账号枢纽').click();
+const accountSearch = page.getByRole('textbox',{name:'搜索账号',exact:true});
+const quickFilter = label => page.getByRole('combobox',{name:label+'筛选',exact:true});
+const panelToggle = page.locator('.detailed-filters summary');
+const detailedPanel = page.getByRole('region',{name:'详细筛选',exact:true});
+const detailChoice = (group,name) => detailedPanel.getByRole('group',{name:group,exact:true}).getByRole('checkbox',{name,exact:true});
+const statusChoice = name => detailChoice('状态',name);
+const resetDetailed = detailedPanel.getByRole('button',{name:'恢复默认',exact:true});
+const goReview = () => page.getByRole('navigation').getByRole('button',{name:/^待复核/}).click();
+const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr');
+const accountRow = email => accountRows.filter({hasText:email});
+assert.equal(await accountSearch.inputValue(),'');
+for (const name of ['套餐','状态','改绑']) assert.equal(await quickFilter(name).inputValue(),'');
+await detailedPanel.waitFor({state:'hidden'});
+await panelToggle.click();
+assert(await statusChoice('可用').isChecked());
+assert(await statusChoice('待核验').isChecked());
+assert(!await statusChoice('不可用').isChecked());
+for (const status of ['需重新登录','额度用尽','工作区受限']) assert(await statusChoice(status).isChecked());
+assert(await detailChoice('标签','筛选测试').isChecked());
+assert(!await detailChoice('标签','无标签').isChecked());
+assert(!await detailChoice('Codex 连接','未连接').isChecked());
+await resetDetailed.click();
+await page.keyboard.press('Escape');
+await detailedPanel.waitFor({state:'hidden'});
 await page.getByText('Codex 可用',{exact:true}).first().waitFor();
 await page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('Codex 可用',{exact:true}).waitFor();
 const warning = page.locator('tbody tr').filter({hasText:'poppy@example.com'}).getByText('额度不足',{exact:true});
 await warning.waitFor();
 assert(await warning.evaluate(el => el.classList.contains('tone-warm')));
-await page.getByRole('navigation').getByRole('button',{name:/^待复核/}).click();
+await goReview();
 assert.equal(await button('新增账号').count(),0);
-for (const email of ['atlas@example.com', 'haven@example.com']) {
-  await page.locator('tbody tr').filter({hasText:email}).getByText('订阅即将到期',{exact:true}).waitFor();
+const review = page.getByRole('region',{name:'待复核列表'});
+const reviewRow = email => review.locator('tbody tr').filter({hasText:email});
+await review.getByRole('columnheader',{name:'人工确认',exact:true}).waitFor();
+assert.equal(await review.getByRole('columnheader',{name:'额度监控',exact:true}).count(),0);
+assert.equal(await review.getByRole('progressbar').count(),0);
+assert.equal(await reviewRow('atlas@example.com').count(),0);
+assert.equal(await reviewRow('lumen@example.com').count(),0);
+const reauthRow = reviewRow('mira@example.com');
+await reauthRow.getByText('需重新登录',{exact:true}).first().waitFor();
+const unlinkedRow = reviewRow('haven@example.com');
+await unlinkedRow.getByText('未连接',{exact:true}).waitFor();
+for (const row of [reviewRow('poppy@example.com'),reauthRow]) {
+  await row.getByRole('button',{name:'确认可用',exact:true}).click();
+  await row.waitFor({state:'hidden'});
 }
+await unlinkedRow.getByRole('button',{name:'标记不可用',exact:true}).click();
+await unlinkedRow.waitFor({state:'hidden'});
+await review.getByRole('heading',{name:'目前没有待复核的账号',exact:true}).waitFor();
 await button('账号枢纽').click();
+const needsLogin = accountRow('mira@example.com');
+const exhausted = accountRow('lumen@example.com');
+const manuallyUnavailable = accountRow('haven@example.com');
+await accountRow('poppy@example.com').getByText('额度不足',{exact:true}).waitFor();
+assert.equal(await needsLogin.getByTitle('Codex 核验状态').textContent(),'需重新登录');
+assert.equal(await exhausted.getByTitle('Codex 核验状态').textContent(),'额度用尽');
+await manuallyUnavailable.getByText('不可用',{exact:true}).waitFor();
+await manuallyUnavailable.locator('.avatar-unavailable').waitFor();
+await quickFilter('状态').selectOption('unavailable');
+assert.equal(await accountRows.count(),1);
+await manuallyUnavailable.waitFor();
+await quickFilter('状态').selectOption('reauth');
+assert.equal(await accountRows.count(),1);
+await needsLogin.waitFor();
+await quickFilter('状态').selectOption('');
+await panelToggle.click();
+await statusChoice('不可用').uncheck();
+await manuallyUnavailable.waitFor({state:'hidden'});
+await needsLogin.waitFor();
+await exhausted.waitFor();
+await resetDetailed.click();
+await page.keyboard.press('Escape');
+await detailedPanel.waitFor({state:'hidden'});
 await button('查看 GPT-001 详情').click();
 await reset.getByText('2',{exact:false}).first().waitFor();
 assert.equal(await reset.locator('.reset-card-count').textContent(),'2张');
@@ -619,6 +683,35 @@ for (const id of ['GPT-002','GPT-003','GPT-005']) {
   assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isDisabled());
   await button('关闭').click();
 }
+await button('使用价值').click();
+const atlasRank = page.getByRole('region',{name:'Pro 使用价值排行'}).getByText('atlas@example.com',{exact:true});
+await atlasRank.waitFor();
+await button('查看 GPT-001 详情').click();
+await button('标记不可用').click();
+await dialog.getByText('不可用',{exact:true}).waitFor();
+assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isDisabled());
+assert(await connectionSection.getByRole('button',{name:'重新连接',exact:true}).isDisabled());
+assert(await connectionSection.getByRole('button',{name:'刷新',exact:true}).isDisabled());
+assert.equal(await connectionSection.getByRole('progressbar').count(),0);
+assert.equal(await reset.count(),0);
+await button('关闭').click();
+assert.equal(await page.getByText('atlas@example.com',{exact:true}).count(),0);
+await button('仪表盘').click();
+assert.equal(await page.getByLabel('Pro 账号池',{exact:true}).count(),0);
+await button('账号枢纽').click();
+const unavailableAtlas = page.locator('tbody tr').filter({hasText:'atlas@example.com'});
+assert.equal(await unavailableAtlas.locator('.avatar').evaluate(el => getComputedStyle(el).backgroundColor),'rgb(229, 229, 229)');
+assert.equal(await unavailableAtlas.locator('.avatar-gold').count(),0);
+assert.equal(await unavailableAtlas.getByRole('progressbar').count(),0);
+await button('查看 GPT-001 详情').click();
+await button('确认可用').click();
+await reset.waitFor();
+assert(await connectionSection.getByRole('button',{name:'重新连接',exact:true}).isEnabled());
+await button('关闭').click();
+await button('使用价值').click();
+await atlasRank.waitFor();
+await button('账号枢纽').click();
+
 await button('查看 GPT-001 详情').click();
 await button('编辑账号').click();
 const rebind = page.getByLabel('邮箱改绑',{exact:true});
@@ -801,6 +894,62 @@ await chart.hover({position:{x:25,y:70}});
 await button('渠道原').waitFor();
 await button('设置与备份').click();
 await appearance.selectOption('green');
+await button('账号枢纽').click();
+const uncheckedRow = accountRow('haven@example.com');
+const hiddenRow = accountRow('mira@example.com');
+const goRow = accountRow('poppy@example.com');
+await uncheckedRow.getByRole('checkbox').check();
+await button('标记待核验').click();
+await uncheckedRow.getByText('待核验',{exact:true}).waitFor();
+await hiddenRow.getByRole('checkbox').check();
+await button('标记不可用').click();
+await hiddenRow.getByText('不可用',{exact:true}).waitFor();
+await quickFilter('状态').selectOption('unavailable');
+await hiddenRow.waitFor();
+await uncheckedRow.waitFor({state:'hidden'});
+await quickFilter('状态').selectOption('');
+assert.equal(await button('恢复默认').count(),0);
+await panelToggle.click();
+assert(await statusChoice('可用').isChecked());
+assert(await statusChoice('待核验').isChecked());
+assert(await detailChoice('改绑','原生').isChecked());
+assert(await detailChoice('标签','无标签').isChecked());
+assert(await detailChoice('Codex 连接','已连接').isChecked());
+await statusChoice('不可用').uncheck();
+await hiddenRow.waitFor({state:'hidden'});
+await uncheckedRow.waitFor();
+await accountRow('atlas@example.com').waitFor();
+await detailChoice('套餐','Go').uncheck();
+await goRow.waitFor({state:'hidden'});
+await screenshot('detailed-filters.png');
+await page.keyboard.press('Escape');
+await detailedPanel.waitFor({state:'hidden'});
+const quickChoices = [['套餐','pro'], ['状态','available'], ['改绑','native']];
+for (const [name,value] of quickChoices) await quickFilter(name).selectOption(value);
+await accountSearch.fill('atlas@example.com');
+await accountRow('atlas@example.com').waitFor();
+assert.equal(await accountRows.count(),1);
+await goReview();
+assert.equal(await accountSearch.inputValue(),'');
+await panelToggle.click();
+assert(await statusChoice('不可用').isChecked());
+await detailedPanel.getByRole('heading',{name:'详细筛选',exact:true}).waitFor();
+await reviewRow('haven@example.com').waitFor();
+await button('账号枢纽').click();
+assert.equal(await accountSearch.inputValue(),'');
+for (const [name] of quickChoices) assert.equal(await quickFilter(name).inputValue(),'');
+await detailedPanel.waitFor({state:'hidden'});
+await hiddenRow.waitFor({state:'hidden'});
+await goRow.waitFor({state:'hidden'});
+await page.getByRole('button',{name:/^全部账号/}).click();
+assert.equal(await accountSearch.inputValue(),'');
+await goRow.waitFor();
+await hiddenRow.waitFor();
+await button('账号枢纽').click();
+await hiddenRow.waitFor({state:'hidden'});
+for (const [name,value] of quickChoices) await quickFilter(name).selectOption(value);
+await accountSearch.fill('atlas@example.com');
+
 await button('锁定账号库').click();
 await heading('解锁账号库').waitFor();
 assert.equal(await page.locator('.window-frame .local-badge').count(),0);
@@ -808,5 +957,45 @@ await page.reload();
 await heading('解锁账号库').waitFor();
 assert.equal(await backdrop(),'rgb(247, 248, 243)');
 assert.equal(await page.getByRole('table',{name:'请求日志'}).count(),0);
-console.log('PASS: combined floating credentials, vault lock, automatic Codex retry, isolated startup settings, quota, usage and prices');
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await button('账号枢纽').click();
+assert.equal(await accountSearch.inputValue(),'');
+for (const [name] of quickChoices) assert.equal(await quickFilter(name).inputValue(),'');
+await page.getByRole('button',{name:/^全部账号/}).click();
+await goRow.getByText('额度不足',{exact:true}).waitFor();
+await button('账号枢纽').click();
+await detailedPanel.waitFor({state:'hidden'});
+await hiddenRow.waitFor({state:'hidden'});
+await goRow.waitFor({state:'hidden'});
+await accountSearch.fill('haven@example.com');
+await panelToggle.click();
+assert(await statusChoice('待核验').isChecked());
+assert(await statusChoice('可用').isChecked());
+assert(!await statusChoice('不可用').isChecked());
+assert(!await detailChoice('套餐','Go').isChecked());
+await resetDetailed.click();
+assert.equal(await accountSearch.inputValue(),'haven@example.com');
+assert(await statusChoice('不可用').isChecked());
+assert(await detailChoice('套餐','Go').isChecked());
+await accountSearch.click();
+await detailedPanel.waitFor({state:'hidden'});
+assert.equal(await accountRows.count(),1);
+await button('清空搜索').click();
+assert.equal(await accountSearch.inputValue(),'');
+await hiddenRow.waitFor();
+await goRow.waitFor();
+await button('锁定账号库').click();
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await button('账号枢纽').click();
+assert.equal(await accountSearch.inputValue(),'');
+await detailedPanel.waitFor({state:'hidden'});
+await panelToggle.click();
+for (const name of ['待核验','可用','不可用']) assert(await statusChoice(name).isChecked());
+assert(await detailChoice('套餐','Go').isChecked());
+assert(await detailChoice('标签','筛选测试').isChecked());
+assert(await detailChoice('Codex 连接','已连接').isChecked());
+await hiddenRow.waitFor();
+console.log('PASS: Codex status priority, manual-only unavailable filters, both review actions, persisted filters, quota, usage and prices');
 await browser.close();

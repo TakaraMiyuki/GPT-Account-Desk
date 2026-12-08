@@ -1,6 +1,6 @@
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { accountValue } from './account-value';
-import { formatDate, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
+import { formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
 import { QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { Button } from './ui';
 
@@ -23,6 +23,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
   const groups = new Map<string, {account: Account; value: Ranked}[]>();
   const other: {account: Account; state: string; reason: string}[] = [];
   for (const account of accounts) {
+    if (isManuallyUnavailable(account)) continue;
     const value = accountValue(account, now);
     if (value.kind === 'ranked') {
       const group = groups.get(value.plan) ?? [];

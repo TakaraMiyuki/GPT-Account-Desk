@@ -96,7 +96,7 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
       <QuotaCard title="五小时窗额度" window={quota.short} usable={data.rated ? quota.usableShort : null} count={data.count} preview={!!selected}/>
       <QuotaCard title="周窗额度" window={quota.week} usable={null} count={data.count} preview={!!selected} weekly/>
       <div className="pool-counts">
-        <div><Users size={17}/><span>账号总数</span><strong>{data.count}</strong></div>
+        <div><Users size={17}/><span>账号总数</span><strong>{accounts.length}</strong></div>
         <div><ShieldCheck size={17}/><span>当前可用</span><strong>{data.rated ? data.available : '—'}</strong></div>
         <div><Clock3 size={17}/><span>7 天内到期</span><strong>{data.expiring}</strong></div>
       </div>
@@ -146,7 +146,7 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
     <section className="pool-surface pool-plan-list" aria-label="各套餐容量">
       <header className="pool-panel-title"><Gauge size={18}/><h2>各套餐容量</h2></header>
       {data.pools.map(pool => <PoolRow key={pool.plan} pool={pool}/>)}
-      {!data.count && <p className="pool-footnote">添加账号并连接 Codex 后即可查看额度。</p>}
+      {!data.count && <p className="pool-footnote">{accounts.length ? '暂无参与额度统计的账号。' : '添加账号并连接 Codex 后即可查看额度。'}</p>}
     </section>
     <details className="pool-surface pool-method">
       <summary>健康度和大盘评级怎么算</summary>

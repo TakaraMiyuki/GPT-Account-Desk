@@ -1,6 +1,6 @@
 import { Ticket } from 'lucide-react';
 import { recentUseSeconds } from './account-value';
-import { Account, activeObservation, cardsStale, formatDate, planGroup, positiveResetCards, quotaStale } from './domain';
+import { Account, activeObservation, cardsStale, formatDate, isManuallyUnavailable, planGroup, positiveResetCards, quotaStale } from './domain';
 
 export function QuotaUseBadge({at, now}: {at: number | undefined; now: number}) {
   if (!at || now >= at + recentUseSeconds) return null;
@@ -12,6 +12,7 @@ export function QuotaUseBadge({at, now}: {at: number | undefined; now: number}) 
 }
 
 export function AccountAvatar({account}: {account: Account}) {
+  if (isManuallyUnavailable(account)) return <span className="avatar avatar-unavailable">{account.email[0]?.toUpperCase()}</span>;
   const gold = positiveResetCards(account) ? ' avatar-gold' : '';
   return <span className={`avatar avatar-${planGroup(account)}${gold}`}
     title={gold ? '已记录重置卡' : undefined}>{account.email[0]?.toUpperCase()}</span>;
@@ -43,6 +44,7 @@ function until(time: number | null, now: number, compact: boolean) {
 }
 
 export function QuotaMeter({account, now, compact = false}: {account: Account; now: number; compact?: boolean}) {
+  if (isManuallyUnavailable(account)) return <span className="quota-empty">—</span>;
   const observation = activeObservation(account);
   const windows = observation?.quota?.windows ?? [];
   if (!windows.length) return <span className="quota-empty" title={observation?.detail ?? undefined}>
