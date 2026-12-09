@@ -51,6 +51,13 @@ pub async fn fill_browser_login(
     if authorization_url.is_some_and(|url| !is_oauth_issuer_url(url)) {
         return Err("授权链接的来源无法确认。".into());
     }
+    let (browser_wait_seconds, total_seconds) = if authorization_url.is_some() {
+        // The CLI owns the OAuth attempt and cancels it after 180 seconds.
+        (150, 175)
+    } else {
+        // Allow time for desktop sign-out, OAuth handoff and identity verification.
+        (180, 285)
+    };
 
     let system = std::env::var_os("SystemRoot").ok_or("找不到 Windows PowerShell。")?;
     let powershell =
@@ -90,11 +97,13 @@ pub async fn fill_browser_login(
     struct Request<'a> {
         email: &'a str,
         authorization_url: Option<&'a str>,
+        browser_wait_seconds: u64,
     }
     let mut request = Zeroizing::new(
         serde_json::to_vec(&Request {
             email,
             authorization_url,
+            browser_wait_seconds,
         })
         .map_err(|_| "无法准备自动登录。")?,
     );
@@ -245,7 +254,7 @@ pub async fn fill_browser_login(
                 }
                 Some("identity") => {
                     return Err(
-                        "登录流程已提交，尚未在 Codex 菜单核对到目标邮箱。请确认当前账号。".into(),
+                        "登录流程已提交，尚未核对到目标邮箱。如果 Codex 显示欢迎页，请完成引导后在个人资料中确认当前账号。".into(),
                     )
                 }
                 Some("unsupported") | None => {
@@ -255,7 +264,7 @@ pub async fn fill_browser_login(
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(140), flow)
+    tokio::time::timeout(Duration::from_secs(total_seconds), flow)
         .await
         .map_err(|_| "自动换号已超时，请检查 Codex 或浏览器的登录状态。")?
 }
