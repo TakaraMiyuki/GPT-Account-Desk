@@ -1,9 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
-import { ArrowDown, ArrowUp, Coins, Package, RefreshCw } from 'lucide-react';
+import { ArrowDown, ArrowDownRight, ArrowUp, Coins, Package, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import { type PriceFeed, type MerchantSource, type PricePoint } from './price-feed';
 import { Button } from './ui';
 import { UsageCharts, type UsagePoint } from './usage-charts';
+import type { MarketGap } from './market-chart';
 
 const money = new Intl.NumberFormat('zh-CN', {style: 'currency', currency: 'CNY'});
 const count = new Intl.NumberFormat('zh-CN');
@@ -12,6 +13,7 @@ const price = (value: number | null | undefined) => value == null ? '—' : mone
 const number = (value: number | null | undefined) => value == null ? '—' : count.format(value);
 const time = (value: number) => fullTime.format(value * 1000);
 const filterKey = 'account-desk:exclude-self-hosted-prices';
+const maximumSnapshotInterval = 30 * 60;
 const pricePeriods = [
   {seconds: 0, label: '分时'}, {seconds: 900, label: '15 分钟'}, {seconds: 1800, label: '30 分钟'},
   {seconds: 3600, label: '60 分钟'}, {seconds: 14400, label: '4 小时'}, {seconds: 86400, label: '日 K'},
@@ -35,23 +37,34 @@ function bucketTime(at: number, period: number) {
 
 type DisplayedSample = ReturnType<typeof displayedQuote> & {time: number};
 
-function priceCandles(samples: DisplayedSample[], period: number) {
+function priceGaps(samples: DisplayedSample[], now: number): MarketGap[] {
+  return samples.flatMap(({time: start}, index) => {
+    const end = samples[index + 1]?.time ?? now;
+    return end - start > maximumSnapshotInterval ? [{start, end, label: `${time(start)} – ${time(end)} · 未采样`}] : [];
+  });
+}
+
+function priceCandles(samples: DisplayedSample[], period: number, gapStarts: ReadonlySet<number>) {
   const details = new Map<string, MerchantSource>();
   const series: UsagePoint[] = [];
   let low = Infinity, high = -Infinity;
   let previousPrice: number | null = null;
+  let previousTime: number | undefined;
   let current: UsagePoint | undefined;
   const makePoint = (at: number): UsagePoint => ({key: String(at), time: at, label: time(at), value: null});
   for (const {time: sampleTime, value, source} of samples) {
     const at = bucketTime(sampleTime, period);
+    const followsGap = previousTime !== undefined && gapStarts.has(previousTime);
     if (current?.time !== at) {
-      if (current?.time !== undefined && at - current.time > period * 1.04) {
-        series.push(makePoint(current.time + period));
+      if (current?.time !== undefined && (followsGap || at - current.time > period * 1.04)) {
+        series.push({...makePoint(Math.min(current.time + period, at)), key: `gap:${at}`, endpoint: true});
         previousPrice = null;
       }
       current = makePoint(at);
       series.push(current);
     }
+    previousTime = sampleTime;
+    if (followsGap) previousPrice = null;
     if (value === null) {
       previousPrice = null;
       continue;
@@ -74,7 +87,7 @@ function priceCandles(samples: DisplayedSample[], period: number) {
   return {series, details, candleRange};
 }
 
-function observedPrices(samples: DisplayedSample[]) {
+function observedPrices(samples: DisplayedSample[], gapStarts: ReadonlySet<number>) {
   const series: UsagePoint[] = [];
   const durations = new Map<number, number>();
   const details = new Map<string, MerchantSource>();
@@ -83,9 +96,10 @@ function observedPrices(samples: DisplayedSample[]) {
   let priceSince = 0;
   const lastTime = samples.at(-1)?.time;
   for (const [index, {time: at, value, source}] of samples.entries()) {
+    const endsAtGap = gapStarts.has(at);
     if (value !== previousPrice) priceSince = at;
     if (value !== null) {
-      const until = samples[index + 1]?.time ?? at;
+      const until = endsAtGap ? at : samples[index + 1]?.time ?? at;
       durations.set(value, Math.max(durations.get(value) ?? 0, until - priceSince));
     }
     if (index === 0 || value !== previousPrice || source?.id !== previousSource?.id) {
@@ -93,8 +107,9 @@ function observedPrices(samples: DisplayedSample[]) {
       series.push({key, time: at, label: time(at), value});
       if (source) details.set(key, source);
     }
-    previousPrice = value;
-    previousSource = source;
+    if (endsAtGap) series.push({key: `gap:${at}`, time: at, value: null, endpoint: true});
+    previousPrice = endsAtGap ? null : value;
+    previousSource = endsAtGap ? undefined : source;
   }
   const last = series.at(-1);
   if (last && lastTime !== undefined && last.time !== lastTime) {
@@ -119,6 +134,7 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
   const [windowDays, setWindowDays] = useState(1);
   const [period, setPeriod] = useState(1800);
   const [excludeSelfHosted, setExcludeSelfHosted] = useState(() => localStorage.getItem(filterKey) === 'true');
+  const [offerPrice, setOfferPrice] = useState<number | null>(null);
   const [minimum, setMinimum] = useState('');
   const [maximum, setMaximum] = useState('');
   const [sourceError, setSourceError] = useState('');
@@ -129,8 +145,10 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
   const current = data?.current;
   const samples = (data?.history ?? []).filter(sample => sample.time >= from && sample.time <= now)
     .map(sample => ({time: sample.time, ...displayedQuote(sample, excludeSelfHosted)}));
-  const {series, durations, details} = observedPrices(samples);
-  const candles = period ? priceCandles(samples, period) : null;
+  const gaps = priceGaps(samples, now);
+  const gapStarts = new Set(gaps.map(gap => gap.start));
+  const {series, durations, details} = observedPrices(samples, gapStarts);
+  const candles = period ? priceCandles(samples, period, gapStarts) : null;
   const chartPoints = candles?.series ?? series;
   const chartDetails = candles?.details ?? details;
   const values = Array.from(durations.keys());
@@ -144,15 +162,34 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
   const inStock = visible.filter(offer => offer.available);
   const known = inStock.filter(offer => offer.stock !== null);
   const stockTotal = known.length ? known.reduce((total, offer) => total + (offer.stock ?? 0), 0) : null;
+  const quote = displayedQuote(current, excludeSelfHosted);
   const cards = [
-    {label: '最新最低价', value: price(displayedQuote(current, excludeSelfHosted).value), Icon: Coins},
+    {label: '最新最低价', value: price(quote.value), Icon: Coins},
     {label: '区间谷价', value: price(low), range: low === null ? undefined : durationLabel(durations.get(low)), Icon: ArrowDown},
     {label: '区间峰价', value: price(high), range: high === null ? undefined : durationLabel(durations.get(high)), Icon: ArrowUp},
     {label: '全部有货报价', value: number(current?.inStockCount), Icon: Package},
   ];
+  const stockLevels = new Map<number,number>();
+  for (const offer of visible) if (offer.available) stockLevels.set(offer.price,(stockLevels.get(offer.price) ?? 0)+1);
 
-  return <div className="usage-layout price-layout">
-    <section className="usage-panel">
+  const deepestLevel = Math.max(1,...stockLevels.values());
+  const position = low !== null && high !== null && quote.value !== null
+    ? high === low ? 50 : Math.max(0,Math.min(100,100*(quote.value-low)/(high-low))) : null;
+  return <div className="usage-layout price-layout exchange">
+    <header className="quote-board">
+      <div className="quote-name"><h1>价格监控</h1><p>ChatGPT Plus <span>/</span> 人民币行情</p></div>
+      <div className="quote-range"><div><span>区间价格位置</span><small>{windowDays===1 ? '24 小时' : '7 天'}</small></div>
+        <div className="range-rail">{position!==null && <i style={{left:position+'%'}}/>}</div>
+        <div><small>{price(low)}</small><small>{price(high)}</small></div></div>
+      <section className="quote-strip" aria-label="价格概览">
+      {cards.map(({label, value, range, Icon}) => <div key={label} className="stat-card usage-stat">
+        <div className="stat-icon stat-green"><Icon size={18}/></div><div className="stat-copy"><span>{label}</span><strong>{value}</strong>{range && <small>{range}</small>}</div>
+      </div>)}
+    </section>
+      <footer><span>{quote.source?.name ?? '暂无最低价渠道'}</span>
+        <button type="button" onClick={()=>document.getElementById('stock-depth')?.scrollIntoView({block:'start'})}>查看库存深度 <ArrowDownRight size={15}/></button></footer>
+    </header>
+    <section className="usage-panel quote-controls">
       <div className="usage-toolbar">
         <div className="usage-switch" role="group" aria-label="价格时间范围">
           <button type="button" aria-pressed={windowDays === 1} onClick={() => setWindowDays(1)}>近 24 小时</button>
@@ -174,23 +211,17 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
       {error && <p className="usage-note text-bad" role="alert">{error}{current && ' 正在显示上次保存的报价。'}</p>}
     </section>
 
-    <section className="stats-grid" aria-label="价格概览">
-      {cards.map(({label, value, range, Icon}) => <div key={label} className="stat-card usage-stat">
-        <div className="stat-icon stat-green"><Icon size={18}/></div><div className="stat-copy"><span>{label}</span><strong>{value}</strong>{range && <small>{range}</small>}</div>
-      </div>)}
-    </section>
-
-    <section className="usage-panel">
+    <section className="usage-panel market-history">
       <div className="usage-heading price-chart-heading"><h2>最低报价走势</h2>
         <div className="market-periods" role="group" aria-label="走势图周期">
           {pricePeriods.map(choice => <button type="button" key={choice.seconds} aria-pressed={period === choice.seconds}
             onClick={() => setPeriod(choice.seconds)}>{choice.label}</button>)}
         </div>
       </div>
-      <p className="usage-note">{period ? 'K 线按周期内实际报价计算开、高、低、收。' : '最低价或商家变化时标点。'}峰谷持续时间统计到最后一份快照。</p>
+      <p className="usage-note">{period ? 'K 线按周期内实际报价计算开、高、低、收。' : '最低价或商家变化时标点。'}{gaps.length ? '灰底表示超过 30 分钟没有新快照，峰谷持续时间在断档处重新计算。' : '峰谷持续时间统计到最后一份快照。'}</p>
       {excludeSelfHosted && <p className="usage-note">原最低价来自自建卡网时，顺延至同一快照内最低的非自建卡网有货报价。缺少候补报价的时段留空。</p>}
       {chartPoints.some(point => point.value !== null) ? <UsageCharts key={`${windowDays}:${period}:${excludeSelfHosted}`} points={chartPoints} format={price}
-        axisFormat={price} metric="最低报价" mode="line" hourly={false} step candleRange={candles?.candleRange} detail={point => {
+        axisFormat={price} metric="最低报价" mode="line" hourly={false} step candleRange={candles?.candleRange} marketGaps={gaps} detail={point => {
           const source = chartDetails.get(point.key);
           return <>{point.candle && <> 收 · 开 {price(point.candle.open)} · 高 {price(point.candle.high)} · 低 {price(point.candle.low)}</>}
             {source ? <> · {source.url ? <button type="button" className="price-source-link"
@@ -200,24 +231,24 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
         }}/>: <p className="usage-empty">{samples.length ? '所选时间内暂无符合条件的报价。' : '所选时间内暂无本地快照。'}</p>}
     </section>
 
-    <section className="usage-panel" aria-label="价格与库存">
+    <section id="stock-depth" className="usage-panel stock-book" aria-label="价格与库存">
       <div className="usage-heading price-stock-heading"><h2>价位内库存</h2>
         <div className="price-inputs">
           <label>最低价 <input type="number" min="0" step="0.01" inputMode="decimal" placeholder="不限" value={minimum} onChange={event => setMinimum(event.target.value)}/></label>
           <label>最高价 <input type="number" min="0" step="0.01" inputMode="decimal" placeholder="不限" value={maximum} onChange={event => setMaximum(event.target.value)}/></label>
         </div>
       </div>
+      {stockLevels.size > 0 && <div className="offer-ladder" role="group" aria-label="按有货报价筛选">
+        {[...stockLevels].sort(([a],[b])=>a-b).map(([value,count])=><button type="button" key={value}
+          aria-pressed={offerPrice===value} onClick={()=>setOfferPrice(offerPrice===value ? null : value)}><i className="depth-fill" aria-hidden="true" style={{width:(count/deepestLevel*100)+'%'}}/><b>{price(value)}</b><small>{count} 条有货报价</small></button>)}
+      </div>}
       <p className="usage-note">库存统计覆盖接口公开的前 5 条报价及单列最低价。库存数量未知的报价单独计数。</p>
       {invalidRange ? <p className="usage-note text-bad" role="alert">请输入有效的价位范围，最高价须大于或等于最低价。</p> : <>
         <p className="price-stock-summary">{number(inStock.length)} 条有货 · 已知库存 {number(stockTotal)} · {number(inStock.length - known.length)} 条有货报价未提供数量</p>
-        {visible.length ? <div className="usage-table-scroll"><table className="usage-table" aria-label="可见报价与库存">
-          <thead><tr><th>渠道</th><th>商品</th><th>报价</th><th>状态</th><th>库存数量</th></tr></thead>
-          <tbody>{visible.map(offer => <tr key={offer.id}>
-            <td>{offer.merchant}{offer.selfHosted && <span className="price-source-tag">自建卡网</span>}</td>
-            <td className="price-offer-title" title={offer.title}>{offer.title}</td><td>{price(offer.price)}</td>
-            <td>{offer.available ? '有货' : '不可用'}</td><td>{number(offer.stock)}</td>
-          </tr>)}</tbody>
-        </table></div> : <p className="usage-empty">当前价位无可展示的报价。</p>}
+        {offerPrice!==null && stockLevels.has(offerPrice) && <ul className="merchant-details" aria-label="所选报价渠道与商品">
+          {inStock.filter(offer=>offer.price===offerPrice).map(offer=><li key={offer.id}><strong>{offer.merchant}{offer.selfHosted && <small> · 自建卡网</small>}</strong>
+            <span>{offer.title}</span></li>)}</ul>}
+        {!stockLevels.size && <p className="usage-empty">当前价位暂无有货报价。</p>}
       </>}
     </section>
   </div>;

@@ -1,8 +1,8 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Maximize, Minus, PanelsTopLeft, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 
-export function WindowFrame({unlocked}: {unlocked: boolean}) {
+export function WindowFrame({unlocked, children, action}: {unlocked: boolean; children?: ReactNode; action?: ReactNode}) {
   const [maximized, setMaximized] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -30,6 +30,8 @@ export function WindowFrame({unlocked}: {unlocked: boolean}) {
   return <>
     <header className="window-frame" aria-label="账号簿窗口">
       <div className="window-drag" data-tauri-drag-region/>
+      {children}
+      {action}
       <div className="window-controls">
         {unlocked && <span className="local-badge"><i/> 已解锁</span>}
         <button type="button" aria-label="最小化窗口" title="最小化" onClick={() => control('minimize')}><Minus size={16}/></button>

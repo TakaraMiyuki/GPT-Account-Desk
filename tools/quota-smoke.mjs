@@ -145,7 +145,7 @@ if (mode === 'legacy') {
   assert.equal(await card.count(),0);
   await page.keyboard.press('Escape');
 
-  await page.getByRole('navigation').getByRole('button',{name:'设置与备份'}).click();
+  await page.getByRole('navigation').getByRole('button',{name:'设置'}).click();
   await page.getByLabel('闲置后自动锁定').selectOption('0');
   await button('保存设置').click();
   await page.getByText('设置已保存。',{exact:true}).waitFor();
@@ -165,7 +165,7 @@ if (mode === 'legacy') {
   await heading('解锁账号库').waitFor();
   console.log('PASS: startup monitoring, real desktop quota UI, stale cache, card counts, automatic plan/status, and manual lock');
 } else if (mode === 'restart') {
-  await page.getByRole('navigation').getByRole('button',{name:'设置与备份'}).click();
+  await page.getByRole('navigation').getByRole('button',{name:'设置'}).click();
   assert.equal(await page.getByLabel('闲置后自动锁定').inputValue(),'0');
   console.log('PASS: never lock setting persists after restart');
 } else { throw new Error('Bad test phase'); }

@@ -16,6 +16,65 @@ use zeroize::Zeroizing;
 const MAGIC: &[u8] = b"ACCOUNT-DESK\x01";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const HEADER: usize = MAGIC.len() + 16 + 12;
+const USAGE_MAGIC: &[u8] = b"ACCOUNT-DESK-USAGE\x01";
+const USAGE_HEADER: usize = USAGE_MAGIC.len() + 12;
+const MAX_USAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub struct UsageCacheKey(Zeroizing<[u8; 32]>);
+
+impl UsageCacheKey {
+    pub fn read<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Option<T> {
+        let file = File::open(path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_USAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() < USAGE_HEADER + 16
+            || bytes.len() as u64 > MAX_USAGE_BYTES
+            || !bytes.starts_with(USAGE_MAGIC)
+        {
+            return None;
+        }
+        let cipher = Aes256Gcm::new_from_slice(self.0.as_ref()).ok()?;
+        let clear = Zeroizing::new(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&bytes[USAGE_MAGIC.len()..USAGE_HEADER]),
+                    Payload {
+                        msg: &bytes[USAGE_HEADER..],
+                        aad: &bytes[..USAGE_HEADER],
+                    },
+                )
+                .ok()?,
+        );
+        serde_json::from_slice(&clear).ok()
+    }
+
+    pub fn write(&self, path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+        let clear = Zeroizing::new(serde_json::to_vec(value).map_err(|_| "无法编码用量缓存。")?);
+        if (USAGE_HEADER + clear.len() + 16) as u64 > MAX_USAGE_BYTES {
+            return Err("用量缓存超过大小上限。".into());
+        }
+        let mut nonce = [0; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let mut bytes = Vec::with_capacity(USAGE_HEADER + clear.len() + 16);
+        bytes.extend_from_slice(USAGE_MAGIC);
+        bytes.extend_from_slice(&nonce);
+        let cipher =
+            Aes256Gcm::new_from_slice(self.0.as_ref()).map_err(|_| "无法初始化用量缓存。")?;
+        let encrypted = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &clear,
+                    aad: &bytes,
+                },
+            )
+            .map_err(|_| "无法加密用量缓存。")?;
+        bytes.extend_from_slice(&encrypted);
+        write_atomic(path, &bytes)
+    }
+}
 
 pub struct Vault {
     pub book: Book,
@@ -25,6 +84,10 @@ pub struct Vault {
 }
 
 impl Vault {
+    pub fn usage_cache_key(&self) -> UsageCacheKey {
+        UsageCacheKey(self.key.clone())
+    }
+
     pub fn new(password: &str) -> Result<Self, String> {
         if password.chars().count() < 12 || password.len() > 1024 {
             return Err("主密码至少需要 12 个字符，且不能超过 1024 字节。".into());
@@ -185,6 +248,23 @@ mod tests {
         vault.book.settings.lock_minutes = 0;
         assert!(!vault.expired());
         assert!(vault.book.settings.validate().is_ok());
+    }
+
+    #[test]
+    fn usage_cache_can_only_be_read_with_the_same_vault_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage-index.cache");
+        let vault = Vault::new("Synthetic usage cache password").unwrap();
+        let other = Vault::new("Synthetic usage cache password").unwrap();
+        let value = vec!["synthetic-model-name"];
+        let key = vault.usage_cache_key();
+        key.write(&path, &value).unwrap();
+        assert_eq!(key.read::<Vec<String>>(&path).unwrap(), value);
+        assert!(other.usage_cache_key().read::<Vec<String>>(&path).is_none());
+        let mut contents = fs::read(&path).unwrap();
+        *contents.last_mut().unwrap() ^= 1;
+        fs::write(&path, contents).unwrap();
+        assert!(key.read::<Vec<String>>(&path).is_none());
     }
 
     #[test]

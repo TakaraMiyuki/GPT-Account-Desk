@@ -55,10 +55,12 @@ export function usePriceFeed(enabled: boolean) {
     const onVisible = () => { if (!document.hidden) void refresh(); };
     const timer = window.setInterval(onVisible, 30_000);
     document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', onVisible);
     return () => {
       generation.current += 1;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', onVisible);
     };
   }, [enabled, refresh]);
 

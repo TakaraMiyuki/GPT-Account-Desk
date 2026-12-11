@@ -1,0 +1,51 @@
+.exhibit-controls button.compact-entry {
+  display:inline-flex; width:auto; height:25px; gap:5px; padding:0 9px;
+  align-items:center; border-radius:20px; font-size:10px; font-weight:600;
+}
+body:has(.compact-pass) {min-width:0; margin:0; overflow:hidden; background:#101d2c;}
+.compact-pass {
+  position:relative; isolation:isolate; width:100vw; height:100dvh; box-sizing:border-box;
+  display:grid; grid-template-rows:25px minmax(40px,1fr) minmax(36px,.67fr) 32px;
+  padding:7px 14px 5px; overflow:hidden; user-select:none;
+  background:radial-gradient(ellipse at 84% 19%,#263e50 0,transparent 52%),linear-gradient(110deg,#142232,#101b29 65%,#162539);
+  border:1px solid #637c8866; color:#edf6fc; font-family:var(--display);
+}
+.compact-grip,.compact-foot,.compact-pager,.compact-grip span {display:flex; align-items:center;}
+.compact-grip {justify-content:space-between; color:#8ca4b3; cursor:grab; touch-action:none;}
+.compact-grip>* {pointer-events:none;}
+.compact-grip span {gap:6px; color:#c2d1de; font-size:9px; letter-spacing:.14em; font-weight:650;}
+.compact-grip .compact-plan {font-size:11px; letter-spacing:.01em; color:#b5dfe4;}
+.compact-identity {
+  position:relative; isolation:isolate; overflow:hidden; display:flex; flex-direction:column; justify-content:center;
+  align-items:flex-start; padding:2px 34px 5px 0; border:0; background:none; color:inherit; text-align:left; cursor:pointer;
+}
+.compact-identity strong,.compact-identity small {max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
+.compact-identity strong {font:620 clamp(23px,7.8vw,30px)/1.15 var(--display); letter-spacing:-.045em;}
+.compact-identity small {margin-top:3px; font-size:12px; color:#cad9e7;}
+.compact-identity .pass-light {left:auto; right:-23%; top:-40%; width:82%; height:180%; opacity:.6; mask-image:linear-gradient(90deg,transparent 5%,#000 74%); pointer-events:none;}
+.compact-expand {position:absolute; right:0; top:50%; transform:translateY(-50%); display:grid; place-items:center; width:25px; height:25px; border-radius:50%; background:#122337cc; border:1px solid #9ab8c76b; color:#d5edf4;}
+.compact-identity:hover .compact-expand {background:#324d65;}
+.compact-quota {display:grid; align-content:center; min-height:0; border-block:1px solid #b5d3e024; overflow:auto;}
+.compact-quota .quota-meter {gap:4px; padding:4px 0; color:#d7e6ed;}
+.compact-quota .quota-line {grid-template-columns:23px minmax(20px,1fr) 40px; gap:8px;}
+.compact-quota .quota-duration,.compact-quota .quota-line strong {color:#e0ecf3; font:600 11px var(--mono); width:auto;}
+.compact-quota .quota-line strong {text-align:right;}
+.compact-quota .quota-line progress {height:4px;}
+.compact-quota .quota-line progress::-webkit-progress-bar {background:#35485b;}
+.compact-quota .quota-line progress::-webkit-progress-value {background:#84d9d1;}
+.compact-quota .quota-line .quota-low::-webkit-progress-value {background:#f2918d;}
+.compact-quota .quota-line .quota-warm::-webkit-progress-value {background:#e8bd81;}
+.compact-quota .quota-reset,.compact-quota .quota-history {display:none;}
+.compact-empty,.compact-status {font-size:11px; color:#a9bdcd;}
+.compact-foot {justify-content:space-between; gap:6px;}
+.compact-status {display:inline-flex; align-items:center; gap:6px; min-width:0; line-height:1.15;}
+.compact-status {padding:4px 0; border:0; background:transparent; text-align:left; cursor:pointer;}
+.compact-status:disabled {cursor:default;}
+.compact-status svg {flex:none;}
+.compact-status[data-fresh=true] svg {color:#80d7bd;}
+.compact-pager {gap:3px; flex:none;}
+.compact-pager button {display:grid; place-items:center; width:25px; height:25px; padding:0; border:0; border-radius:50%; background:transparent; color:#d2e3f2; cursor:pointer;}
+.compact-pager button:hover:enabled {background:#32465b;}
+.compact-pager button:disabled {opacity:.28; cursor:default;}
+.compact-pager output {min-width:38px; text-align:center; color:#c2d1df; font:10px var(--mono);}
+.compact-pass button:focus-visible {outline:2px solid #a2e0ee; outline-offset:-2px;}

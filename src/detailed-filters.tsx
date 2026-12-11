@@ -5,7 +5,7 @@ import { Button } from './ui';
 
 const connectionOptions = {...connectionLabels, unlinked: '未连接'};
 export const defaultDetailedFilters: DetailedFilters = {
-  plans: null, statuses: null, rebinds: null, tags: null, connections: null,
+  planGroups: null, statuses: null, rebinds: null, tags: null, connections: null,
 };
 
 export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
@@ -15,7 +15,7 @@ export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
   const details = useRef<HTMLDetailsElement>(null);
   const summary = useRef<HTMLElement>(null);
   const groups: {key: keyof DetailedFilters; label: string; options: Record<string, string>}[] = [
-    {key: 'plans', label: '套餐', options: plans},
+    {key: 'planGroups', label: '套餐', options: plans},
     {key: 'statuses', label: '状态', options: statusFilterLabels},
     {key: 'rebinds', label: '改绑', options: rebindLabels},
     {key: 'tags', label: '标签', options: Object.fromEntries([['', '无标签'], ...tags.map(tag => [tag, tag])])},

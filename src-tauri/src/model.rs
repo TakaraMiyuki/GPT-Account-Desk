@@ -9,7 +9,11 @@ pub enum Plan {
     Free,
     Go,
     Plus,
+    Team,
     Pro,
+    Pro100,
+    Pro200,
+    Pro500,
     Business,
     Enterprise,
     Edu,
@@ -88,6 +92,8 @@ pub struct AccountInfo {
     pub previous_email: String,
     pub plan: Plan,
     pub availability: Availability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_since: Option<u64>,
     #[serde(default)]
     pub review_confirmed: bool,
     pub rebind: Rebind,
@@ -103,6 +109,8 @@ pub struct AccountInfo {
     pub tags: Vec<String>,
     pub verified_at: Option<u64>,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_quota: Option<crate::quota::QuotaConsumption>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -113,6 +121,24 @@ pub struct Account {
     pub password: Zeroizing<String>,
     pub totp: Zeroizing<String>,
     pub link: Option<Link>,
+}
+
+impl Availability {
+    pub fn unavailable_since(self, previous: Option<&AccountInfo>, time: u64) -> Option<u64> {
+        if self != Self::Unavailable {
+            return None;
+        }
+        Some(
+            previous
+                .filter(|row| row.availability == Self::Unavailable)
+                .map_or(time, |row| {
+                    // Older records have no dedicated disable timestamp.
+                    row.unavailable_since
+                        .or(row.verified_at)
+                        .unwrap_or(row.updated_at)
+                }),
+        )
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -152,6 +178,7 @@ pub struct AccountFilters {
 #[serde(default, rename_all = "camelCase")]
 pub struct DetailedFilters {
     pub plans: Option<Vec<Plan>>,
+    pub plan_groups: Option<Vec<Plan>>,
     pub availabilities: Option<Vec<Availability>>,
     pub statuses: Option<Vec<String>>,
     pub rebinds: Option<Vec<String>>,
@@ -185,11 +212,34 @@ pub struct AccountView<'a> {
     pub linked_email: Option<&'a str>,
     pub link_profile: Option<Uuid>,
     pub quota_history: &'a [crate::quota::QuotaSample],
+    pub quota_consumption: Option<crate::quota::QuotaConsumption>,
 }
 
 impl Account {
     pub fn is_manually_unavailable(&self) -> bool {
         matches!(self.info.availability, Availability::Unavailable)
+    }
+
+    pub fn tracked_quota(&self) -> Option<crate::quota::QuotaConsumption> {
+        let tracked = self.info.tracked_quota.clone();
+        let Some(link) = self
+            .link
+            .as_ref()
+            .filter(|link| self.info.email.eq_ignore_ascii_case(&link.email))
+        else {
+            return tracked;
+        };
+        let last = crate::quota::usage_sample(&link.observation);
+        let mut total = tracked.unwrap_or_else(|| {
+            crate::quota::QuotaConsumption::from_history(&link.quota_history, last.as_ref())
+        });
+        for sample in last.iter().chain(link.quota_history.iter().rev()) {
+            if total.short.is_some() && total.week.is_some() {
+                break;
+            }
+            total.fill_missing(sample);
+        }
+        Some(total)
     }
 
     pub fn view(&self) -> AccountView<'_> {
@@ -204,6 +254,7 @@ impl Account {
                 .link
                 .as_ref()
                 .map_or(&[], |link| link.quota_history.as_slice()),
+            quota_consumption: self.tracked_quota(),
         }
     }
 }
@@ -288,7 +339,7 @@ pub fn validate_email(text: &str) -> bool {
         && !text.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-fn valid_date(text: &str) -> bool {
+pub(crate) fn valid_date(text: &str) -> bool {
     if text.is_empty() {
         return true;
     }
@@ -396,6 +447,9 @@ impl AccountInput {
             && existing.is_some_and(|account| {
                 account.info.review_confirmed && account.info.email.eq_ignore_ascii_case(&email)
             });
+        let tracked_quota = existing
+            .filter(|account| account.info.email.eq_ignore_ascii_case(&email))
+            .and_then(Account::tracked_quota);
         Ok(Account {
             info: AccountInfo {
                 id: existing.map(|e| e.info.id).unwrap_or_else(Uuid::new_v4),
@@ -404,6 +458,9 @@ impl AccountInput {
                 previous_email,
                 plan: self.plan,
                 availability: self.availability,
+                unavailable_since: self
+                    .availability
+                    .unavailable_since(existing.map(|account| &account.info), updated_at),
                 review_confirmed,
                 rebind: self.rebind,
                 rebind_date: self.rebind_date,
@@ -415,6 +472,7 @@ impl AccountInput {
                 tags,
                 verified_at,
                 updated_at,
+                tracked_quota,
             },
             password,
             totp,
@@ -438,6 +496,40 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_the_start_of_a_manual_disable_until_the_account_is_reactivated() {
+        let batch = crate::import::BatchOptions::default();
+        let (mut accounts, _) =
+            crate::import::plan("sample@example.com----example----", &[], &batch).unwrap();
+        let info = &mut accounts[0].info;
+        info.verified_at = Some(10);
+        info.updated_at = 20;
+        assert_eq!(
+            Availability::Unavailable.unavailable_since(Some(info), 30),
+            Some(30)
+        );
+        info.availability = Availability::Unavailable;
+        assert_eq!(
+            Availability::Unavailable.unavailable_since(Some(info), 40),
+            Some(10)
+        );
+        info.unavailable_since = Some(30);
+        info.verified_at = Some(40);
+        assert_eq!(
+            Availability::Unavailable.unavailable_since(Some(info), 50),
+            Some(30)
+        );
+        assert_eq!(
+            Availability::Available.unavailable_since(Some(info), 50),
+            None
+        );
+        info.availability = Availability::Available;
+        assert_eq!(
+            Availability::Unavailable.unavailable_since(Some(info), 60),
+            Some(60)
+        );
+    }
 
     #[test]
     fn totp_matches_rfc_6238_at_two_windows() {

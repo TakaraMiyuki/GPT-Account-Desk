@@ -59,7 +59,7 @@ pub fn set_close_action(
     action: CloseAction,
 ) -> Result<CloseAction, String> {
     if window.label() != "main" {
-        return Err("请在设置与备份中修改关闭窗口行为。".into());
+        return Err("请在设置中修改关闭窗口行为。".into());
     }
     let mut current = preference
         .action

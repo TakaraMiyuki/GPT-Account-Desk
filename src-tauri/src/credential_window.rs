@@ -95,6 +95,7 @@ pub async fn pin_credential(window: WebviewWindow, id: Uuid) -> Result<(), Strin
         WebviewUrl::App("index.html#pinned-credential".into()),
     )
     .title("置顶登录凭据")
+    .decorations(false)
     .inner_size(396.0, 315.0)
     .resizable(false)
     .maximizable(false)

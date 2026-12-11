@@ -6,6 +6,7 @@ type Move = {pointerId: number; from: string; x: number; y: number; active: bool
 
 export function useRowReorder(enabled: boolean, move: (id: string, target: Position) => void) {
   const pending = useRef<Move | null>(null);
+  const preview = useRef<HTMLDivElement>(null);
   const dismissClick = useRef<string | null>(null);
   const latest = useRef(move);
   latest.current = move;
@@ -21,7 +22,8 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
       const bounds = table.getBoundingClientRect();
       const x = Math.max(bounds.left + 2, Math.min(bounds.right - 2, entry.x));
       const row = document.elementFromPoint(x, entry.y)?.closest<HTMLElement>('tr[data-row]');
-      if (row?.dataset.row) {
+      const origin = table.querySelector(`tr[data-row="${CSS.escape(entry.from)}"]`);
+      if (row?.dataset.row && row.parentElement === origin?.parentElement) {
         const bounds = row.getBoundingClientRect();
         entry.target = {id: row.dataset.row, after: entry.y >= bounds.top + bounds.height / 2};
       } else {
@@ -33,6 +35,11 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
     const scroll = () => {
       const entry = pending.current;
       if (!entry?.active) return;
+      if (preview.current) {
+        const left = Math.max(4, Math.min(entry.x+14, innerWidth-preview.current.offsetWidth-5));
+        const top = Math.max(4, Math.min(entry.y+14, innerHeight-preview.current.offsetHeight-5));
+        preview.current.style.transform = `translate(${left}px,${top}px)`;
+      }
       const limit = 48;
       if (entry.y < limit) window.scrollBy(0, -9);
       if (entry.y > innerHeight - limit) window.scrollBy(0, 9);
@@ -90,16 +97,23 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
 
   function hold(event: ReactPointerEvent, id: string) {
     if (!enabled || event.button !== 0 || !event.isPrimary || pending.current
-      || (event.target as Element).closest('input, .detail-col')) return;
+      || (event.target as Element).closest('input, .detail-col')
+      || !(event.currentTarget as Element).querySelector('.drag-grip')) return;
     const entry: Move = {pointerId: event.pointerId, from: id, x: event.clientX, y: event.clientY, active: false,
       target: null, timer: 0};
-    entry.timer = window.setTimeout(() => {
+    const activate = () => {
       if (pending.current !== entry) return;
       entry.active = true;
       window.getSelection()?.removeAllRanges();
       setDrag({from: id, target: null});
-    }, 300);
+      requestAnimationFrame(() => {
+        if (preview.current && pending.current === entry)
+          preview.current.style.transform = `translate(${Math.min(entry.x+14,innerWidth-preview.current.offsetWidth-5)}px,${Math.min(entry.y+14,innerHeight-preview.current.offsetHeight-5)}px)`;
+      });
+    };
     pending.current = entry;
+    if ((event.target as Element).closest('.drag-grip')) activate();
+    else entry.timer = window.setTimeout(activate,300);
   }
-  return {hold, drag, blocksClick: (id: string) => dismissClick.current === id};
+  return {hold, drag, preview, blocksClick: (id: string) => dismissClick.current === id};
 }

@@ -4,6 +4,7 @@ mod autostart;
 mod browser;
 mod clipboard;
 mod codex;
+mod compact_window;
 mod credential_window;
 mod desktop_switch;
 mod device;
@@ -75,6 +76,7 @@ struct AppState {
     codex_jobs: tokio::sync::Mutex<()>,
     login_attempt: Mutex<Option<PendingLogin>>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
+    usage_scan: Mutex<()>,
     prices: prices::PriceStore,
     radar: radar::RadarStore,
     clipboard: Mutex<Clipboard>,
@@ -132,6 +134,7 @@ impl AppState {
             codex_jobs: tokio::sync::Mutex::new(()),
             login_attempt: Mutex::new(None),
             usage_cache: Mutex::new(None),
+            usage_scan: Mutex::new(()),
             prices: prices::PriceStore::new(directory.join("priceai-snapshots.json")),
             radar: radar::RadarStore::new(directory.join("prodclub-radar.json")),
             clipboard: Mutex::new(Clipboard::default()),
@@ -151,7 +154,7 @@ impl AppState {
             .map(|path| path.to_string_lossy());
         match &inner.current {
             Some(vault) => json!({
-                "phase": "unlocked", "accounts": vault.book.accounts.iter().map(Account::view).collect::<Vec<_>>(),
+                "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": vault.book.accounts.iter().map(Account::view).collect::<Vec<_>>(),
                 "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
                 "usageSources": vault.book.usage_sources, "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order
             }),
@@ -352,20 +355,38 @@ fn import_accounts(
     state: State<AppState>,
     input: Zeroizing<String>,
     commit: bool,
+    options: Option<import::BatchOptions>,
 ) -> Result<Value, String> {
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
-    let (rows, issues) = import::plan(&input, &vault.book.accounts)?;
+    let (rows, issues) = import::plan(&input, &vault.book.accounts, &options.unwrap_or_default())?;
     let count = rows.len();
+    let mut ids = Vec::new();
     if commit && count > 0 {
+        ids.extend(rows.iter().map(|row| row.info.id));
         let mut book = vault.book.clone();
         book.accounts.extend(rows);
         vault.commit(&state.path, book)?;
     }
     vault.activity();
     Ok(
-        json!({"count": count, "issues": issues, "snapshot": if commit { state.view(&inner) } else { Value::Null }}),
+        json!({"count": count, "issues": issues, "ids": ids, "snapshot": if commit { state.view(&inner) } else { Value::Null }}),
     )
+}
+
+#[tauri::command]
+fn update_import_batch(
+    state: State<AppState>,
+    ids: Vec<Uuid>,
+    options: import::BatchOptions,
+) -> Result<Value, String> {
+    let mut inner = state.guard()?;
+    let vault = inner.vault()?;
+    let mut book = vault.book.clone();
+    import::update_batch(&mut book.accounts, &ids, &options)?;
+    vault.commit(&state.path, book)?;
+    vault.activity();
+    Ok(state.view(&inner))
 }
 
 #[tauri::command]
@@ -435,6 +456,7 @@ fn mark_accounts(
     let time = now();
     for id in &ids {
         let row = get_account_mut(&mut book.accounts, *id)?;
+        row.info.unavailable_since = availability.unavailable_since(Some(&row.info), time);
         row.info.availability = availability;
         row.info.review_confirmed = matches!(availability, Availability::Available);
         row.info.verified_at = if matches!(availability, Availability::Unchecked) {
@@ -559,6 +581,23 @@ fn read_totp(state: State<AppState>, id: Uuid) -> Result<Value, String> {
     }
     let time = now();
     Ok(json!({ "code": model::totp_code(&account.totp, time)?, "expiresAt": (time / 30 + 1) * 30 }))
+}
+
+#[tauri::command]
+fn copy_receipt_image(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let mut inner = state.guard()?;
+    inner.vault()?.activity();
+    if window.label() != "main" {
+        return Err("请在账号簿主窗口复制收据。".into());
+    }
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("无法读取收据图片。".into());
+    };
+    clipboard::write_image(window.hwnd().map_err(|_| "无法访问账号簿窗口。")?.0, bytes)
 }
 
 #[tauri::command]
@@ -863,13 +902,15 @@ async fn connect_codex(
             return Err(login::Error::Cancelled);
         }
         row.info.review_confirmed = false;
+        row.info.tracked_quota = row.tracked_quota();
         row.link = Some(Link {
             profile,
             email: expected_email.clone(),
+            quota_history: quota::sample(&observation).into_iter().collect(),
             observation,
             usage: None,
-            quota_history: Vec::new(),
         });
+        row.info.tracked_quota = row.tracked_quota();
         vault.commit(&state.path, book)?;
         vault.activity();
         Ok(())
@@ -943,6 +984,7 @@ async fn disconnect_codex(state: State<'_, AppState>, id: Uuid) -> Result<Value,
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let row = get_account_mut(&mut book.accounts, id)?;
+    row.info.tracked_quota = row.tracked_quota();
     row.link = None;
     row.info.review_confirmed = false;
     vault.commit(&state.path, book)?;
@@ -1048,8 +1090,17 @@ async fn refresh_accounts(
             if row.is_manually_unavailable() || !row.info.email.eq_ignore_ascii_case(&email) {
                 continue;
             }
+            let previous_total = row.tracked_quota();
             if let Some(link) = row.link.as_mut().filter(|link| link.profile == profile) {
-                if let Some(sample) = quota::sample(&link.observation) {
+                if let Some(sample) = quota::usage_sample(&observation) {
+                    let mut tracked = previous_total.unwrap_or_default();
+                    if let Some(before) = quota::usage_sample(&link.observation) {
+                        tracked.record(&before, &sample);
+                    }
+                    tracked.fill_missing(&sample);
+                    row.info.tracked_quota = Some(tracked);
+                }
+                if let Some(sample) = quota::sample(&observation) {
                     if link
                         .quota_history
                         .last()
@@ -1092,6 +1143,7 @@ fn main() {
             let state = AppState::new(&directory)?;
             app.manage(state);
             app.manage(window_behavior::ClosePreference::load(&directory));
+            app.manage(compact_window::CompactWindow::default());
             let price_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -1140,6 +1192,7 @@ fn main() {
             reorder_accounts,
             set_order_mode,
             import_accounts,
+            update_import_batch,
             lock,
             keep_active,
             save_account,
@@ -1150,9 +1203,12 @@ fn main() {
             reveal_password,
             read_totp,
             copy_credential,
+            copy_receipt_image,
             autostart::get_autostart,
             autostart::set_autostart,
             window_behavior::get_close_action,
+            compact_window::set_compact_mode,
+            compact_window::get_compact_mode,
             window_behavior::set_close_action,
             credential_window::pin_credential,
             desktop_switch::switch_desktop_account,
@@ -1180,6 +1236,7 @@ fn main() {
             updater::install_update,
             updater::open_update_page,
             usage_commands::local_usage,
+            usage_commands::account_usage_totals,
             disconnect_codex,
             refresh_accounts
         ])

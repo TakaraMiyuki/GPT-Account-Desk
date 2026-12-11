@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { argon2Sync, createCipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
@@ -13,9 +13,12 @@ async function fixture() {
   const now = Math.floor(Date.now() / 1000);
   await mkdir(data, {recursive: true});
   const accounts = [];
-  const scenarios = mode === 'pool-fixture' ? Array.from({length:8}, (_, index) => ({
-    email:`pool${index}@example.com`,manualPlan:index < 3 ? 'plus' : 'pro',manualStatus:'available',
-    plan:index < 3 ? 'plus' : 'pro',purchase:[0,-3,-12][index],short:[40,100,100][index] ?? 0,week:[100,100,100,99][index] ?? 0,
+  const poolPlans = ['plus','plus','team','pro','pro','pro','pro','pro','go','prolite','business','promax',null,'free','unknown'];
+  const scenarios = mode === 'pool-fixture' ? poolPlans.map((plan, index) => ({
+    email:`pool${index}@example.com`,manualPlan:plan === 'free' || plan === 'unknown' ? plan
+      : plan === 'team' || !plan ? 'team' : index < 3 ? 'plus' : 'pro',manualStatus:'available',
+    plan,purchase:[0,-3,-12][index],short:[40,100,100][index] ?? (index > 12 ? 50 : 0),
+    week:[100,100,100,99][index] ?? (index > 12 ? 50 : 0),
     cards:0,reached:index < 3 ? 'rate_limit_reached' : null,resetMinutes:180 + index * 10,weekDays:4 + (index === 3 ? 2 : index) / 24,
   })) : mode === 'ranking-fixture' ? [
     {email:'harbor@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
@@ -54,10 +57,10 @@ async function fixture() {
     {email: 'lumen@example.com', manualPlan:'plus', manualStatus:'available', plan:'plus',
       short:100, week:23, cards:0, reached:'rate_limit_reached'},
     {email: 'poppy@example.com', manualPlan:'unknown', manualStatus:'unchecked', plan:'go',
-      short:90, week:96, cards:null},
+      short:90, week:96, cards:null, purchase:-34},
     {email: 'mira@example.com', manualPlan:'free', manualStatus:'available', plan:'free',
       short:0, cards:0, network:'401 Unauthorized'},
-    {email: 'haven@example.com', manualPlan:'free', manualStatus:'available', purchase:-28},
+    {email: 'haven@example.com', manualPlan:'free', manualStatus:'available', purchase:-34},
   ];
   const day = (offset) => {
     const date = new Date();
@@ -116,6 +119,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         link.observation.state = 'unreachable';
         link.observation.checkedAt = now - 75;
         link.observation.detail = '模拟上一次额度检查超时。';
+        link.quotaHistory = [[now - 3600,12,now + 8100,33,now + 3 * 86400],
+          [now - 1800,22,now + 8100,43,now + 3 * 86400]];
       }
       if (mode === 'pool-fixture' && index < 3) {
         const shortReset = now + settings.resetMinutes * 60;
@@ -220,6 +225,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     const history = [];
     const start = Math.floor((now - 64 * 900) / 900) * 900;
     for (let index = 0; index < 64; index += 1) {
+      if ((index >= 36 && index < 46) || index >= 60) continue;
       const baseline = 10 + 10 * Math.exp(-((index - 26) ** 2) / 115) + index * .035 + Math.sin(index * .31) * 1.35;
       const merchant = index % 5 < 2 ? '模拟渠道甲' : '模拟渠道乙';
       const source = {id:merchant,name:merchant,url:'https://example.com/quote'};
@@ -249,20 +255,191 @@ const logs = page.getByRole('table',{name:'请求日志'}).locator('tbody tr');
 const dialog = page.getByRole('dialog',{name:'账号详情'});
 const reset = dialog.getByRole('region',{name:'重置卡'});
 const screenshot = name => page.screenshot({path:join(output,name),fullPage:true,animations:'disabled'});
+async function avatarTexture(scope) {
+  const canvas = scope.locator('.avatar canvas');
+  await canvas.scrollIntoViewIfNeeded();
+  return canvas.evaluate(el => new Promise((resolve, reject) => {
+    const end = performance.now() + 5000;
+    const inspect = () => {
+      const pixels = el.getContext('2d').getImageData(0,0,el.width,el.height).data;
+      const contour = pixels.filter((_, index) => index % 4 === 3);
+      const crossings = [.12,.30,.48,.66,.84].map(fraction => {
+        const row = Math.floor(el.height * fraction);
+        let count = 0, wasOnLine = false;
+        for (let step = 0; step < el.width; step++) {
+          const onLine = contour[row * el.width + step] > 200;
+          if (onLine && !wasOnLine) count++;
+          wasOnLine = onLine;
+        }
+        return count;
+      });
+      if (contour.some(alpha => alpha > 0)) resolve({shape: contour.toString(), image: el.toDataURL(), crossings});
+      else if (performance.now() >= end) reject(new Error('Avatar contour did not render.'));
+      else requestAnimationFrame(inspect);
+    };
+    inspect();
+  }));
+}
+
+function checkTopmost(expected) {
+assert.match(appPid,/^\d+$/);
+const pinCheck = `
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class FloatingWindowCheck {
+    public delegate bool WindowVisitor(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(WindowVisitor visitor, IntPtr data);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr window, int index);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    public static bool HasTopmost(uint appProcess) {
+        bool found = false;
+        EnumWindows((window, _) => {
+            uint process;
+            GetWindowThreadProcessId(window, out process);
+            found = process == appProcess && IsWindowVisible(window) && (GetWindowLong(window, -20) & 8) != 0;
+            return !found;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
+if ([FloatingWindowCheck]::HasTopmost(${appPid}) -ne $${expected}) { exit 1 }
+`;
+execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')]);
+}
 
 if (mode === 'ranking') await page.clock.install();
+if (mode === 'update') {
+  const {version} = JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8'));
+  await page.evaluate(currentVersion => {
+    const fetch = window.fetch.bind(window);
+    const result = (value, status = 'ok') => new Response(JSON.stringify(value), {
+      headers:{'Content-Type':'application/json','Tauri-Response':status}
+    });
+    window.fetch = async (url, options) => {
+      if (url === 'http://ipc.localhost/check_update') {
+        const available = window.offerFixtureUpdate ? {version:'9.9.9',notes:'模拟版本说明',canInstall:true} : null;
+        return result({currentVersion,available});
+      }
+      if (url === 'http://ipc.localhost/install_update' && JSON.parse(options.body).version === '9.9.9') {
+        await new Promise(resolve => setTimeout(resolve,650));
+        return result('模拟下载中断','error');
+      }
+      return fetch(url,options);
+    };
+  },version);
+}
+if (mode === 'compact') {
+  await page.evaluate(() => {
+    const fetch = window.fetch.bind(window);
+    const gate = new Promise(resolve => {window.releaseCompactRefresh = resolve;});
+    window.fetch = async (url, options) => {
+      if (String(url).endsWith('/refresh_accounts')) await gate;
+      return fetch(url, options);
+    };
+  });
+}
 await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
-await heading('仪表盘').waitFor();
+await heading('ChatGPT 账号簿').waitFor();
 const firstNavigation = page.getByRole('navigation',{name:'主要导航'}).getByRole('button').first();
 assert.equal((await firstNavigation.textContent()).trim(),'仪表盘');
 assert.equal(await firstNavigation.getAttribute('aria-current'),'page');
+if (mode === 'compact') {
+  const workspace = () => page.evaluate(()=>({x:screenX,y:screenY,w:innerWidth,h:innerHeight}));
+  const enter = button('进入紧凑模式');
+  const expand = button('返回完整工作台');
+  const serial = page.locator('.pass-id small');
+  const panel = page.getByRole('main',{name:'置顶通行证'});
+  const compactSize = async () => {
+    await panel.waitFor();
+    await page.waitForFunction(()=>innerWidth<600);
+    const rect = await workspace();
+    // WebView2 can apply an independent text/viewport scale to the native logical size.
+    assert(rect.w < bounds.w / 2 && rect.h < bounds.h / 2 && Math.abs(rect.w/rect.h-348/202)<.04,JSON.stringify(rect));
+  };
+  const bounds = await workspace();
+  checkTopmost(false);
+  await enter.click();
+  await compactSize();
+  await page.evaluate(()=>window.releaseCompactRefresh());
+  const quota = panel.getByRole('region',{name:'账号额度'});
+  await quota.locator('progress').first().waitFor();
+  const count = Number((await panel.locator('output').textContent()).split('/')[1]);
+  const number = panel.locator('.compact-identity strong');
+  for (let i=0; i<count && await number.textContent()!=='GPT-001'; i++) await button('下一张通行证').click();
+  await panel.getByText('atlas@example.com',{exact:true}).waitFor();
+  await panel.getByText('68%',{exact:true}).waitFor();
+  checkTopmost(true);
+  const first = await panel.locator('.compact-identity strong').textContent();
+  await button('下一张通行证').click();
+  assert.notEqual(await panel.locator('.compact-identity strong').textContent(),first);
+  await button('上一张通行证').click();
+  assert.equal(await panel.locator('.compact-identity strong').textContent(),first);
+  // Change only the synthetic provider response. The card must render a fresh backend reading.
+  const profiles = join(dataDir,'codex');
+  for (const directory of await readdir(profiles)) {
+    const path = join(profiles,directory,'fixture.json');
+    const fixture = JSON.parse(await readFile(path,'utf8'));
+    if (fixture.email === 'atlas@example.com') await writeFile(path,JSON.stringify({...fixture,short:59}));
+  }
+  await button('刷新当前账号额度').click();
+  await panel.getByText('41%',{exact:true}).waitFor();
+  await page.screenshot({path:join(output,'compact-pass.png')});
+  assert(await panel.evaluate(el=>el.scrollHeight<=el.clientHeight && el.scrollWidth<=el.clientWidth));
+  await button('下一张通行证').click();
+  const chosen = await panel.locator('.compact-identity strong').textContent();
+  await expand.click();
+  await heading('ChatGPT 账号簿').waitFor();
+  assert.equal(await serial.textContent(),chosen);
+  assert.deepEqual(await workspace(),bounds);
+  checkTopmost(false);
+  await button('最大化窗口').click();
+  await button('还原窗口').waitFor();
+  await enter.click();
+  await compactSize();
+  await page.getByRole('button',{name:'返回完整工作台'}).focus();
+  await page.keyboard.press('Escape');
+  await button('还原窗口').click();
+  await button('最大化窗口').waitFor();
+  assert.deepEqual(await workspace(),bounds);
+  await enter.click();
+  await compactSize();
+  await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('lock'));
+  await page.reload();
+  await panel.getByText('账号库已锁定',{exact:true}).waitFor();
+  assert.equal(await panel.locator('progress').count(),0);
+  await expand.click();
+  await heading('解锁账号库').waitFor();
+  assert.deepEqual(await workspace(),bounds);
+  console.log('PASS: native compact sizing and topmost, live quota refresh, account selection, normal/maximized restore, and locked vault');
+  await browser.close();
+  process.exit(0);
+}
+if (mode === 'desktop') {
+  const pass = button('翻转通行证');
+  const serial = page.locator('.pass-id small');
+  await button('下一张通行证').waitFor();
+  const count = Number((await page.locator('.exhibit-controls').innerText()).split('/')[1].split('·')[0].trim());
+  for (let index=0; index<count && await serial.textContent()!=='GPT-001'; index++) {
+    await button('下一张通行证').click();
+  }
+  assert.equal(await serial.textContent(),'GPT-001');
+  await pass.focus();
+  await page.keyboard.press('Space');
+  await button('快捷切换账号').click();
+  const confirmation = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
+  assert.equal(await confirmation.locator('.confirm-email').textContent(),'atlas@example.com');
+  await confirmation.getByRole('button',{name:'取消',exact:true}).click();
+  await confirmation.waitFor({state:'hidden'});
+}
 if (mode === 'update') {
-  await button('设置与备份').click();
+  await button('设置').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
-  const currentVersion = (await panel.getByText(/^当前版本 v/).textContent()).split(' v').at(-1);
-  await panel.getByRole('status').filter({hasText:/已是最新版本|发现新版本/}).waitFor({timeout:24000});
+  await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
   const frame = page.getByRole('banner',{name:'账号簿窗口'});
   assert.equal(await frame.locator('[data-tauri-drag-region]').count(),1);
   assert.equal(await frame.locator('[data-tauri-drag-region]').textContent(),'');
@@ -274,22 +451,7 @@ if (mode === 'update') {
   await frame.getByRole('button',{name:'最大化窗口'}).waitFor();
   await frame.getByRole('button',{name:'最小化窗口'}).waitFor();
   await frame.getByRole('button',{name:'关闭账号簿'}).waitFor();
-  await page.evaluate(currentVersion => {
-    const fetch = window.fetch.bind(window);
-    const result = (value, status = 'ok') => new Response(JSON.stringify(value), {
-      headers:{'Content-Type':'application/json','Tauri-Response':status}
-    });
-    window.fetch = async (url, options) => {
-      if (url === 'http://ipc.localhost/check_update') {
-        return result({currentVersion,available:{version:'9.9.9',notes:'模拟版本说明',canInstall:true}});
-      }
-      if (url === 'http://ipc.localhost/install_update') {
-        await new Promise(resolve => setTimeout(resolve,650));
-        if (JSON.parse(options.body).version === '9.9.9') return result('模拟下载中断','error');
-      }
-      return fetch(url,options);
-    };
-  },currentVersion);
+  await page.evaluate(() => { window.offerFixtureUpdate = true; });
   await panel.getByRole('button',{name:'检查更新'}).click();
   const reminder = page.getByRole('dialog',{name:'发现新版本 v9.9.9',exact:true});
   await reminder.getByRole('button',{name:'稍后再说'}).click();
@@ -328,22 +490,89 @@ if (mode === 'market') {
   await chart.waitFor();
   await button('15 分钟').click();
   await page.getByText('MA20',{exact:true}).waitFor();
+  await page.locator('.market-gap-key').getByText('未采样',{exact:true}).waitFor();
+  const gapPositions = await chart.evaluate(el => {
+    const span = el.clientWidth - 91;
+    return {observed: 14 + span * .2, internal: 14 + span * .64, trailing: 14 + span * .97};
+  });
+  const assertGapShading = async plot => {
+    const pixels = await plot.evaluate((el, positions) => {
+      const ctx = el.getContext('2d');
+      const ratio = el.width / el.clientWidth;
+      const pixel = (x, y) => [...ctx.getImageData(Math.round(x * ratio),Math.round(y * ratio),1,1).data];
+      return [pixel(positions.observed,26),pixel(positions.internal,26),pixel(positions.trailing,el.clientHeight - 42)];
+    },gapPositions);
+    assert.notDeepEqual(pixels[0],[232,235,238,255]);
+    assert.deepEqual(pixels[1],[232,235,238,255]);
+    assert.deepEqual(pixels[2],[232,235,238,255]);
+  };
+  await assertGapShading(chart);
   await chart.press('ArrowRight');
   assert.match(await page.locator('.usage-chart-caption').textContent(), /开.*高.*低.*模拟渠道/);
   await button('15 分钟').focus();
-  await chart.hover({position:{x:450,y:160}});
+  await chart.hover({position:{x:gapPositions.internal,y:100}});
+  await page.locator('.usage-chart-caption').getByText(/未采样/).waitFor();
   await chart.locator('..').locator('..').screenshot({path:join(output,'price-market-preview.png'),animations:'disabled'});
   await button('日 K').click();
   await chart.waitFor();
   await page.getByRole('checkbox',{name:'过滤自建卡网'}).check();
   await chart.waitFor();
   await button('分时').click();
-  await page.getByRole('img',{name:'最低报价折线图'}).waitFor();
-  console.log('PASS: candlestick periods, moving-average legend, OHLC with merchant, and intraday view');
+  const intraday = page.getByRole('img',{name:'最低报价折线图'});
+  await intraday.waitFor();
+  await assertGapShading(intraday);
+  await intraday.hover({position:{x:gapPositions.trailing,y:100}});
+  await page.locator('.usage-chart-caption').getByText(/未采样/).waitFor();
+  console.log('PASS: candlestick and intraday views, moving averages, OHLC, and monitored time gaps');
   await browser.close();
   process.exit(0);
 }
 if (mode === 'pool') {
+  const pass = button('翻转通行证');
+  const serial = page.locator('.pass-id small');
+  await page.getByRole('meter',{name:'五小时窗额度余量'}).first().waitFor();
+  const featured = await serial.textContent();
+  assert.equal(await page.locator('.neighbor-pass').count(),2);
+  assert.equal(await page.locator('.product-signature').innerText(),'Account Deck');
+  const badge = '.pass-stamp';
+  assert.equal(await page.locator('.pass-front').locator(badge).count(),1);
+  await button('下一张通行证').click();
+  const next = await serial.textContent();
+  assert.notEqual(next,featured);
+  const previous = page.locator('.neighbor-pass.previous');
+  assert((await previous.innerText()).includes(featured));
+  assert.equal(await previous.locator(badge).count(),1);
+  if (!await page.evaluate(()=>matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+    assert.equal(await page.locator('.outgoing-pass').locator(badge).count(),1);
+  }
+  await button('上一张通行证').click();
+  assert.equal(await serial.textContent(),featured);
+  assert.equal(await page.locator('.pass-front').locator(badge).count(),1);
+  await pass.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await pass.getAttribute('aria-pressed'),'true');
+  await pass.click();
+  assert.equal(await pass.getAttribute('aria-pressed'),'false');
+  await button('下一张通行证').click();
+  const viewport = await page.evaluate(()=>({x:innerWidth/2,y:innerHeight/2}));
+  const bounds = await pass.boundingBox();
+  await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+  await page.mouse.down();
+  await page.mouse.move(viewport.x-110,viewport.y+70,{steps:14});
+  assert.equal(await page.locator('.pass-drop').count(),0);
+  await page.mouse.up();
+  const file = page.getByRole('dialog',{name:'账号详情'});
+  assert.equal(await file.locator('.dossier-pass p').textContent(),next);
+  await file.getByRole('button',{name:'关闭',exact:true}).click();
+  await button('使用价值').click();
+  const scores = await page.locator('.value-table tbody tr').evaluateAll(rows=>rows.map(row=>({
+    number:row.querySelector('td strong').textContent,
+    score:Number(row.querySelector('summary strong').textContent.replace(/,/g,'')),
+  })));
+  assert(scores.length>0);
+  assert.equal(scores.find(row=>row.number===featured)?.score,Math.max(...scores.map(row=>row.score)));
+  await button('仪表盘').click();
+  assert.equal(await serial.textContent(),featured);
   await button('使用价值').click();
   const plus = page.getByRole('table',{name:'Plus 账号得分',exact:true});
   await plus.getByRole('row').filter({hasText:'GPT-001'}).getByText(/观察期.*剩/).waitFor();
@@ -352,11 +581,83 @@ if (mode === 'pool') {
   await observedRow.locator('summary').click();
   assert.equal(Number.parseFloat(await observedRow.getByText('观察期加分',{exact:true}).locator('..').locator('dd').textContent()),0);
   assert(Number.parseFloat(await observedRow.locator('summary strong').textContent()) <= 10);
+  await button('账号枢纽').click();
+  assert.equal(await page.getByRole('group',{name:'账号证件夹'}).count(),0);
+  const planHeadings = page.locator('.account-plan-heading .pill');
+  assert.deepEqual(await planHeadings.allTextContents(),['Free','Go','Plus','Team','Business','Pro 100','Pro 200','Pro 500','未知']);
+  assert.equal(new Set(await planHeadings.evaluateAll(labels => labels.map(label => getComputedStyle(label).backgroundColor))).size,9);
+  const palettes = await page.locator('tbody tr[data-row]').evaluateAll(rows => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    const lightness = color => {
+      ctx.fillStyle = color;
+      ctx.fillRect(0,0,1,1);
+      const [r,g,b] = ctx.getImageData(0,0,1,1).data;
+      return .213*r + .715*g + .072*b;
+    };
+    return rows.map(row => {
+      const avatar = row.querySelector('.avatar');
+      const tag = row.querySelector('.pill[class*="plan-"]');
+      const avatarStyle = getComputedStyle(avatar), tagStyle = getComputedStyle(tag);
+      return {
+        gold: avatar.dataset.resetCards === 'true',
+        shine: getComputedStyle(avatar,'::after').animationName,
+        avatarBase: lightness(avatarStyle.backgroundColor),
+        tagBase: lightness(tagStyle.backgroundColor),
+        lines: lightness(avatarStyle.color),
+        backgroundImage: avatarStyle.backgroundImage,
+        width: avatar.getBoundingClientRect().width,
+        text: avatar.textContent.trim(),
+      };
+    });
+  });
+  for (const {gold, shine, avatarBase, tagBase, lines, backgroundImage, width, text} of palettes) {
+    if (gold) assert.equal(shine,'gold-sweep');
+    else assert(tagBase-avatarBase >= 10 && tagBase-avatarBase <= 27);
+    assert(lines > avatarBase && lines < 255);
+    assert.equal(backgroundImage,'none');
+    assert(Math.abs(width-33) < .2);
+    assert.equal(text,'');
+  }
+  const proGroup = page.getByRole('rowgroup',{name:'Pro 200',exact:true});
+  const proRows = proGroup.locator('tr[data-row]');
+  const firstContour = await avatarTexture(proRows.first());
+  const secondContour = await avatarTexture(proRows.nth(1));
+  assert.notEqual(firstContour.shape,secondContour.shape);
+  for (const {crossings} of [firstContour,secondContour]) {
+    assert(Math.max(...crossings) >= 5);
+    assert(new Set(crossings).size > 1);
+  }
+  await proRows.first().getByRole('button',{name:'查看 GPT-004 详情',exact:true}).click();
+  assert.deepEqual(await avatarTexture(dialog),firstContour);
+  const detailWidth = await dialog.locator('.avatar').evaluate(el => el.getBoundingClientRect().width);
+  assert(Math.abs(detailWidth-52) < .2);
+  await dialog.locator('.detail-identity').screenshot({path:join(output,'topographic-avatar.png')});
+  await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+  await proRows.getByRole('button',{name:'移动 GPT-005',exact:true}).focus();
+  await page.keyboard.press('ArrowUp');
+  await proRows.first().getByText('GPT-005',{exact:true}).waitFor();
+  await proRows.first().getByRole('checkbox').check();
+  const togglePro = proGroup.getByRole('button',{name:/Pro 200.*5 个账号/});
+  await togglePro.click();
+  assert.equal(await togglePro.getAttribute('aria-expanded'),'false');
+  assert.equal(await proRows.count(),0);
+  assert.equal(await page.getByText('已选 1 个账号',{exact:true}).count(),0);
+  const accountList = page.getByRole('region',{name:'账号列表',exact:true});
+  const selectVisible = accountList.getByRole('checkbox',{name:'选择当前列表所有账号'});
+  await selectVisible.check();
+  await accountList.getByText('已选 10 个账号',{exact:true}).waitFor();
+  await selectVisible.uncheck();
+  await screenshot('account-plan-groups.png');
+  await togglePro.focus();
+  await page.keyboard.press('Space');
+  assert.equal(await togglePro.getAttribute('aria-expanded'),'true');
+  await proRows.first().getByText('GPT-005',{exact:true}).waitFor();
+  assert.equal(await proRows.count(),5);
   await button('仪表盘').click();
-  const plusStatus = page.locator('details.pool-plan[aria-label="Plus 账号池"]');
+  const plusStatus = page.locator('details.pool-plan[aria-label="Plus / Team 账号池"]');
   await plusStatus.getByText('建议扩容',{exact:true}).click();
-  await plusStatus.getByText(/建议先增配 2–3 个 Plus 账号/).waitFor();
-  const proStatus = page.locator('details.pool-plan[aria-label="Pro 账号池"]');
+  await plusStatus.getByText(/建议先增配 .* 个 Plus \/ Team 账号/).waitFor();
+  const proStatus = page.locator('details.pool-plan[aria-label="Pro 200 账号池"]');
   await proStatus.getByText('采集中',{exact:true}).waitFor();
   await proStatus.getByText('500%',{exact:true}).waitFor();
   await proStatus.getByText('401%',{exact:true}).waitFor();
@@ -365,38 +666,54 @@ if (mode === 'pool') {
   await globalNode.waitFor();
   const nodes = resets.getByRole('list').getByRole('button');
   assert.equal(await nodes.count(),6);
-  const list = resets.getByRole('list');
-  assert(await list.evaluate(el => el.scrollHeight === el.clientHeight * 2));
-  const meter = page.getByRole('meter',{name:'五小时窗额度余量'});
+  assert(await nodes.evaluateAll(stops => stops.every(stop => stop.getBoundingClientRect().width > 0)));
+  const group = name => page.getByRole('region',{name:name+' 额度',exact:true});
+  for (const name of ['Free','未知']) {
+    assert.equal(await group(name).count(),0);
+    assert.equal(await page.getByLabel(name+' 账号池',{exact:true}).count(),0);
+    assert.equal(await resets.getByText(name,{exact:true}).count(),0);
+  }
+  await page.locator('.pool-counts').getByText('15',{exact:true}).waitFor();
+  const plusGroup = group('Plus / Team');
+  const meter = plusGroup.getByRole('meter',{name:'五小时窗额度余量'});
   await meter.waitFor();
-  assert.deepEqual(await meter.evaluate(el => [el.value, el.max]),[560,800]);
-  const weekMeter = page.getByRole('meter',{name:'周窗额度余量'});
-  const shortCard = page.getByRole('region',{name:'五小时窗额度',exact:true});
-  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'406.4%');
+  assert.deepEqual(await meter.evaluate(el => [el.value, el.max]),[60,300]);
+  for (const [name,expected] of [['Go',100],['Pro 100 / Business',200],['Pro 200',500],['Pro 500',100]]) {
+    assert.equal(await group(name).getByRole('meter',{name:'五小时窗额度余量'}).evaluate(el => el.max),expected);
+  }
+  const weekMeter = plusGroup.getByRole('meter',{name:'周窗额度余量'});
+  const shortCard = plusGroup.getByRole('region',{name:'五小时窗额度',exact:true});
+  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'0%');
+  assert.equal(await button('播放重置推演').count(),0);
+  assert.match(await page.locator('.horizon-chart path[fill="url(#wave-fill)"]').getAttribute('d'),/C/);
   await globalNode.click();
   assert.equal(await globalNode.getAttribute('aria-pressed'),'true');
-  assert.equal(await meter.evaluate(el => el.value),800);
-  assert.equal(await weekMeter.evaluate(el => el.value),800);
-  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'800%');
+  assert.equal(await meter.evaluate(el => el.value),300);
+  assert.equal(await weekMeter.evaluate(el => el.value),300);
+  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'300%');
   await button('返回实时').click();
-  assert.equal(await meter.evaluate(el => el.value),560);
+  assert.equal(await meter.evaluate(el => el.value),60);
   await nodes.first().click();
-  assert.equal(await meter.evaluate(el => el.value),600);
-  assert.equal(await weekMeter.evaluate(el => el.value),401);
-  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'406.4%');
-  await list.hover();
-  await page.mouse.wheel(0,500);
-  await page.waitForFunction(() => document.querySelector('.pool-resets ol').scrollTop > 0);
+  assert.equal(await meter.evaluate(el => el.value),100);
+  assert.equal(await weekMeter.evaluate(el => el.value),0);
+  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'0%');
+  await nodes.last().focus();
   await nodes.last().click();
   assert.equal(await nodes.last().getAttribute('aria-pressed'),'true');
-  assert.equal(await meter.evaluate(el => el.value),800);
-  assert.equal(await weekMeter.evaluate(el => el.value),800);
-  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'800%');
+  assert.equal(await meter.evaluate(el => el.value),300);
+  assert.equal(await weekMeter.evaluate(el => el.value),300);
+  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'300%');
   await screenshot('pool-reset-preview.png');
   await button('返回实时').click();
-  assert.equal(await meter.evaluate(el => el.value),560);
+  assert.equal(await meter.evaluate(el => el.value),60);
   const rating = page.getByRole('region',{name:'Plus 大盘评级'});
-  await rating.getByText(/补仓机会 · \d+ \/ 100/).waitFor();
+  await rating.getByText(/补仓机会 · \d+ \/ 100 · 估算/).waitFor();
+  const health = rating.locator('.pool-health-score');
+  await health.filter({hasText:/^\d+$/}).waitFor();
+  const healthValue = Number(await health.textContent());
+  assert.equal(await health.getAttribute('data-tone'),healthValue >= 60 ? 'good' : healthValue >= 40 ? 'warm' : 'bad');
+  assert(await health.evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 30));
+  await rating.getByText('3 / 4 个账号',{exact:true}).waitFor();
   await rating.getByText(/6\.50/).waitFor();
   const radar = page.getByRole('region',{name:'Codex 重置雷达'});
   const resetTime = radar.locator('.radar-primary');
@@ -429,9 +746,9 @@ if (mode === 'pool') {
   snapshot.data.scheduled_reset.scheduled_for = new Date(Date.now() - 3600_000).toISOString();
   await writeFile(radarCache, JSON.stringify(snapshot));
   await button('查看仪表盘大盘评级').click();
-  await heading('仪表盘').waitFor();
+  await heading('ChatGPT 账号簿').waitFor();
   await resetTime.getByText('预告时间已过 · 等待确认',{exact:true}).waitFor();
-  await resets.getByText('预告时间已过 · 等待确认',{exact:true}).waitFor();
+  await resets.getByText(/预告时间已过 · 等待确认/).waitFor();
   await button('查看价格监控').click();
   snapshot.data.scheduled_reset = null;
   await writeFile(radarCache, JSON.stringify(snapshot));
@@ -439,7 +756,7 @@ if (mode === 'pool') {
   await resetTime.getByText('已重置',{exact:true}).waitFor();
   await resetTime.getByText(/\d+ 分钟前/).waitFor();
   assert.equal(await resets.getByText('全员重置预告',{exact:true}).count(),0);
-  console.log('PASS: quota forecast, PriceAI rating, 53-week radar grid, upcoming, overdue, and completed reset states');
+  console.log('PASS: collapsible plan groups, excluded Free and unknown quotas, quota forecast, PriceAI rating and radar');
   await browser.close();
   process.exit(0);
 }
@@ -447,16 +764,19 @@ if (mode === 'ranking') {
   await button('使用价值').click();
   const plus = page.getByRole('table',{name:'Plus 账号得分',exact:true}).locator('tbody tr');
   await plus.nth(1).waitFor();
+  await page.getByRole('table',{name:'Pro 200 账号得分'}).getByRole('row').filter({hasText:'GPT-004'}).getByText('GPT-004',{exact:true}).click();
+  await dialog.getByText('GPT-004',{exact:true}).first().waitFor();
+  await dialog.getByRole('button',{name:'关闭',exact:true}).click();
   const order = name => page.getByRole('table',{name:name + ' 账号得分',exact:true}).locator('tbody td:first-child strong').allTextContents();
   assert.deepEqual(await order('Plus'),['GPT-001','GPT-002','GPT-009']);
   await plus.first().locator('summary').click();
   await plus.first().getByText('优先消耗即将重置的短窗',{exact:true}).waitFor();
-  assert.deepEqual(await order('Pro'),['GPT-004','GPT-003']);
-  const pro = page.getByRole('table',{name:'Pro 账号得分',exact:true}).locator('tbody tr');
+  assert.deepEqual(await order('Pro 200'),['GPT-004','GPT-003']);
+  const pro = page.getByRole('table',{name:'Pro 200 账号得分',exact:true}).locator('tbody tr');
   await pro.first().getByText('优先清周额度 · 有卡可续',{exact:true}).waitFor();
   await pro.first().locator('summary').click();
   await pro.first().locator('dl').getByText('25 分',{exact:true}).waitFor();
-  assert.deepEqual(await order('Pro Max'),['GPT-006','GPT-005']);
+  assert.deepEqual(await order('Pro 500'),['GPT-006','GPT-005']);
   assert.deepEqual(await order('Go'),['GPT-007','GPT-008']);
   assert.deepEqual(await order('Business'),['GPT-013','GPT-012','GPT-011']);
   assert.deepEqual(await order('Edu'),['GPT-014','GPT-015']);
@@ -491,7 +811,7 @@ if (mode === 'ranking') {
   await dialog.waitFor();
   await button('关闭').click();
   await button('账号枢纽').click();
-  const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr');
+  const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr[data-row]');
   const activeRow = accountRows.filter({hasText:'GPT-001'});
   await activeRow.getByText('正在被使用',{exact:true}).waitFor();
   await activeRow.getByText('刚刚消耗',{exact:true}).waitFor();
@@ -513,11 +833,10 @@ if (mode === 'live') {
   assert(saved.view.history.length >= 1);
   const current = saved.view.current;
   assert(current.sources);
-  const offers = page.getByRole('table',{name:'可见报价与库存'});
-  assert.equal(await offers.getByText('自建卡网',{exact:true}).count(),current.offers.filter(offer => offer.selfHosted).length);
+  const levels = page.locator('.offer-ladder button');
+  assert.equal(await levels.count(),new Set(current.offers.filter(o=>o.available).map(o=>o.price)).size);
   await page.getByRole('checkbox',{name:'过滤自建卡网'}).check();
-  assert.equal(await offers.locator('tbody tr').count(),current.offers.filter(offer => offer.selfHosted !== true).length);
-  assert.equal(await offers.getByText('自建卡网',{exact:true}).count(),0);
+  assert.equal(await levels.count(),new Set(current.offers.filter(o=>o.available && !o.selfHosted).map(o=>o.price)).size);
   const market = current.offers.filter(offer => offer.available && offer.selfHosted === false)
     .sort((a,b) => a.price - b.price)[0];
   assert.equal(current.sources.marketplace?.price,market?.price);
@@ -550,8 +869,21 @@ const detailChoice = (group,name) => detailedPanel.getByRole('group',{name:group
 const statusChoice = name => detailChoice('状态',name);
 const resetDetailed = detailedPanel.getByRole('button',{name:'恢复默认',exact:true});
 const goReview = () => page.getByRole('navigation').getByRole('button',{name:/^待复核/}).click();
-const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr');
+const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr[data-row]');
 const accountRow = email => accountRows.filter({hasText:email});
+const accountLayout = page.getByRole('group',{name:'账号布局'});
+const asCards = accountLayout.getByRole('button',{name:'卡片视图'});
+const asTable = accountLayout.getByRole('button',{name:'表格视图'});
+const recordIds = () => accountRows.evaluateAll(rows => rows.map(row => row.dataset.row));
+assert.equal(await asCards.getAttribute('aria-pressed'),'true');
+await accountRows.first().waitFor();
+const initialIds = await recordIds();
+await asTable.click();
+assert.equal(await accountRows.first().evaluate(row => getComputedStyle(row).display),'table-row');
+assert.deepEqual(await recordIds(),initialIds);
+await asCards.click();
+assert.equal(await accountRows.first().evaluate(row => getComputedStyle(row).display),'grid');
+assert.deepEqual(await recordIds(),initialIds);
 assert.equal(await accountSearch.inputValue(),'');
 for (const name of ['套餐','状态','改绑']) assert.equal(await quickFilter(name).inputValue(),'');
 await detailedPanel.waitFor({state:'hidden'});
@@ -568,9 +900,164 @@ await page.keyboard.press('Escape');
 await detailedPanel.waitFor({state:'hidden'});
 await page.getByText('Codex 可用',{exact:true}).first().waitFor();
 await page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('Codex 可用',{exact:true}).waitFor();
+const atlasRow = accountRow('atlas@example.com');
+await atlasRow.getByRole('button',{name:/atlas@example\.com/}).click();
+const receipt = page.getByRole('dialog',{name:'账号用量收据',exact:true});
+const receiptFront = receipt.locator('.receipt-front');
+const receiptPreview = receipt.locator('.receipt-preview');
+const receiptAccount = (email) => receipt.getByRole('heading',{name:email,exact:true});
+await receiptAccount('atlas@example.com').waitFor();
+// The second request also appears in a mixed log and cannot be attributed to Atlas.
+await receiptFront.getByText('1,200',{exact:true}).waitFor();
+assert.equal(await receiptFront.locator('.receipt-value strong').textContent(),'$0.0053');
+await receiptFront.getByText(/\$\d+\.\d+/).waitFor();
+assert.equal(await receiptFront.getByText('10%',{exact:true}).count(),2);
+assert.equal(await dialog.isVisible(),false);
+assert.equal(await receipt.getByRole('button').count(),1);
+const shareReceipt = receipt.getByRole('button',{name:'复制收据图片',exact:true});
+assert.equal(await shareReceipt.locator('svg[fill="currentColor"] path').count(),1);
+await shareReceipt.click();
+const shareStatus = receipt.getByRole('status');
+await shareStatus.waitFor();
+assert.equal(await shareStatus.textContent(),'已复制卡片',await shareStatus.getAttribute('title'));
+assert(await receipt.isVisible());
+const readClipboardPng = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$image = [Windows.Forms.Clipboard]::GetData('PNG')
+if ($image -isnot [IO.MemoryStream]) { throw 'Windows clipboard is missing a PNG image.' }
+[Console]::Write([Convert]::ToBase64String($image.ToArray()))
+`;
+const pngData = execFileSync('powershell.exe',['-NoProfile','-Sta','-EncodedCommand',Buffer.from(readClipboardPng,'utf16le').toString('base64')],
+  {encoding:'utf8',windowsHide:true,timeout:5000}).trim();
+const pngBytes = Buffer.from(pngData,'base64');
+assert.equal(pngBytes.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+const png = await page.evaluate(async base64 => {
+  const blob = new Blob([Uint8Array.from(atob(base64),char => char.charCodeAt(0))],{type:'image/png'});
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const context = canvas.getContext('2d');
+  context.drawImage(bitmap,0,0);
+  const body = context.getImageData(bitmap.width / 2,35,1,1).data;
+  const corner = context.getImageData(0,0,1,1).data;
+  return {width: bitmap.width, height: bitmap.height, body: body[3], corner: corner[3]};
+},pngData);
+assert(png && png.width === 656 && png.height === 784 && png.body === 255 && png.corner === 0);
+await writeFile(join(output,'account-receipt-shared.png'),pngBytes);
+assert.equal(await receipt.locator('.receipt-back').count(),4);
+const receiptBack = await receiptPreview.elementHandle();
+assert.equal(await receiptPreview.locator('h2').textContent(),'lumen@example.com');
+const outgoingPaper = await receipt.locator('.receipt-front .receipt-outline').elementHandle();
+const frontFill = await outgoingPaper.evaluate(el => getComputedStyle(el).fill);
+const receiptClips = await page.evaluate(() => ({
+  resting: {x: innerWidth / 2 - 250, y: innerHeight / 2 - 248, width: 500, height: 510},
+  switching: {x: innerWidth / 2 - 325, y: innerHeight / 2 - 290, width: 650, height: 580},
+}));
+await page.screenshot({path:join(output,'account-receipt.png'),clip:receiptClips.resting,animations:'disabled'});
+assert(await receiptFront.evaluate(el => {
+  const {left, top, width, height} = el.getBoundingClientRect();
+  return getComputedStyle(el).transform === 'none'
+    && Math.abs(left + width / 2 - innerWidth / 2) < 1
+    && Math.abs(top + height / 2 - innerHeight / 2) < 1;
+}));
+assert(await receipt.evaluate(el => {
+  const front = el.querySelector('.receipt-front').getBoundingClientRect();
+  const backs = [...el.querySelectorAll('.receipt-back')].map(card => card.getBoundingClientRect());
+  const leftEdge = document.elementFromPoint(front.left - 5,front.top + 58);
+  const rightEdge = document.elementFromPoint(front.right + 5,front.top + 58);
+  return leftEdge?.closest('.receipt-preview') && rightEdge?.closest('.receipt-back') && backs.every(card => card.left >= front.left - 28 && card.right <= front.right + 28
+    && card.top >= front.top - 10 && card.bottom <= front.bottom + 30);
+}));
+await receiptFront.hover();
+await page.mouse.wheel(0,-110);
+await receiptAccount('lumen@example.com').waitFor();
+assert(await receiptBack.evaluate(el => el.classList.contains('receipt-entering')));
+assert.equal(await receipt.locator('.receipt-leaving h2').textContent(),'atlas@example.com');
+assert.equal(await receipt.locator('.receipt-entering').evaluate(el => el.getAnimations()[0].effect.getTiming().duration),540);
+const middleFill = await outgoingPaper.evaluate(el => {
+  const transition = el.getAnimations().find(animation => animation.animationName === 'receipt-paper-tone');
+  transition.pause();
+  transition.currentTime = 260;
+  return getComputedStyle(el).fill;
+});
+assert.notEqual(middleFill,frontFill);
+await receipt.evaluate(el => {
+  for (const sheet of el.querySelectorAll('.receipt-entering,.receipt-leaving')) {
+    const [animation] = sheet.getAnimations();
+    animation.pause();
+    animation.currentTime = 225;
+  }
+});
+await page.screenshot({path:join(output,'account-receipt-switch.png'),clip:receiptClips.switching});
+await receipt.evaluate(el => {
+  for (const sheet of el.querySelectorAll('.receipt-entering,.receipt-leaving')) sheet.getAnimations()[0].play();
+});
+await outgoingPaper.evaluate(el => el.getAnimations().find(animation => animation.animationName === 'receipt-paper-tone').play());
+await receipt.locator('.receipt-entering').waitFor({state:'detached'});
+assert.notEqual(await outgoingPaper.evaluate(el => getComputedStyle(el).fill),middleFill);
+assert.equal(await receiptPreview.locator('h2').textContent(),'atlas@example.com');
+await receiptPreview.getByText('1,200',{exact:true}).waitFor();
+await receiptFront.getByText('暂无归属到该账号的本地日志',{exact:false}).waitFor();
+await page.keyboard.press('ArrowDown');
+await receiptAccount('atlas@example.com').waitFor();
+await receipt.locator('.receipt-entering').waitFor({state:'detached'});
+const receiptStage = receipt.locator('.receipt-stage');
+await receiptStage.evaluate(el => {
+  el.addEventListener('animationstart',event => {
+    if (event.animationName === 'receipt-close') el.getAnimations().find(animation => animation.animationName === 'receipt-close').pause();
+  });
+});
+await receiptAccount('atlas@example.com').click();
+await page.waitForFunction(() => document.querySelector('.receipt-stage')?.getAnimations()
+  .some(animation => animation.animationName === 'receipt-close' && animation.playState === 'paused'));
+await receipt.locator('.receipt-stage').evaluate(el => {
+  const motion = el.getAnimations().find(animation => animation.animationName === 'receipt-close');
+  motion.currentTime = motion.effect.getTiming().duration / 2;
+});
+assert(await receiptStage.evaluate(el => {
+  const opacity = Number(getComputedStyle(el).opacity);
+  return el.closest('dialog').open && opacity > 0 && opacity < 1;
+}));
+await receiptStage.evaluate(el => el.getAnimations().find(animation => animation.animationName === 'receipt-close').play());
+await receipt.waitFor({state:'hidden'});
+await atlasRow.locator('.detail-col button').click();
+await dialog.waitFor();
+await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+await atlasRow.getByRole('button',{name:/atlas@example\.com/}).click();
+await receipt.waitFor();
+await page.keyboard.press('Escape');
+await receipt.waitFor({state:'hidden'});
+await page.evaluate(() => {
+  const fetch = window.fetch.bind(window);
+  let release;
+  const paused = new Promise(resolve => { release = resolve; });
+  window.releaseReceiptTest = () => { window.fetch = fetch; release(); };
+  window.fetch = async (url, options) => {
+    if (url === 'http://ipc.localhost/account_usage_totals') await paused;
+    return fetch(url, options);
+  };
+});
+await atlasRow.locator('.avatar').click();
+await receipt.waitFor();
+await receipt.getByText('1,200',{exact:true}).waitFor();
+await receipt.getByText(/\$\d+\.\d+/).waitFor();
+await page.evaluate(() => window.releaseReceiptTest());
+await receipt.click({position:{x:20,y:20}});
+await receipt.waitFor({state:'hidden'});
+await accountSearch.fill('atlas@example.com');
+await atlasRow.locator('.avatar').click();
+await receipt.waitFor();
+assert.equal(await receiptPreview.count(),0);
+assert.equal(await receiptFront.evaluate(el => getComputedStyle(el).transform),'none');
+await page.keyboard.press('Escape');
+await receipt.waitFor({state:'hidden'});
+await accountSearch.clear();
 const warning = page.locator('tbody tr').filter({hasText:'poppy@example.com'}).getByText('额度不足',{exact:true});
 await warning.waitFor();
 assert(await warning.evaluate(el => el.classList.contains('tone-warm')));
+assert.equal(await accountRow('poppy@example.com').locator('.avatar').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
 await goReview();
 assert.equal(await button('新增账号').count(),0);
 const review = page.getByRole('region',{name:'待复核列表'});
@@ -580,6 +1067,11 @@ assert.equal(await review.getByRole('columnheader',{name:'额度监控',exact:tr
 assert.equal(await review.getByRole('progressbar').count(),0);
 assert.equal(await reviewRow('atlas@example.com').count(),0);
 assert.equal(await reviewRow('lumen@example.com').count(),0);
+const lanes = page.getByRole('group',{name:'选择复核队列'});
+await lanes.getByRole('button',{name:/^重新登录/}).click();
+assert.equal(await reviewRow('haven@example.com').count(),0);
+await reviewRow('mira@example.com').waitFor();
+await lanes.getByRole('button',{name:/^全部队列/}).click();
 const reauthRow = reviewRow('mira@example.com');
 await reauthRow.getByText('需重新登录',{exact:true}).first().waitFor();
 const unlinkedRow = reviewRow('haven@example.com');
@@ -598,6 +1090,7 @@ const manuallyUnavailable = accountRow('haven@example.com');
 await accountRow('poppy@example.com').getByText('额度不足',{exact:true}).waitFor();
 assert.equal(await needsLogin.getByTitle('Codex 核验状态').textContent(),'需重新登录');
 assert.equal(await exhausted.getByTitle('Codex 核验状态').textContent(),'额度用尽');
+assert.equal(await exhausted.locator('.avatar').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
 await manuallyUnavailable.getByText('不可用',{exact:true}).waitFor();
 await manuallyUnavailable.locator('.avatar-unavailable').waitFor();
 await quickFilter('状态').selectOption('unavailable');
@@ -618,6 +1111,7 @@ await detailedPanel.waitFor({state:'hidden'});
 await button('查看 GPT-001 详情').click();
 await reset.getByText('2',{exact:false}).first().waitFor();
 assert.equal(await reset.locator('.reset-card-count').textContent(),'2张');
+await reset.screenshot({path:join(output,'reset-ticket.png'),animations:'disabled'});
 const [pinned] = await Promise.all([
   page.context().waitForEvent('page'), dialog.getByRole('button',{name:'置顶登录凭据',exact:true}).click(),
 ]);
@@ -625,35 +1119,13 @@ await pinned.getByRole('heading',{name:'置顶登录凭据',exact:true}).waitFor
 await pinned.getByText('atlas@example.com',{exact:true}).waitFor();
 await pinned.getByText('mock-login-password',{exact:true}).waitFor();
 await pinned.getByText(/^\d{6}$/).waitFor();
+const firstCodeExpiry = await pinned.locator('.code-clock').getAttribute('title');
+assert.match(firstCodeExpiry,/秒后更新$/);
+await pinned.waitForFunction(first=>document.querySelector('.code-clock')?.title!==first,firstCodeExpiry);
 await pinned.screenshot({path:join(output,'pinned-credentials.png')});
 const pinnedLayout = await pinned.evaluate(() => ({height:innerHeight, content:document.documentElement.scrollHeight, inner:document.querySelector('main').getBoundingClientRect().height}));
 assert(pinnedLayout.content <= pinnedLayout.height, JSON.stringify(pinnedLayout));
-assert.match(appPid,/^\d+$/);
-const pinCheck = `
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public class FloatingWindowCheck {
-    public delegate bool WindowVisitor(IntPtr window, IntPtr data);
-    [DllImport("user32.dll")] public static extern bool EnumWindows(WindowVisitor visitor, IntPtr data);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
-    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr window, int index);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
-    public static bool HasTopmost(uint appProcess) {
-        bool found = false;
-        EnumWindows((window, _) => {
-            uint process;
-            GetWindowThreadProcessId(window, out process);
-            found = process == appProcess && IsWindowVisible(window) && (GetWindowLong(window, -20) & 8) != 0;
-            return !found;
-        }, IntPtr.Zero);
-        return found;
-    }
-}
-'@
-if (![FloatingWindowCheck]::HasTopmost(${appPid})) { exit 1 }
-`;
-execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')]);
+checkTopmost(true);
 for (const target of ['邮箱','密码','2FA 验证码']) {
   await pinned.getByRole('button',{name:'复制'+target,exact:true}).click();
   await pinned.getByRole('status').filter({hasText:'已复制'+target}).waitFor();
@@ -673,7 +1145,7 @@ assert(!pinned.isClosed());
 await Promise.all([pinned.waitForEvent('close'), button('锁定账号库').click()]);
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
-await heading('仪表盘').waitFor();
+await heading('ChatGPT 账号簿').waitFor();
 await button('账号枢纽').click();
 for (const id of ['GPT-002','GPT-003','GPT-005']) {
   await button('查看 '+id+' 详情').click();
@@ -684,11 +1156,14 @@ for (const id of ['GPT-002','GPT-003','GPT-005']) {
   await button('关闭').click();
 }
 await button('使用价值').click();
-const atlasRank = page.getByRole('region',{name:'Pro 使用价值排行'}).getByText('atlas@example.com',{exact:true});
+const atlasRank = page.getByRole('region',{name:'Pro 200 使用价值排行'}).getByText('atlas@example.com',{exact:true});
 await atlasRank.waitFor();
 await button('查看 GPT-001 详情').click();
+const atlasTexture = await avatarTexture(dialog);
+assert.equal(await dialog.locator('.avatar.plan-pro200').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
 await button('标记不可用').click();
 await dialog.getByText('不可用',{exact:true}).waitFor();
+assert.equal((await avatarTexture(dialog)).shape,atlasTexture.shape);
 assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isDisabled());
 assert(await connectionSection.getByRole('button',{name:'重新连接',exact:true}).isDisabled());
 assert(await connectionSection.getByRole('button',{name:'刷新',exact:true}).isDisabled());
@@ -697,15 +1172,18 @@ assert.equal(await reset.count(),0);
 await button('关闭').click();
 assert.equal(await page.getByText('atlas@example.com',{exact:true}).count(),0);
 await button('仪表盘').click();
-assert.equal(await page.getByLabel('Pro 账号池',{exact:true}).count(),0);
+assert.equal(await page.getByLabel('Pro 200 账号池',{exact:true}).count(),0);
 await button('账号枢纽').click();
 const unavailableAtlas = page.locator('tbody tr').filter({hasText:'atlas@example.com'});
-assert.equal(await unavailableAtlas.locator('.avatar').evaluate(el => getComputedStyle(el).backgroundColor),'rgb(229, 229, 229)');
-assert.equal(await unavailableAtlas.locator('.avatar-gold').count(),0);
+await unavailableAtlas.locator('.avatar-unavailable').waitFor();
+assert.equal(await unavailableAtlas.locator('.avatar').evaluate(el => getComputedStyle(el).getPropertyValue('--plan-fill').trim()),'#e5e5e5');
+assert.equal(await unavailableAtlas.locator('.avatar').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
 assert.equal(await unavailableAtlas.getByRole('progressbar').count(),0);
 await button('查看 GPT-001 详情').click();
 await button('确认可用').click();
 await reset.waitFor();
+await dialog.locator('.avatar.plan-pro200').waitFor();
+assert.equal((await avatarTexture(dialog)).shape,atlasTexture.shape);
 assert(await connectionSection.getByRole('button',{name:'重新连接',exact:true}).isEnabled());
 await button('关闭').click();
 await button('使用价值').click();
@@ -713,7 +1191,14 @@ await atlasRank.waitFor();
 await button('账号枢纽').click();
 
 await button('查看 GPT-001 详情').click();
-await button('编辑账号').click();
+const editAction = button('编辑账号');
+await editAction.waitFor();
+await page.mouse.move(0,0);
+const editBounds = await editAction.boundingBox();
+await page.mouse.move(editBounds.x + editBounds.width/2, editBounds.y + editBounds.height - 0.5);
+const hoveredBounds = await editAction.boundingBox();
+assert(Math.abs(hoveredBounds.y-editBounds.y)<0.25,'hover must keep the edit action in place');
+await editAction.click();
 const rebind = page.getByLabel('邮箱改绑',{exact:true});
 assert.deepEqual(await rebind.locator('option').allTextContents(),['未改绑','已改绑','原生']);
 assert.equal(await rebind.inputValue(),'unchanged');
@@ -734,16 +1219,21 @@ await page.locator('tbody tr').filter({hasText:'lumen@example.com'}).getByText('
 
 await button('关闭').click();
 await button('关闭提示').click();
-await button('设置与备份').click();
+await button('设置').click();
+await heading('设置').waitFor();
+const windowSettings = page.getByRole('region',{name:'外观与窗口'});
+await windowSettings.getByRole('combobox',{name:'关闭窗口时'}).waitFor();
+assert.equal(await windowSettings.getByRole('switch',{name:/开机自启动/}).count(),1);
+await page.getByRole('region',{name:'加密备份'}).getByRole('button',{name:'导出备份'}).waitFor();
 const startup = page.getByRole('switch',{name:/开机自启动/});
 const appearance = page.getByRole('combobox',{name:'界面主题',exact:true});
 assert.equal(await appearance.inputValue(),'fluent');
 const backdrop = () => page.locator('html').evaluate(el => getComputedStyle(el).backgroundColor);
-assert.equal(await backdrop(),'rgb(243, 245, 248)');
+assert.equal(await backdrop(),'rgb(250, 251, 253)');
 await appearance.selectOption('green');
-assert.equal(await backdrop(),'rgb(247, 248, 243)');
+assert.equal(await backdrop(),'rgb(248, 251, 250)');
 await appearance.selectOption('fluent');
-assert.equal(await backdrop(),'rgb(243, 245, 248)');
+assert.equal(await backdrop(),'rgb(250, 251, 253)');
 await startup.waitFor();
 await page.getByText('默认账号库支持此选项。',{exact:true}).waitFor();
 assert(await startup.isDisabled());
@@ -763,6 +1253,13 @@ const narrow = await page.locator('.settings-card').evaluateAll(cards => cards.m
 assert(narrow[1].y > narrow[0].y && narrow[2].y > narrow[1].y);
 assert.equal(narrow[0].width,narrow[1].width);
 assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+assert(await page.evaluate(() => getComputedStyle(document.documentElement).scrollbarWidth === 'none' &&
+  document.documentElement.scrollHeight > innerHeight));
+await page.evaluate(() => scrollTo(0,0));
+await page.mouse.move(700,440);
+await page.mouse.wheel(0,420);
+await page.waitForFunction(() => scrollY > 0);
+await page.evaluate(() => scrollTo(0,0));
 await screenshot('settings-narrow.png');
 
 await page.setViewportSize({width:1270,height:870});
@@ -776,6 +1273,14 @@ assert.equal(await card('缓存命中率').textContent(),'33.3%');
 assert.equal(await page.getByRole('img',{name:'Token 消耗折线图'}).count(),1);
 assert.equal(await page.locator('canvas').count(),1);
 assert.equal(await page.locator('.usage-dot').count(),0);
+const flow = page.getByRole('group',{name:'Token 流向'});
+const counters = await flow.locator('.flow-inputs small').allTextContents();
+const tokens = counters.map(count => Number(count.replaceAll(',',''))).reduce((a,b)=>a+b,0);
+assert.equal(tokens,3320);
+await flow.getByRole('button',{name:/缓存读取/}).click();
+assert.equal(await page.locator('.token-readout strong').textContent(),counters[1]);
+await flow.getByRole('button',{name:'显示 Token 总量'}).click();
+assert.equal(await page.locator('.token-readout strong').textContent(),'3,320');
 await screenshot('usage.png');
 await button('柱状图').click();
 assert.equal(await page.getByRole('img',{name:'Token 消耗柱状图'}).count(),1);
@@ -794,6 +1299,11 @@ await page.getByText(/已扫描 4 个会话日志/).waitFor();
 assert.equal(await card('Token 消耗').textContent(),'3,420');
 await button('按账号').click();
 assert.equal(await page.getByRole('table',{name:'按账号'}).locator('tbody tr').count(),2);
+const mix = page.getByRole('region',{name:'模型 Token 构成'});
+await mix.locator('.mix-ribbon button').first().click();
+assert(await page.getByLabel('筛选模型').inputValue());
+await mix.getByRole('button',{name:'查看所有模型'}).click();
+assert.equal(await page.getByLabel('筛选模型').inputValue(),'');
 await button('按模型').click();
 assert.equal(await page.getByRole('table',{name:'按模型'}).locator('tbody tr').count(),2);
 await button('example-unpriced-model').click();
@@ -830,6 +1340,27 @@ await page.getByLabel('筛选账号').selectOption({label:'GPT-003 · poppy@exam
 await logs.filter({hasText:'poppy@example.com'}).first().waitFor();
 assert.equal(await card('Token 消耗').textContent(),'80');
 assert.equal(await logs.count(),2);
+await page.getByLabel('筛选账号').selectOption('');
+await button('近 30 天').click();
+await card('请求数').filter({hasText:'55'}).waitFor();
+const cachedIndex = await readFile(join(data,'usage-index.cache'));
+assert(cachedIndex.subarray(0,19).equals(Buffer.from('ACCOUNT-DESK-USAGE\x01')));
+assert(!cachedIndex.includes(Buffer.from('gpt-5.6-sol')));
+const offlineFolder = `${folder}-offline`;
+await rename(folder,offlineFolder);
+try {
+  await button('刷新用量').click();
+  await page.getByText(/部分日志暂时无法读取，已保留上次统计/).waitFor();
+  assert.equal(await card('请求数').textContent(),'55');
+  await button('锁定账号库').click();
+  await page.getByLabel('主密码',{exact:true}).fill(master);
+  await button('解锁').click();
+  await button('用量统计').click();
+  await button('近 30 天').click();
+  await card('请求数').filter({hasText:'55'}).waitFor();
+} finally {
+  await rename(offlineFolder,folder);
+}
 await button('价格监控').click();
 const priceCard = title => page.getByRole('region',{name:'价格概览'}).locator('.stat-card').filter({hasText:title}).locator('strong');
 await page.getByRole('img',{name:'最低报价 K 线图'}).waitFor();
@@ -851,8 +1382,10 @@ await chart.press('ArrowRight');
 await button('渠道新').waitFor();
 await chart.press('ArrowRight');
 await button('渠道甲').waitFor();
-const offers = page.getByRole('table',{name:'可见报价与库存'});
-await offers.getByText('自建卡网',{exact:true}).waitFor();
+const offers = page.getByRole('list',{name:'所选报价渠道与商品'});
+assert.equal(await offers.count(),0);
+await page.locator('.offer-ladder button').first().click();
+await offers.getByText(/自建卡网/).waitFor();
 const filter = page.getByRole('checkbox',{name:'过滤自建卡网'});
 await filter.check();
 assert.equal(await priceCard('最新最低价').textContent(), '¥11.00');
@@ -883,8 +1416,14 @@ await button('价格监控').click();
 assert(await filter.isChecked());
 await filter.uncheck();
 await button('分时').click();
+const offer = page.getByRole('group',{name:'按有货报价筛选'}).getByRole('button').first();
+await offer.click();
+assert.equal(await offer.getAttribute('aria-pressed'),'true');
+await offers.getByText(/模拟 Plus/).first().waitFor();
+await offer.click();
+assert.equal(await page.getByLabel('最低价',{exact:true}).inputValue(),'');
 await page.getByLabel('最高价').fill('11');
-assert.equal(await page.getByRole('table',{name:'可见报价与库存'}).locator('tbody tr').count(),2);
+assert.equal(await page.locator('.offer-ladder button').count(),2);
 await page.getByText('2 条有货 · 已知库存 12 · 1 条有货报价未提供数量',{exact:true}).waitFor();
 await page.getByLabel('最低价').fill('15');
 await page.getByText(/请输入有效的价位范围/).waitFor();
@@ -892,7 +1431,7 @@ await page.getByLabel('最低价').fill('');
 await screenshot('price-preview.png');
 await chart.hover({position:{x:25,y:70}});
 await button('渠道原').waitFor();
-await button('设置与备份').click();
+await button('设置').click();
 await appearance.selectOption('green');
 await button('账号枢纽').click();
 const uncheckedRow = accountRow('haven@example.com');
@@ -924,7 +1463,7 @@ await goRow.waitFor({state:'hidden'});
 await screenshot('detailed-filters.png');
 await page.keyboard.press('Escape');
 await detailedPanel.waitFor({state:'hidden'});
-const quickChoices = [['套餐','pro'], ['状态','available'], ['改绑','native']];
+const quickChoices = [['套餐','pro200'], ['状态','available'], ['改绑','native']];
 for (const [name,value] of quickChoices) await quickFilter(name).selectOption(value);
 await accountSearch.fill('atlas@example.com');
 await accountRow('atlas@example.com').waitFor();
@@ -955,7 +1494,7 @@ await heading('解锁账号库').waitFor();
 assert.equal(await page.locator('.window-frame .local-badge').count(),0);
 await page.reload();
 await heading('解锁账号库').waitFor();
-assert.equal(await backdrop(),'rgb(247, 248, 243)');
+assert.equal(await backdrop(),'rgb(248, 251, 250)');
 assert.equal(await page.getByRole('table',{name:'请求日志'}).count(),0);
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
@@ -997,5 +1536,98 @@ assert(await detailChoice('套餐','Go').isChecked());
 assert(await detailChoice('标签','筛选测试').isChecked());
 assert(await detailChoice('Codex 连接','已连接').isChecked());
 await hiddenRow.waitFor();
-console.log('PASS: Codex status priority, manual-only unavailable filters, both review actions, persisted filters, quota, usage and prices');
+await page.keyboard.press('Escape');
+const beforeImport = await accountRows.count();
+await button('快速导入').click();
+const importPanel = page.getByRole('dialog',{name:'快速导入账号',exact:true});
+const importButton = name => importPanel.getByRole('button',{name,exact:true});
+assert(await importPanel.evaluate(dialog=>Math.abs(dialog.getBoundingClientRect().bottom-dialog.querySelector('.modal-footer').getBoundingClientRect().bottom)<4));
+await importPanel.screenshot({path:join(output,'intake-empty.png'),animations:'disabled'});
+const batchStart = importPanel.getByLabel('起始编号',{exact:true});
+const batchEnd = importPanel.getByLabel('结束编号',{exact:true});
+const batchDate = importPanel.getByLabel(/^订阅购买日/);
+await importPanel.getByLabel('导入文本',{exact:true}).fill([
+  'batch-first@example.test----mock-password----',
+  'atlas@example.com----mock-duplicate----',
+  'batch-second@example.test----mock-password----',
+].join('\n'));
+await importButton('检查格式').click();
+await importPanel.getByText('可添加 2 条，跳过 1 条',{exact:true}).waitFor();
+await importPanel.screenshot({path:join(output,'intake-review.png'),animations:'disabled'});
+await importPanel.getByRole('button',{name:/第 2 行/}).click();
+assert(await importPanel.getByLabel('导入文本',{exact:true}).evaluate(area =>
+  area.selectionStart === area.value.indexOf('atlas@example.com') && area.selectionEnd === area.value.indexOf('\n',area.selectionStart)));
+await batchStart.fill('100');
+await batchEnd.fill('100');
+await importButton('导入 2 条').click();
+await importPanel.getByRole('alert').filter({hasText:/有 1 个可用编号/}).waitFor();
+assert.equal(await accountRows.count(),beforeImport);
+await batchEnd.fill('101');
+await batchDate.fill('2028-02-01');
+await importButton('导入 2 条').click();
+await importPanel.getByText('已导入 2 条账号，跳过 1 条。',{exact:true}).waitFor();
+await importPanel.getByText('当前编号 GPT-100 至 GPT-101',{exact:true}).waitFor();
+await batchStart.fill('5');
+await batchEnd.fill('7');
+await batchDate.fill('2028-02-29');
+await importButton('保存批量设置').click();
+await importPanel.getByRole('status').filter({hasText:'已保存本批账号的设置。'}).waitFor();
+await importPanel.getByText('当前编号 GPT-006 至 GPT-007',{exact:true}).waitFor();
+await screenshot('quick-import-batch.png');
+await importButton('完成').click();
+await importPanel.waitFor({state:'hidden'});
+await button('锁定账号库').click();
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await button('账号枢纽').click();
+for (const [number,email] of [['GPT-006','batch-first@example.test'],['GPT-007','batch-second@example.test']]) {
+  await accountRow(email).getByText(number,{exact:true}).waitFor();
+  await button('查看 '+number+' 详情').click();
+  await dialog.getByText('2028-02-29',{exact:true}).waitFor();
+  await dialog.getByText('2028-03-30',{exact:true}).waitFor();
+  await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+}
+await accountRow('haven@example.com').getByText('GPT-005',{exact:true}).waitFor();
+assert.equal(await accountRows.count(),beforeImport+2);
+await page.clock.install();
+const overdueDays = async (region) => {
+  const field = region.getByText(/^已逾期 \d+ 天$/);
+  await field.waitFor();
+  return Number((await field.textContent()).match(/\d+/)[0]);
+};
+await button('使用价值').click();
+const activeOverdue = await overdueDays(page.getByRole('table',{name:'Go 账号得分',exact:true}).getByRole('row').filter({hasText:'GPT-003'}));
+await button('账号枢纽').click();
+await button('查看 GPT-005 详情').click();
+const suspendedOverdue = await overdueDays(dialog);
+await dialog.getByRole('button',{name:'标记不可用',exact:true}).click();
+await dialog.getByText('不可用',{exact:true}).waitFor();
+await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+await page.clock.fastForward(2 * 24 * 60 * 60 * 1000);
+await button('锁定账号库').click();
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await button('账号枢纽').click();
+await button('查看 GPT-005 详情').click();
+assert.equal(await overdueDays(dialog),suspendedOverdue);
+await dialog.getByRole('button',{name:'确认可用',exact:true}).click();
+await dialog.getByText(`已逾期 ${suspendedOverdue+2} 天`,{exact:true}).waitFor();
+await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+await button('查看 GPT-003 详情').click();
+assert.equal(await overdueDays(dialog),activeOverdue+2);
+await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+await button('查看 GPT-005 详情').click();
+const freeTexture = await avatarTexture(dialog);
+await dialog.getByRole('button',{name:'编辑账号',exact:true}).click();
+await page.getByLabel('套餐',{exact:true}).selectOption('pro100');
+await button('保存账号').click();
+await dialog.locator('.avatar.plan-pro100').waitFor();
+await page.waitForFunction(old => {
+  const canvas = document.querySelector('dialog[open] .avatar canvas');
+  return canvas && canvas.toDataURL() !== old;
+},freeTexture.image);
+const upgradedTexture = await avatarTexture(dialog);
+assert.equal(upgradedTexture.shape,freeTexture.shape);
+assert.notEqual(upgradedTexture.image,freeTexture.image);
+console.log('PASS: account receipts, plan-linked contour avatars, Codex status, review, filters, quick import, overdue days, quota, usage and prices');
 await browser.close();

@@ -19,14 +19,20 @@ const MIN_POLL_SECONDS: u64 = 60;
 
 pub struct PriceStore {
     path: PathBuf,
-    last_attempt: Mutex<Option<Instant>>,
+    last_attempt: Mutex<PollAttempt>,
+}
+
+#[derive(Default)]
+struct PollAttempt {
+    started: Option<Instant>,
+    error: Option<String>,
 }
 
 impl PriceStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            last_attempt: Mutex::new(None),
+            last_attempt: Mutex::new(PollAttempt::default()),
         }
     }
 
@@ -62,17 +68,25 @@ impl PriceStore {
     async fn sync(&self, manual: bool) -> Result<PriceView, String> {
         let minimum_interval = if manual { MIN_POLL_SECONDS } else { 300 };
         let mut last_attempt = self.last_attempt.lock().await;
-        let mut disk = self.read()?;
+        let disk = self.read()?;
         let now = crate::model::now();
-        if last_attempt.is_some_and(|time| time.elapsed().as_secs() < minimum_interval)
+        if last_attempt
+            .started
+            .is_some_and(|time| time.elapsed().as_secs() < minimum_interval)
             || disk
                 .view
                 .checked_at
                 .is_some_and(|time| now.saturating_sub(time) < minimum_interval)
         {
-            return Ok(disk.view);
+            return last_attempt.error.clone().map_or(Ok(disk.view), Err);
         }
-        *last_attempt = Some(Instant::now());
+        last_attempt.started = Some(Instant::now());
+        let result = self.sync_now(disk, now).await;
+        last_attempt.error = result.as_ref().err().cloned();
+        result
+    }
+
+    async fn sync_now(&self, mut disk: Disk, now: u64) -> Result<PriceView, String> {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(14))
@@ -124,6 +138,8 @@ impl PriceStore {
                 let current = current_snapshot(product, pointer.stale)?;
                 disk.accept(current, now as i64);
                 disk.snapshot_id = Some(pointer.snapshot_id);
+            } else if let Some(current) = &mut disk.view.current {
+                current.stale = pointer.stale;
             }
             disk.etag = etag;
         }

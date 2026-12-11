@@ -1,19 +1,23 @@
+import { ProductMark } from './product-mark';
+import { presentDossier } from './dossier-motion';
 import {
-  ArchiveRestore, ArrowDownToLine, ArrowRight, BookOpen, Check, ChevronDown, CircleAlert, Clipboard,
-  Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Monitor, Palette, Pin, Plus, RefreshCw, ShieldCheck,
+  ArchiveRestore, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard,
+  Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Monitor, Pin, Plus, RefreshCw, ShieldCheck,
   Trash2, Unlink, X,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
-import { createContext, FormEvent, ReactNode, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage,
-  planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, Unlocked,
+  planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
-import { AccountAvatar, QuotaMeter, ResetCard } from './quota-ui';
+import { AccountAvatar } from './account-avatar';
+import { AccessPass } from './access-pass';
+import { QuotaMeter, ResetCard } from './quota-ui';
 import type { Theme } from './theme';
 
 export function Brand() {
-  return <div className="brand"><div className="brand-symbol"><BookOpen size={23} strokeWidth={1.8} /></div>
+  return <div className="brand"><div className="brand-symbol"><ProductMark size={34}/></div>
     <div><strong>账号簿</strong><span>Account Desk</span></div></div>;
 }
 
@@ -29,8 +33,8 @@ export function Pill({tone = 'neutral', children, dot = false, title}: {tone?: s
 export function PlanPill({account}: {account: Account}) {
   const detected = detectedPlan(account);
   const group = planGroup(account);
-  return <Pill tone={group === 'pro' ? 'purple' : group === 'plus' ? 'blue' : 'neutral'}
-    title={detected ? 'Codex 检测到的套餐' : '手填套餐'}>{detected ? planName(detected) : plans[account.plan]}</Pill>;
+  return <span className={`pill plan-${group}`}
+    title={detected ? 'Codex 检测到的套餐' : '手填套餐'}>{detected ? planName(detected) : plans[account.plan]}</span>;
 }
 
 export function StatusPill({account, now}: {account: Account; now: number}) {
@@ -52,15 +56,17 @@ export function ConnectionPill({account}: {account: Account}) {
 
 export const NoticeContext = createContext<ReactNode>(null);
 
-export function Modal({title, children, close, variant = ''}: {
-  title: string; children: ReactNode; close: () => void; variant?: string;
+export function Modal({title, children, close, variant = '', onPresent}: {
+  title: string; children: ReactNode; close: () => void; variant?: string; onPresent?: (dialog: HTMLDialogElement) => (() => void) | undefined;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const activeNotice = useContext(NoticeContext);
-  useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
+  const present = useRef(onPresent);
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    const cleanup = present.current?.(element);
+    return () => { cleanup?.(); element.close(); };
   }, []);
   return <dialog ref={dialog} className={`modal ${variant}`} aria-label={title}
     onCancel={event => { event.preventDefault(); close(); }}
@@ -100,9 +106,10 @@ export function Gate({create, working, error, trusted, onUnlock, onDevice, onRes
     if (await onUnlock(password, remember)) { setPassword(''); setConfirm(''); }
   }
   return <main className="gate">
-    <div className="gate-illustration"><Brand/><div className="gate-caption"><span className="gate-chip"><ShieldCheck size={15}/> 本地加密</span>
-      <p>ChatGPT<br/>账号管理</p><span>账号资料、登录凭据与核验记录</span></div>
-      <div className="gate-rings" aria-hidden="true"><div/><div/><div/><div/></div>
+    <div className="gate-illustration"><Brand/>
+      <AccessPass locked/>
+      <div className="gate-caption"><span className="gate-chip"><ShieldCheck size={15}/> 本地加密</span>
+      <p>ChatGPT 账号管理</p><span>账号资料、登录凭据与核验记录</span></div>
     </div>
     <div className="gate-content"><div className="gate-form">
       <div className="section-icon"><LockKeyhole size={22}/></div><h1>{create ? '创建账号库' : '解锁账号库'}</h1>
@@ -163,15 +170,32 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
     } catch (error) { setError(String(error instanceof Error ? error.message : error)); }
   }
 
-  return <Modal title={account ? '编辑账号' : '新增账号'} close={onClose} variant="editor-modal">
+  const chapters = ['基本资料','订阅与改绑','登录凭据','标签与备注'];
+  const [chapter,setChapter] = useState(0);
+  function jump(index: number) {
+    const target = document.getElementById('edit-chapter-'+index);
+    target?.scrollIntoView({block:'nearest'});
+    target?.querySelector<HTMLElement>('input,select,textarea')?.focus({preventScroll:true});
+  }
+  return <Modal title={account ? '编辑账号' : '新增账号'} close={onClose} variant="editor-modal studio-editor">
     <form onSubmit={submit} autoComplete="off">
       <div className="modal-body editor-body">
-        <div className="form-section"><h3>基本资料</h3><div className="field-grid">
+        <aside className="edit-index"><div className={'edit-proof plan-'+plan}><span><Fingerprint size={19}/> 资料预览</span>
+          <b>{number || '—'}</b><strong>{email || '待填写邮箱'}</strong><small>{plans[plan]} · {availabilityLabels[availability]}</small></div>
+          <nav aria-label="编辑章节">{chapters.map((label,i)=><button type="button" key={label} aria-current={chapter===i ? 'location' : undefined}
+            onClick={()=>jump(i)}>{label}<ChevronDown size={13}/></button>)}</nav></aside>
+        <div className="edit-sheets" onFocusCapture={event=>{
+          const block=event.target.closest<HTMLElement>('[data-chapter]');
+          if(block) setChapter(Number(block.dataset.chapter));
+        }}>
+        <div id="edit-chapter-0" data-chapter="0" className="form-section"><h3>基本资料</h3><div className="field-grid">
           <label className="field"><span>账号编号</span><input required value={number} maxLength={32} onChange={e => setNumber(e.target.value)}/></label>
           <label className="field"><span>登录邮箱</span><input required value={email} maxLength={320} inputMode="email" autoComplete="off"
             onChange={e => setEmail(e.target.value)} placeholder="name@example.com"/></label>
           <SelectField label="套餐" value={plan} options={plans} onChange={setPlan}/>
           <SelectField label="手动状态" value={availability} options={availabilityLabels} onChange={setAvailability}/>
+        </div></div>
+        <div id="edit-chapter-1" data-chapter="1" className="form-section"><h3>订阅与改绑</h3><div className="field-grid">
           <SelectField label="邮箱改绑" value={rebind} options={rebindLabels} onChange={setRebind}/>
           <div className="field">
             <label className="field"><span>订阅购买日</span><input type="date" value={subscriptionPurchaseDate}
@@ -184,7 +208,7 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
           {subscriptionPurchaseDate && <label className="field"><span>订阅购买时间</span><input type="time" value={subscriptionPurchaseTime}
             onChange={e => setSubscriptionPurchaseTime(e.target.value)}/><small>选填，留空按当天 00:00 计算</small></label>}
         </div></div>
-        <div className="form-section"><h3>登录凭据</h3><div className="field-grid">
+        <div id="edit-chapter-2" data-chapter="2" className="form-section"><h3>登录凭据</h3><div className="field-grid">
           <label className="field"><span>密码</span><input type="password" autoComplete="new-password" maxLength={4096}
             value={password} disabled={removePassword} onChange={e => setPassword(e.target.value)}
             placeholder={account?.hasPassword ? '留空保留已保存密码' : '选填'}/></label>
@@ -195,11 +219,12 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
           {account?.hasPassword && <label className="checkbox-text"><input type="checkbox" checked={removePassword} onChange={e => setRemovePassword(e.target.checked)}/> 清除已保存密码</label>}
           {account?.hasTotp && <label className="checkbox-text"><input type="checkbox" checked={removeTotp} onChange={e => setRemoveTotp(e.target.checked)}/> 清除已保存密钥</label>}
         </div></div>
-        <div className="form-section"><h3>标签与备注</h3><div className="field-grid">
+        <div id="edit-chapter-3" data-chapter="3" className="form-section"><h3>标签与备注</h3><div className="field-grid">
           <label className="field span-two"><span>标签</span><input value={tags} onChange={e => setTags(e.target.value)} placeholder="例如「工作，主用」"/></label>
           <label className="field span-two"><span>备注</span><textarea rows={3} maxLength={2000} value={notes} onChange={e => setNotes(e.target.value)} placeholder="补充账号情况"/></label>
         </div></div>
         {error && <p className="form-error" role="alert">{error}</p>}
+        </div>
       </div>
       <div className="modal-footer"><Button onClick={onClose}>取消</Button>
         <Button type="submit" kind="primary" disabled={busy}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
@@ -207,8 +232,8 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
   </Modal>;
 }
 
-export function Detail({account, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
-  {account: Account; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
+export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
+  {account: Account; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
@@ -251,12 +276,15 @@ export function Detail({account, close, edit, mark, remove, copy, pin, switchDes
   const observation = account.observed;
   const unavailable = isManuallyUnavailable(account);
   const reported = detectedPlan(account);
-  return <Modal title="账号详情" close={close} variant="detail-modal">
+  return <Modal title="账号详情" close={close} variant="detail-modal dossier-modal" onPresent={dialog=>presentDossier(dialog,takeOrigin())}>
     <div className="modal-body detail-body">
-      <div className="detail-identity"><AccountAvatar account={account}/>
+
+      <div className={'detail-identity dossier-pass plan-'+planGroup(account)}>
+        <span className="pass-mast"><Fingerprint size={18}/> Codex ID</span><AccountAvatar account={account}/>
         <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/></div></div>
       </div>
-      <div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
+      <div className="id-file-content">
+      <section className="dossier-cover"><div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
         <Button onClick={() => {setError(''); void pin().catch(reason => setError(String(reason)));}}><Pin size={15}/> 置顶登录凭据</Button></div>
         <div className="credential-item"><div><span>邮箱</span><strong>{account.email}</strong></div><div className="icon-group"><Button className="icon-button" aria-label="复制邮箱" onClick={() => copy('email')}><Clipboard size={15}/></Button></div></div>
         <div className="credential-item"><div><span>密码</span><strong className={password ? 'revealed' : ''}>{account.hasPassword ? password || '••••••••••' : '未保存'}</strong></div>
@@ -283,6 +311,8 @@ export function Detail({account, close, edit, mark, remove, copy, pin, switchDes
         </div>
         {error && <p className="form-error" role="alert">{error}</p>}
       </div>
+      </section>
+      <article className="dossier-record">
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
         <div className="connection-panel">
           <div className="connection-title"><ConnectionPill account={account}/>
@@ -327,6 +357,7 @@ export function Detail({account, close, edit, mark, remove, copy, pin, switchDes
           <div><dt>最后人工核验</dt><dd>{formatDate(account.verifiedAt, true)}</dd></div>
           <div><dt>订阅购买日</dt><dd>{account.subscriptionPurchaseDate || '—'}{account.subscriptionPurchaseTime && ` ${account.subscriptionPurchaseTime}`}</dd></div>
           <div><dt>订阅到期日</dt><dd>{subscriptionExpiryDate(account) || '—'}{account.subscriptionPurchaseTime && ` ${account.subscriptionPurchaseTime}`}</dd></div>
+          {account.subscriptionPurchaseDate && <div><dt>剩余寿命</dt><dd>{subscriptionLifetime(account, quotaNow).label}</dd></div>}
           <div><dt>原登录邮箱</dt><dd>{account.previousEmail || '—'}</dd></div>
           <div><dt>邮箱改绑日期</dt><dd>{account.rebindDate || '—'}</dd></div>
         </dl>
@@ -336,6 +367,8 @@ export function Detail({account, close, edit, mark, remove, copy, pin, switchDes
           <Button onClick={() => mark('available')} disabled={busyAny}><Check size={16}/> 确认可用</Button>
           <Button onClick={() => mark('unavailable')} disabled={busyAny}><CircleAlert size={16}/> 标记不可用</Button>
         </div>
+      </div>
+      </article>
       </div>
     </div>
     <div className="modal-footer detail-footer">
@@ -375,7 +408,7 @@ function StartupSetting({busy}: {busy: boolean}) {
 
 type CloseAction = 'exit' | 'tray';
 
-function WindowSettings({busy}: {busy: boolean}) {
+function WindowSetting({busy}: {busy: boolean}) {
   const [action, setAction] = useState<CloseAction>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -395,8 +428,7 @@ function WindowSettings({busy}: {busy: boolean}) {
     finally { setSaving(false); }
   }
 
-  return <section className="settings-card" aria-label="窗口">
-    <div className="settings-heading"><div className="section-icon"><Monitor size={19}/></div><h3>窗口</h3></div>
+  return <>
     <label className="settings-row"><span className="path-info">
       <strong>关闭窗口时</strong>
       {action === 'tray' && <small>点击托盘图标恢复窗口，右键菜单可退出。</small>}
@@ -408,7 +440,7 @@ function WindowSettings({busy}: {busy: boolean}) {
         <option value="tray">最小化到系统托盘</option>
       </select><ChevronDown size={14}/></span></label>
     {error && <p className="form-error" role="alert">{error}</p>}
-  </section>;
+  </>;
 }
 
 export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard, theme, setTheme}:
@@ -423,42 +455,45 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
       </select><ChevronDown size={14}/></span></label>
   );
   return <div className="settings-view">
-    <section className="settings-card settings-lock"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><div><h3>锁定与刷新</h3><p>设置自动锁定时间和 Codex 刷新频率。</p></div></div>
+    <header className="device-hero"><div><h1>设置</h1><p>这台设备上的 Account Desk</p>
+      <div className="device-status"><Monitor size={15}/> Windows <span>·</span> {book.deviceTrusted ? '已信任设备' : '标准解锁'}</div></div>
+      <div className="theme-samples" role="group" aria-label="主题预览">
+        <button type="button" aria-label="预览极光蓝" aria-pressed={theme==='fluent'} onClick={()=>setTheme('fluent')}/>
+        <button type="button" aria-label="预览玉石绿" aria-pressed={theme==='green'} onClick={()=>setTheme('green')}/>
+      </div></header>
+
+    <div className="preferences-body"><section id="pref-0" className="settings-card" aria-label="外观与窗口">
+      <div className="settings-heading"><div className="section-icon"><Monitor size={19}/></div><h3>外观与窗口</h3></div>
+      <label className="settings-row"><span>界面主题</span><span className="select-wrap">
+        <select value={theme} onChange={event => setTheme(event.target.value === 'green' ? 'green' : 'fluent')}>
+          <option value="fluent">极光蓝</option>
+          <option value="green">玉石绿</option>
+        </select><ChevronDown size={14}/></span></label>
+      <WindowSetting busy={!!busy}/>
+      <StartupSetting busy={!!busy}/>
+    </section>
+    <section id="pref-1" className="settings-card" aria-label="锁定与刷新"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><h3>锁定与刷新</h3></div>
       {select('闲置后自动锁定', 'lockMinutes', [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [30, '30 分钟'], [0, '永不']])}
       {select('Codex 自动刷新', 'autoRefreshMinutes', [[0, '智能（每 5 分钟）'], [15, '每 15 分钟'], [30, '每 30 分钟'], [60, '每 60 分钟']])}
       <div className="settings-row"><span className="path-info"><strong>信任此设备，记住主密码</strong>
         <small>同一 Windows 用户重新打开应用时自动解锁。</small></span>
         <Button disabled={!!busy} onClick={() => trust(!book.deviceTrusted)}>{book.deviceTrusted ? '撤销信任' : '信任此设备'}</Button></div>
-      <StartupSetting busy={!!busy}/>
       <div className="settings-actions"><Button kind="primary" disabled={!changed || !!busy} onClick={() => void onSave(settings)}><Check size={16}/> 保存设置</Button></div>
     </section>
-    <WindowSettings busy={!!busy}/>
-    <section className="settings-card"><div className="settings-heading"><div className="section-icon"><Code2 size={21}/></div><div><h3>Codex CLI</h3><p>读取连接状态需要本机的 Codex CLI。</p></div></div>
+    <section id="pref-2" className="settings-card" aria-label="Codex CLI"><div className="settings-heading"><div className="section-icon"><Code2 size={21}/></div><h3>Codex CLI</h3></div>
       <div className="settings-row"><span className="path-info"><strong>{book.codexPath ? '已找到 Codex CLI' : '当前未找到 Codex CLI'}</strong>
         {book.codexPath && <small>{book.codexPath}</small>}</span>
         <div className="row-chips wrap"><Button disabled={!!busy} onClick={discover}>{busy === 'discover' ? '查找中…' : '自动查找'}</Button>
         <Button disabled={!!busy} onClick={choose}>选择程序</Button></div></div>
-      <ol className="connection-steps">
-        <li>确认此处显示「已找到 Codex CLI」。</li>
-        <li>打开要连接的账号详情，在 Codex 连接中点「连接 Codex」。</li>
-        <li>用该条记录的邮箱在浏览器授权，完成后回到账号簿。</li>
-      </ol>
+      <details className="settings-help"><summary>如何连接账号</summary><p>找到 Codex CLI 后，在账号详情中点「连接 Codex」，再使用该账号的邮箱完成浏览器授权。</p></details>
     </section>
-    <section className="settings-card"><div className="settings-heading"><div className="section-icon"><ArchiveRestore size={19}/></div><div><h3>加密备份</h3>
-      <p>备份包含账号资料和凭据。迁移后可逐个重新连接 Codex。</p></div></div>
-      <div className="settings-row"><span>本地加密文件</span><div className="row-chips wrap">
+    <section id="pref-3" className="settings-card" aria-label="加密备份"><div className="settings-heading"><div className="section-icon"><ArchiveRestore size={19}/></div><h3>加密备份</h3></div>
+      <div className="settings-row"><span className="path-info"><strong>本地加密文件</strong>
+        <small>备份包含账号资料和凭据。迁移后可逐个重新连接 Codex。</small></span><div className="row-chips wrap">
         <Button disabled={!!busy} onClick={exportBackup}><ArrowDownToLine size={16}/> 导出备份</Button>
         <Button disabled={!!busy} onClick={restore}><ArchiveRestore size={16}/> 恢复备份</Button>
       </div></div>
     </section>
-    <section className="settings-card" aria-label="外观">
-      <div className="settings-heading"><div className="section-icon"><Palette size={19}/></div><h3>外观</h3></div>
-      <label className="settings-row"><span>界面主题</span><span className="select-wrap">
-        <select value={theme} onChange={event => setTheme(event.target.value === 'green' ? 'green' : 'fluent')}>
-          <option value="fluent">Fluent 蓝灰</option>
-          <option value="green">经典绿色</option>
-        </select><ChevronDown size={14}/></span></label>
-    </section>
-    {updateCard}
+    {updateCard}</div>
   </div>;
 }

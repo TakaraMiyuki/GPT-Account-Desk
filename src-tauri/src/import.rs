@@ -1,6 +1,8 @@
 use crate::model::{self, Account, AccountInput, Availability, Plan, Rebind, TwoFactor};
-use serde::Serialize;
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 #[derive(Serialize)]
@@ -9,7 +11,47 @@ pub struct Issue {
     pub reason: String,
 }
 
-pub fn plan(input: &str, existing: &[Account]) -> Result<(Vec<Account>, Vec<Issue>), String> {
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BatchOptions {
+    pub start_number: String,
+    pub end_number: String,
+    pub subscription_purchase_date: String,
+}
+
+impl BatchOptions {
+    fn number_range(&self) -> Result<Option<RangeInclusive<u64>>, String> {
+        let start = self.start_number.trim();
+        let end = self.end_number.trim();
+        if start.is_empty() && end.is_empty() {
+            return Ok(None);
+        }
+        if start.is_empty() || end.is_empty() {
+            return Err("请同时填写起始编号和结束编号。".into());
+        }
+        let parse = |value: &str| {
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+                .filter(|number| *number > 0)
+                .map(u64::from)
+                .ok_or("编号必须为 1 到 4294967295 之间的整数。")
+        };
+        let start = parse(start)?;
+        let end = parse(end)?;
+        if start > end {
+            return Err("结束编号不能小于起始编号。".into());
+        }
+        Ok(Some(start..=end))
+    }
+}
+
+pub fn plan(
+    input: &str,
+    existing: &[Account],
+    options: &BatchOptions,
+) -> Result<(Vec<Account>, Vec<Issue>), String> {
     if input.len() > 512 * 1024 || input.lines().count() > 1000 {
         return Err("一次最多导入 1000 行，且文本不能超过 512 KB。".into());
     }
@@ -17,11 +59,6 @@ pub fn plan(input: &str, existing: &[Account]) -> Result<(Vec<Account>, Vec<Issu
         .iter()
         .map(|row| row.info.email.to_lowercase())
         .collect();
-    let mut numbers: HashSet<_> = existing
-        .iter()
-        .map(|row| row.info.number.to_ascii_uppercase())
-        .collect();
-    let mut next = 1;
     let mut accounts = Vec::new();
     let mut issues = Vec::new();
     for (index, line) in input.lines().enumerate() {
@@ -51,16 +88,10 @@ pub fn plan(input: &str, existing: &[Account]) -> Result<(Vec<Account>, Vec<Issu
             } else {
                 Zeroizing::new(seed.to_owned())
             };
-            let number = loop {
-                let candidate = format!("GPT-{next:03}");
-                next += 1;
-                if !numbers.contains(&candidate) {
-                    break candidate;
-                }
-            };
-            match (AccountInput {
+            let row = AccountInput {
                 id: None,
-                number: number.clone(),
+                // Allocate the final number after all importable rows are known.
+                number: "GPT-001".into(),
                 email: email.into(),
                 previous_email: String::new(),
                 plan: Plan::Unknown,
@@ -75,19 +106,10 @@ pub fn plan(input: &str, existing: &[Account]) -> Result<(Vec<Account>, Vec<Issu
                 verified_at: None,
                 password: Some(Zeroizing::new(password.to_owned())),
                 totp: Some(seed),
-            })
-            .into_account(None)
-            {
-                Ok(row) => {
-                    emails.insert(email.to_lowercase());
-                    numbers.insert(number);
-                    Ok(row)
-                }
-                Err(error) => {
-                    next -= 1;
-                    Err(error)
-                }
             }
+            .into_account(None)?;
+            emails.insert(email.to_lowercase());
+            Ok(row)
         })();
         match create {
             Ok(row) => accounts.push(row),
@@ -97,7 +119,93 @@ pub fn plan(input: &str, existing: &[Account]) -> Result<(Vec<Account>, Vec<Issu
             }),
         }
     }
+    apply_batch(accounts.iter_mut(), existing.iter(), options, true)?;
     Ok((accounts, issues))
+}
+
+pub fn update_batch(
+    accounts: &mut [Account],
+    ids: &[Uuid],
+    options: &BatchOptions,
+) -> Result<(), String> {
+    if ids.is_empty() || ids.len() > 1000 {
+        return Err("请选择本次导入的账号。".into());
+    }
+    let positions: HashMap<_, _> = ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (*id, index))
+        .collect();
+    if positions.len() != ids.len() {
+        return Err("本次导入的账号列表包含重复记录。".into());
+    }
+    let (mut selected, existing): (Vec<_>, Vec<_>) = accounts
+        .iter_mut()
+        .partition(|row| positions.contains_key(&row.info.id));
+    if selected.len() != ids.len() {
+        return Err("本次导入的账号已变化，请关闭窗口后重试。".into());
+    }
+    selected.sort_unstable_by_key(|row| positions[&row.info.id]);
+    apply_batch(
+        selected.into_iter(),
+        existing.into_iter().map(|row| &*row),
+        options,
+        false,
+    )
+}
+
+fn apply_batch<'a>(
+    rows: impl ExactSizeIterator<Item = &'a mut Account>,
+    existing: impl Iterator<Item = &'a Account>,
+    options: &BatchOptions,
+    assign_default_numbers: bool,
+) -> Result<(), String> {
+    let date = &options.subscription_purchase_date;
+    if !model::valid_date(date) {
+        return Err("请检查订阅购买日。".into());
+    }
+    let range = options.number_range()?;
+    let numbers = if range.is_some() || assign_default_numbers {
+        let occupied: HashSet<_> = existing
+            .map(|row| row.info.number.to_ascii_uppercase())
+            .collect();
+        let numbers: Vec<_> = range
+            .unwrap_or(1..=u64::MAX)
+            .map(|number| format!("GPT-{number:03}"))
+            .filter(|number| !occupied.contains(number))
+            .take(rows.len())
+            .collect();
+        if numbers.len() < rows.len() {
+            return Err(format!(
+                "该范围内有 {} 个可用编号，本次需要 {} 个。请扩大编号范围。",
+                numbers.len(),
+                rows.len()
+            ));
+        }
+        numbers
+    } else {
+        Vec::new()
+    };
+    let time = model::now();
+    for (index, row) in rows.enumerate() {
+        let mut changed = false;
+        if let Some(number) = numbers
+            .get(index)
+            .filter(|number| **number != row.info.number)
+        {
+            row.info.number.clone_from(number);
+            changed = true;
+        }
+        if !date.is_empty() && row.info.subscription_purchase_date != *date {
+            row.info.subscription_purchase_date.clone_from(date);
+            row.info.subscription_purchase_time.clear();
+            changed = true;
+        }
+        if changed {
+            row.info.updated_at = time;
+        }
+    }
+    Ok(())
 }
 
 fn authenticator_uri(input: &str) -> Result<Zeroizing<String>, String> {
@@ -130,7 +238,8 @@ mod tests {
     #[test]
     fn imports_without_overwriting_and_never_echoes_secrets_in_errors() {
         let raw = "one@example.com----long----secret----JBSWY3DPEHPK3PXP\r\nONE@example.com----duplicate----\ninvalid----extra----\ntwo@example.com----key----otpauth://totp/sample?secret=JBSWY3DPEHPK3PXP\nthree@example.com----another----";
-        let (rows, issues) = plan(raw, &[]).unwrap();
+        let options = BatchOptions::default();
+        let (rows, issues) = plan(raw, &[], &options).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].password.as_str(), "long----secret");
         assert_eq!(rows[1].info.number, "GPT-002");
@@ -143,6 +252,55 @@ mod tests {
         assert!(!issues
             .iter()
             .any(|issue| issue.reason.contains("duplicate")));
-        assert!(plan(raw, &rows).unwrap().0.is_empty());
+        assert!(plan(raw, &rows, &options).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn applies_batch_settings_in_import_order_and_preserves_other_accounts() {
+        let defaults = BatchOptions::default();
+        let (mut accounts, _) = plan("old@example.com----old----", &[], &defaults).unwrap();
+        accounts[0].info.number = "gpt-101".into();
+        let mut options = BatchOptions {
+            start_number: "100".into(),
+            end_number: "102".into(),
+            subscription_purchase_date: "2028-02-29".into(),
+        };
+        let (new, issues) = plan(
+            "new1@example.com----one----\ninvalid\nnew2@example.com----two----",
+            &accounts,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(issues[0].line, 2);
+        assert_eq!(new[0].info.number, "GPT-100");
+        assert_eq!(new[1].info.number, "GPT-102");
+        assert_eq!(new[1].info.subscription_purchase_date, "2028-02-29");
+        let ids = [new[0].info.id, new[1].info.id];
+        accounts.extend(new);
+        accounts.swap(1, 2);
+
+        options.end_number = "101".into();
+        options.subscription_purchase_date = "2028-03-01".into();
+        assert!(update_batch(&mut accounts, &ids, &options).is_err());
+        assert_eq!(accounts[2].info.subscription_purchase_date, "2028-02-29");
+        options.end_number = "103".into();
+        options.start_number = "102".into();
+        update_batch(&mut accounts, &ids, &options).unwrap();
+        assert_eq!(accounts[2].info.number, "GPT-102");
+        assert_eq!(accounts[1].info.number, "GPT-103");
+        assert_eq!(accounts[1].info.subscription_purchase_date, "2028-03-01");
+        assert_eq!(accounts[1].password.as_str(), "two");
+        assert_eq!(accounts[0].info.number, "gpt-101");
+        assert!(accounts[0].info.subscription_purchase_date.is_empty());
+
+        options.start_number.clear();
+        options.end_number.clear();
+        options.subscription_purchase_date = "2027-02-29".into();
+        assert!(update_batch(&mut accounts, &ids, &options).is_err());
+        options.subscription_purchase_date = "2027-02-28".into();
+        update_batch(&mut accounts, &ids, &options).unwrap();
+        assert_eq!(accounts[2].info.number, "GPT-102");
+        assert_eq!(accounts[2].info.subscription_purchase_date, "2027-02-28");
+        assert!(update_batch(&mut accounts, &[ids[0], Uuid::new_v4()], &options).is_err());
     }
 }

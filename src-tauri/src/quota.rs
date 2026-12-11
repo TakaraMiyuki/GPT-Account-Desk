@@ -33,32 +33,112 @@ pub struct Quota {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct QuotaSample(pub u64, pub f64, pub Option<u64>, pub f64, pub Option<u64>);
 
-pub fn sample(observation: &crate::model::Observation) -> Option<QuotaSample> {
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaConsumption {
+    pub since: Option<u64>,
+    pub short: Option<f64>,
+    pub week: Option<f64>,
+}
+
+impl QuotaConsumption {
+    pub fn fill_missing(&mut self, sample: &QuotaSample) {
+        let current = |used, reset: Option<u64>| reset.filter(|at| *at > sample.0).map(|_| used);
+        if self.short.is_none() {
+            self.short = current(sample.1, sample.2);
+        }
+        if self.week.is_none() {
+            self.week = current(sample.3, sample.4);
+        }
+        if self.short.is_some() || self.week.is_some() {
+            self.since.get_or_insert(sample.0);
+        }
+    }
+
+    pub fn from_history(history: &[QuotaSample], last: Option<&QuotaSample>) -> Self {
+        let mut total = Self::default();
+        let mut samples = history.iter().chain(last);
+        if let Some(mut previous) = samples.next() {
+            for sample in samples {
+                total.record(previous, sample);
+                previous = sample;
+            }
+        }
+        total
+    }
+
+    pub fn record(&mut self, before: &QuotaSample, after: &QuotaSample) {
+        if before.0 >= after.0 {
+            return;
+        }
+        let delta = |old, reset, used, next_reset| {
+            let reset = reset?;
+            let next_reset = next_reset?;
+            if reset == next_reset && after.0 < reset && used >= old {
+                Some(used - old)
+            } else if before.0 < reset && reset <= after.0 && after.0 < next_reset {
+                Some(used)
+            } else {
+                None
+            }
+        };
+        let short = delta(before.1, before.2, after.1, after.2);
+        let week = delta(before.3, before.4, after.3, after.4);
+        if short.is_some() || week.is_some() {
+            self.since.get_or_insert(before.0);
+        }
+        if let Some(used) = short {
+            self.short = Some(self.short.unwrap_or_default() + used);
+        }
+        if let Some(used) = week {
+            self.week = Some(self.week.unwrap_or_default() + used);
+        }
+    }
+}
+
+fn window_sample(
+    observation: &crate::model::Observation,
+    require_both: bool,
+) -> Option<QuotaSample> {
     let at = observation.online_verified_at?;
     let quota = observation.quota.as_ref()?;
-    if !matches!(observation.state, crate::model::ConnectionState::Connected)
-        || !matches!(
-            quota.status,
-            QuotaStatus::Available | QuotaStatus::LimitReached
-        )
-    {
+    if !matches!(
+        quota.status,
+        QuotaStatus::Available | QuotaStatus::LimitReached
+    ) {
         return None;
     }
     let short = quota
         .windows
         .iter()
-        .find(|window| window.duration_minutes == Some(300))?;
+        .find(|window| window.duration_minutes == Some(300));
     let week = quota
         .windows
         .iter()
-        .find(|window| window.duration_minutes == Some(10_080))?;
+        .find(|window| window.duration_minutes == Some(10_080));
+    if (require_both && (short.is_none() || week.is_none())) || (short.is_none() && week.is_none())
+    {
+        return None;
+    }
     Some(QuotaSample(
         at,
-        short.used_percent,
-        short.resets_at,
-        week.used_percent,
-        week.resets_at,
+        short.map_or(0.0, |window| window.used_percent),
+        short.and_then(|window| window.resets_at),
+        week.map_or(0.0, |window| window.used_percent),
+        week.and_then(|window| window.resets_at),
     ))
+}
+
+pub fn sample(observation: &crate::model::Observation) -> Option<QuotaSample> {
+    if !matches!(observation.state, crate::model::ConnectionState::Connected) {
+        return None;
+    }
+    window_sample(observation, true)
+}
+
+pub fn usage_sample(observation: &crate::model::Observation) -> Option<QuotaSample> {
+    // Failed refreshes can retain the last verified quota and its original timestamp.
+    window_sample(observation, false)
 }
 
 pub struct QuotaReport {
@@ -238,5 +318,37 @@ mod tests {
             QuotaStatus::Available
         );
         assert!(read(&json!({"rateLimits":{"limitId":"another_model"}})).is_none());
+    }
+    #[test]
+    fn accumulates_confirmed_window_usage_across_known_resets() {
+        let first = QuotaSample(10, 20.0, Some(100), 30.0, Some(400));
+        let second = QuotaSample(80, 35.0, Some(100), 33.0, Some(400));
+        let third = QuotaSample(110, 4.0, Some(200), 36.0, Some(400));
+        let mut total = QuotaConsumption::from_history(&[first, second], Some(&third));
+        assert_eq!(
+            (total.since, total.short, total.week),
+            (Some(10), Some(19.0), Some(6.0))
+        );
+        let reset_early = QuotaSample(130, 1.0, Some(240), 37.0, Some(400));
+        total.record(&third, &reset_early);
+        assert_eq!((total.short, total.week), (Some(19.0), Some(7.0)));
+    }
+
+    #[test]
+    fn seeds_each_window_from_a_verified_reading_and_keeps_existing_totals() {
+        let first = QuotaSample(10, 20.0, Some(100), 0.0, None);
+        let next = QuotaSample(20, 26.0, Some(100), 4.0, Some(400));
+        let mut total = QuotaConsumption::default();
+        total.fill_missing(&first);
+        assert_eq!(
+            (total.since, total.short, total.week),
+            (Some(10), Some(20.0), None)
+        );
+        total.record(&first, &next);
+        total.fill_missing(&next);
+        assert_eq!(
+            (total.since, total.short, total.week),
+            (Some(10), Some(26.0), Some(4.0))
+        );
     }
 }

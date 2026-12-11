@@ -1,20 +1,55 @@
 use crate::{
     get_account,
-    model::{Account, ConnectionState},
+    model::{Account, Book, ConnectionState, Link},
     usage, AppState, LOCKED,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 pub struct Cache {
-    pub generation: u64,
-    pub sources: Vec<usage::Source>,
-    pub managed: Vec<usage::Source>,
-    pub identities: usage::Identities,
-    pub index: Arc<usage::Index>,
+    generation: u64,
+    stored: Arc<StoredUsage>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct Sources {
+    selected: Vec<usage::Source>,
+    profiles: Vec<(Uuid, Uuid)>,
+    identities: usage::Identities,
+}
+
+impl Sources {
+    fn for_book(book: &Book) -> Self {
+        let mut profiles = book
+            .accounts
+            .iter()
+            .filter_map(|row| linked_account(row).map(|link| (row.info.id, link.profile)))
+            .collect::<Vec<_>>();
+        profiles.sort_unstable();
+        Self {
+            selected: book.usage_sources.clone(),
+            profiles,
+            identities: known_identities(&book.accounts),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredUsage {
+    sources: Sources,
+    managed: Vec<usage::Source>,
+    index: usage::Index,
+}
+
+fn linked_account(row: &Account) -> Option<&Link> {
+    row.link.as_ref().filter(|link| {
+        row.info.email.eq_ignore_ascii_case(&link.email)
+            && !matches!(link.observation.state, ConnectionState::IdentityMismatch)
+    })
 }
 
 pub fn managed_sources(state: &AppState, accounts: &[Account]) -> Vec<usage::Source> {
@@ -23,10 +58,7 @@ pub fn managed_sources(state: &AppState, accounts: &[Account]) -> Vec<usage::Sou
     };
     let mut sources = Vec::new();
     for row in accounts {
-        let Some(link) = row.link.as_ref().filter(|link| {
-            row.info.email.eq_ignore_ascii_case(&link.email)
-                && !matches!(link.observation.state, ConnectionState::IdentityMismatch)
-        }) else {
+        let Some(link) = linked_account(row) else {
             continue;
         };
         let profile = profiles_root.join(link.profile.to_string());
@@ -43,6 +75,7 @@ pub fn managed_sources(state: &AppState, accounts: &[Account]) -> Vec<usage::Sou
             }
         }
     }
+    sources.sort_unstable_by(|left, right| left.folder.cmp(&right.folder));
     sources
 }
 
@@ -160,10 +193,7 @@ pub fn remove_usage_source(state: State<AppState>, id: Uuid) -> Result<Value, St
 fn known_identities(accounts: &[Account]) -> usage::Identities {
     let mut result = usage::Identities::new();
     for row in accounts {
-        let Some(link) = row.link.as_ref().filter(|link| {
-            row.info.email.eq_ignore_ascii_case(&link.email)
-                && !matches!(link.observation.state, ConnectionState::IdentityMismatch)
-        }) else {
+        let Some(link) = linked_account(row) else {
             continue;
         };
         if let Some(user_id) = &link.observation.user_id {
@@ -176,65 +206,140 @@ fn known_identities(accounts: &[Account]) -> usage::Identities {
     result
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UsageRead {
+    Cached,
+    Refresh,
+    Force,
+}
+
 #[tauri::command]
 pub async fn local_usage(
     app: AppHandle,
     query: usage::Query,
-    rescan: bool,
-) -> Result<usage::LocalUsage, String> {
+    mode: UsageRead,
+) -> Result<Option<usage::LocalUsage>, String> {
+    read_usage(app, mode, move |index| index.query(&query)).await
+}
+
+#[tauri::command]
+pub async fn account_usage_totals(
+    app: AppHandle,
+    mode: UsageRead,
+) -> Result<Option<BTreeMap<Uuid, usage::Totals>>, String> {
+    read_usage(app, mode, usage::Index::account_totals).await
+}
+
+async fn read_usage<T: Send + 'static>(
+    app: AppHandle,
+    mode: UsageRead,
+    read: impl FnOnce(&usage::Index) -> T + Send + 'static,
+) -> Result<Option<T>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let (generation, sources, managed, identities) = {
+        let _scan = if matches!(mode, UsageRead::Cached) {
+            None
+        } else {
+            Some(state.usage_scan.lock().map_err(|_| "无法启动用量扫描。")?)
+        };
+        let (generation, sources, key) = {
             let mut inner = state.guard()?;
             inner.expire();
             let generation = inner.generation;
-            let book = &inner.vault()?.book;
+            let vault = inner.vault()?;
             (
                 generation,
-                book.usage_sources.clone(),
-                managed_sources(&state, &book.accounts),
-                known_identities(&book.accounts),
+                Sources::for_book(&vault.book),
+                vault.usage_cache_key(),
             )
         };
-        let previous = if rescan {
-            None
+        let cache_file = state.path.with_file_name("usage-index.cache");
+        let previous = state
+            .usage_cache
+            .lock()
+            .map_err(|_| "无法读取用量缓存。")?
+            .as_ref()
+            .filter(|cache| generation == cache.generation && sources == cache.stored.sources)
+            .map(|cache| Arc::clone(&cache.stored));
+        let previous = previous.or_else(|| {
+            key.read::<StoredUsage>(&cache_file)
+                .filter(|stored| stored.sources == sources)
+                .map(Arc::new)
+        });
+
+        let mut scanned = false;
+        let stored = if matches!(mode, UsageRead::Cached) {
+            let Some(stored) = previous else {
+                return Ok(None);
+            };
+            stored
         } else {
-            state
-                .usage_cache
-                .lock()
-                .map_err(|_| "无法读取用量缓存。")?
-                .as_ref()
-                .filter(|cache| {
-                    generation == cache.generation
-                        && sources == cache.sources
-                        && managed == cache.managed
-                        && identities == cache.identities
+            let managed = {
+                let mut inner = state.guard()?;
+                inner.expire();
+                if inner.generation != generation {
+                    return Err(LOCKED.into());
+                }
+                managed_sources(&state, &inner.vault()?.book.accounts)
+            };
+            if let Some(previous) = previous.as_ref().filter(|previous| {
+                matches!(mode, UsageRead::Refresh)
+                    && previous.managed == managed
+                    && previous.index.is_recent(Duration::from_secs(60))
+            }) {
+                Arc::clone(previous)
+            } else {
+                let index = usage::Index::scan(&sources.selected, &managed, &sources.identities);
+                if previous.as_ref().is_some_and(|prior| {
+                    index.inaccessible > prior.index.inaccessible
+                        || prior.managed.iter().any(|source| !managed.contains(source))
+                }) {
+                    return Err("部分日志暂时无法读取，已保留上次统计。".into());
+                }
+                scanned = true;
+                Arc::new(StoredUsage {
+                    sources,
+                    managed,
+                    index,
                 })
-                .map(|cache| Arc::clone(&cache.index))
+            }
         };
-        let index = previous
-            .unwrap_or_else(|| Arc::new(usage::Index::scan(&sources, &managed, &identities)));
-        let result = index.query(&query);
+
+        {
+            let mut inner = state.guard()?;
+            inner.expire();
+            if inner.generation != generation {
+                return Err(LOCKED.into());
+            }
+            if Sources::for_book(&inner.vault()?.book) != stored.sources {
+                return Err("日志来源已变更，请刷新。".into());
+            }
+            let mut cache = state.usage_cache.lock().map_err(|_| "无法保存用量缓存。")?;
+            if scanned
+                || cache.as_ref().is_none_or(|cache| {
+                    cache.generation != generation || cache.stored.sources != stored.sources
+                })
+            {
+                *cache = Some(Cache {
+                    generation,
+                    stored: Arc::clone(&stored),
+                });
+            }
+        }
+        if scanned {
+            let _ = key.write(&cache_file, stored.as_ref());
+        }
+        let result = read(&stored.index);
         let mut inner = state.guard()?;
         inner.expire();
         if inner.generation != generation {
             return Err(LOCKED.into());
         }
-        let book = &inner.vault()?.book;
-        if book.usage_sources != sources
-            || managed_sources(&state, &book.accounts) != managed
-            || known_identities(&book.accounts) != identities
-        {
+        if Sources::for_book(&inner.vault()?.book) != stored.sources {
             return Err("日志来源已变更，请刷新。".into());
         }
-        *state.usage_cache.lock().map_err(|_| "无法保存用量缓存。")? = Some(Cache {
-            generation,
-            sources,
-            managed,
-            identities,
-            index,
-        });
-        Ok(result)
+        Ok(Some(result))
     })
     .await
     .map_err(|_| "无法统计 Codex 会话日志。")?

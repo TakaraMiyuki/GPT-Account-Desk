@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -71,7 +72,7 @@ impl Tokens {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
     time: i64,
@@ -339,14 +340,32 @@ fn insert_request(requests: &mut HashMap<String, Request>, key: String, request:
 
 pub type Identities = BTreeMap<String, Option<Uuid>>;
 
+#[derive(Deserialize, Serialize)]
 pub struct Index {
     requests: Vec<Request>,
     files: u64,
-    inaccessible: u64,
+    pub inaccessible: u64,
     scanned_at: i64,
 }
 
 impl Index {
+    pub fn is_recent(&self, max_age: Duration) -> bool {
+        let age = Local::now()
+            .timestamp_millis()
+            .saturating_sub(self.scanned_at);
+        age >= 0 && (age as u128) < max_age.as_millis()
+    }
+
+    pub fn account_totals(&self) -> BTreeMap<Uuid, Totals> {
+        let mut totals = BTreeMap::<Uuid, Totals>::new();
+        for request in &self.requests {
+            if let Some(id) = request.account_id {
+                totals.entry(id).or_default().add(request);
+            }
+        }
+        totals
+    }
+
     pub fn scan(sources: &[Source], managed: &[Source], identities: &Identities) -> Self {
         let mut requests = HashMap::new();
         let mut files = 0;
@@ -424,11 +443,14 @@ impl Index {
         let mut unknown = Totals::default();
         let mut logs = Vec::new();
         let skip = (query.page as usize).saturating_mul(50);
-        for request in self.requests.iter().filter(|request| {
-            query.from.is_none_or(|from| request.time >= from)
-                && query
-                    .account
-                    .is_none_or(|account| request.account_id == Some(account))
+        let in_range = self
+            .requests
+            .iter()
+            .take_while(|request| query.from.is_none_or(|from| request.time >= from));
+        for request in in_range.filter(|request| {
+            query
+                .account
+                .is_none_or(|account| request.account_id == Some(account))
                 && (!query.unassigned || request.account_id.is_none())
         }) {
             model_options.insert(request.model.as_str());
@@ -490,7 +512,7 @@ pub struct Query {
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Totals {
+pub struct Totals {
     requests: u64,
     tokens: u64,
     input: u64,

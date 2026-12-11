@@ -33,6 +33,9 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
       other.push({account, state: value.kind, reason: value.reason});
     }
   }
+  for (const rows of groups.values()) {
+    rows.sort((a, b) => b.value.score - a.value.score || a.value.expiryOrder - b.value.expiryOrder || byAccountNumber(a.account, b.account));
+  }
   const openButton = (account: Account) => <Button className="icon-button" aria-label={`查看 ${account.number} 详情`} onClick={() => onOpen(account.id)}>
     <ChevronRight size={16}/>
   </Button>;
@@ -44,7 +47,8 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
     {key: 'blocked', label: '暂不可用'},
   ];
 
-  return <div className="usage-layout">
+  return <div className="ranking-layout">
+    <header className="value-podium"><h1>使用价值</h1><p>同套餐按优先使用顺序排列，点账号查看档案。</p></header>
     <section className="usage-panel">
       <div className="usage-toolbar">
         <div className="usage-heading"><h2>按套餐比较</h2></div>
@@ -59,25 +63,31 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
       </details>
       {!groups.size && <p className="usage-empty">暂无已核验的推荐账号。</p>}
     </section>
+    {groups.size > 0 && <nav className="ranking-index" aria-label="套餐排行索引">
+      <h2>套餐索引</h2>
+      {Array.from(groups, ([plan, rows]) => <button type="button" key={plan}
+        onClick={() => document.getElementById('rank-' + plan)?.scrollIntoView({block: 'start'})}>
+        <strong>{planName(plan)}</strong><span>{rows.length} 个账号</span><ChevronRight size={14}/>
+      </button>)}
+    </nav>}
+    <div className="ranking-tables">
     {Array.from(groups, ([plan, rows]) => {
       const name = planName(plan);
-      rows.sort((a, b) => b.value.score - a.value.score || a.value.expiryOrder - b.value.expiryOrder || byAccountNumber(a.account, b.account));
-      return <section key={plan} className="usage-panel value-panel" aria-label={`${name} 使用价值排行`}>
+      return <section key={plan} id={'rank-' + plan} className="usage-panel value-panel" aria-label={`${name} 使用价值排行`}>
         <div className="usage-heading"><h2>{name}</h2></div>
         <div className="usage-table-scroll"><table className="usage-table value-table" aria-label={`${name} 账号得分`}>
-          <thead><tr><th>账号</th><th>使用价值</th><th>额度与重置</th><th>重置卡</th><th>剩余寿命</th>
+          <thead><tr><th>账号</th><th>使用价值</th><th>剩余寿命</th>
             <th><span className="sr-only">详情</span></th></tr></thead>
-          <tbody>{rows.map(({account, value}, index) => <tr key={account.id} className={index === 0 ? 'value-leading' : undefined}>
+          <tbody>{rows.map(({account, value}, index) => <tr key={account.id} onClick={event=>{if(!(event.target as Element).closest('button,details')) onOpen(account.id);}} className={index === 0 ? 'value-leading' : undefined}>
             <td>{identity(account)}</td>
             <td><details className="value-score">
               <summary><strong>{points.format(value.score)}</strong> 分{index === 0 && value.score > 0 && <span className="value-first">{value.usable > 0 ? '优先使用' : '用卡后可用'}</span>}</summary>
               <dl>{Object.entries(value.breakdown).map(([key, value]) => <div key={key}>
                 <dt>{labels[key as keyof typeof labels]}</dt><dd>{points.format(value)} 分</dd>
               </div>)}</dl>
+              <QuotaMeter account={account} now={now} compact/>
+              <small>{value.cards === null ? '重置卡待确认' : value.cards+' 张重置卡'}{value.nextExpiry && ' · 最早到期 '+formatDate(value.nextExpiry,true)}</small>
             </details><small className="value-reason">{value.reason}</small></td>
-            <td><QuotaMeter account={account} now={now} compact/></td>
-            <td>{value.cards === null ? '待确认' : `${value.cards} 张`}{value.nextExpiry &&
-              <small className="value-reason">最早到期 {formatDate(value.nextExpiry, true)}</small>}</td>
             <td><Lifetime account={account} now={now}/></td>
             <td>{openButton(account)}</td>
           </tr>)}</tbody>
@@ -91,12 +101,13 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
         <div className="usage-heading"><h2>{label}</h2></div>
         <div className="usage-table-scroll"><table className="usage-table" aria-label={label + '账号'}>
           <thead><tr><th>账号</th><th>原因</th><th>上次成功核验</th><th>剩余寿命</th><th><span className="sr-only">详情</span></th></tr></thead>
-          <tbody>{rows.map(({account, reason}) => <tr key={account.id}>
+          <tbody>{rows.map(({account, reason}) => <tr key={account.id} onClick={event=>{if(!(event.target as Element).closest('button')) onOpen(account.id);}}>
             <td>{identity(account)}</td><td>{reason}</td>
             <td>{formatDate(account.observed?.onlineVerifiedAt, true)}</td><td><Lifetime account={account} now={now}/></td><td>{openButton(account)}</td>
           </tr>)}</tbody>
         </table></div>
       </section>;
     })}
+    </div>
   </div>;
 }

@@ -10,11 +10,18 @@ const multiDayTick = new Intl.DateTimeFormat('zh-CN', {month: '2-digit', day: '2
 
 export const marketBounds = (width: number, height: number) => ({left: 14, right: width - 77, top: 19, bottom: height - 32});
 export type PriceCandle = {open: number; high: number; low: number; close: number; changes: number};
+export type MarketGap = {start: number; end: number; label: string};
+
+export function marketTimeRange(points: UsagePoint[], gaps: MarketGap[]): [number, number] | undefined {
+  const start = points[0]?.time;
+  const end = points.at(-1)?.time;
+  return start === undefined || end === undefined ? undefined : [start, Math.max(end, gaps.at(-1)?.end ?? end)];
+}
 
 export function drawMarketChart(
   ctx: CanvasRenderingContext2D, width: number, height: number, points: UsagePoint[],
   position: (index: number) => number, format: (value: number) => string, picked: string | null,
-  candleRange?: [number, number],
+  candleRange: [number, number] | undefined, gaps: MarketGap[],
 ) {
   const {left, right, top, bottom: timeAxis} = marketBounds(width, height);
   const changesTop = timeAxis - 49;
@@ -34,9 +41,20 @@ export function drawMarketChart(
   const yAt = (value: number) => bottom - (value - floor) / (ceiling - floor) * (bottom - top);
   const tail = points.at(-1);
   const axisPrice = points.find(point => point.key === picked)?.value ?? tail?.value;
+  const range = marketTimeRange(points, gaps);
   const line = (x1: number, y1: number, x2: number, y2: number) => {
     ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
   };
+
+  if (range && range[1] > range[0]) {
+    const [start, end] = range;
+    ctx.fillStyle = '#e8ebee';
+    for (const gap of gaps) {
+      const first = xAt((gap.start - start) / (end - start));
+      const last = xAt((gap.end - start) / (end - start));
+      ctx.fillRect(first, top, last - first, timeAxis - top);
+    }
+  }
 
   ctx.font = '11px Consolas, monospace';
   ctx.textBaseline = 'middle';
@@ -53,8 +71,8 @@ export function drawMarketChart(
   }
   line(right, top, right, timeAxis);
   if (candleRange) line(left, timeAxis, right, timeAxis);
-  const start = points[0]?.time, end = points.at(-1)?.time;
-  if (start !== undefined && end !== undefined) {
+  if (range) {
+    const [start, end] = range;
     const divisions = Math.max(1, Math.min(6, Math.floor((right - left) / 95)));
     const ticks = start === end ? [.5] : Array.from({length: divisions + 1}, (_, index) => index / divisions);
     const dateFormat = end - start > 86_400 ? multiDayTick : intradayTick;

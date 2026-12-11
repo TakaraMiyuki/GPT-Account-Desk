@@ -11,7 +11,7 @@ const ENTRY: &str = "Account Desk";
 
 fn supported(window: &WebviewWindow) -> Result<bool, String> {
     if window.label() != "main" {
-        return Err("请在设置与备份中修改开机自启动。".into());
+        return Err("请在设置中修改开机自启动。".into());
     }
     let state = window.state::<AppState>();
     state.guard()?.vault()?;

@@ -3,7 +3,7 @@ param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','Pool')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','Pool','Compact')]
     [string]$Scenario = 'Offline'
 )
 
@@ -29,6 +29,7 @@ try {
     }
 
     $fixture = switch ($Scenario) {
+        'Compact' { 'fixture' }
         'Offline' { 'fixture' }
         'Ranking' { 'ranking-fixture' }
         'Pool' { 'pool-fixture' }
@@ -63,6 +64,7 @@ try {
     if (!$connected) { throw 'Timed out waiting for the local WebView2 debugger.' }
 
     $mode = switch ($Scenario) {
+        'Compact' { 'compact' }
         'Offline' { 'desktop' }
         'DefaultLogs' { 'empty' }
         'LivePrice' { 'live' }

@@ -18,7 +18,7 @@ const lines = [`imported@example.com----key----inside----${seed}`, 'next@example
 const gate = name => page.getByRole('heading', {name, exact: true});
 const named = name => page.getByRole('button', {name, exact: true});
 const details = page.getByRole('dialog', {name: '账号详情'});
-const tableRows = () => page.locator('tbody tr').allTextContents();
+const tableRows = () => page.locator('tbody tr[data-row]').allTextContents();
 
 if (mode === 'seed') {
   await gate('创建账号库').waitFor();
@@ -65,6 +65,7 @@ if (mode === 'seed') {
   await named('检查格式').click();
   await named('导入 2 条').click();
   await page.getByText('已导入 2 条账号，跳过 2 条。').waitFor();
+  await importPanel.getByRole('button', {name: '完成', exact: true}).click();
   assert.equal((await tableRows()).length, 3);
   assert.equal(await page.getByLabel('排序方式').inputValue(), 'number');
 
@@ -79,8 +80,8 @@ if (mode === 'seed') {
   await details.getByText(/^\d{3} \d{3}$/).waitFor();
   await page.keyboard.press('Escape');
 
-  const from = page.getByTitle('查看 next@example.com');
-  const top = page.locator('tbody tr').first();
+  const from = page.getByTitle('查看 next@example.com 的用量收据');
+  const top = page.locator('tbody tr[data-row]').first();
   await from.scrollIntoViewIfNeeded();
   const start = await from.boundingBox();
   const end = await top.boundingBox();
@@ -89,18 +90,18 @@ if (mode === 'seed') {
   await page.waitForTimeout(360);
   await page.mouse.move(start.x + 12, end.y + 6, {steps: 8});
   await page.mouse.up();
-  await page.waitForFunction(() => document.querySelector('tbody tr')?.textContent?.includes('next@example.com'));
+  await page.waitForFunction(() => document.querySelector('tbody tr[data-row]')?.textContent?.includes('next@example.com'));
   await page.getByLabel('排序方式').selectOption('number');
-  await page.waitForFunction(() => document.querySelector('tbody tr')?.textContent?.includes('legacy@example.com'));
+  await page.waitForFunction(() => document.querySelector('tbody tr[data-row]')?.textContent?.includes('legacy@example.com'));
   await page.getByLabel('排序方式').selectOption('manual');
-  await page.waitForFunction(() => document.querySelector('tbody tr')?.textContent?.includes('next@example.com'));
+  await page.waitForFunction(() => document.querySelector('tbody tr[data-row]')?.textContent?.includes('next@example.com'));
   await named('移动 GPT-003').focus();
   await page.keyboard.press('ArrowDown');
-  await page.waitForFunction(() => document.querySelectorAll('tbody tr')[1]?.textContent?.includes('next@example.com'));
+  await page.waitForFunction(() => document.querySelectorAll('tbody tr[data-row]')[1]?.textContent?.includes('next@example.com'));
   assert(!(await details.isVisible()));
   await page.screenshot({path: join(output, 'account-desk.png'), fullPage: true});
 
-  await page.getByRole('navigation').getByRole('button', {name: '设置与备份'}).click();
+  await page.getByRole('navigation').getByRole('button', {name: '设置'}).click();
   await named('撤销信任').waitFor();
   await named('自动查找').click();
   await page.getByText('已找到 Codex CLI。', {exact: true}).waitFor();
@@ -119,7 +120,7 @@ if (mode === 'seed') {
   const rows = await tableRows();
   assert(rows[0].includes(existing) && rows[1].includes('next@example.com') && rows[2].includes('imported@example.com'));
   assert.equal(await page.getByLabel('排序方式').inputValue(), 'manual');
-  await page.getByRole('navigation').getByRole('button', {name: '设置与备份'}).click();
+  await page.getByRole('navigation').getByRole('button', {name: '设置'}).click();
   await named('撤销信任').click();
   await named('信任此设备').waitFor();
   await named('锁定').click();

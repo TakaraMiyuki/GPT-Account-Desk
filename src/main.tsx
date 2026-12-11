@@ -2,23 +2,27 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
-  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, ShieldCheck, Users, X, ListOrdered,
+  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, ShieldCheck, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, DetailedFilters, effectiveStatus, ImportResult, isManuallyUnavailable, LoginStage,
-  needsAttention, planGroup, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
+  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, DetailedFilters, effectiveStatus, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
+  needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
-import { AccountAvatar, QuotaMeter, QuotaUseBadge } from './quota-ui';
+import { AccountAvatar } from './account-avatar';
+import { AccountReceipt } from './account-receipt';
+import { QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { useRowReorder } from './reorder';
 import { UsageView } from './usage-view';
+import { createUsageCache, usageScope } from './usage-cache';
 import { PriceView } from './price-view';
 import { usePriceFeed } from './price-feed';
 import { quotaWasConsumed } from './account-value';
 import { AccountValueView } from './account-value-view';
+import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
@@ -27,6 +31,11 @@ import { useTheme } from './theme';
 import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
 import './fluent.css';
+import './workspace.css';
+import './inner-pages.css';
+import './account-files.css';
+import './monitor.css';
+import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
 
 const desktop = isTauri();
 const defaultQuickFilters = {query: '', plan: '', availability: '', rebind: ''};
@@ -38,8 +47,10 @@ function restoreStatuses(legacy: Availability[] | null): DetailedFilters['status
 
 function restoreDetailed(filters: SavedDetailedFilters | null): DetailedFilters {
   if (!filters) return defaultDetailedFilters;
-  const {availabilities, ...detail} = filters;
-  return {...detail, statuses: detail.statuses ?? restoreStatuses(availabilities)};
+  const {availabilities, plans, ...detail} = filters;
+  const legacyPlans = plans?.flatMap(plan => plan === 'pro' ? ['pro', 'pro100', 'pro200', 'pro500']
+    : plan === 'business' ? ['business', 'team'] : [plan]) ?? null;
+  return {...detail, planGroups: detail.planGroups ?? legacyPlans, statuses: detail.statuses ?? restoreStatuses(availabilities)};
 }
 
 function restoredFilters(filters: AccountFilters) {
@@ -63,8 +74,15 @@ const strings: Record<Page, {title: string; subtitle: string}> = {
   review: {title: '待复核', subtitle: '处理待人工确认、未连接 Codex 或需要重新登录的账号。'},
   usage: {title: '用量统计', subtitle: '按时间、账号和模型查看 Codex 用量。'},
   prices: {title: '价格监控', subtitle: '追踪 PriceAI 的 ChatGPT Plus 报价和库存。'},
-  settings: {title: '设置与备份', subtitle: '管理加密库、Codex 连接和账号备份。'},
+  settings: {title: '设置', subtitle: ''},
 };
+const sections = [
+  {page: 'pool', icon: LayoutDashboard}, {page: 'accounts', icon: BookOpen},
+  {page: 'value', icon: ListOrdered}, {page: 'review', icon: ClipboardCheck},
+  {page: 'usage', icon: ChartNoAxesCombined}, {page: 'prices', icon: ChartCandlestick},
+  {page: 'settings', icon: Settings2},
+] as const;
+
 const errText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
 
 function App() {
@@ -72,6 +90,25 @@ function App() {
   const [theme, setTheme] = useTheme();
   const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
+  const [lane, setLane] = useState<ReviewLane>('all');
+  const [cardView, setCardView] = useState(true);
+  const [compact, setCompact] = useState(false);
+  const [passId, setPassId] = useState('');
+  const modeChanging = useRef(false);
+  async function changeMode(enabled: boolean, id?: string) {
+    if (modeChanging.current) return;
+    modeChanging.current = true;
+    if (enabled) setPassId(id ?? '');
+    try {
+      await invoke('set_compact_mode', {enabled});
+      setCompact(enabled);
+    } catch (reason) {
+      setCompact(await invoke<boolean>('get_compact_mode').catch(() => compact));
+      setNotice({text: errText(reason), error: true});
+    } finally {
+      modeChanging.current = false;
+    }
+  }
   const [page, setPage] = useState<Page>('pool');
   const [quickFilters, setQuickFilters] = useState(defaultQuickFilters);
   const {query, plan, availability, rebind} = quickFilters;
@@ -80,8 +117,12 @@ function App() {
   const filterPage = page === 'review' ? 'review' : 'accounts';
   const detailed = accountPreset ? defaultDetailedFilters : savedFilters[filterPage];
   const [descending, setDescending] = useState(false);
+  const [collapsedPlans, setCollapsedPlans] = useState<Set<Plan>>(new Set());
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [quickSwitchId, setQuickSwitchId] = useState<string | null>(null);
+  const passOrigin = useRef<DOMRect | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [receiptId, setReceiptId] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
@@ -124,7 +165,10 @@ function App() {
   const updateQuickFilters = (patch: Partial<typeof defaultQuickFilters>) => setQuickFilters(previous => ({...previous, ...patch}));
 
   function resetView() {
-    setPage('pool'); setAccountPreset(false); setQuickFilters(defaultQuickFilters); setSelected(new Set()); setActiveId(null);
+    setPassId('');
+    setQuickSwitchId(null); setLane('all'); setPage('pool'); setAccountPreset(false); setQuickFilters(defaultQuickFilters); setSelected(new Set()); setActiveId(null);
+    setCollapsedPlans(new Set());
+    setReceiptId(null);
     setSavedFilters(defaultSavedFilters); pendingFilters.current = null;
     setEditing(null); setImportOpen(false); setConfirmation(null); setBackupPassword(''); setNotice(null); setGateError('');
   }
@@ -143,6 +187,7 @@ function App() {
   useEffect(() => {
     if (!desktop) { setGateError('请在 Windows 桌面应用中打开账号簿。'); return; }
     let alive = true;
+    void invoke<boolean>('get_compact_mode').then(value => {if (alive) setCompact(value);}).catch(() => {});
     invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); })
       .catch(reason => { if (alive) setGateError(errText(reason)); });
     const subscription = listen('vault-locked', () => {
@@ -174,18 +219,19 @@ function App() {
 
   useEffect(() => {
     const focusSearch = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' && search.current && !activeId && !editing && !confirmation && !importOpen) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' && search.current && !activeId && !receiptId && !editing && !confirmation && !importOpen) {
         event.preventDefault();
         search.current.focus();
       }
     };
     window.addEventListener('keydown', focusSearch);
     return () => window.removeEventListener('keydown', focusSearch);
-  }, [activeId, editing, confirmation, importOpen]);
+  }, [activeId, receiptId, editing, confirmation, importOpen]);
 
   function go(next: Page, preset?: typeof defaultQuickFilters) {
-    setPage(next); setSelected(new Set()); setActiveId(null); setEditing(null);
-    setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
+    window.scrollTo(0, 0);
+    setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
+    setLane('all'); setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
   }
 
   async function perform<T>(key: string, action: () => Promise<T>): Promise<T | undefined> {
@@ -239,6 +285,8 @@ function App() {
   }
 
   const current = book?.phase === 'unlocked' ? book : null;
+  const usageKey = usageScope(current);
+  const usageCache = useMemo(createUsageCache, [usageKey]);
   const accounts = current?.accounts ?? [];
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
   const active = accounts.find(account => account.id === activeId) ?? null;
@@ -276,7 +324,7 @@ function App() {
 
   async function refresh(ids?: string[], automatic = false) {
     if (!installReady) {
-      if (!automatic) setNotice({text: '请先在设置与备份中选择 Codex CLI。', error: true});
+      if (!automatic) setNotice({text: '请先在设置中选择 Codex CLI。', error: true});
       return;
     }
     if (refreshingRef.current || busyRef.current) return;
@@ -291,7 +339,7 @@ function App() {
         const updated = observations.get(row.id);
         return updated?.linkProfile && row.linkProfile === updated.linkProfile && updated.observed &&
           row.observed && updated.observed.checkedAt >= row.observed.checkedAt
-          ? {...row, observed: updated.observed, quotaHistory: updated.quotaHistory} : row;
+          ? {...row, observed: updated.observed, quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
       })});
       setQuotaNow(seconds());
       if (!automatic) setNotice({text: 'Codex 刷新完成，可在详情查看结果。'});
@@ -337,13 +385,13 @@ function App() {
     };
   }, [!!current, !!totalLinked, installReady]);
 
-  const displayRows = useMemo(() => {
+  const matchingRows = useMemo(() => {
     if (!current || (page !== 'accounts' && page !== 'review')) return [];
     const needle = query.trim().toLocaleLowerCase();
     const rows = (page === 'review' ? attention : current.accounts).filter(row => {
       const group = planGroup(row);
       const status = effectiveStatus(row, quotaNow).kind;
-      if ((plan && plan !== group) || (detailed.plans && !detailed.plans.includes(group))) return false;
+      if ((plan && plan !== group) || (detailed.planGroups && !detailed.planGroups.includes(group))) return false;
       if ((availability && availability !== status) || (detailed.statuses && !detailed.statuses.includes(status))) return false;
       if ((rebind && rebind !== row.rebind) || (detailed.rebinds && !detailed.rebinds.includes(row.rebind))) return false;
       if (detailed.tags && !(row.tags.length ? row.tags.some(tag => detailed.tags?.includes(tag)) : detailed.tags.includes(''))) return false;
@@ -355,8 +403,16 @@ function App() {
     return rows.sort((a, b) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true}) * (descending ? -1 : 1));
   }, [current, attention, page, query, plan, availability, rebind, detailed, descending, quotaNow]);
 
-  const selectedShown = displayRows.filter(row => selected.has(row.id)).length;
-  const allChecked = displayRows.length > 0 && selectedShown === displayRows.length;
+  const displayRows = page === 'review' && lane !== 'all' ? matchingRows.filter(row => reviewLane(row) === lane) : matchingRows;
+  const rowGroups = page === 'accounts'
+    ? planOrder.map(plan => ({
+      plan, rows: displayRows.filter(row => planGroup(row) === plan), expanded: !collapsedPlans.has(plan),
+    })).filter(group => group.rows.length)
+    : [{plan: null, rows: displayRows, expanded: true}];
+  const visibleRows = rowGroups.flatMap(({rows, expanded}) => expanded ? rows : []);
+  const receiptOpen = receiptId && visibleRows.some(row => row.id === receiptId);
+  const selectedShown = visibleRows.filter(row => selected.has(row.id)).length;
+  const allChecked = visibleRows.length > 0 && selectedShown === visibleRows.length;
   useEffect(() => { if (selectAll.current) selectAll.current.indeterminate = selectedShown > 0 && !allChecked; }, [selectedShown, allChecked]);
 
   function toggle(id: string) {
@@ -370,17 +426,30 @@ function App() {
   function toggleAll() {
     setSelected(previous => {
       const next = new Set(previous);
-      displayRows.forEach(row => { if (allChecked) next.delete(row.id); else next.add(row.id); });
+      visibleRows.forEach(row => { if (allChecked) next.delete(row.id); else next.add(row.id); });
       return next;
     });
   }
 
+  function togglePlan(plan: Plan, expanded: boolean) {
+    setCollapsedPlans(previous => {
+      const next = new Set(previous);
+      if (expanded) next.add(plan); else next.delete(plan);
+      return next;
+    });
+    if (expanded && selected.size) {
+      const groupIds = new Set(accounts.filter(row => planGroup(row) === plan).map(row => row.id));
+      setSelected(previous => new Set([...previous].filter(id => !groupIds.has(id))));
+    }
+  }
+
   const hasDetailedFilters = Object.values(detailed).some(values => values !== null);
-  const hasFilters = !!(query.trim() || plan || availability || rebind || hasDetailedFilters);
-  const orderable = page === 'accounts' && !hasFilters && displayRows.length >= 2;
+  const hasFilters = !!(query.trim() || plan || availability || rebind || hasDetailedFilters || (page === 'review' && lane !== 'all'));
+  const orderable = page === 'accounts' && !hasFilters && rowGroups.some(group => group.expanded && group.rows.length >= 2);
   const canReorder = orderable && !busy;
   function reorder(id: string, target: {id: string; after: boolean}) {
-    if (!canReorder || id === target.id) return;
+    if (!canReorder || id === target.id || !rowGroups.some(({rows}) =>
+      rows.some(row => row.id === id) && rows.some(row => row.id === target.id))) return;
     const ids = displayRows.map(row => row.id);
     ids.splice(ids.indexOf(id), 1);
     const destination = ids.indexOf(target.id);
@@ -389,7 +458,7 @@ function App() {
     if (ids.every((key, index) => key === displayRows[index].id)) return;
     void run('reorder', () => invoke<Snapshot>('reorder_accounts', {ids}), applySnapshot);
   }
-  const {hold, drag, blocksClick} = useRowReorder(canReorder, reorder);
+  const {hold, drag, preview: dragPreview, blocksClick} = useRowReorder(canReorder, reorder);
 
   function setOrder(manual: boolean) {
     setDescending(false);
@@ -397,15 +466,15 @@ function App() {
     void run('order', () => invoke<Snapshot>('set_order_mode', {manual}), applySnapshot);
   }
 
-  async function quickImport(input: string, commit: boolean) {
-    const result = await perform('import', () => invoke<ImportResult>('import_accounts', {input, commit}));
-    if (commit && result?.snapshot) {
-      applySnapshot(result.snapshot);
-      if (result.count) {
-        setImportOpen(false);
-        setNotice({text: `已导入 ${result.count} 条账号${result.issues.length ? `，跳过 ${result.issues.length} 条` : ''}。`});
-      }
-    }
+  async function quickImport(input: string, commit: boolean, options?: ImportOptions) {
+    const result = await perform('import', () => invoke<ImportResult>('import_accounts', {input, commit, options}));
+    if (result?.snapshot) applySnapshot(result.snapshot);
+    return result;
+  }
+
+  async function updateImportBatch(ids: string[], options: ImportOptions) {
+    const result = await perform('import', () => invoke<Unlocked>('update_import_batch', {ids, options}));
+    if (result) applySnapshot(result);
     return result;
   }
 
@@ -464,7 +533,7 @@ function App() {
 
   function connect(account: Account, automatic: boolean) {
     if (isManuallyUnavailable(account)) return;
-    if (!installReady) { setNotice({text: '请先在设置与备份中选择 Codex CLI。', error: true}); return; }
+    if (!installReady) { setNotice({text: '请先在设置中选择 Codex CLI。', error: true}); return; }
     if (busyRef.current) return;
     const attempt = crypto.randomUUID();
     setLogin({attempt, account: account.id, automatic, stage: null});
@@ -508,9 +577,11 @@ function App() {
     });
   }
 
+  const switchTarget = quickSwitchId ? accounts.find(row=>row.id===quickSwitchId) : active;
+  function dismissSwitch() {setQuickSwitchId(null);setConfirmation(null);}
   function confirmAction() {
     const action = confirmation;
-    const account = active;
+    const account = action === 'switch-desktop' ? switchTarget : active;
     const data = current;
     if (!action || !account || !data) return;
     setConfirmation(null);
@@ -526,6 +597,7 @@ function App() {
       });
     }
     if (action === 'switch-desktop') {
+      setQuickSwitchId(null);
       setNotice(null);
       void run('switch-desktop', () => invoke('switch_desktop_account', {id: account.id}),
         () => setNotice({text: '已核对 Codex 桌面客户端的目标账号。'}));
@@ -544,17 +616,22 @@ function App() {
     </form>
   </Modal>;
 
-  const frame = desktop ? <WindowFrame unlocked={!!current}/> : null;
+  const updateAction = current && update.info?.available && page !== 'settings' &&
+    <Button onClick={() => go('settings')}><ArrowDown size={14}/> 新版本 v{update.info.available.version}</Button>;
+  const frame = desktop ? <WindowFrame unlocked={!!current} action={updateAction}/> : null;
   if (!book) return <>{frame}<p className="loading" role="status">{gateError || '正在打开账号簿…'}</p></>;
+  if (compact) return <CompactPass accounts={accounts} now={quotaNow} selectedId={passId} select={setPassId}
+    locked={!current} refreshing={refreshing} refresh={installReady && !busy ? id=>void refresh([id]) : undefined} expand={() => void changeMode(false)} error={notice?.error ? notice.text : undefined}/>;
   if (!current) return <NoticeContext.Provider value={alert}>{frame}<Gate key={book.phase} create={book.phase === 'new'} working={!!busy} error={gateError} onUnlock={unlock}
     trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}
     {update.installing && <UpdateInProgress/>}</NoticeContext.Provider>;
 
   const countAvailable = accounts.filter(row => effectiveStatus(row, quotaNow).kind === 'available').length;
-  const countPaid = accounts.filter(row => ['go', 'plus', 'pro', 'business', 'enterprise', 'edu'].includes(planGroup(row))).length;
+  const countPaid = accounts.filter(row => ['go', 'plus', 'team', 'business', 'pro', 'pro100', 'pro200', 'pro500', 'enterprise', 'edu'].includes(planGroup(row))).length;
   let nextNumber = 1;
   while (accounts.some(row => row.number.toUpperCase() === 'GPT-' + String(nextNumber).padStart(3, '0'))) nextNumber += 1;
   const suggested = 'GPT-' + String(nextNumber).padStart(3, '0');
+
   const stats = [
     {label: '全部账号', count: accounts.length, icon: Users, tone: 'green', action: () => go('accounts', defaultQuickFilters)},
     {label: '可用账号', count: countAvailable, icon: ShieldCheck, tone: 'green', action: () => go('accounts', {...defaultQuickFilters, availability: 'available'})},
@@ -563,61 +640,42 @@ function App() {
   ];
 
   return <NoticeContext.Provider value={alert}>{frame}<div className="shell">
-    <aside className="rail">
-      <div className="rail-top"><Brand/></div>
-      <nav aria-label="主要导航" className="nav-list">
-        <button type="button" className={page === 'pool' ? 'nav-active' : ''} aria-current={page === 'pool' ? 'page' : undefined}
-          onClick={() => go('pool')}><LayoutDashboard size={18}/> 仪表盘</button>
-        <button type="button" className={page === 'accounts' ? 'nav-active' : ''} aria-current={page === 'accounts' ? 'page' : undefined}
-          onClick={() => go('accounts')}><BookOpen size={18}/> 账号枢纽</button>
-        <button type="button" className={page === 'value' ? 'nav-active' : ''} aria-current={page === 'value' ? 'page' : undefined}
-          onClick={() => go('value')}><ListOrdered size={18}/> 使用价值</button>
-        <button type="button" className={page === 'review' ? 'nav-active' : ''} aria-current={page === 'review' ? 'page' : undefined}
-          onClick={() => go('review')}><ClipboardCheck size={18}/> 待复核 {attention.length > 0 && <span className="nav-count">{attention.length}</span>}</button>
-        <button type="button" className={page === 'usage' ? 'nav-active' : ''} aria-current={page === 'usage' ? 'page' : undefined}
-          onClick={() => go('usage')}><ChartNoAxesCombined size={18}/> 用量统计</button>
-        <button type="button" className={page === 'prices' ? 'nav-active' : ''} aria-current={page === 'prices' ? 'page' : undefined}
-          onClick={() => go('prices')}><ChartCandlestick size={18}/> 价格监控</button>
-        <button type="button" className={page === 'settings' ? 'nav-active' : ''} aria-current={page === 'settings' ? 'page' : undefined}
-          onClick={() => go('settings')}><Settings2 size={18}/> 设置与备份</button>
+    <header className="studio-bar">
+      <Brand/>
+      <nav aria-label="主要导航" className="studio-tabs">
+        {Object.entries({监控:['pool'],账号管理:['accounts','review','value'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
+          <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
+          aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
+          <Icon size={16}/><span>{strings[destination].title}</span>
+          {destination === 'review' && attention.length > 0 && <small>{attention.length}</small>}
+        </button>)}</div>)}
       </nav>
-      <div className="rail-bottom">
-        <div className="local-card"><div className="local-icon"><ShieldCheck size={17}/></div><div>
-          <strong>本地加密库</strong><span>账号资料保存在此设备</span></div></div>
-        <button type="button" className="rail-exit" onClick={() => void lock()}><LockKeyhole size={16}/> 锁定账号库</button>
-      </div>
-    </aside>
+      <button className="vault-latch" type="button" onClick={() => void lock()} aria-label="锁定账号库" title="锁定本地加密库">
+        <LockKeyhole size={15}/><span>锁定账号库</span>
+      </button>
+    </header>
     <div className="workspace">
-      <header className="topbar"><div className="breadcrumbs"><span>工作台</span><ChevronRight size={14}/><strong>{strings[page].title}</strong></div>
-        {update.info?.available && page !== 'settings' &&
-          <Button onClick={() => go('settings')}><ArrowDown size={14}/> 新版本 v{update.info.available.version}</Button>}</header>
-      <main className="main-content">
-        {page !== 'pool' && <section className={`hero hero-${page}`}>
-          <div className="hero-copy"><h1>{strings[page].title}</h1><p>{strings[page].subtitle}</p>
-            {page === 'accounts' && <div className="hero-actions">
-              <Button kind="primary" className="hero-button" onClick={() => setEditing('new')}><Plus size={18}/> 新增账号</Button>
-              {page === 'accounts' && <Button className="hero-import" onClick={() => setImportOpen(true)}><ClipboardPaste size={17}/> 快速导入</Button>}
-            </div>}</div>
-          <div className="hero-art" aria-hidden="true"><div className="art-orbit orbit-one"/><div className="art-orbit orbit-two"/>
-            <div className="art-orbit orbit-three"/><div className="art-card art-card-back"/><div className="art-card art-card-front">
-              <div className="art-key"><KeyRound size={25} strokeWidth={1.45}/></div><div className="art-lines"><i/><i/><i/></div></div>
-            <i className="art-star star-one"/><i className="art-star star-two"/><i className="art-star star-three"/></div>
-        </section>}
-
-        {page === 'accounts' && <section aria-label="账号概览" className="stats-grid">
+      {!desktop && <>{updateAction}</>}
+      <main key={page} className="main-content" data-page={page}>
+        {page === 'accounts' && <header className="account-directory"><h1>账号枢纽</h1>
+          <div className="page-actions"><Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
+            <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button></div>
+          <section aria-label="账号概览" className="stats-grid">
           {stats.map(({label, count, icon: Icon, tone, action}) => {
             const contents = <><div className={`stat-icon stat-${tone}`}><Icon size={18} strokeWidth={1.9}/></div>
               <div className="stat-copy"><span>{label}</span><strong>{count}</strong></div>{action && <ArrowRight size={15} className="stat-arrow"/>}</>;
             return action ? <button type="button" key={label} className="stat-card stat-button" onClick={action}>{contents}</button>
               : <div key={label} className="stat-card">{contents}</div>;
           })}
-        </section>}
-
+          </section>
+        </header>}
+        {page === 'review' && <ReviewDesk rows={displayRows} candidates={matchingRows} lane={lane}
+          change={next => {setLane(next); setSelected(new Set());}} open={setActiveId}/>}
         {page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={refreshing}
           refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} onOpen={setActiveId}/>
-        : page === 'pool' ? <PoolView accounts={accounts} now={quotaNow} refreshing={refreshing} feed={priceFeed}
-          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} openPrices={() => go('prices')}/>
-        : page === 'usage' ? <UsageView book={current} busy={busy}
+        : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={refreshing} feed={priceFeed}
+          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
+        : page === 'usage' ? <UsageView book={current} busy={busy} cache={usageCache.reports} connected={!!usageKey}
           addSource={(account, useDefault) => run<Snapshot | null>('add-usage-source', () => invoke('add_usage_source', {account, useDefault}), result => {
             if (result) applySnapshot(result);
           })}
@@ -636,10 +694,14 @@ function App() {
           exportBackup={() => void run('export', () => invoke<boolean>('export_backup'), result => { if (result) setNotice({text: '加密备份已导出。'}); })}
           restore={() => setConfirmation('restore')}/> : <section className="table-card" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
           <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{displayRows.length}</span></h2>
-            {page === 'accounts' && <p>{hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可上下拖动排序。'}</p>}</div>
+            {page === 'accounts' && <p>{hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可在同一套餐内排序。'}</p>}</div>
             <Button onClick={() => refresh()} disabled={!totalLinked || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
               {refreshing ? '检查中…' : '刷新 Codex'}</Button></header>
           <div className="toolbar account-toolbar">
+            {page === 'accounts' && <div className="view-switch" role="group" aria-label="账号布局">
+              <button type="button" aria-label="卡片视图" title="卡片视图" aria-pressed={cardView} onClick={() => setCardView(true)}><PanelsTopLeft size={16}/></button>
+              <button type="button" aria-label="表格视图" title="表格视图" aria-pressed={!cardView} onClick={() => setCardView(false)}><Table2 size={16}/></button>
+            </div>}
             <div className="search-box"><Search size={17}/><input ref={search} aria-label="搜索账号" placeholder="搜索邮箱、编号或标签" value={query}
               onChange={event => updateQuickFilters({query: event.target.value})}/>{query ? <button type="button" aria-label="清空搜索" onClick={() => updateQuickFilters({query: ''})}><X size={15}/></button>
                 : <kbd>Ctrl F</kbd>}</div>
@@ -658,49 +720,64 @@ function App() {
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unchecked')}>标记待核验</Button>
             <Button kind="ghost" onClick={() => setSelected(new Set())}>取消选择</Button></div>}
-          <div className="table-scroller"><table>
-            <thead><tr><th className="check-col"><input ref={selectAll} type="checkbox" aria-label="选择当前列表所有账号" checked={allChecked} disabled={!displayRows.length} onChange={toggleAll}/></th>
+          <div className="table-scroller" data-cards={page === 'accounts' && cardView}><table>
+            <thead><tr><th className="check-col"><input ref={selectAll} type="checkbox" aria-label="选择当前列表所有账号" checked={allChecked} disabled={!visibleRows.length} onChange={toggleAll}/></th>
               <th><button type="button" className="sort-button" aria-label="按账号编号排序" onClick={() => current.manualOrder ? setOrder(false) : setDescending(!descending)}>账号 {!current.manualOrder && (descending ? <ArrowDown size={13}/> : <ArrowUp size={13}/>)}</button></th>
-              <th>套餐</th><th>可用状态</th><th>邮箱改绑</th><th>Codex 连接</th>
+              <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th>
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
-            <tbody className={drag ? 'dragging-rows' : ''}>{displayRows.map((row, index) => <tr data-row={row.id} key={row.id}
+            {rowGroups.map(({plan, rows, expanded}) => <tbody key={plan ?? 'review'} aria-label={plan ? plans[plan] : undefined}
+              data-slots={expanded ? Math.min(3, rows.length) : 1}
+              className={drag ? 'dragging-rows' : ''}>
+              {plan && <tr className="account-plan-heading"><th scope="rowgroup" colSpan={8}>
+                <button type="button" className="account-plan-toggle" aria-expanded={expanded} onClick={() => togglePlan(plan, expanded)}>
+                  <span className={`pill plan-${plan}`}>{plans[plan]}</span>
+                  <span className="account-plan-count">{rows.length} 个账号</span>
+                  <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
+                </button>
+              </th></tr>}
+              {expanded && rows.map((row, index) => <tr data-row={row.id} key={row.id}
               onPointerDown={event => hold(event, row.id)}
               className={[selected.has(row.id) ? 'selected-row' : '', drag?.from === row.id ? 'dragging-row' : '',
                 drag?.target?.id === row.id && drag.from !== row.id ? drag.target.after ? 'drop-after' : 'drop-before' : ''].join(' ')}>
               <td className="check-col"><input type="checkbox" aria-label={`选择 ${row.number}`} checked={selected.has(row.id)} onChange={() => toggle(row.id)}/></td>
               <td className="identity-col"><div className="identity-actions">
-                {orderable && <button type="button" className="drag-grip" aria-disabled={!canReorder} title="长按拖动，或使用上下方向键" aria-label={`移动 ${row.number}`}
+                {orderable && rows.length > 1 && <button type="button" className="drag-grip" aria-disabled={!canReorder} title="长按拖动，或使用上下方向键" aria-label={`移动 ${row.number}`}
                   onKeyDown={event => {
                     const offset = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
-                    const target = displayRows[index + offset];
+                    const target = rows[index + offset];
                     if (offset && target) { event.preventDefault(); reorder(row.id, {id: target.id, after: offset > 0}); }
                   }}><GripVertical size={15}/></button>}
-                <button type="button" className="identity-button" title={`查看 ${row.email}`} onClick={() => { if (!blocksClick(row.id)) setActiveId(row.id); }}>
+                <button type="button" className="identity-button" title={`查看 ${row.email} 的用量收据`} aria-haspopup="dialog"
+                  onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
                 <AccountAvatar account={row}/>
                 <span className="table-id"><strong>{row.email}</strong><small>{row.number}
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
                   {row.tags[0] ? ' · ' + row.tags[0] : ''}</small></span></button></div></td>
-              <td><PlanPill account={row}/></td><td><StatusPill account={row} now={quotaNow}/></td><td><RebindPill account={row}/></td>
-              <td><ConnectionPill account={row}/></td>
+              <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
+              <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
               {page === 'review' ? <td><div className="review-action">
                 <Button disabled={!!busy} onClick={() => mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
                 <Button disabled={!!busy} onClick={() => mark([row.id], 'unavailable')}>标记不可用</Button>
               </div></td> : <td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/></td>}
-              <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>)}</tbody>
+              <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>)}</tbody>)}
           </table></div>
           {!displayRows.length && <div className="empty"><div className="section-icon">{hasFilters ? <Search size={22}/> : <BookOpen size={22}/>}</div>
             <h3>{hasFilters ? '没有符合筛选的账号' : page === 'review' ? '目前没有待复核的账号' : '还没有账号记录'}</h3>
             {!hasFilters && (page === 'accounts'
               ? <Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
               : <Button onClick={() => go('accounts', defaultQuickFilters)}>查看全部账号</Button>)}</div>}
-          <footer className="table-footer"><span>显示 {displayRows.length} / {page === 'review' ? attention.length : accounts.length} 条</span>
+          <footer className="table-footer"><span>显示 {visibleRows.length} / {page === 'review' ? attention.length : accounts.length} 条</span>
             <span><ShieldCheck size={14}/> 本地存储</span></footer>
         </section>}
       </main>
     </div>
 
-    {active && editing === null && !confirmation && <Detail key={active.id} account={active}
+    {drag && <div className="row-drag-preview" ref={dragPreview} aria-hidden="true"><GripVertical size={15}/>
+      <strong>{accounts.find(row=>row.id===drag.from)?.number}</strong></div>}
+    {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
+      cache={usageCache.receipts} connected={!!usageKey}/>}
+    {active && editing === null && !confirmation && <Detail key={active.id} account={active} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
       remove={() => setConfirmation('remove')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}
@@ -712,7 +789,8 @@ function App() {
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
       refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}/>}
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
-      inspect={input => quickImport(input, false)} commit={input => quickImport(input, true)}/>}
+      inspect={input => quickImport(input, false)} commit={(input, options) => quickImport(input, true, options)}
+      updateBatch={updateImportBatch}/>}
     {editing !== null && <Editor key={editing} account={editingAccount} suggested={suggested} onSave={save} onClose={() => setEditing(null)} busy={!!busy}/>}
     {(confirmation === 'remove' || confirmation === 'disconnect') && active && <Modal title={confirmation === 'remove' ? '删除账号' : '断开 Codex'} close={() => setConfirmation(null)}>
       <div className="modal-body small-modal-body"><p>{confirmation === 'remove' ? '将永久删除以下账号记录及已保存的凭据。' : '断开后，此账号将停止 Codex 状态检查。'}</p>
@@ -720,14 +798,14 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={confirmAction}>{confirmation === 'remove' ? '删除账号' : '断开连接'}</Button></div>
     </Modal>}
-    {confirmation === 'switch-desktop' && active && <Modal title="自动切换 Codex 账号" close={() => setConfirmation(null)}>
+    {confirmation === 'switch-desktop' && switchTarget && <Modal title="自动切换 Codex 账号" close={dismissSwitch}>
       <div className="modal-body small-modal-body"><p>将退出当前 Windows Codex 客户端，随后用无痕窗口和已保存的凭据登录下方账号。请先结束 Codex 中正在运行的任务。</p>
-        <strong className="confirm-email">{active.email}</strong></div>
-      <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
+        <strong className="confirm-email">{switchTarget.email}</strong></div>
+      <div className="modal-footer"><Button onClick={dismissSwitch}>取消</Button>
         <Button kind="danger" onClick={confirmAction}>退出并自动登录</Button></div>
     </Modal>}
     {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
-    {!update.installing && !busy && !active && editing === null && !confirmation && !importOpen &&
+    {!update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
       <UpdateReminder update={update} view={() => go('settings')}/>}
   </div></NoticeContext.Provider>;
 }

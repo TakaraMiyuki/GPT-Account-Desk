@@ -1,22 +1,17 @@
-import { invoke } from '@tauri-apps/api/core';
 import { Activity, ChartColumn, ChartLine, Coins, Database, FolderPlus, Gauge, Grid3X3, RefreshCw, Settings2, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Account, localDay, Unlocked } from './domain';
 import { Button, Modal } from './ui';
+import { TokenFlow } from './token-flow';
 import { UsageCharts, UsagePoint } from './usage-charts';
+import { useCachedUsage, type Totals, type UsageCache } from './usage-cache';
 
 type Range = 'today' | 'week' | 'month' | 'all';
 type Metric = 'tokens' | 'requests' | 'cost' | 'cache';
 type Chart = 'line' | 'bar' | 'matrix';
 type Detail = 'logs' | 'accounts' | 'models';
-type Totals = {requests: number; tokens: number; input: number; cachedInput: number; cost: number; pricedRequests: number};
-type Request = {time: number; model: string; accountId: string | null; input: number; cachedInput: number; output: number; estimatedCost: number | null};
-type LocalUsage = {
-  totals: Totals; buckets: Record<string, Totals>; accounts: Record<string, Totals>; unassigned: Totals;
-  models: Record<string, Totals>; modelOptions: string[]; logs: Request[]; files: number; inaccessible: number; scannedAt: number;
-};
 type UsageProps = {
-  book: Unlocked; busy: string;
+  book: Unlocked; busy: string; cache: UsageCache['reports']; connected: boolean;
   addSource: (account: string | null, useDefault: boolean) => Promise<unknown>;
   assignSource: (id: string, account: string | null) => Promise<unknown>;
   removeSource: (id: string) => Promise<unknown>;
@@ -68,7 +63,7 @@ function timeline(range: Range, buckets: Record<string, Totals>, metric: Metric)
   return points;
 }
 
-export function UsageView({book, busy, addSource, assignSource, removeSource}: UsageProps) {
+export function UsageView({book, busy, cache, connected, addSource, assignSource, removeSource}: UsageProps) {
   const [range, setRange] = useState<Range>('week');
   const [account, setAccount] = useState('');
   const [sourceAccount, setSourceAccount] = useState('');
@@ -78,34 +73,15 @@ export function UsageView({book, busy, addSource, assignSource, removeSource}: U
   const [model, setModel] = useState('');
   const [page, setPage] = useState(0);
   const [rescan, setRescan] = useState(0);
-  const scanRequested = useRef(0);
   const [manage, setManage] = useState(false);
-  const [outcome, setOutcome] = useState<{key: string; data?: LocalUsage; error?: string}>();
   const fromDay = range === 'all' ? null : localDay(offsets[range]);
   const from = fromDay ? new Date(fromDay + 'T00:00').getTime() : null;
   const sources = [...book.usageSources, ...book.usageManaged];
-  const profiles = book.accounts.flatMap(row => row.linkProfile ? [[row.linkProfile, row.observed?.userId, row.observed?.state === 'identityMismatch']] : []);
-  const sourceKey = sources.length || profiles.length ? JSON.stringify([sources, profiles]) : '';
   const hourly = range === 'today';
-  const key = JSON.stringify([range, from, account, model, page, rescan, sourceKey]);
-  const result = outcome?.key === key ? outcome : undefined;
-  const data = result?.data;
-  const loading = !!sourceKey && !result;
-
-  useEffect(() => {
-    if (!sourceKey) return;
-    let active = true;
-    const reload = scanRequested.current !== rescan;
-    scanRequested.current = rescan;
-    invoke<LocalUsage>('local_usage', {
-      query: {from, account: account && account !== 'unassigned' ? account : null,
-        unassigned: account === 'unassigned', model: model || null, hourly, page},
-      rescan: reload,
-    }).then(data => {
-      if (active) setOutcome({key, data});
-    }).catch(error => { if (active) setOutcome({key, error: String(error)}); });
-    return () => { active = false; };
-  }, [sourceKey, from, account, model, hourly, page, key, rescan]);
+  const query = useMemo(() => ({from, account: account && account !== 'unassigned' ? account : null,
+    unassigned: account === 'unassigned', model: model || null, hourly, page}), [from, account, model, hourly, page]);
+  const {data, pending, error} = useCachedUsage(cache, connected ? JSON.stringify(query) : '', 'local_usage', query, rescan);
+  const loading = pending && !data;
 
   const series = useMemo(() => data ? timeline(range, data.buckets, metric) : [], [range, data, metric]);
   const name = (id: string | null) => {
@@ -118,9 +94,11 @@ export function UsageView({book, busy, addSource, assignSource, removeSource}: U
   if (data?.unassigned.requests) accounts.push({id: 'unassigned', label: '未归属', totals: data.unassigned});
   const modelRows = Object.entries(data?.models ?? {}).map(([id, totals]) => ({id, label: id, totals}));
   const modelOptions = data?.modelOptions ?? [];
+  const tokenMix = modelRows.filter(row => row.totals.tokens > 0).sort((a,b) => b.totals.tokens-a.totals.tokens);
 
 
-  return <div className="usage-layout">
+  return <div className="usage-layout telemetry">
+    <TokenFlow totals={data?.totals} range={ranges[range]}/>
     <section className="usage-panel" aria-label="统计筛选">
       <div className="usage-toolbar">
         <div className="usage-switch" role="group" aria-label="时间范围">
@@ -139,14 +117,14 @@ export function UsageView({book, busy, addSource, assignSource, removeSource}: U
           </select>
         </label>
         <div className="usage-toolbar-actions">
-          <Button disabled={!sourceKey || loading || !!busy} onClick={() => {setPage(0); setRescan(count => count + 1);}}>
-            <RefreshCw size={16} className={loading ? 'spin' : ''}/> 刷新用量</Button>
+          <Button disabled={!connected || pending || !!busy} onClick={() => setRescan(count => count + 1)}>
+            <RefreshCw size={16} className={pending ? 'spin' : ''}/> 刷新用量</Button>
           <Button onClick={() => setManage(true)}><Settings2 size={16}/> 日志设置</Button>
         </div>
       </div>
-      <p className="usage-note" role="status">{loading ? '正在读取日志…' : result?.error ? result.error :
-        data ? '已扫描 ' + data.files + ' 个会话日志' + (data.inaccessible ? ' · ' + data.inaccessible + ' 处无法访问' : '') +
-          ' · 上次同步 ' + new Date(data.scannedAt).toLocaleTimeString('zh-CN', {hour12: false}) :
+      <p className="usage-note" role="status">{data ? '已扫描 ' + data.files + ' 个会话日志' + (data.inaccessible ? ' · ' + data.inaccessible + ' 处无法访问' : '') +
+          ' · 上次同步 ' + new Date(data.scannedAt).toLocaleString('zh-CN', {hour12: false}) +
+          (pending ? ' · 正在更新…' : error ? ' · ' + error : '') : loading ? '正在读取日志…' : error ??
         '接入 Codex 会话目录后可统计历史请求。多个账号混用的目录可保留为未归属。'}</p>
       {!!data?.unassigned.requests && <p className="usage-note">未归属的请求可在<button type="button" className="usage-link" onClick={() => setManage(true)}>日志设置</button>中为对应目录指定账号。</p>}
       {!sources.length && !data?.files && <div className="usage-toolbar usage-setup">
@@ -180,8 +158,19 @@ export function UsageView({book, busy, addSource, assignSource, removeSource}: U
           metric === 'cost' ? value => usd.format(value) : undefined}/>
     </section>
 
+    {tokenMix.length > 0 && <section className="model-mix" aria-label="模型 Token 构成">
+      <header><h2>模型构成</h2><span>占所选范围 Token 总量的比例</span>
+        {model && <Button kind="ghost" onClick={() => selectModel('')}>查看所有模型</Button>}</header>
+      <div className="mix-ribbon">{tokenMix.map((row,i)=><button key={row.id} type="button"
+        style={{flexGrow:row.totals.tokens,backgroundColor:`hsl(${215+i*43} 54% ${42+i%3*9}%)`}}
+        aria-label={'查看 '+row.label+' 用量'} title={row.label+' · '+integer.format(row.totals.tokens)+' Token'}
+        onClick={()=>selectModel(model===row.id?'':row.id)}/>)}</div>
+      <div className="mix-legend">{tokenMix.map((row,i)=><button type="button" key={row.id} onClick={()=>selectModel(model===row.id?'':row.id)}>
+        <i style={{backgroundColor:`hsl(${215+i*43} 54% ${42+i%3*9}%)`}}/>{row.label} <b>{percent.format(row.totals.tokens/(data?.totals.tokens || row.totals.tokens))}</b>
+      </button>)}</div>
+    </section>}
     <section className="usage-panel" aria-label="用量明细">
-      <div className="usage-heading">
+      <div className="usage-heading"><h2>用量明细</h2>
         <div className="usage-switch" role="group" aria-label="明细视图">
           {(Object.keys(details) as Detail[]).map(item => <button key={item} type="button" aria-pressed={detail === item}
             onClick={() => setDetail(item)}>{details[item]}</button>)}

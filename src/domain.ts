@@ -1,7 +1,9 @@
 export const plans = {
-  unknown: '未知', free: 'Free', go: 'Go', plus: 'Plus', pro: 'Pro', business: 'Business',
-  enterprise: 'Enterprise', edu: 'Edu', other: '其他',
+  free: 'Free', go: 'Go', plus: 'Plus', team: 'Team', business: 'Business',
+  pro100: 'Pro 100', pro200: 'Pro 200', pro500: 'Pro 500', pro: 'Pro（档位未标注）',
+  enterprise: 'Enterprise', edu: 'Edu', other: '其他', unknown: '未知',
 } as const;
+export const planOrder = Object.keys(plans) as Plan[];
 export const availabilityLabels = { unchecked: '待核验', available: '可用', unavailable: '不可用' } as const;
 export const rebindLabels = { unchanged: '未改绑', changed: '已改绑', native: '原生' } as const;
 export const factorLabels = { unknown: '未记录', none: '未启用', authenticator: '验证器', other: '其他方式' } as const;
@@ -63,12 +65,14 @@ export interface Account {
   previousEmail: string;
   plan: Plan;
   availability: Availability;
+  unavailableSince?: number;
   reviewConfirmed?: boolean;
   rebind: Rebind;
   rebindDate: string;
   subscriptionPurchaseDate?: string;
   subscriptionPurchaseTime?: string;
   quotaHistory?: QuotaSample[];
+  quotaConsumption?: {since: number | null; short: number | null; week: number | null} | null;
   twoFactor: TwoFactor;
   notes: string;
   tags: string[];
@@ -81,7 +85,7 @@ export interface Account {
   linkProfile: string | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'reviewConfirmed'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -102,17 +106,18 @@ export interface AccountFilters {
 }
 
 export interface DetailedFilters {
-  plans: string[] | null;
+  planGroups: string[] | null;
   statuses: StatusFilter[] | null;
   rebinds: string[] | null;
   tags: string[] | null;
   connections: string[] | null;
 }
 
-export type SavedDetailedFilters = DetailedFilters & {availabilities: Availability[] | null};
+export type SavedDetailedFilters = DetailedFilters & {plans: Plan[] | null; availabilities: Availability[] | null};
 
 export interface Unlocked {
   phase: 'unlocked';
+  vaultGeneration: number;
   accounts: Account[];
   settings: Settings;
   accountFilters: AccountFilters;
@@ -126,7 +131,8 @@ export interface Unlocked {
 export type Snapshot = Unlocked | { phase: 'new' | 'locked'; deviceTrusted: boolean };
 export type Saved = { id: string; snapshot: Unlocked };
 export type Changed = { snapshot: Snapshot; warning: string | null };
-export type ImportResult = { count: number; issues: {line: number; reason: string}[]; snapshot: Snapshot | null };
+export type ImportOptions = {startNumber: string; endNumber: string; subscriptionPurchaseDate: string};
+export type ImportResult = { count: number; issues: {line: number; reason: string}[]; ids: string[]; snapshot: Unlocked | null };
 export type Code = { code: string; expiresAt: number };
 
 export const seconds = () => Math.floor(Date.now() / 1000);
@@ -157,7 +163,15 @@ export function subscriptionLifetime(account: Account, now: number) {
   const expiresAt = expiry ? Date.parse(`${expiry}T${time}:00`) / 1000 : NaN;
   if (!Number.isFinite(expiresAt)) return {label: '未记录', expiresAt: null};
   if (subscriptionObservationProgress(account, now) !== null) return {label: '观察期', expiresAt};
-  if (now >= expiresAt) return {label: '已到期', expiresAt};
+  if (now >= expiresAt) {
+    const through = isManuallyUnavailable(account)
+      ? Math.min(now, account.unavailableSince ?? account.verifiedAt ?? account.updatedAt)
+      : now;
+    const overdueDays = Math.floor((through - expiresAt) / 86400);
+    const label = through < expiresAt ? '停用时未到期' : through === expiresAt ? '已到期'
+      : overdueDays === 0 ? '已逾期不足 1 天' : `已逾期 ${overdueDays} 天`;
+    return {label, expiresAt};
+  }
   return {label: `${Math.ceil((expiresAt - now) / 86400)} 天`, expiresAt};
 }
 
@@ -169,8 +183,7 @@ export const formatDate = (value: number | null | undefined, withTime = false) =
 };
 
 const additionalPlans: Record<string, {label: string; group: Plan}> = {
-  prolite: {label: 'Pro Lite', group: 'pro'}, promax: {label: 'Pro Max', group: 'pro'},
-  team: {label: 'Team', group: 'business'},
+  prolite: {label: plans.pro100, group: 'pro100'}, promax: {label: plans.pro500, group: 'pro500'},
   self_serve_business_prolite: {label: 'Business Pro Lite', group: 'business'},
   self_serve_business_usage_based: {label: 'Business', group: 'business'},
   ent26: {label: 'Enterprise', group: 'enterprise'},
@@ -208,6 +221,11 @@ export function detectedPlan(account: Account) {
 export function planGroup(account: Account): Plan {
   const key = detectedPlan(account)?.toLowerCase();
   if (!key) return account.plan;
+  return reportedPlanGroup(key);
+}
+
+function reportedPlanGroup(key: string): Plan {
+  if (key === 'pro') return 'pro200';
   if (Object.hasOwn(plans, key)) return key as Plan;
   return Object.hasOwn(additionalPlans, key) ? additionalPlans[key].group : 'other';
 }
@@ -263,6 +281,7 @@ export function effectiveStatus(account: Account, time: number): AccountStatus {
 
 export const planName = (plan: string) => {
   const normalized = plan.toLowerCase();
+  if (normalized === 'pro') return plans.pro200;
   if (Object.hasOwn(plans, normalized)) return plans[normalized as Plan];
   return Object.hasOwn(additionalPlans, normalized) ? additionalPlans[normalized].label : plan;
 };

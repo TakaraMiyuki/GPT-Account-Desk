@@ -1,4 +1,4 @@
-import { activeObservation, isManuallyUnavailable, planGroup, planName, subscriptionLifetime, type Account, type QuotaSample } from './domain';
+import { activeObservation, isManuallyUnavailable, planGroup, planOrder, plans, subscriptionLifetime, type Account, type Plan, type QuotaSample } from './domain';
 
 const hour = 3600;
 const day = 24 * hour;
@@ -37,8 +37,8 @@ function peakDemand(histories: QuotaSample[][], now: number, spec: typeof window
       const before = samples[i - 1], after = samples[i];
       const elapsed = after[0] - before[0];
       const reset = before[spec.reset];
-      if (elapsed <= 0 || elapsed > spec.duration || reset === null ||
-          reset !== after[spec.reset] || reset < after[0] || after[spec.used] < before[spec.used]) continue;
+      if (elapsed <= 0 || elapsed > spec.duration || reset !== after[spec.reset] ||
+          (reset !== null && reset < after[0]) || after[spec.used] < before[spec.used]) continue;
       measured = true;
       const perSecond = (after[spec.used] - before[spec.used]) / 100 / elapsed;
       for (let slot = Math.max(0, Math.floor((before[0] - start) / spec.bucket));
@@ -68,7 +68,7 @@ function measurePool(accounts: Account[], now: number) {
   const active = lives.filter(({life}) => life.expiresAt === null || life.expiresAt > now);
   const live = active.flatMap(({account, life}) => {
     const check = currentQuota(account, now);
-    return check ? [{...check, expiresAt: life.expiresAt, history: account.quotaHistory ?? []}] : [];
+    return check && (check.short || check.week) ? [{...check, expiresAt: life.expiresAt, history: account.quotaHistory ?? []}] : [];
   });
   const rated = live.flatMap(({short, week, at, usable, expiresAt, history}) => {
     if (!short || !week) return [];
@@ -94,7 +94,16 @@ function measurePool(accounts: Account[], now: number) {
   ].sort((a, b) => a[0] - b[0]));
   const checks = new Map<number, {seen: number; empty: number}>();
   for (const history of histories) {
-    const lastBySlot = new Map(history.map(sample => [Math.floor(sample[0] / 1800), sample]));
+    const lastBySlot = new Map<number, QuotaSample>();
+    for (const sample of history) {
+      // A short-lived sample can cover the next boundary when refreshes are staggered.
+      const first = Math.ceil(sample[0] / 1800);
+      const last = Math.floor(Math.min(now, sample[0] + 2700, sample[2] ?? now, sample[4] ?? now) / 1800);
+      for (let slot = first; slot <= last; slot++) {
+        if (sample[2] === slot * 1800 || sample[4] === slot * 1800) break;
+        lastBySlot.set(slot, sample);
+      }
+    }
     for (const [slot, sample] of lastBySlot) {
       const state = checks.get(slot) ?? {seen: 0, empty: 0};
       state.seen++;
@@ -109,7 +118,7 @@ function measurePool(accounts: Account[], now: number) {
     ? (Math.max(...fullChecks.map(([slot]) => slot)) - Math.min(...fullChecks.map(([slot]) => slot))) * 1800 : 0;
   const shortRate = peakDemand(histories, now, windowSpecs[0]);
   const weekRate = peakDemand(histories, now, windowSpecs[1]);
-  const enough = fullChecks.length >= 12 && sampleSpan >= 3 * day && shortRate !== null && weekRate !== null && unverified === 0;
+  const enough = fullChecks.length >= 12 && sampleSpan >= 3 * day && shortRate !== null && weekRate !== null;
   const demand = Math.max((shortRate ?? 0) * 5, (weekRate ?? 0) * 168);
   const target = Math.ceil(demand - 1e-6);
   const emptyDays = new Set(fullChecks.filter(([, sample]) => sample.empty === cap)
@@ -126,6 +135,12 @@ function measurePool(accounts: Account[], now: number) {
     15 * (1 - expiring / cap) +
     5 * Math.min(1, cap / 3),
   ) : null;
+  const liveExpiring = live.filter(item => item.expiresAt !== null && item.expiresAt <= now + 7 * day).length;
+  const averageRemaining = live.reduce((sum, {short, week}) =>
+    sum + Math.min(100 - (short?.usedPercent ?? 0), 100 - (week?.usedPercent ?? 0)) / 100, 0);
+  const provisionalScore = live.length ? Math.round(100 / 40 * (
+    20 * averageRemaining / live.length + 15 * (1 - liveExpiring / live.length) + 5 * Math.min(1, live.length / 3)
+  )) : null;
 
   const resets = new Map<number, {short: number; week: number; unlocked: number}>();
   for (const {at, short, week, expiresAt, usable} of live) {
@@ -148,17 +163,19 @@ function measurePool(accounts: Account[], now: number) {
   const batches = [...resets].sort(([a], [b]) => a - b).map(([at, batch]) => ({at, ...batch}));
   return {count: accounts.length, expired: lives.length - active.length, expiring, unverified, rated: cap, available, lifeKnown,
     live, short, week, usableShort, usableWeek, shortRate, weekRate, fullChecks: fullChecks.length, emptyChecks, emptyRate,
-    enough, urgent, recurringOutage, score, gap, batches};
+    enough, urgent, recurringOutage, score, provisionalScore, activeCount: active.length, gap, batches};
 }
 
-export function previewQuota(data: ReturnType<typeof accountPool>, through: number) {
+type MeasuredPool = ReturnType<typeof measurePool>;
+
+export function previewQuota(data: MeasuredPool, through: number) {
   const result = {short: {...data.short}, week: {...data.week}, usableShort: 0};
   for (const batch of data.batches) {
     if (batch.at > through) break;
     result.short.remaining += batch.short;
     result.week.remaining += batch.week;
   }
-  for (const pool of data.pools) for (const {short, week, at, expiresAt, usable} of pool.live) {
+  for (const {short, week, at, expiresAt, usable} of data.live) {
     const remaining = (window: typeof short) => {
       if (!window) return null;
       const reset = resetMinute(window.resetsAt, at, expiresAt);
@@ -174,9 +191,9 @@ export function previewQuota(data: ReturnType<typeof accountPool>, through: numb
   return result;
 }
 
-export function previewGlobalReset(data: ReturnType<typeof accountPool>, through: number) {
+export function previewGlobalReset(data: MeasuredPool, through: number) {
   const result = {short: {reported: 0, remaining: 0}, week: {reported: 0, remaining: 0}, usableShort: 0};
-  for (const pool of data.pools) for (const {short, week, expiresAt} of pool.live) {
+  for (const {short, week, expiresAt} of data.live) {
     if (expiresAt !== null && expiresAt <= through) continue;
     if (short) result.short.reported++;
     if (week) result.week.reported++;
@@ -188,34 +205,29 @@ export function previewGlobalReset(data: ReturnType<typeof accountPool>, through
 }
 
 export function accountPool(accounts: Account[], now: number) {
-  const groups = new Map<string, Account[]>();
+  const groups = new Map<Plan, Account[]>();
   for (const account of accounts) {
     if (isManuallyUnavailable(account)) continue;
-    const observation = activeObservation(account);
-    const code = observation?.plan?.toLowerCase();
-    const plan = code && code !== 'unknown' ? code : planGroup(account);
+    const reported = planGroup(account);
+    if (reported === 'free' || reported === 'unknown') continue;
+    const plan = reported === 'team' ? 'plus' : reported === 'pro100' ? 'business' : reported;
     const group = groups.get(plan) ?? [];
     group.push(account);
     groups.set(plan, group);
   }
-  const pools = [...groups].map(([plan, members]) => ({
-    plan, label: planName(plan), ...measurePool(members, now),
-  })).sort((a, b) => b.rated - a.rated || a.label.localeCompare(b.label, 'zh-CN'));
-  const totals = (key: 'short' | 'week') => pools.reduce((sum, pool) => ({
-    reported: sum.reported + pool[key].reported, remaining: sum.remaining + pool[key].remaining,
-  }), {reported: 0, remaining: 0});
-  const batches = new Map<number, {at: number; short: number; week: number; unlocked: number; plans: string[]}>();
+  const pools = planOrder.flatMap(plan => {
+    const members = groups.get(plan);
+    const label = plan === 'plus' ? 'Plus / Team' : plan === 'business' ? 'Pro 100 / Business' : plans[plan];
+    return members ? [{plan, label, ...measurePool(members, now)}] : [];
+  });
+  const batches = new Map<number, {at: number; groups: {label: string; short: number; week: number; unlocked: number}[]}>();
   for (const pool of pools) for (const batch of pool.batches) {
-    const entry = batches.get(batch.at) ?? {at: batch.at, short: 0, week: 0, unlocked: 0, plans: []};
-    entry.short += batch.short;
-    entry.week += batch.week;
-    entry.unlocked += batch.unlocked;
-    entry.plans.push(pool.label);
+    const entry = batches.get(batch.at) ?? {at: batch.at, groups: []};
+    entry.groups.push({label: pool.label, ...batch});
     batches.set(batch.at, entry);
   }
   return {
-    pools, short: totals('short'), week: totals('week'),
-    usableShort: pools.reduce((sum, pool) => sum + pool.usableShort, 0),
+    pools,
     batches: [...batches.values()].sort((a, b) => a.at - b.at),
     count: pools.reduce((total, pool) => total + pool.count, 0),
     rated: pools.reduce((total, pool) => total + pool.rated, 0),

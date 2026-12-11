@@ -1,0 +1,172 @@
+.account-receipt-dialog {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.account-receipt-dialog[open] { display: grid; place-items: center; }
+.account-receipt-dialog:focus-visible { outline: none; }
+.account-receipt-dialog::backdrop {
+  background: rgb(19 27 26 / 52%);
+  backdrop-filter: blur(2px);
+}
+.account-receipt-dialog[data-closing="true"]::backdrop { animation: receipt-backdrop-close 210ms ease-in both; }
+.account-receipt-dialog[data-closing="true"] .receipt-stage { animation: receipt-close 210ms ease-in both; }
+
+html:has(.account-receipt-dialog[open]) { overflow: hidden; overscroll-behavior: none; }
+
+.receipt-stage { width: min(328px, 58vw); }
+.receipt-stage:focus { outline: none; }
+.receipt-stack {
+  position: relative;
+  isolation: isolate;
+  height: 392px;
+  animation: receipt-open 280ms ease-out both;
+}
+
+.receipt-sheet {
+  position: absolute;
+  inset: 0;
+  z-index: var(--depth);
+  transform: var(--pose);
+  transition: transform 540ms cubic-bezier(.25,.7,.25,1);
+}
+.receipt-paper {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  filter: drop-shadow(0 2px 2px rgb(24 34 31 / 30%)) drop-shadow(0 8px 13px rgb(24 34 31 / 19%));
+}
+.receipt-outline {
+  --stack-fill: color-mix(in srgb, var(--plan-fill) 91%, var(--plan-ink));
+  --stack-stroke: color-mix(in srgb, var(--plan-fill) 56%, var(--plan-ink));
+  --face-fill: color-mix(in srgb, var(--plan-fill) 40%, var(--paper));
+  --face-stroke: color-mix(in srgb, var(--plan-fill) 72%, var(--plan-ink));
+  vector-effect: non-scaling-stroke;
+  stroke-width: 1.4px;
+  fill: var(--stack-fill);
+  stroke: var(--stack-stroke);
+}
+.receipt-back:nth-child(n+4) .receipt-outline {
+  --stack-fill: color-mix(in srgb, var(--plan-fill) 77%, var(--plan-ink));
+}
+.receipt-front .receipt-outline {
+  fill: var(--face-fill);
+  stroke: var(--face-stroke);
+}
+.receipt-perforation {
+  fill: none;
+  stroke: color-mix(in srgb, var(--plan-fill) 55%, var(--plan-ink));
+  stroke-width: 1.2px;
+  stroke-dasharray: 4 5;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+.receipt-entering, .receipt-leaving { transition: none; }
+.receipt-entering { animation: receipt-draw 540ms cubic-bezier(.28,.65,.32,1) both; }
+.receipt-leaving { animation: receipt-return 540ms cubic-bezier(.28,.65,.32,1) both; }
+.receipt-entering .receipt-outline { animation: receipt-paper-tone 540ms ease reverse both; }
+.receipt-leaving .receipt-outline { animation: receipt-paper-tone 540ms ease both; }
+.receipt-preview { --resting-ink: .86; }
+.receipt-preview .receipt-content, .receipt-preview .receipt-perforation { opacity: var(--resting-ink); }
+.receipt-leaving .receipt-content, .receipt-leaving .receipt-perforation { animation: receipt-ink-out 540ms ease both; }
+
+.receipt-content {
+  position: relative;
+  height: 100%;
+  display: grid;
+  grid-template-rows: 47.37% 1fr;
+  text-align: center;
+}
+.receipt-share {
+  position: absolute; top: 15px; right: 15px; width: 30px; height: 30px;
+  display: grid; place-items: center; padding: 0; border-radius: 8px;
+  background: transparent; color: color-mix(in srgb, var(--plan-ink) 65%, var(--paper)); border: 1px solid transparent;
+}
+.receipt-share:not(:disabled):hover { background: var(--plan-fill); color: var(--plan-ink); }
+.receipt-share-status {
+  position: absolute; top: 20px; right: 51px; padding: 3px 7px; border-radius: 5px;
+  background: var(--plan-fill); color: var(--plan-ink); font-size: 11px; pointer-events: none;
+}
+
+.receipt-account {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 14px 25px 10px;
+  gap: 8px;
+}
+.receipt-account .avatar { width: 45px; height: 45px; border-radius: 12px; flex-shrink: 0; }
+.receipt-account h2 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  max-width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 1.25;
+}
+.receipt-account-tag { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 7px; }
+.receipt-account p, .receipt-account-tag > span:last-child { color: var(--muted); font-size: 11px; }
+.receipt-account p { white-space: nowrap; }
+.receipt-account p span { margin-inline: 2px; }
+
+.receipt-totals { padding: 20px 24px 18px; }
+.receipt-value { display: grid; gap: 3px; }
+.receipt-value span { font-size: 11px; color: var(--muted); }
+.receipt-value strong { color: var(--plan-ink); font-size: clamp(25px, 7vw, 40px); letter-spacing: -.035em; line-height: 1.15; }
+.receipt-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0,1fr));
+  gap: 7px;
+  margin: 13px 0 11px;
+  padding: 10px 0;
+  border-block: 1px solid color-mix(in srgb, var(--plan-ink) 13%, transparent);
+}
+.receipt-metrics dt, .receipt-note { color: var(--muted); font-size: 10.5px; }
+.receipt-metrics dd { margin: 4px 0 0; font-size: 13px; font-weight: 700; text-align: center; overflow-wrap: anywhere; }
+.receipt-note { line-height: 1.5; }
+
+@keyframes receipt-open {
+  from { opacity: 0; transform: translateY(9px) scale(.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes receipt-close {
+  to { opacity: 0; transform: translateY(9px) scale(.97); }
+}
+@keyframes receipt-backdrop-close {
+  to { opacity: 0; backdrop-filter: blur(0); }
+}
+@keyframes receipt-draw {
+  0% { z-index: 5; transform: var(--from); }
+  38% { z-index: 5; transform: translate(calc(var(--side) * 112px), -52px) rotate(calc(var(--side) * 13deg)) scale(.97); }
+  40% { z-index: 8; }
+  100% { z-index: 8; transform: var(--pose); }
+}
+@keyframes receipt-return {
+  0% { z-index: 7; transform: none; }
+  38% { z-index: 7; transform: translate(calc(var(--side) * 26px), 18px) rotate(calc(var(--side) * 4deg)) scale(.98); }
+  40% { z-index: 6; }
+  100% { z-index: 6; transform: var(--pose); }
+}
+@keyframes receipt-ink-out {
+  0%, 30% { opacity: 1; }
+  92%, 100% { opacity: var(--resting-ink, 0); }
+}
+@keyframes receipt-paper-tone {
+  0%, 15% { fill: var(--face-fill); stroke: var(--face-stroke); }
+  100% { fill: var(--stack-fill); stroke: var(--stack-stroke); }
+}
