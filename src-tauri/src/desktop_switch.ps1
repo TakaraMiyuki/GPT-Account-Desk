@@ -109,12 +109,16 @@ function Test-AuthorizationLink([string]$value) {
         ($uri.IdnHost -eq 'chatgpt.com' -and $uri.AbsolutePath -ceq '/codex/desktop-auth')
 }
 function Test-PrivateWindow($root) {
+    # Firefox exposes no chrome control carrying the private marker; the window title does.
+    if (([string]$root.Current.Name) -match '(?i)Mozilla Firefox\s*\(?\s*(?:Private Browsing|隐私浏览|隱私瀏覽)\s*\)?\s*$') { return $true }
     $marker = '^(InPrivate(?:\s+(?:Browsing|浏览))?|Incognito|Private Browsing|Private Window|无痕浏览|无痕模式|无痕式窗口|隐身模式|隐身浏览|隐私浏览|私密浏览)$'
     $handle = $root.Current.NativeWindowHandle
     if (!$handle) { return $false }
+    $controls = @(Find-Controls $root $button) + @(Find-Controls $root $textType)
+    if (!$controls.Count) { return $false }
     # The raw tree keeps the document boundary between page controls and browser chrome.
     $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
-    foreach ($control in @(Find-Controls $root $button) + @(Find-Controls $root $textType)) {
+    foreach ($control in $controls) {
         if (([string]$control.Current.Name).Trim() -notmatch $marker) { continue }
         $parent = $walker.GetParent($control)
         while ($parent -and $parent.Current.ControlType -ne $document) {
@@ -137,12 +141,10 @@ function Get-AuthWindows([switch]$PrivateOnly) {
 function Get-WindowKey($root) {
     "$($root.Current.ProcessId):$($root.Current.NativeWindowHandle)"
 }
-function Get-AuthDocuments([switch]$PrivateOnly, [switch]$AuthorizationLinks, [switch]$NewWindowOnly) {
+function Get-AuthDocuments([switch]$PrivateOnly, [switch]$AuthorizationLinks) {
     foreach ($root in @(Get-AuthWindows -PrivateOnly:$PrivateOnly)) {
         if ($root.Current.IsOffscreen) { continue }
         $windowKey = Get-WindowKey $root
-        if ($NewWindowOnly -and ($root.Current.NativeWindowHandle -eq 0 -or
-            $existingWindows.Contains($windowKey) -or ($loginWindow -and $windowKey -ne $loginWindow))) { continue }
         if ($PrivateOnly -and !(Test-PrivateWindow $root)) { continue }
         foreach ($doc in @(Find-Controls $root $document)) {
             $url = Read-AuthUrl $doc
@@ -181,9 +183,11 @@ function Read-CodexSignInLink {
     $links = @(Get-AuthDocuments -AuthorizationLinks | Where-Object { !$existing.Contains($_.Key) })
     if ($links.Count -eq 1) { $links[0] }
 }
+function Test-NewLoginView($view) {
+    !$privateExisting.Contains($view.Key) -and (!$loginWindow -or $view.Window -eq $loginWindow)
+}
 function Get-LoginViews {
-    Get-AuthDocuments -PrivateOnly -NewWindowOnly:([bool]$target.authorization_url) |
-        Where-Object { !$privateExisting.Contains($_.Key) -and (!$loginWindow -or $_.Window -eq $loginWindow) }
+    Get-AuthDocuments -PrivateOnly | Where-Object { Test-NewLoginView $_ }
 }
 function Get-LoginAction {
     $candidates = @(Get-LoginViews)
@@ -303,11 +307,7 @@ try {
     $target = [Console]::ReadLine() | ConvertFrom-Json
     $desktop = $null
     $loginWindow = $null
-    $existingWindows = [Collections.Generic.HashSet[string]]::new()
     if ($target.authorization_url) {
-        foreach ($window in @(Get-AuthWindows -PrivateOnly)) {
-            [void]$existingWindows.Add((Get-WindowKey $window))
-        }
         $handoff = @{ Url = $target.authorization_url }
     } else {
         $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
@@ -344,10 +344,9 @@ try {
         $handoff = Wait-For 18 { Read-CodexSignInLink }
         if (!$handoff) { Send-Step 'link'; exit }
     }
+    # Snapshot private documents before opening: Firefox reuses an existing private window.
     $privateExisting = [Collections.Generic.HashSet[string]]::new()
-    if (!$target.authorization_url) {
-        foreach ($view in @(Get-AuthDocuments -PrivateOnly)) { [void]$privateExisting.Add($view.Key) }
-    }
+    foreach ($view in @(Get-AuthDocuments -PrivateOnly)) { [void]$privateExisting.Add($view.Key) }
     Send-Step ('authorize ' + $handoff.Url)
     $opened = [Console]::ReadLine() -eq 'true'
     if ($handoff.ClipboardSequence) { Send-Step ('clipboard ' + $handoff.ClipboardSequence) }
