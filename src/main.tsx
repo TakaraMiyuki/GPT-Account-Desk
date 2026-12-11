@@ -8,7 +8,7 @@ import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, DetailedFilters, effectiveStatus, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
-  needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
+  needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, type TeamView, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
@@ -26,6 +26,7 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
+import { TeamPage, TeamSettingsCard, type TeamConfigInput, type TeamTestInput, type TeamTestResult } from './team-view';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
 import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
@@ -64,7 +65,7 @@ function restoredFilters(filters: AccountFilters) {
     review: restoreDetailed(filters.reviewDetailed),
   };
 }
-type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'settings';
+type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
 const strings: Record<Page, {title: string; subtitle: string}> = {
@@ -74,13 +75,14 @@ const strings: Record<Page, {title: string; subtitle: string}> = {
   review: {title: '待复核', subtitle: '处理待人工确认、未连接 Codex 或需要重新登录的账号。'},
   usage: {title: '用量统计', subtitle: '按时间、账号和模型查看 Codex 用量。'},
   prices: {title: '价格监控', subtitle: '追踪 PriceAI 的 ChatGPT Plus 报价和库存。'},
+  team: {title: '团队', subtitle: '查看团队共享的账号状态与额度。'},
   settings: {title: '设置', subtitle: ''},
 };
 const sections = [
   {page: 'pool', icon: LayoutDashboard}, {page: 'accounts', icon: BookOpen},
   {page: 'value', icon: ListOrdered}, {page: 'review', icon: ClipboardCheck},
   {page: 'usage', icon: ChartNoAxesCombined}, {page: 'prices', icon: ChartCandlestick},
-  {page: 'settings', icon: Settings2},
+  {page: 'team', icon: Users}, {page: 'settings', icon: Settings2},
 ] as const;
 
 const errText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
@@ -184,6 +186,14 @@ function App() {
     setBook(snapshot);
   }
 
+  function applyTeam(team: TeamView) {
+    setBook(latest => latest?.phase === 'unlocked' ? {...latest, team} : latest);
+  }
+
+  function refreshSnapshot() {
+    void invoke<Snapshot>('snapshot').then(applySnapshot).catch(() => {});
+  }
+
   useEffect(() => {
     if (!desktop) { setGateError('请在 Windows 桌面应用中打开账号簿。'); return; }
     let alive = true;
@@ -193,7 +203,25 @@ function App() {
     const subscription = listen('vault-locked', () => {
       invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); }).catch(() => {});
     });
-    return () => { alive = false; void subscription.then(unlisten => unlisten()); };
+    let refreshingTeam = false;
+    const teamSubscription = listen('team-changed', () => {
+      if (!alive || currentPhase.current !== 'unlocked' || refreshingTeam) return;
+      refreshingTeam = true;
+      void Promise.all([
+        invoke<Snapshot>('snapshot').catch(() => null),
+        invoke<TeamView>('read_team').catch(() => null),
+      ]).then(([snapshot, team]) => {
+        if (!alive || currentPhase.current !== 'unlocked') return;
+        if (snapshot?.phase === 'unlocked') setBook(team ? {...snapshot, team} : snapshot);
+        else if (snapshot) applySnapshot(snapshot);
+        else if (team) applyTeam(team);
+      }).finally(() => { refreshingTeam = false; });
+    });
+    return () => {
+      alive = false;
+      void subscription.then(unlisten => unlisten());
+      void teamSubscription.then(unlisten => unlisten());
+    };
   }, []);
 
   useEffect(() => {
@@ -349,6 +377,46 @@ function App() {
       refreshingRef.current = false;
       setRefreshing(false);
     }
+  }
+
+  async function saveTeamConfig(input: TeamConfigInput) {
+    const started = epoch.current;
+    try {
+      const result = await perform('team-save', () => invoke<TeamView>('save_team_config', {input}));
+      if (!result || started !== epoch.current) return;
+      applyTeam(result);
+      refreshSnapshot();
+      setNotice({text: result.enabled ? '团队同步设置已保存。' : '已关闭团队同步。'});
+      return result;
+    } catch (reason) {
+      if (started === epoch.current) setNotice({text: errText(reason), error: true});
+    }
+  }
+
+  async function testTeamConnection(input: TeamTestInput) {
+    const started = epoch.current;
+    try {
+      return await perform('team-test', () => invoke<TeamTestResult>('test_team_connection', {input: {
+        serverUrl: input.serverUrl, teamId: input.teamId, token: input.token,
+      }}));
+    } catch (reason) {
+      if (started === epoch.current) setNotice({text: '连接测试失败：' + errText(reason), error: true});
+    }
+  }
+
+  function syncTeam() {
+    void run<TeamView>('team-sync', () => invoke('sync_team_now'), result => {
+      applyTeam(result);
+      setNotice({text: '团队同步已刷新。'});
+    });
+  }
+
+  function setTeamExclusion(id: string, excluded: boolean) {
+    void run<TeamView>('team-exclusion', () => invoke('set_team_exclusion', {id, excluded}), result => {
+      applyTeam(result);
+      refreshSnapshot();
+      setNotice({text: excluded ? '已从团队同步中排除此账号。' : '已恢复共享此账号。'});
+    });
   }
 
   const refreshDue = useRef(() => {});
@@ -643,7 +711,7 @@ function App() {
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
-        {Object.entries({监控:['pool'],账号管理:['accounts','review','value'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
+        {Object.entries({监控:['pool'],账号管理:['accounts','review','value'],数据分析:['usage','prices'],系统:['team','settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
           <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
           aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
           <Icon size={16}/><span>{strings[destination].title}</span>
@@ -681,7 +749,12 @@ function App() {
           })}
           assignSource={(id, account) => run<Snapshot>('assign-usage-source', () => invoke('assign_usage_source', {id, account}), applySnapshot)}
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
-        : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/> : page === 'settings' ? <SettingsView book={current} busy={busy}
+        : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
+        : page === 'team' ? <TeamPage view={current.team} now={quotaNow} busy={busy} refresh={syncTeam}
+          test={testTeamConnection} openSettings={() => go('settings')}/>
+        : page === 'settings' ? <SettingsView book={current} busy={busy}
+          teamCard={<TeamSettingsCard view={current.team} accounts={accounts} busy={busy}
+            save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}/>}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           theme={theme} setTheme={setTheme}
           onSave={settings => run<Unlocked>('settings', () => invoke('save_settings', {settings}),
@@ -753,7 +826,9 @@ function App() {
                 <AccountAvatar account={row}/>
                 <span className="table-id"><strong>{row.email}</strong><small>{row.number}
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
-                  {row.tags[0] ? ' · ' + row.tags[0] : ''}</small></span></button></div></td>
+                  {row.tags[0] ? ' · ' + row.tags[0] : ''}
+                  {row.team && <span className="team-link-badge" title={`团队共享 · ${row.team.label} · ${row.team.owner}`}>
+                    <Users size={9}/>团队</span>}</small></span></button></div></td>
               <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
               <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
               {page === 'review' ? <td><div className="review-action">
@@ -787,7 +862,9 @@ function App() {
       privateWindow={privateWindow} setPrivateWindow={setPrivateWindow}
       loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
-      refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}/>}
+      refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
+      teamExcluded={(current.team?.excluded ?? []).includes(active.id)}
+      setTeamExclusion={excluded => setTeamExclusion(active.id, excluded)}/>}
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
       inspect={input => quickImport(input, false)} commit={(input, options) => quickImport(input, true, options)}
       updateBatch={updateImportBatch}/>}

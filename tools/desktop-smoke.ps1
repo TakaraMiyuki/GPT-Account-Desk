@@ -3,7 +3,7 @@ param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','Pool','Compact')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','Pool','Compact','Team')]
     [string]$Scenario = 'Offline'
 )
 
@@ -16,7 +16,11 @@ $endpoint = "http://127.0.0.1:$Port"
 $previousBrowserArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $previousBrowserDir = $env:WEBVIEW2_USER_DATA_FOLDER
 $previousCodexHome = $env:CODEX_HOME
+$previousTeamUrl = $env:TEAM_SERVER_URL
+$previousNoProxy = $env:NO_PROXY
+$previousMockLog = $env:TEAM_MOCK_LOG
 $app = $null
+$mock = $null
 
 try {
     try {
@@ -31,10 +35,28 @@ try {
     $fixture = switch ($Scenario) {
         'Compact' { 'fixture' }
         'Offline' { 'fixture' }
+        'Team' { 'team-fixture' }
         'Ranking' { 'ranking-fixture' }
         'Pool' { 'pool-fixture' }
         'Market' { 'market-fixture' }
         default { 'empty-fixture' }
+    }
+    if ($Scenario -eq 'Team') {
+        $teamPort = if ($Port -lt 65535) { $Port + 1 } else { 19762 }
+        [void][IO.Directory]::CreateDirectory($run)
+        $env:TEAM_SERVER_URL = "http://127.0.0.1:$teamPort"
+        $env:NO_PROXY = "127.0.0.1,localhost"
+        $env:TEAM_MOCK_LOG = Join-Path $run 'team-mock-requests.jsonl'
+        $mock = Start-Process -FilePath 'node' -ArgumentList @((Join-Path $PSScriptRoot 'team-mock.mjs'), $teamPort) -WindowStyle Hidden -PassThru
+        $mockReady = $false
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:$teamPort/health" -TimeoutSec 1
+                if ($health.status -eq 'ok') { $mockReady = $true; break }
+            } catch {}
+            Start-Sleep -Milliseconds 200
+        }
+        if (!$mockReady) { throw 'Timed out waiting for the team mock server.' }
     }
     node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $fixture $data
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the synthetic test vault.' }
@@ -66,6 +88,7 @@ try {
     $mode = switch ($Scenario) {
         'Compact' { 'compact' }
         'Offline' { 'desktop' }
+        'Team' { 'team' }
         'DefaultLogs' { 'empty' }
         'LivePrice' { 'live' }
         'LiveRadar' { 'live-radar' }
@@ -82,6 +105,10 @@ try {
         [void]$app.CloseMainWindow()
         if (!$app.WaitForExit(3000)) { Stop-Process -Id $app.Id -Force }
     }
+    if ($null -ne $mock -and !$mock.HasExited) { Stop-Process -Id $mock.Id -Force }
+    $env:TEAM_SERVER_URL = $previousTeamUrl
+    $env:NO_PROXY = $previousNoProxy
+    $env:TEAM_MOCK_LOG = $previousMockLog
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $previousBrowserArgs
     $env:WEBVIEW2_USER_DATA_FOLDER = $previousBrowserDir
     $env:CODEX_HOME = $previousCodexHome

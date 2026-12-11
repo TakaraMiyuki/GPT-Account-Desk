@@ -88,6 +88,16 @@ impl Vault {
         UsageCacheKey(self.key.clone())
     }
 
+    /// Derive a purpose-specific subkey from the vault master key.
+    pub fn subkey(&self, info: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+        let hkdf =
+            hkdf::Hkdf::<sha2::Sha256>::new(Some(&b"account-desk-team"[..]), self.key.as_ref());
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(info, &mut key[..])
+            .map_err(|_| "无法派生团队子密钥。".to_string())?;
+        Ok(key)
+    }
+
     pub fn new(password: &str) -> Result<Self, String> {
         if password.chars().count() < 12 || password.len() > 1024 {
             return Err("主密码至少需要 12 个字符，且不能超过 1024 字节。".into());

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { argon2Sync, createCipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { argon2Sync, createCipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
@@ -184,6 +184,22 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   await writeFile(join(data,'accounts.vault'),encrypted);
   await writeFile(join(data,'codex-path.txt'),process.execPath);
   await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
+  if (mode === 'team-fixture') {
+    const serverUrl = process.env.TEAM_SERVER_URL;
+    if (!serverUrl) throw new Error('TEAM_SERVER_URL is required for team-fixture');
+    const teamId = '11111111-1111-4111-8111-111111111111';
+    await writeFile(join(data,'team-config.json'), JSON.stringify({
+      enabled:true, serverUrl, teamId, deviceLabel:'QA PC', shareAll:true, autoImport:false, excluded:[]}));
+    const secretKey = Buffer.from(hkdfSync('sha256', key, Buffer.from('account-desk-team'),
+      Buffer.from('account-desk-team-secrets-v1'), 32));
+    const payload = Buffer.from(JSON.stringify({token:'acb_team_fixture'}));
+    const secretNonce = randomBytes(12);
+    const secretHeader = Buffer.concat([Buffer.from('ACCOUNT-DESK-TEAM-SECRETS\x01'), secretNonce]);
+    const secretCipher = createCipheriv('aes-256-gcm', secretKey, secretNonce);
+    secretCipher.setAAD(secretHeader);
+    const secretFile = Buffer.concat([secretHeader, secretCipher.update(payload), secretCipher.final(), secretCipher.getAuthTag()]);
+    await writeFile(join(data,'team-secrets.cache'), secretFile);
+  }
   if (mode === 'pool-fixture') {
     const quote = {price:6.50,source:{id:'16688-demo',name:'模拟商家',url:'https://example.com/'},selfHosted:false};
     const sample = {time:now-60,lowest:quote.price,sources:{overall:quote,marketplace:quote}};
@@ -345,6 +361,29 @@ await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('ChatGPT 账号簿').waitFor();
+if (mode === 'team') {
+  const navigation = page.getByRole('navigation',{name:'主要导航'});
+  await navigation.getByRole('button',{name:'团队',exact:true}).click();
+  await heading('团队').waitFor();
+  await page.getByText('QA Team',{exact:true}).waitFor({timeout:20000});
+  await page.getByRole('region',{name:'共享账号'}).getByText('a***@example.com',{exact:true}).waitFor({timeout:20000});
+  await page.getByRole('region',{name:'共享账号'}).getByText('共享者 Alice',{exact:true}).waitFor();
+  await page.getByRole('region',{name:'共享账号'}).getByText('Codex 可用',{exact:true}).waitFor();
+  await button('立即同步').click();
+  await page.waitForTimeout(3000);
+  const mockLog = process.env.TEAM_MOCK_LOG;
+  if (!mockLog) throw new Error('TEAM_MOCK_LOG is required for the team scenario');
+  const requests = await readFile(mockLog,'utf8');
+  for (const secret of ['mock-login-password','GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ','atlas@example.com','用于验证的模拟账号']) {
+    assert.equal(requests.includes(secret), false, `team request leaked ${secret}`);
+  }
+  assert.equal(requests.includes('/v1/accounts'), true);
+  assert.equal(requests.includes('/v1/observations'), true);
+  await screenshot('team-sync.png');
+  console.log('PASS: team sync shows shared account status and quota without uploading credentials');
+  await browser.close();
+  process.exit(0);
+}
 const firstNavigation = page.getByRole('navigation',{name:'主要导航'}).getByRole('button').first();
 assert.equal((await firstNavigation.textContent()).trim(),'仪表盘');
 assert.equal(await firstNavigation.getAttribute('aria-current'),'page');

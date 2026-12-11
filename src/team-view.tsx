@@ -1,0 +1,380 @@
+import {
+  Check, CircleAlert, Link2, RefreshCw, Server, Settings2, ShieldCheck, UserRoundPlus, Users,
+} from 'lucide-react';
+import { FormEvent, useState } from 'react';
+import {
+  connectionLabels, formatDate, planName, plans, statusFilterLabels, type Account, type TeamAccount, type TeamEvent,
+  type TeamObservation, type TeamQuota, type TeamView,
+} from './domain';
+import { Button, Pill } from './ui';
+import './team-view.css';
+
+export interface TeamConfigInput {
+  enabled: boolean;
+  serverUrl: string;
+  teamId: string;
+  deviceLabel: string;
+  token?: string | null;
+  shareAll: boolean;
+  autoImport: boolean;
+  excluded: string[];
+}
+
+export interface TeamTestInput {
+  serverUrl: string;
+  teamId: string;
+  token: string;
+}
+
+export type TeamTestResult = {teamName: string; userName: string; protocolVersion: number};
+
+const emptyTeam: TeamView = {
+  enabled: false, configured: false, serverUrl: '', teamId: '', deviceLabel: '', shareAll: false,
+  autoImport: false, excluded: [], connected: false, lastSyncAt: null, lastError: null,
+  teamName: null, userName: null, accounts: [], events: [],
+};
+
+function planTone(plan: string) {
+  const key = plan.toLowerCase();
+  if (key === 'pro') return 'pro200';
+  return Object.hasOwn(plans, key) ? key : 'other';
+}
+
+function planLabel(plan: string) {
+  return plan ? planName(plan) : '未知套餐';
+}
+
+function observationStatus(observation: TeamObservation | null): {label: string; tone: string} {
+  if (!observation) return {label: '等待观测', tone: 'neutral'};
+  if (observation.availability === 'unavailable') return {label: '已标记不可用', tone: 'bad'};
+  if (observation.state === 'reauth') return {label: statusFilterLabels.reauth, tone: 'warm'};
+  if (observation.state === 'unreachable') return {label: '检查失败', tone: 'bad'};
+  if (observation.state === 'identityMismatch') return {label: connectionLabels.identityMismatch, tone: 'warm'};
+  if (observation.quota?.status === 'limitReached') return {label: statusFilterLabels.limitReached, tone: 'bad'};
+  if (observation.quota?.status === 'workspaceLimited') return {label: statusFilterLabels.workspaceLimited, tone: 'bad'};
+  return observation.quota ? {label: 'Codex 可用', tone: 'good'} : {label: '已连接', tone: 'good'};
+}
+
+function observationStale(observation: TeamObservation | null, now: number) {
+  if (!observation) return false;
+  const verified = observation.onlineVerifiedAt ?? 0;
+  return observation.state !== 'connected' || now - verified >= 3600 ||
+    !!observation.quota?.windows.some(window => window.resetsAt != null && window.resetsAt <= now);
+}
+
+function durationLabel(minutes: number | null, index: number, compact = false) {
+  if (!minutes) return index ? '次级' : '主要';
+  if (minutes === 10080) return compact ? '7d' : '每周';
+  if (minutes % 1440 === 0) return compact ? minutes / 1440 + 'd' : minutes / 1440 + ' 天';
+  if (minutes % 60 === 0) return compact ? minutes / 60 + 'h' : minutes / 60 + ' 小时';
+  return compact ? minutes + 'm' : minutes + ' 分钟';
+}
+
+function untilLabel(at: number | null, now: number) {
+  if (!at) return '—';
+  if (at <= now) return '待刷新';
+  const minutes = Math.max(1, Math.ceil((at - now) / 60));
+  if (minutes >= 1440) return Math.floor(minutes / 1440) + 'd';
+  if (minutes >= 60) return Math.floor(minutes / 60) + 'h';
+  return minutes + 'm';
+}
+
+function relativeTime(at: number, now: number) {
+  const delta = Math.max(0, now - at);
+  if (delta < 60) return '刚刚';
+  if (delta < 3600) return Math.floor(delta / 60) + ' 分钟前';
+  if (delta < 86400) return Math.floor(delta / 3600) + ' 小时前';
+  if (delta < 86400 * 7) return Math.floor(delta / 86400) + ' 天前';
+  return formatDate(at, true);
+}
+
+function eventAccount(event: TeamEvent): {label?: string; owner?: string} {
+  if (!event.payload || typeof event.payload !== 'object') return {};
+  const payload = event.payload as Record<string, unknown>;
+  return {
+    label: typeof payload.label === 'string' ? payload.label : undefined,
+    owner: typeof payload.owner === 'string' ? payload.owner : undefined,
+  };
+}
+
+function TeamQuotaBars({quota, now, stale}: {quota: TeamQuota | null; now: number; stale: boolean}) {
+  if (!quota || !quota.windows.length) return <span className="quota-empty">未共享额度</span>;
+  return <div className={`quota-meter quota-compact team-quota ${stale ? 'quota-stale' : ''}`}>
+    {quota.windows.map((window, index) => {
+      const remaining = Math.max(0, Math.min(100, Math.round((100 - window.usedPercent) * 10) / 10));
+      const label = durationLabel(window.durationMinutes, index);
+      return <span className="quota-line" key={index}
+        title={`${label} · 已用 ${Math.round(window.usedPercent)}%${window.resetsAt ? ` · 重置 ${formatDate(window.resetsAt, true)}` : ''}`}>
+        <span className="quota-duration">{durationLabel(window.durationMinutes, index, true)}</span>
+        <progress className={remaining <= 10 ? 'quota-low' : remaining <= 25 ? 'quota-warm' : ''}
+          aria-label={`${label}剩余 ${remaining}%`} max={100} value={remaining}/>
+        <strong>{remaining}%</strong>
+        <span className="quota-reset">{untilLabel(window.resetsAt, now)}</span>
+      </span>;
+    })}
+    {quota.resetCards != null && quota.resetCards > 0 && <span className="team-quota-cards">
+      重置卡 {quota.resetCards} 张{quota.nextCardExpiry ? ` · 最近到期 ${formatDate(quota.nextCardExpiry, true)}` : ''}
+    </span>}
+    {stale && <small className="quota-history">上次记录</small>}
+  </div>;
+}
+
+function TeamAccountRow({account, now}: {account: TeamAccount; now: number}) {
+  const observation = account.latest;
+  const status = observationStatus(observation);
+  const stale = observationStale(observation, now);
+  return <li className="team-account">
+    <div className="team-account-head">
+      <strong>{account.label || '未命名账号'}</strong>
+      <span className={`pill plan-${planTone(account.plan)}`}>{planLabel(account.plan)}</span>
+      <span className="team-account-owner">共享者 {account.owner || '未知成员'}</span>
+    </div>
+    <div className="team-account-meta">
+      <Pill dot tone={status.tone}>{status.label}</Pill>
+      <span>{observation
+        ? `观测 ${formatDate(observation.observedAt, true)} · 来源 ${observation.sourceUser || '未知成员'}`
+        : '暂无观测记录'}</span>
+    </div>
+    <TeamQuotaBars quota={observation?.quota ?? null} now={now} stale={stale}/>
+  </li>;
+}
+
+function TeamFeed({events, accounts, now}: {events: TeamEvent[]; accounts: TeamAccount[]; now: number}) {
+  const created = events.filter(event => event.kind === 'account.created')
+    .sort((a, b) => b.createdAt - a.createdAt).slice(0, 8);
+  if (!created.length) return <p className="team-feed-empty">暂无新账号动态。</p>;
+  return <ol className="team-feed-list">
+    {created.map(event => {
+      const known = event.accountId ? accounts.find(account => account.remoteId === event.accountId) : undefined;
+      const payload = eventAccount(event);
+      const label = known?.label || payload.label || '新共享账号';
+      const owner = known?.owner || payload.owner;
+      return <li key={event.id}>
+        <span className="team-feed-icon"><UserRoundPlus size={15}/></span>
+        <div><strong>{label}</strong><span>{owner ? owner + ' · ' : ''}
+          <time dateTime={new Date(event.createdAt * 1000).toISOString()}
+            title={formatDate(event.createdAt, true)}>{relativeTime(event.createdAt, now)}</time>
+        </span></div>
+      </li>;
+    })}
+  </ol>;
+}
+
+function SetupCard({view, busy, test, openSettings}: {
+  view: TeamView; busy: string; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
+}) {
+  const [serverUrl, setServerUrl] = useState(view.serverUrl);
+  const [teamId, setTeamId] = useState(view.teamId);
+  const [token, setToken] = useState('');
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<TeamTestResult>();
+  const [error, setError] = useState('');
+
+  async function check(event: FormEvent) {
+    event.preventDefault();
+    if (!serverUrl.trim() || !teamId.trim()) { setError('请填写服务器地址和团队 ID。'); return; }
+    if (!token.trim()) { setError('测试连接需要输入访问令牌。'); return; }
+    setTesting(true); setError(''); setResult(undefined);
+    try {
+      const value = await test({serverUrl: serverUrl.trim(), teamId: teamId.trim(), token: token.trim()});
+      if (value) setResult(value);
+      else setError('连接测试未完成，请查看右下角提示。');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally { setTesting(false); }
+  }
+
+  return <section className="team-setup" aria-label="团队服务器连接">
+    <div className="team-panel-heading"><div className="section-icon"><Server size={19}/></div>
+      <div><h2>连接团队服务器</h2><p>填写服务器地址、团队 ID 与访问令牌，先测试连接，再到设置中保存并启用团队同步。</p></div></div>
+    <form className="team-setup-form" onSubmit={check} autoComplete="off">
+      <div className="field-grid">
+        <label className="field"><span>服务器地址</span><input type="url" required value={serverUrl} maxLength={512}
+          placeholder="https://team.example.com" onChange={event => setServerUrl(event.target.value)}/></label>
+        <label className="field"><span>团队 ID</span><input required value={teamId} maxLength={128}
+          placeholder="团队 UUID" onChange={event => setTeamId(event.target.value)}/></label>
+        <label className="field span-two"><span>访问令牌</span><input type="password" value={token} maxLength={4096}
+          autoComplete="new-password" placeholder={view.configured ? '已保存令牌不回显；测试时请重新输入' : '团队访问令牌'}
+          onChange={event => setToken(event.target.value)}/></label>
+      </div>
+      <div className="team-setup-actions">
+        <Button type="submit" disabled={testing || !!busy}><Link2 size={16}/>{testing ? '正在测试…' : '测试连接'}</Button>
+        <Button onClick={openSettings}><Settings2 size={16}/> 前往设置启用</Button>
+      </div>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {result && <div className="team-test-result" role="status"><Check size={16}/>
+        <div><strong>{result.teamName}</strong><span>{result.userName} · 协议 v{result.protocolVersion}</span></div></div>}
+      <p className="team-setup-note"><ShieldCheck size={14}/> 令牌只保存在本机加密库；团队页永不显示令牌或团队密钥。</p>
+    </form>
+  </section>;
+}
+
+export function TeamPage({view, now, busy, refresh, test, openSettings}: {
+  view?: TeamView; now: number; busy: string;
+  refresh: () => void; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
+}) {
+  const team = view ?? emptyTeam;
+  const ready = team.enabled && team.configured;
+  const status = !team.enabled ? {label: '未启用', tone: 'neutral'}
+    : !team.configured ? {label: '待配置', tone: 'warm'}
+    : team.connected ? {label: '已连接', tone: 'good'} : {label: '未连接', tone: 'bad'};
+  return <div className="team-view">
+    <header className="page-heading team-page-heading"><div className="page-emblem"><Users size={22}/></div>
+      <div><h1>团队</h1><p>查看团队共享的账号状态、额度与新增动态。密码、TOTP、备注和完整邮箱不会同步。</p></div>
+      <div className="page-actions">
+        <Button onClick={openSettings}><Settings2 size={16}/> 团队设置</Button>
+        <Button kind="primary" disabled={!!busy || !ready} onClick={refresh}>
+          <RefreshCw size={16} className={busy === 'team-sync' ? 'spin' : ''}/>
+          {busy === 'team-sync' ? '同步中…' : '立即同步'}</Button>
+      </div>
+    </header>
+
+    <section className="team-status" aria-label="团队同步状态">
+      <div className="team-status-lead"><Pill dot tone={status.tone}>{status.label}</Pill>
+        <div><strong>{team.teamName || '团队未命名'}</strong>
+          <span>{team.userName ? `成员 ${team.userName}` : '尚未获取成员身份'}</span></div>
+      </div>
+      <dl className="team-status-facts">
+        <div><dt>最近同步</dt><dd>{team.lastSyncAt ? formatDate(team.lastSyncAt, true) : '尚未同步'}</dd></div>
+        <div><dt>服务器</dt><dd title={team.serverUrl || undefined}>{team.serverUrl || '—'}</dd></div>
+        <div><dt>本机标识</dt><dd>{team.deviceLabel || '—'}</dd></div>
+      </dl>
+      {team.lastError && <p className="team-status-error" role="alert"><CircleAlert size={15}/><span>{team.lastError}</span></p>}
+    </section>
+
+    {!ready && <SetupCard view={team} busy={busy} test={test} openSettings={openSettings}/>}
+
+    {ready && <div className="team-board">
+      <section className="team-panel team-shared" aria-label="共享账号">
+        <div className="team-panel-heading"><div><h2>共享账号 <span>{team.accounts.length}</span></h2>
+          <p>只展示掩码标签、套餐、连接状态和额度。</p></div></div>
+        {team.accounts.length
+          ? <ul className="team-account-list">{team.accounts.map(account =>
+            <TeamAccountRow key={account.remoteId} account={account} now={now}/>)}</ul>
+          : <div className="empty"><div className="section-icon"><Users size={22}/></div>
+            <h3>没有共享账号</h3><p>开启团队同步并选择共享范围后，团队账号会出现在这里。</p></div>}
+      </section>
+      <section className="team-panel team-feed" aria-label="新账号动态">
+        <div className="team-panel-heading"><div><h2>新账号</h2><p>团队最近加入的共享账号。</p></div></div>
+        <TeamFeed events={team.events} accounts={team.accounts} now={now}/>
+      </section>
+    </div>}
+  </div>;
+}
+
+export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion}: {
+  view?: TeamView; accounts: Account[]; busy: string;
+  save: (input: TeamConfigInput) => Promise<TeamView | undefined>;
+  test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>;
+  setExclusion: (id: string, excluded: boolean) => void;
+}) {
+  const team = view ?? emptyTeam;
+  const [enabled, setEnabled] = useState(team.enabled);
+  const [serverUrl, setServerUrl] = useState(team.serverUrl);
+  const [teamId, setTeamId] = useState(team.teamId);
+  const [deviceLabel, setDeviceLabel] = useState(team.deviceLabel);
+  const [token, setToken] = useState('');
+  const [shareAll, setShareAll] = useState(team.shareAll);
+  const [consent, setConsent] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [testResult, setTestResult] = useState<TeamTestResult>();
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const consentRequired = enabled && !team.enabled;
+  const working = !!busy || testing || saving;
+
+  async function check() {
+    if (!serverUrl.trim() || !teamId.trim()) { setError('请填写服务器地址和团队 ID。'); return; }
+    if (!token.trim()) { setError('测试连接需要输入访问令牌；保存时可留空保持原令牌。'); return; }
+    setTesting(true); setError(''); setMessage(''); setTestResult(undefined);
+    try {
+      const result = await test({serverUrl: serverUrl.trim(), teamId: teamId.trim(), token: token.trim()});
+      if (result) setTestResult(result);
+      else setError('连接测试未完成，请查看右下角提示。');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally { setTesting(false); }
+  }
+
+  async function submit() {
+    if (consentRequired && !consent) { setError('请先阅读并勾选同意共享范围。'); return; }
+    if (enabled && (!serverUrl.trim() || !teamId.trim())) { setError('启用团队同步需要填写服务器地址和团队 ID。'); return; }
+    if (enabled && !team.configured && !token.trim()) { setError('启用团队同步需要填写访问令牌。'); return; }
+    setSaving(true); setError(''); setMessage(''); setTestResult(undefined);
+    try {
+      const result = await save({
+        enabled, serverUrl: serverUrl.trim(), teamId: teamId.trim(), deviceLabel: deviceLabel.trim(),
+        token: token.trim() ? token.trim() : null, shareAll, autoImport: team.autoImport, excluded: team.excluded,
+      });
+      if (!result) { setError('保存未完成，请查看右下角提示。'); return; }
+      setEnabled(result.enabled); setServerUrl(result.serverUrl); setTeamId(result.teamId);
+      setDeviceLabel(result.deviceLabel); setShareAll(result.shareAll);
+      setToken(''); setConsent(false);
+      setMessage(result.enabled ? '团队同步设置已保存。' : '已关闭团队同步。');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally { setSaving(false); }
+  }
+
+  return <section id="pref-4" className="settings-card settings-team" aria-label="团队同步">
+    <div className="settings-heading"><div className="section-icon"><Users size={19}/></div>
+      <div><h3>团队同步</h3><p>可选功能。将掩码标签、套餐、状态和额度共享到团队服务器。</p></div></div>
+
+    <label className="settings-row"><span className="path-info"><strong>启用团队同步</strong>
+      <small>{team.enabled ? '当前已启用。关闭后停止上传并隐藏团队数据。' : '默认关闭，首次启用前需要确认共享范围。'}</small></span>
+      <input type="checkbox" role="switch" checked={enabled} disabled={working}
+        onChange={event => { setEnabled(event.target.checked); setMessage(''); setError(''); }}/></label>
+
+    {consentRequired && <div className="team-consent">
+      <p role="alert">启用后，除排除列表外的账号会将掩码标签、套餐、状态和额度上传到团队服务器；不会上传密码/TOTP/备注/完整邮箱。</p>
+      <label className="checkbox-text"><input type="checkbox" checked={consent} disabled={working}
+        onChange={event => setConsent(event.target.checked)}/>我已阅读并同意上述共享范围</label>
+    </div>}
+
+    <div className="team-settings-fields">
+      <label className="field"><span>服务器地址</span><input type="url" value={serverUrl} maxLength={512}
+        placeholder="https://team.example.com" autoComplete="off" disabled={working}
+        onChange={event => setServerUrl(event.target.value)}/></label>
+      <label className="field"><span>团队 ID</span><input value={teamId} maxLength={128} placeholder="团队 UUID"
+        autoComplete="off" disabled={working} onChange={event => setTeamId(event.target.value)}/></label>
+      <label className="field"><span>设备标识</span><input value={deviceLabel} maxLength={80} placeholder="例如 办公室 PC"
+        autoComplete="off" disabled={working} onChange={event => setDeviceLabel(event.target.value)}/></label>
+      <label className="field"><span>访问令牌</span><input type="password" value={token} maxLength={4096}
+        autoComplete="new-password" disabled={working}
+        placeholder={team.configured ? '已配置，留空保持不变' : '团队访问令牌'}
+        onChange={event => setToken(event.target.value)}/></label>
+    </div>
+
+    <label className="settings-row"><span className="path-info"><strong>共享全部账号</strong>
+      <small>排除列表中的账号始终不会上传。关闭后本机账号不会上传，团队中已有的共享记录仍会保留。</small></span>
+      <input type="checkbox" checked={shareAll} disabled={working}
+        onChange={event => setShareAll(event.target.checked)}/></label>
+
+    <div className="settings-row"><span className="path-info"><strong>自动导入团队新账号 <em className="team-phase">Phase 3</em></strong>
+      <small>Phase 3 才会自动导入凭据；当前仅在团队页展示新增账号。</small></span>
+      <input type="checkbox" role="switch" checked={team.autoImport} disabled aria-label="自动导入团队新账号（Phase 3）"/></div>
+
+    <div className="team-exclusions">
+      <div className="team-exclusions-heading"><strong>排除账号</strong><span>{team.excluded.length} 个已排除</span></div>
+      {accounts.length ? <ul className="team-exclusion-list">{accounts.map(account => {
+        const excluded = team.excluded.includes(account.id);
+        return <li key={account.id}><label className="checkbox-text">
+          <input type="checkbox" checked={excluded} disabled={working}
+            onChange={event => setExclusion(account.id, event.target.checked)}/>
+          <span>{account.number} · {account.email}</span></label></li>;
+      })}</ul> : <p className="team-exclusions-empty">暂无本地账号。</p>}
+      <p className="team-exclusions-note">勾选即从共享中排除，取消勾选即恢复。排除状态会立即保存。</p>
+    </div>
+
+    <div className="settings-actions team-settings-actions">
+      <Button disabled={working} onClick={() => void check()}><Link2 size={16}/>{testing ? '测试中…' : '测试连接'}</Button>
+      <Button kind="primary" disabled={working || (consentRequired && !consent)} onClick={() => void submit()}>
+        <Check size={16}/>{saving ? '保存中…' : '保存团队设置'}</Button>
+    </div>
+    {testResult && <div className="team-test-result" role="status"><Check size={16}/>
+      <div><strong>{testResult.teamName}</strong><span>{testResult.userName} · 协议 v{testResult.protocolVersion}</span></div></div>}
+    {message && !error && <p className="team-form-note">{message}</p>}
+    {error && <p className="form-error" role="alert">{error}</p>}
+  </section>;
+}
