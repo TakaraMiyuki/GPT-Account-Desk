@@ -39,19 +39,34 @@ fn default_browser() -> Option<PathBuf> {
     const ASSOCF_IS_PROTOCOL: u32 = 0x1000;
     const ASSOCSTR_EXECUTABLE: u32 = 2;
     let protocol = wide("https");
+    let open = wide("open");
     let mut buffer = vec![0u16; 4096];
     let mut length = buffer.len() as u32;
     // Windows resolves the current user's HTTPS handler to its registered binary.
-    let code = unsafe {
+    // Some builds return ERROR_NO_ASSOCIATION unless the open verb is explicit.
+    let mut code = unsafe {
         AssocQueryStringW(
             ASSOCF_IS_PROTOCOL,
             ASSOCSTR_EXECUTABLE,
             protocol.as_ptr(),
-            null(),
+            open.as_ptr(),
             buffer.as_mut_ptr(),
             &mut length,
         )
     };
+    if code != 0 {
+        let mut length = buffer.len() as u32;
+        code = unsafe {
+            AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL,
+                ASSOCSTR_EXECUTABLE,
+                protocol.as_ptr(),
+                null(),
+                buffer.as_mut_ptr(),
+                &mut length,
+            )
+        };
+    }
     if code != 0 {
         return None;
     }
