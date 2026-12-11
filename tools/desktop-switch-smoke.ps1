@@ -1,8 +1,11 @@
+﻿# Windows PowerShell 5.1 parses BOM-less scripts with the system ANSI code page.
+# This file is UTF-8 with BOM; the embedded script is always read as UTF-8.
 $ErrorActionPreference = 'Stop'
 $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src-tauri/src/desktop_switch.ps1'
 $tokens = $null
 $parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$parseErrors)
+$text = [IO.File]::ReadAllText($source, [Text.Encoding]::UTF8)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors.Message -join "`n") }
 
 # Load the actual selection logic without running the script or opening any apps.
