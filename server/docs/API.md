@@ -21,7 +21,7 @@ Missing/invalid/revoked token: `401`. Rate limit: 120 requests per token per min
   "userName": "Alice",
   "protocolVersion": 2,
   "role": "member",
-  "capabilities": ["memberUsageV1", "secretBatchV1", "teamStreamV1"],
+  "capabilities": ["memberUsageV1", "secretBatchV1", "teamStreamV1", "teamInvitesV1"],
   "eventFloor": 0,
   "usage": [{"userId":"member-uuid","userName":"Alice","accountId":"remote-uuid","markedAt":1700000100}]
 }
@@ -37,6 +37,14 @@ Older protocol v2 servers may omit these extensions. If `eventFloor` exceeds the
 | admin, owner | Member plus deletion of any record in the team |
 
 Manage devices and roles using the local admin CLI. The original user UUID also identifies the first device. Additional devices share that member's usage marker and account ownership.
+
+## Team invitations
+
+With `teamInvitesV1`, owners and administrators can invite new members. The client combines the configured server URL, team UUID and returned random code into a single invitation for private delivery. It never includes the team encryption key or the inviter's device token.
+
+- `POST /v1/invites` accepts `{"role":"member","hours":24,"maxUses":1}`. Allowed roles are viewer, operator and member. Lifetimes range from 1 to 168 hours, with 1 to 10 uses. The response includes id, code and expiresAt. Only the digest is stored. A team can hold 50 active invitations.
+- `GET /v1/invites` lists active invitations without codes. `DELETE /v1/invites/{id}` revokes unused places. Disabling or demoting an inviter below administrator invalidates their outstanding invitations. Existing memberships remain.
+- `POST /v1/join` is the public redemption endpoint. Send teamId, code, name and a fresh random UUIDv4 requestId in the JSON body. Treat the requestId as private. A successful response contains teamId and the new device token. The server atomically consumes one use and creates a member and a device. A retry with the same details within ten minutes can recover the same response while the invitation is unexpired and unrevoked and the device and member remain active. Use the device CLI for an existing member's second computer.
 
 ## PUT /v1/me/usage
 

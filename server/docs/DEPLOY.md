@@ -22,6 +22,8 @@ The fourth migration adds a 30-day administrative log. The audit command shows t
 
 `deploy/backup.sh` requires an age recipient and executable before making the SQLite copy. It publishes completed encrypted files and cleans up temporary files on failure. Test actual decryption in an isolated environment with a separate copy of the configuration. Check the restored database with `PRAGMA integrity_check`, compare expected row counts and run a client sync against the restored service before accepting the backup.
 
+Migration 5 adds invitations. Existing members keep their roles. Use the local CLI to check the intended member ID with `admin device-list --team TEAM_UUID` and promote the designated owner with `admin member-role --user USER_UUID --role owner`. There is no automatic promotion. Owners and administrators can issue and revoke invitations from the team page.
+
 ## Network and build
 
 Choose one HTTPS endpoint. [Tailscale Funnel](../deploy/tailscale-funnel.md) and [Cloudflare Tunnel](../deploy/cloudflare-tunnel.md) use outbound connections. [Caddy](../deploy/Caddyfile) is an alternative for a host with a public domain. Keep the service on the loopback interface.

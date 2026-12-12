@@ -28,6 +28,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .route("/v1/team", get(team))
+        .merge(crate::invites::routes())
         .route("/v1/me", patch(update_profile))
         .route("/v1/me/usage", axum::routing::put(update_usage))
         .route("/v1/accounts/secrets", post(account_secrets))

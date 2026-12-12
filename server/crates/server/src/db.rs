@@ -43,6 +43,7 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
         include_str!("../../../migrations/0002_account_secrets.sql"),
         include_str!("../../../migrations/0003_team_usage.sql"),
         include_str!("../../../migrations/0004_admin_log.sql"),
+        include_str!("../../../migrations/0005_invites.sql"),
     ];
     let current = MIGRATIONS.len() as i64;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
@@ -135,12 +136,27 @@ pub async fn create_user_with_role(
     token_prefix: &str,
     role: &str,
 ) -> Result<String, String> {
-    let id = uuid::Uuid::new_v4().to_string();
-    let now = now_seconds();
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| e.to_string())?;
+    let id = insert_member(&mut tx, team_id, name, token_hash, token_prefix, role)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+pub(crate) async fn insert_member(
+    tx: &mut sqlx::SqliteConnection,
+    team_id: &str,
+    name: &str,
+    token_hash: &str,
+    token_prefix: &str,
+    role: &str,
+) -> Result<String, sqlx::Error> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_seconds();
     sqlx::query(
         "INSERT INTO users (id, team_id, name, token_hash, token_prefix, disabled, created_at, role)
          VALUES (?1, ?2, ?3, 'migrated:' || ?1, '', 0, ?4, ?5)",
@@ -151,8 +167,7 @@ pub async fn create_user_with_role(
     .bind(now)
     .bind(role)
     .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     sqlx::query(
         "INSERT INTO devices (id,user_id,label,token_hash,token_prefix,created_at)
         VALUES (?1,?1,'默认设备',?2,?3,?4)",
@@ -162,9 +177,7 @@ pub async fn create_user_with_role(
     .bind(token_prefix)
     .bind(now)
     .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+    .await?;
     Ok(id)
 }
 
@@ -253,6 +266,7 @@ pub async fn team_info(
             "memberUsageV1".into(),
             "secretBatchV1".into(),
             "teamStreamV1".into(),
+            "teamInvitesV1".into(),
         ],
         team_id: row.get("team_id"),
         team_name: row.get("team_name"),
@@ -883,6 +897,10 @@ pub async fn retention(pool: &SqlitePool, retention_days: u32) -> Result<(), sql
     let now = now_seconds();
     let observation_cutoff = now.saturating_sub(i64::from(retention_days) * 86_400);
     let event_cutoff = now.saturating_sub(30 * 86_400);
+    sqlx::query("DELETE FROM team_invites WHERE expires_at < ?1 OR revoked_at < ?1")
+        .bind(now.saturating_sub(3600))
+        .execute(pool)
+        .await?;
     let tombstone_cutoff = now.saturating_sub(30 * 86_400);
     sqlx::query(
         "DELETE FROM observations

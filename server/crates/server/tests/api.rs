@@ -57,6 +57,131 @@ fn remote_id() -> String {
 }
 
 #[tokio::test]
+async fn invite_is_atomic_scoped_and_retryable() {
+    let s = spawn().await;
+    let http = client();
+    let url = format!("http://{}/v1", s.addr);
+    let invite = |role: &str| {
+        http.post(format!("{url}/invites"))
+            .bearer_auth(&s.token)
+            .json(&json!({"role":role,"hours":24,"maxUses":1}))
+            .send()
+    };
+    assert_eq!(invite("member").await.unwrap().status(), 403);
+    sqlx::query("UPDATE users SET role='owner'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(invite("admin").await.unwrap().status(), 400);
+    let issued: Value = invite("operator").await.unwrap().json().await.unwrap();
+    let list = http
+        .get(format!("{url}/invites"))
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!list.contains(issued["code"].as_str().unwrap()));
+    let join = |team: &str, request: &str| {
+        http.post(format!("{url}/join"))
+            .json(&json!({"code":issued["code"],"teamId":team,"name":"Lin","requestId":request}))
+            .send()
+    };
+    let a = remote_id();
+    let b = remote_id();
+    assert_eq!(join(&remote_id(), &a).await.unwrap().status(), 404);
+    let (x, y) = tokio::join!(join(&s.team_id, &a), join(&s.team_id, &b));
+    let (x, y) = (x.unwrap(), y.unwrap());
+    let (ok, failed, id) = if x.status() == 200 {
+        (x, y, a)
+    } else {
+        (y, x, b)
+    };
+    assert_eq!(failed.status(), 404);
+    let result: Value = ok.json().await.unwrap();
+    let retry: Value = join(&s.team_id, &id).await.unwrap().json().await.unwrap();
+    assert_eq!(result, retry);
+    let info: Value = http
+        .get(format!("{url}/team"))
+        .bearer_auth(result["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["role"], "operator");
+    assert_eq!(info["teamId"], s.team_id);
+    assert_ne!(info["userId"], s.user_id);
+    let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM users),(SELECT count(*) FROM devices),(SELECT count(*) FROM admin_log WHERE action='invite.accepted')").fetch_one(&s.pool).await.unwrap();
+    assert_eq!(counts, (2, 2, 1));
+}
+
+#[tokio::test]
+async fn revoked_expired_or_demoted_invitations_cannot_add_members() {
+    let s = spawn().await;
+    let http = client();
+    let url = format!("http://{}/v1", s.addr);
+    let other = db::create_team(&s.pool, "Other").await.unwrap();
+    let token = auth::generate_token();
+    db::create_user_with_role(
+        &s.pool,
+        &other.id,
+        "Other",
+        &auth::hash_token(&[0xab; 32], &token),
+        "test",
+        "owner",
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE users SET role='admin' WHERE id=?")
+        .bind(&s.user_id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    for action in ["revoked", "expired", "demoted"] {
+        let issue: Value = http
+            .post(format!("{url}/invites"))
+            .bearer_auth(&s.token)
+            .json(&json!({"role":"member","hours":1,"maxUses":2}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = issue["id"].as_str().unwrap();
+        let revoke = |t: &str| {
+            http.delete(format!("{url}/invites/{id}"))
+                .bearer_auth(t)
+                .send()
+        };
+        assert_eq!(revoke(&token).await.unwrap().status(), 404);
+        match action {
+            "revoked" => assert_eq!(revoke(&s.token).await.unwrap().status(), 204),
+            "expired" => {
+                sqlx::query("UPDATE team_invites SET expires_at=0 WHERE id=?")
+                    .bind(id)
+                    .execute(&s.pool)
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                sqlx::query("UPDATE users SET role='member' WHERE id=?")
+                    .bind(&s.user_id)
+                    .execute(&s.pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        let join=http.post(format!("{url}/join")).json(&json!({"teamId":s.team_id,"name":"Lin","code":issue["code"],"requestId":remote_id()})).send().await.unwrap();
+        assert_eq!(join.status(), 404);
+    }
+}
+
+#[tokio::test]
 async fn usage_is_private_to_team_and_one_per_member_without_exclusion() {
     let s = spawn().await;
     let (a, b) = (remote_id(), remote_id());
