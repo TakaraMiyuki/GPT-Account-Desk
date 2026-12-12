@@ -58,6 +58,8 @@ pub struct AccountView {
     pub label: String,
     pub plan: String,
     pub owner: String,
+    #[serde(default)]
+    pub can_delete: bool,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]

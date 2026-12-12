@@ -390,12 +390,14 @@ if (mode === 'team-live') {
   const navigation = page.getByRole('navigation',{name:'主要导航'});
   await navigation.getByRole('button',{name:'团队',exact:true}).click();
   await heading('团队').waitFor();
-  await page.getByText('Team',{exact:true}).waitFor({timeout:30000});
-  await page.getByText('成员 Alice',{exact:true}).waitFor();
+  const status = page.getByRole('region',{name:'团队同步状态'});
+  await status.getByText('Team',{exact:true}).waitFor({timeout:30000});
+  await status.getByText('成员 Alice',{exact:true}).waitFor();
   const shared = page.getByRole('region',{name:'共享账号'});
-  await shared.getByText('l***@example.com',{exact:true}).first().waitFor({timeout:30000});
-  await shared.getByText('加密凭据',{exact:true}).first().waitFor();
-  await shared.getByText('已在本机',{exact:true}).first().waitFor();
+  const liveRow = shared.locator('li.team-account').filter({hasText:'l***@example.com'});
+  await liveRow.waitFor({timeout:30000});
+  await liveRow.getByText('加密凭据',{exact:true}).waitFor();
+  await liveRow.getByText('已在本机',{exact:true}).waitFor();
   await navigation.getByRole('button',{name:'账号枢纽'}).click();
   await heading('账号枢纽').waitFor();
   await page.getByRole('region',{name:'账号列表',exact:true}).getByText('live@example.com',{exact:true}).waitFor({timeout:30000});
@@ -404,8 +406,16 @@ if (mode === 'team-live') {
   await detail.getByText('live@example.com',{exact:true}).first().waitFor();
   await detail.getByRole('button',{name:'显示密码'}).click();
   await detail.getByText('live-password',{exact:true}).waitFor();
+  await detail.getByRole('button',{name:'关闭',exact:true}).click();
+  await navigation.getByRole('button',{name:'团队',exact:true}).click();
+  await heading('团队').waitFor();
+  await liveRow.waitFor({timeout:30000});
+  await liveRow.getByRole('button',{name:'从团队删除',exact:true}).click();
+  const deleteDialog = page.getByRole('dialog',{name:'从团队删除账号'});
+  await deleteDialog.getByRole('button',{name:'从团队删除',exact:true}).click();
+  await liveRow.waitFor({state:'detached',timeout:30000});
   await page.screenshot({path:join(output,'team-live.png')});
-  console.log('PASS: real Funnel server delivered an encrypted account and the client auto-imported it');
+  console.log('PASS: real Funnel server delivered, imported and deleted a shared account');
   await browser.close();
   process.exit(0);
 }

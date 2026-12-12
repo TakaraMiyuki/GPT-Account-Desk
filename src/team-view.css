@@ -127,3 +127,6 @@
 .team-conflict-copy span,.team-conflict-copy small {color:var(--muted,#626c7c);font-size:11px;line-height:1.5;}
 .team-conflict-actions {display:flex;gap:8px;flex-wrap:wrap;}
 .team-conflict-actions .button {min-height:30px;font-size:11px;}
+
+[data-page="team"] .team-account-meta .team-delete-button {margin-inline-start:auto;min-height:26px;font-size:11px;padding:2px 8px;}
+[data-page="team"] .team-account-meta .team-delete-button svg {flex:none;}

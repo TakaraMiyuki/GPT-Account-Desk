@@ -469,6 +469,19 @@ impl TeamSync {
         self.persist_state();
     }
 
+    pub(crate) fn forget_remote(&self, remote_id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.deleted.insert(remote_id.to_owned());
+        }
+        if let Ok(mut cache) = self.accounts.lock() {
+            cache.retain(|account| account.remote_id != remote_id);
+        }
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            conflicts.retain(|_, state| state.remote.remote_id != remote_id);
+        }
+        self.persist_state();
+    }
+
     pub(crate) fn state_key(&self) -> Option<Zeroizing<[u8; 32]>> {
         self.state_key.lock().ok().and_then(|key| key.clone())
     }
@@ -1110,6 +1123,51 @@ pub fn sync_team_now(state: State<AppState>) -> Result<TeamView, String> {
     let mut inner = state.guard()?;
     inner.expire();
     inner.vault()?;
+    state.team.request_sync();
+    Ok(state.team.view())
+}
+
+#[tauri::command]
+pub async fn delete_team_account(
+    state: State<'_, AppState>,
+    remote_id: String,
+) -> Result<TeamView, String> {
+    let remote_id = Uuid::parse_str(remote_id.trim())
+        .map_err(|_| "共享账号 ID 无效。".to_string())?
+        .to_string();
+    let (config, token) = {
+        let mut inner = state.guard()?;
+        inner.expire();
+        let generation = inner.generation;
+        let vault = inner.vault()?;
+        state.team.load(vault, generation);
+        let config = state.team.config();
+        if !config.enabled {
+            return Err("团队同步未启用。".into());
+        }
+        let token = state
+            .team
+            .token()
+            .ok_or_else(|| "未配置团队访问令牌。".to_string())?;
+        (config, token)
+    };
+    let base = normalize_server_url(&config.server_url)?;
+    let response = http_client()?
+        .delete(format!("{base}/v1/accounts/{remote_id}"))
+        .bearer_auth(token.as_str())
+        .send()
+        .await
+        .map_err(|error| format!("删除团队账号失败: {error}"))?;
+    match response.status() {
+        reqwest::StatusCode::NO_CONTENT | reqwest::StatusCode::OK => {}
+        reqwest::StatusCode::NOT_FOUND => {}
+        reqwest::StatusCode::UNAUTHORIZED => {
+            return Err("团队访问令牌已失效，请在设置中重新填写。".into())
+        }
+        reqwest::StatusCode::FORBIDDEN => return Err("只有共享账号的创建者可以从团队删除。".into()),
+        status => return Err(format!("删除团队账号失败: HTTP {status}")),
+    }
+    state.team.forget_remote(&remote_id);
     state.team.request_sync();
     Ok(state.team.view())
 }

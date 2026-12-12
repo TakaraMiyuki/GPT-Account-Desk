@@ -419,6 +419,14 @@ function App() {
     });
   }
 
+  function deleteTeamAccount(remoteId: string) {
+    void run<TeamView>('team-delete-account', () => invoke('delete_team_account', {remoteId}), result => {
+      applyTeam(result);
+      refreshSnapshot();
+      setNotice({text: '已从团队删除共享记录。'});
+    });
+  }
+
   function setTeamExclusion(id: string, excluded: boolean) {
     void run<TeamView>('team-exclusion', () => invoke('set_team_exclusion', {id, excluded}), result => {
       applyTeam(result);
@@ -759,7 +767,8 @@ function App() {
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
         : page === 'team' ? <TeamPage view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
-          test={testTeamConnection} openSettings={() => go('settings')} resolveConflict={resolveTeamConflict}/>
+          test={testTeamConnection} openSettings={() => go('settings')} resolveConflict={resolveTeamConflict}
+          deleteAccount={deleteTeamAccount}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           teamCard={<TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
             save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}/>}

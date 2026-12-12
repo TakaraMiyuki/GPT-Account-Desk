@@ -1294,7 +1294,8 @@ fn main() {
             team::sync_team_now,
             team::set_team_exclusion,
             team::resolve_team_conflict,
-            team::copy_team_key
+            team::copy_team_key,
+            team::delete_team_account
         ])
         .build(tauri::generate_context!());
     match app {

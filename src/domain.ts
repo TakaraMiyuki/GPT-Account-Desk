@@ -87,6 +87,7 @@ export interface TeamAccount {
   label: string;
   plan: string;
   owner: string;
+  canDelete: boolean;
   createdAt: number;
   updatedAt: number;
   revision: number;

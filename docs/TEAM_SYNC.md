@@ -56,6 +56,7 @@ AAD = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision 
 - 带密文创建 revision=1；更新必须匹配 baseRevision 后 revision+1。
 - 客户端用凭据包 SHA-256 指纹判断本地是否修改；远端更新时只覆盖“本地干净”的账号。
 - 冲突在团队页提供“采用团队版本 / 保留本地并上传”；后者以服务器当前 revision 为 base 上传。
+- 共享账号创建者可以在团队页删除服务器记录；`canDelete` 由服务端按请求者 owner 计算。
 - keyVersion 升级自动重新加密；更换团队密钥字节会改变身份别名，旧记录用 admin `account-delete` 清理。
 
 ## API

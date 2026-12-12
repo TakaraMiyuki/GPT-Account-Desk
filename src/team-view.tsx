@@ -1,6 +1,6 @@
 import {
   Check, CircleAlert, Clipboard, KeyRound, Link2, RefreshCw, Server, Settings2,
-  ShieldCheck, UserRoundPlus, Users,
+  ShieldCheck, Trash2, UserRoundPlus, Users,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { FormEvent, useState } from 'react';
@@ -8,7 +8,7 @@ import {
   connectionLabels, formatDate, planName, plans, statusFilterLabels, type Account, type TeamAccount, type TeamEvent,
   type TeamObservation, type TeamQuota, type TeamView,
 } from './domain';
-import { Button, Pill } from './ui';
+import { Button, Modal, Pill } from './ui';
 import './team-view.css';
 
 export interface TeamConfigInput {
@@ -123,7 +123,7 @@ function TeamQuotaBars({quota, now, stale}: {quota: TeamQuota | null; now: numbe
   </div>;
 }
 
-function TeamAccountRow({account, linked, now}: {account: TeamAccount; linked: boolean; now: number}) {
+function TeamAccountRow({account, linked, now, onDelete}: {account: TeamAccount; linked: boolean; now: number; onDelete: () => void}) {
   const observation = account.latest;
   const status = observationStatus(observation);
   const stale = observationStale(observation, now);
@@ -142,6 +142,8 @@ function TeamAccountRow({account, linked, now}: {account: TeamAccount; linked: b
       <span>{observation
         ? `观测 ${formatDate(observation.observedAt, true)} · 来源 ${observation.sourceUser || '未知成员'}`
         : '暂无观测记录'}</span>
+      {account.canDelete && <Button kind="ghost" className="team-delete-button" onClick={onDelete}>
+        <Trash2 size={14}/> 从团队删除</Button>}
     </div>
     <TeamQuotaBars quota={observation?.quota ?? null} now={now} stale={stale}/>
   </li>;
@@ -217,13 +219,15 @@ function SetupCard({view, busy, test, openSettings}: {
   </section>;
 }
 
-export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict}: {
+export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount}: {
   view?: TeamView; accounts?: Account[]; now: number; busy: string;
   refresh: () => void; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
   resolveConflict: (localId: string, choice: 'team' | 'local') => void;
+  deleteAccount: (remoteId: string) => void;
 }) {
   const team = view ?? emptyTeam;
   const linkedRemotes = new Set(accounts.map(account => account.team?.remoteId).filter(Boolean));
+  const [deleting, setDeleting] = useState<TeamAccount | null>(null);
   const ready = team.enabled && team.configured;
   const status = !team.enabled ? {label: '未启用', tone: 'neutral'}
     : !team.configured ? {label: '待配置', tone: 'warm'}
@@ -283,7 +287,8 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
           <p>掩码标签、套餐、连接状态和额度；凭据仅以密文存储。</p></div></div>
         {team.accounts.length
           ? <ul className="team-account-list">{team.accounts.map(account =>
-            <TeamAccountRow key={account.remoteId} account={account} linked={linkedRemotes.has(account.remoteId)} now={now}/>)}</ul>
+            <TeamAccountRow key={account.remoteId} account={account} linked={linkedRemotes.has(account.remoteId)} now={now}
+              onDelete={() => setDeleting(account)}/>)}</ul>
           : <div className="empty"><div className="section-icon"><Users size={22}/></div>
             <h3>没有共享账号</h3><p>开启团队同步并选择共享范围后，团队账号会出现在这里。</p></div>}
       </section>
@@ -292,6 +297,16 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
         <TeamFeed events={team.events} accounts={team.accounts} now={now}/>
       </section>
     </div>}
+
+    {deleting && <Modal title="从团队删除账号" close={() => setDeleting(null)}>
+      <div className="modal-body small-modal-body">
+        <p>将从团队服务器删除这条共享记录。本地账号不会删除；其他成员已经自动导入的本地副本也不会被远程删除。</p>
+        <strong className="confirm-email">{deleting.label}</strong>
+      </div>
+      <div className="modal-footer"><Button onClick={() => setDeleting(null)}>取消</Button>
+        <Button kind="danger" onClick={() => { deleteAccount(deleting.remoteId); setDeleting(null); }}>
+          <Trash2 size={15}/> 从团队删除</Button></div>
+    </Modal>}
   </div>;
 }
 
