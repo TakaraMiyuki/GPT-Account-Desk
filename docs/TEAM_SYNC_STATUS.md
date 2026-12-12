@@ -2,7 +2,7 @@
 
 更新日期：2026-12-12
 
-状态：Phase 1–3 已实现并通过本地/端到端验证；Phase 4（腾讯云 VPS 部署）未执行，仍受域名/ICP、安全组和重启授权约束。
+状态：Phase 1–3 已实现并通过本地/端到端验证；Phase 4 已通过 Tailscale Funnel 完成公网接入，真实 Windows 客户端到 VPS 的加密自动导入已通过。Cloudflare Tunnel 仍是无域名/token 时的备选。
 
 - 客户端：`D:\acb\acb`，分支 `feat/team-sync`
 - 服务器：`D:\acb\acb\server`，独立 git 仓库，分支 `main`
@@ -273,17 +273,19 @@ GET /v1/events?since → 有事件或缓存为空/自动导入开启
 ### 2.7 部署架构（Phase 4）
 
 ```text
-GitHub Actions (x86_64-unknown-linux-musl)
+GitHub Actions (x86_64-unknown-linux-musl)   [CI 待推送]
   → scp 到 /opt/account-desk-server
-  → systemd (非 root, MemoryMax=256M, ProtectSystem=strict)
+  → systemd (accountdesk, MemoryMax=256M, ProtectSystem=strict)
   → 127.0.0.1:8787
-  → Caddy 自动 TLS + SSE flush
-  → SQLite WAL + VACUUM INTO 备份 + age 加密 + 异地
+  → Tailscale Funnel（出站连接，Tailscale 边缘 TLS）
+  → SQLite WAL + VACUUM INTO 备份 + age 加密 + 本地异机副本
 ```
+
+当前入口是 Tailscale Funnel `https://acb-vps.tail0ec9ac.ts.net`，VPS 不需要开放入站 80/443；应用层 Bearer token 是唯一鉴权。Cloudflare Tunnel 是未来有域名/token 时的备选。详见 [../server/deploy/tailscale-funnel.md](../server/deploy/tailscale-funnel.md)。
 
 VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 可用、无 swap、无防火墙、无 TLS、root-only SSH、25 个待升级包、Asia/Shanghai。
 
-部署前必须确认：域名/DNS、ICP 备案或 Tailscale/Cloudflare 替代、腾讯云安全组 80/443/22、swap/非 root/SSH 加固/unattended-upgrades 策略、备份目的地和恢复演练。安全组、重启、大版本升级、数据库变更必须先获得用户确认。
+当前已用 Tailscale Funnel 绕过域名/ICP 和入站 443；后续仍需确认安全组 22、SSH 加固、110 个待升级包/unattended-upgrades 策略、备份异机轮转和恢复演练。安全组、重启、大版本升级、数据库变更必须先获得用户确认。
 
 ---
 
@@ -297,7 +299,7 @@ VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 
 | Phase 1 服务器核心 | 完成 | Axum + SQLite + SSE + token 认证 + CLI |
 | Phase 2 客户端状态/额度 | 完成 | 团队页、设置、sidecar、轮询、排除列表、Team 冒烟 |
 | Phase 3 凭据 E2E / 自动导入 | 完成 | 团队密钥、密文、身份去重、revision 冲突、自动导入、冲突处理 UI |
-| Phase 4 VPS 部署 | 未开始 | 域名/ICP/443 未确认；未改安全组、未重启、未部署 |
+| Phase 4 VPS 部署 | 进行中 | Funnel 已上线；静态二进制/systemd/备份完成；未改安全组、未重启 |
 
 ### 3.2 已交付能力
 
@@ -332,10 +334,33 @@ VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 
 | 客户端团队模块 | **15 个测试**：密文/AAD、上传无明文、自动导入、冲突不覆盖、删除不复活、key version rekey、强制本地上传 |
 | 客户端 `dev.ps1 -Task Build` | 成功（Windows x64 release） |
 | Team E2E 冒烟 | **PASS**：密文上传、自动导入、冲突“采用团队版本”、密码解密断言、请求无明文泄漏 |
+| TeamLive 冒烟 | **PASS**：真实 Windows 客户端 → Funnel → VPS → 解密自动导入 `live@example.com` |
 | 服务器 `cargo test` | **3 protocol + 7 API**：密文/identity/revision、tombstone 复活、SSE 跨团队隔离 |
 | 服务器 fmt / clippy | `cargo fmt --check`、`cargo clippy -D warnings` 通过 |
 
 冒烟证据：`.qa/desktop-*` 下的 `team-sync.png` 和 `team-mock-requests.jsonl`（断言请求中不含 password/TOTP/完整邮箱/备注）。
+
+部署侧已验证：VPS 静态 musl 二进制启动、`/healthz` 返回 v2、账号创建/观测/SSE 事件、加密备份 `PRAGMA integrity_check=ok`、备份私钥异机保存、服务重启后健康；公网 Funnel 的 health/ready/账号/观测/SSE/删除全部通过。
+
+### 3.7 Phase 4 当前进度（2026-12-12）
+
+| 项目 | 状态 |
+| --- | --- |
+| `/etc` 与包状态备份 | 完成（`/root/predeploy-20261212-102726`） |
+| 2GB swap + swappiness | 完成 |
+| `accountdesk` 系统用户/目录权限 | 完成 |
+| Rust 1.100 + musl 构建 | 完成（2 分 06 秒，8.5MB static-pie） |
+| systemd 服务 | 已启用并运行，MemoryMax=256M |
+| `/healthz` / 账号 / 观测 / SSE | 通过 |
+| journald 200M 限额 | 完成 |
+| age 加密备份 + 每日 03:30 cron | 完成，已做完整性校验 |
+| 备份私钥 | 已复制到本机并删除 VPS 副本 |
+| 当前备份异机副本 | `C:/Users/boing/account-desk-backups` |
+| cloudflared 2026.12.0 | 已安装，未配置；作为未来备选 |
+| Tailscale Funnel | 已开启，`https://acb-vps.tail0ec9ac.ts.net` |
+| 公网 health/ready/API/SSE | 通过 |
+| 真实客户端 TeamLive | 通过（加密自动导入） |
+| 安全组 / 重启 / 110 个待升级包 | 未改，等待维护窗口确认 |
 
 ### 3.4 代码位置
 
@@ -348,7 +373,7 @@ VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 
 
 ### 3.5 已知限制
 
-- Phase 4 未部署：域名/ICP/安全组/重启授权未解决。
+- Phase 4 公网入口为 Tailscale Funnel；Cloudflare Tunnel/自有域名尚未配置。
 - 服务器 GitHub 远端未创建、未 push；客户端也未 push/PR。
 - 客户端仍是 5 秒轮询；服务器 SSE 已就绪并按团队隔离，但客户端 SSE 连接尚未接入。
 - Phase 2 旧共享记录使用本机 UUID remoteId 且没有 identityKey；Phase 2 未部署，因此没有做自动迁移。
@@ -361,12 +386,14 @@ VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 
 
 | 事项 | 状态 | 阻塞/下一步 |
 | --- | --- | --- |
-| Phase 4 VPS 部署 | 阻塞 | 需要域名/ICP/443 决策、安全组/重启授权、备份目的地 |
+| Cloudflare Tunnel（可选） | 未做 | 需要完整子域名 + Tunnel token；Funnel 已可先用 |
+| 两客户端真实试点 | 部分 | 单客户端 TeamLive 已通过；第二个客户端需加入同一团队 |
+| 安全组/重启/110 个待升级包 | 未动 | 需要单独维护窗口确认 |
 | GitHub 服务器仓库/CI 推送 | 未做 | 需要用户确认远端与推送授权 |
 | 客户端 SSE | 未做 | 可用现有 5 秒轮询；SSE 作为优化 |
 | Phase 2 旧数据迁移 | 未做 | Phase 2 未部署，暂不需要 |
 | 团队密钥字节轮换自动清理 | 部分 | 已提供 admin `account-delete`，客户端不自动删除 |
-| 真实两客户端试点 | 未做 | 需要部署后执行 |
+
 
 ---
 

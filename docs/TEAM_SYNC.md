@@ -76,13 +76,14 @@ AAD = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision 
 
 ## 部署
 
-独立服务器仓库 `server/`；CI 构建 `x86_64-unknown-linux-musl`，systemd 非 root、`MemoryMax=256M`，Caddy 自动 TLS，SQLite WAL + `VACUUM INTO` 备份 + age 加密。VPS 为腾讯云 Debian 13（2 vCPU / 1.9GB / 37GB），当前无 swap/防火墙/TLS/应用备份、root-only SSH。域名/ICP、安全组、重启和数据库变更需先获得用户确认；详见 [DEPLOY.md](../server/docs/DEPLOY.md)。
+独立服务器仓库 `server/`；静态 `x86_64-unknown-linux-musl` 二进制 + systemd 非 root、`MemoryMax=256M`，SQLite WAL + `VACUUM INTO` 备份 + age 加密。当前公网入口为 Tailscale Funnel `https://acb-vps.tail0ec9ac.ts.net`（无入站 80/443，应用层 Bearer token），详见 [tailscale-funnel.md](../server/deploy/tailscale-funnel.md)。Cloudflare Tunnel 是未来有域名/token 时的备选。VPS 为腾讯云 Debian 13（2 vCPU / 1.9GB / 2GB swap / 40GB），安全组/重启/110 个待升级包仍需维护窗口确认；详见 [DEPLOY.md](../server/docs/DEPLOY.md)。
 
 ## 验证
 
 - server：`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（3 protocol + 7 API）。
 - client：`./tools/dev.ps1 -Task Check`（40 passed / 1 ignored）、`-Task Build`、`desktop-smoke.ps1 -Scenario Team`。
 - Team 冒烟断言：密文上传、自动导入、冲突解决、密码明文断言、请求不含密码/TOTP/完整邮箱/备注。
+- TeamLive 冒烟：真实 Windows 客户端 → Funnel → VPS → 解密自动导入，`live@example.com` 密码断言通过。
 
 ## 阶段
 
@@ -92,4 +93,4 @@ AAD = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision 
 | Phase 1 服务器核心 | 完成 |
 | Phase 2 状态/额度同步 | 完成 |
 | Phase 3 凭据 E2E / 自动导入 / 冲突处理 | 完成 |
-| Phase 4 VPS 部署 | 未开始（等待域名/ICP/安全组/重启授权） |
+| Phase 4 VPS 部署 | 进行中（Funnel 试点已上线；安全组/重启/升级待维护窗口） |

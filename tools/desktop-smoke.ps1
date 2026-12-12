@@ -3,7 +3,7 @@ param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','Pool','Compact','Team')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','Pool','Compact','Team','TeamLive')]
     [string]$Scenario = 'Offline'
 )
 
@@ -36,10 +36,17 @@ try {
         'Compact' { 'fixture' }
         'Offline' { 'fixture' }
         'Team' { 'team-fixture' }
+        'TeamLive' { 'team-live-fixture' }
         'Ranking' { 'ranking-fixture' }
         'Pool' { 'pool-fixture' }
         'Market' { 'market-fixture' }
         default { 'empty-fixture' }
+    }
+    if ($Scenario -eq 'TeamLive') {
+        foreach ($name in @('TEAM_SERVER_URL','TEAM_ID','TEAM_TOKEN','TEAM_KEY')) {
+            if (![Environment]::GetEnvironmentVariable($name)) { throw "$name is required for TeamLive." }
+        }
+        $env:NO_PROXY = "127.0.0.1,localhost,acb-vps.tail0ec9ac.ts.net"
     }
     if ($Scenario -eq 'Team') {
         $teamPort = if ($Port -lt 65535) { $Port + 1 } else { 19762 }
@@ -89,6 +96,7 @@ try {
         'Compact' { 'compact' }
         'Offline' { 'desktop' }
         'Team' { 'team' }
+        'TeamLive' { 'team-live' }
         'DefaultLogs' { 'empty' }
         'LivePrice' { 'live' }
         'LiveRadar' { 'live-radar' }
