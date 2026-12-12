@@ -79,7 +79,7 @@ async function start(name,teamId,publisher,code) {
   const token = publisher?field(admin('token-create','--team',teamId,'--name',name,'--role','owner'),'token'):'';
   const debugPort = await port();
   const endpoint = 'http://127.0.0.1:'+debugPort;
-  const env = {...process.env,NO_PROXY:'127.0.0.1,localhost',CODEX_HOME:join(data,'mock-home'),
+  const env = {...process.env,NO_PROXY:'127.0.0.1,localhost',CODEX_HOME:join(data,'default-codex'),
     WEBVIEW2_USER_DATA_FOLDER:join(data,'webview'),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-address=127.0.0.1 --remote-debugging-port='+debugPort};
   execFileSync(process.execPath,['tools/desktop-smoke.mjs','team-live-fixture',data],{windowsHide:true,
@@ -96,7 +96,7 @@ async function start(name,teamId,publisher,code) {
   },name+' WebView');
   const browser=await chromium.connectOverCDP(endpoint);
   browsers.push(browser);
-  const page=browser.contexts().flatMap(c=>c.pages()).find(p=>p.url().includes('tauri.localhost'));
+  const page=await until(()=>browser.contexts().flatMap(c=>c.pages()).find(p=>p.url().includes('tauri.localhost')),name+' ready page');
   await page.getByLabel('主密码',{exact:true}).fill('Synthetic quota regression vault!42');
   await page.getByRole('button',{name:'解锁',exact:true}).click();
   await page.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
@@ -186,6 +186,29 @@ try {
     },'one-minute reconciliation');
     console.log('Idle sync timestamps separated by '+(next.lastSyncAt-idle)+' s');
   }
+  // Haven has no isolated CLI profile on either device.
+  const local = async () => (await invoke(a.page,'snapshot')).accounts.find(row=>row.email==='haven@example.com');
+  const haven = await local();
+  assert(!haven.linkProfile && haven.team);
+  assert.equal(haven.observed?.quota.windows[0].usedPercent,17);
+  assert.equal(haven.quotaConsumption.week,38);
+  const totals=await invoke(a.page,'account_usage_totals',{mode:'force'});
+  assert.equal(totals[haven.id].tokens,812);
+  const loginFile=join(dir,'Lin','default-codex','login.json');
+  const login=JSON.parse(await readFile(loginFile,'utf8'));
+  login.limits.primary.usedPercent=29;
+  await writeFile(loginFile,JSON.stringify(login));
+  await a.page.locator('.local-login-status').click();
+  await until(async()=> (await local()).quotaConsumption.short===29,'desktop usage increment');
+  await until(async()=> (await invoke(b.page,'read_team')).accounts.find(row=>row.remoteId===haven.team.remoteId)
+    ?.latest?.quota?.windows[0].usedPercent===29,'quota update on peer');
+  login.limits.primary.usedPercent=91;
+  login.switchTo={email:'outside@example.com'};
+  await writeFile(loginFile,JSON.stringify(login));
+  const mismatch=await invoke(a.page,'local_codex_identity',{force:true});
+  assert(mismatch.quotaError);
+  assert.equal((await local()).quotaConsumption.short,29);
+  console.log('PASS: desktop-only quota, scoped tokens, refresh, team propagation and switch protection');
   const time=Date.now();
   await mark(a,0);
   await until(async()=>{
@@ -194,6 +217,17 @@ try {
   },'automatic marker notification');
   console.log('SSE marker visible without manual refresh in '+(Date.now()-time)+' ms');
   await b.page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
+  await b.page.getByRole('button',{name:'查看 GPT-005 详情'}).click();
+  const details=b.page.getByRole('dialog',{name:'账号详情'});
+  await details.getByText('团队额度 · Lin',{exact:true}).waitFor();
+  await details.getByRole('progressbar',{name:/剩余 71%/}).waitFor();
+  assert.equal(await details.getByRole('button',{name:'断开 Codex'}).count(),0);
+  await b.page.keyboard.press('Escape');
+  await b.page.getByRole('button',{name:/haven@example\.com/}).first().click();
+  const receipt=b.page.getByRole('dialog',{name:'账号用量收据'});
+  await receipt.getByText(/团队当前窗口/).first().waitFor();
+  await receipt.getByText('29%',{exact:true}).first().waitFor();
+  await b.page.keyboard.press('Escape');
   await b.page.getByRole('button',{name:'查看 GPT-001 详情'}).click();
   await b.page.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const dialog=b.page.getByRole('dialog',{name:'自动切换 Codex 账号'});

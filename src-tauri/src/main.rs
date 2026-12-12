@@ -273,8 +273,40 @@ fn snapshot(state: State<AppState>) -> Result<Value, String> {
     Ok(state.view(&inner))
 }
 
+fn desktop_account<'a>(accounts: &'a [Account], id: &codex::Identity) -> Option<&'a Account> {
+    let mut matches = accounts
+        .iter()
+        .filter(|row| row.info.email.eq_ignore_ascii_case(&id.email));
+    let row = matches.next()?;
+    if matches.next().is_some()
+        || row.is_manually_unavailable()
+        || row.link.as_ref().is_some_and(|link| {
+            !link.email.eq_ignore_ascii_case(&id.email)
+                || matches!(link.observation.state, ConnectionState::IdentityMismatch)
+        })
+    {
+        return None;
+    }
+    for observation in row
+        .desktop
+        .iter()
+        .chain(row.link.iter().map(|link| &link.observation))
+    {
+        if let (Some(known), Some(actual)) = (&observation.user_id, &id.user_id) {
+            if known != actual {
+                return None;
+            }
+        }
+    }
+    Some(row)
+}
+
 #[tauri::command]
-async fn local_codex_identity(state: State<'_, AppState>) -> Result<Option<Value>, String> {
+async fn local_codex_identity(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Option<Value>, String> {
     let (executable, generation) = {
         let mut inner = state.guard()?;
         inner.vault()?;
@@ -284,15 +316,68 @@ async fn local_codex_identity(state: State<'_, AppState>) -> Result<Option<Value
             .ok_or("请先在设置中选择 Codex CLI。")?;
         (exe, inner.generation)
     };
-    let identity = codex::local_identity(&executable)
+    let session = codex::local_session(&executable)
         .await
         .map_err(|error| error.message())?;
-    let mut inner = state.guard()?;
-    inner.vault()?;
-    if inner.generation != generation || inner.codex_exe.as_ref() != Some(&executable) {
-        return Err("账号库或 Codex 配置已更改。".into());
+    let validate = |inner: &mut Inner| -> Result<(), String> {
+        inner.vault()?;
+        if inner.generation != generation || inner.codex_exe.as_ref() != Some(&executable) {
+            return Err("账号库或 Codex 配置已更改。".into());
+        }
+        Ok(())
+    };
+    let Some((server, identity)) = session else {
+        validate(&mut *state.guard()?)?;
+        return Ok(None);
+    };
+    let target = {
+        let mut inner = state.guard()?;
+        validate(&mut inner)?;
+        desktop_account(&inner.vault()?.book.accounts, &identity)
+            .filter(|row| {
+                force.unwrap_or(false)
+                    || row
+                        .desktop
+                        .as_ref()
+                        .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
+            })
+            .map(|row| row.info.id)
+    };
+    let mut error = None;
+    if let Some(id) = target {
+        let result = codex::desktop_quota(server, &identity).await;
+        let mut inner = state.guard()?;
+        validate(&mut inner)?;
+        let vault = inner.vault()?;
+        match result {
+            Ok(mut observation) => {
+                if let Some(current) =
+                    desktop_account(&vault.book.accounts, &identity).filter(|row| {
+                        row.info.id == id
+                            && row.observation().is_none_or(|old| {
+                                old.online_verified_at <= observation.online_verified_at
+                            })
+                    })
+                {
+                    if observation.user_id.is_none() {
+                        observation.user_id =
+                            current.observation().and_then(|old| old.user_id.clone());
+                    }
+                    let mut book = vault.book.clone();
+                    let row = get_account_mut(&mut book.accounts, id)?;
+                    row.track_observation(&observation);
+                    row.desktop = Some(observation);
+                    vault.commit(&state.path, book)?;
+                    state.team.account_changed();
+                    let _ = app.emit("team-changed", ());
+                }
+            }
+            Err(reason) => error = Some(reason.message()),
+        }
     }
-    Ok(identity.map(|id| json!({"email": id.email, "userId": id.user_id})))
+    Ok(Some(
+        json!({"email": identity.email, "userId": identity.user_id, "quotaError": error}),
+    ))
 }
 
 #[tauri::command]
@@ -961,6 +1046,7 @@ async fn connect_codex(
         }
         row.info.review_confirmed = false;
         row.info.tracked_quota = row.tracked_quota();
+        row.desktop = None;
         row.link = Some(Link {
             profile,
             email: expected_email.clone(),
@@ -1045,6 +1131,7 @@ async fn disconnect_codex(state: State<'_, AppState>, id: Uuid) -> Result<Value,
     let row = get_account_mut(&mut book.accounts, id)?;
     row.info.tracked_quota = row.tracked_quota();
     row.link = None;
+    row.desktop = None;
     row.info.review_confirmed = false;
     vault.commit(&state.path, book)?;
     state.team.account_changed();
@@ -1150,16 +1237,11 @@ async fn refresh_accounts(
             if row.is_manually_unavailable() || !row.info.email.eq_ignore_ascii_case(&email) {
                 continue;
             }
-            let previous_total = row.tracked_quota();
-            if let Some(link) = row.link.as_mut().filter(|link| link.profile == profile) {
-                if let Some(sample) = quota::usage_sample(&observation) {
-                    let mut tracked = previous_total.unwrap_or_default();
-                    if let Some(before) = quota::usage_sample(&link.observation) {
-                        tracked.record(&before, &sample);
-                    }
-                    tracked.fill_missing(&sample);
-                    row.info.tracked_quota = Some(tracked);
-                }
+            if row.link.as_ref().is_none_or(|link| link.profile != profile) {
+                continue;
+            }
+            row.track_observation(&observation);
+            if let Some(link) = row.link.as_mut() {
                 if let Some(sample) = quota::sample(&observation) {
                     if link
                         .quota_history

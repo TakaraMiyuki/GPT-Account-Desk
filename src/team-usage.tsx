@@ -17,13 +17,29 @@ export function usageSummary(team: TeamView, remoteId?: string): Account['teamUs
 }
 
 export function withTeamUsage(accounts: Account[], team: TeamView): Account[] {
-  if (!team.enabled || !team.usageSupported || !team.usage.length) return accounts;
+  if (!team.enabled) return accounts;
+  const reports = new Map(team.accounts.map(row => [row.remoteId, row.latest]));
   return accounts.map(account => {
     if (team.excluded.includes(account.id)) return account;
     const remote = team.usageLinks[account.id] ?? account.team?.remoteId ?? account.teamUsageId
       ?? team.conflicts.find(conflict => conflict.localId === account.id)?.remoteId;
     const teamUsage = usageSummary(team, remote);
-    return teamUsage ? {...account, teamUsage} : account;
+    const row = teamUsage ? {...account, teamUsage} : account;
+    // Manual usage links coordinate switches only. Never derive a quota from one.
+    const id = account.team?.remoteId ?? account.teamUsageId;
+    const report = id && reports.get(id);
+    if (!report || !report.quota || !report.onlineVerifiedAt ||
+        report.state === 'identityMismatch' || account.observed?.state === 'identityMismatch' ||
+        (account.linkedEmail && account.linkedEmail.toLowerCase() !== account.email.toLowerCase()) ||
+        team.conflicts.some(item => item.localId === account.id) ||
+        (account.observed?.onlineVerifiedAt ?? 0) >= report.onlineVerifiedAt) return row;
+    const source = report.sourceUser || '团队成员';
+    return {...row, teamQuotaSource: source, observed: {
+      state: report.state === 'connected' ? 'connected' : 'unreachable',
+      checkedAt: report.observedAt, lastSuccessAt: report.onlineVerifiedAt,
+      onlineVerifiedAt: report.onlineVerifiedAt, email: null, plan: report.plan,
+      detail: '团队额度 · ' + source, quota: report.quota,
+    }};
   });
 }
 

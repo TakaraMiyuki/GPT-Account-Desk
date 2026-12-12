@@ -38,7 +38,7 @@ pub struct Identity {
     pub plan: Option<String>,
 }
 
-struct Connection {
+pub(crate) struct Connection {
     child: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
@@ -149,7 +149,9 @@ impl Connection {
             .ok_or(Failure::Unsupported)?;
         Ok(Identity {
             email: email.into(),
-            user_id: crate::usage::valid_id(&result["userId"]).map(str::to_owned),
+            user_id: crate::usage::valid_id(&result["userId"])
+                .or_else(|| crate::usage::valid_id(&account["userId"]))
+                .map(str::to_owned),
             plan: quota::reported_plan(&account["planType"]),
         })
     }
@@ -284,7 +286,7 @@ pub fn local_home() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-pub async fn local_identity(executable: &Path) -> RpcResult<Option<Identity>> {
+pub async fn local_session(executable: &Path) -> RpcResult<Option<(Connection, Identity)>> {
     let home = local_home().ok_or(Failure::Unsupported)?;
     if !home.try_exists().map_err(|_| Failure::Unsupported)? {
         return Ok(None);
@@ -292,10 +294,28 @@ pub async fn local_identity(executable: &Path) -> RpcResult<Option<Identity>> {
     timeout(Duration::from_secs(10), async {
         let mut server = Connection::launch(executable, &home, false).await?;
         match server.identity().await {
-            Ok(identity) => Ok(Some(identity)),
+            Ok(identity) => Ok(Some((server, identity))),
             Err(Failure::Auth) => Ok(None),
             Err(error) => Err(error),
         }
+    })
+    .await
+    .unwrap_or(Err(Failure::Network))
+}
+
+pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcResult<Observation> {
+    timeout(Duration::from_secs(15), async {
+        let mut observation = initial_observation(expected);
+        refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
+        // The user can switch the desktop login while the request is in flight.
+        let current = server.identity().await?;
+        if !expected.email.eq_ignore_ascii_case(&current.email)
+            || expected.user_id != current.user_id
+        {
+            return Err(Failure::Auth);
+        }
+        observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
+        Ok(observation)
     })
     .await
     .unwrap_or(Err(Failure::Network))
@@ -367,21 +387,25 @@ async fn observe_authorized(
         )
         .into());
     }
-    let mut observation = Observation {
-        state: ConnectionState::Connected,
-        checked_at: now(),
-        last_success_at: None,
-        online_verified_at: None,
-        email: Some(identity.email),
-        user_id: identity.user_id,
-        plan: identity.plan.clone(),
-        detail: None,
-        quota: None,
-    };
+    let mut observation = initial_observation(&identity);
     if let Err(error) = refresh_quota(server, &mut observation, identity.plan).await {
         record_failure(&mut observation, error);
     }
     Ok(observation)
+}
+
+fn initial_observation(identity: &Identity) -> Observation {
+    Observation {
+        state: ConnectionState::Connected,
+        checked_at: now(),
+        last_success_at: None,
+        online_verified_at: None,
+        email: Some(identity.email.clone()),
+        user_id: identity.user_id.clone(),
+        plan: identity.plan.clone(),
+        detail: None,
+        quota: None,
+    }
 }
 
 async fn refresh_quota(
@@ -394,6 +418,7 @@ async fn refresh_quota(
         .await?;
     let report = quota::read(&response).ok_or(Failure::Unsupported)?;
     let verified = now();
+    outcome.checked_at = verified;
     outcome.state = ConnectionState::Connected;
     outcome.last_success_at = Some(verified);
     outcome.online_verified_at = Some(verified);

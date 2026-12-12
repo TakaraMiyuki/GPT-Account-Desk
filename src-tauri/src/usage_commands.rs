@@ -193,10 +193,10 @@ pub fn remove_usage_source(state: State<AppState>, id: Uuid) -> Result<Value, St
 fn known_identities(accounts: &[Account]) -> usage::Identities {
     let mut result = usage::Identities::new();
     for row in accounts {
-        let Some(link) = linked_account(row) else {
+        if row.link.is_some() && linked_account(row).is_none() {
             continue;
-        };
-        if let Some(user_id) = &link.observation.user_id {
+        }
+        if let Some(user_id) = row.observation().and_then(|value| value.user_id.as_ref()) {
             result
                 .entry(user_id.clone())
                 .and_modify(|current| *current = None)

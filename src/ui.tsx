@@ -1,5 +1,5 @@
 import { ProductMark } from './product-mark';
-import { LocalLoginBadge } from './local-login';
+import { LocalAccount, LocalLoginBadge } from './local-login';
 import { presentDossier } from './dossier-motion';
 import {
   ArchiveRestore, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard,
@@ -50,6 +50,9 @@ export function RebindPill({account}: {account: Account}) {
 
 export function ConnectionPill({account}: {account: Account}) {
   const status = connectionState(account);
+  if (account.teamQuotaSource || (!account.linkProfile && status)) {
+    return <span className="plain-indicator"><i />{account.teamQuotaSource ? '团队额度' : '本机额度'}</span>;
+  }
   if (!status) return <span className="plain-indicator"><i />未连接</span>;
   const tone = status === 'connected' ? 'good' : status === 'unreachable' ? 'bad' : 'warm';
   return <span className={`plain-indicator text-${tone}`}><i />{connectionLabels[status]}</span>;
@@ -276,6 +279,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
     return () => { mounted = false; };
   }, [clock, otp, code]);
 
+  const desktopLogin = useContext(LocalAccount) === account.id;
   const observation = account.observed;
   const unavailable = isManuallyUnavailable(account);
   const reported = detectedPlan(account);
@@ -332,7 +336,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
 
           </dl>}
           {!unavailable && observation?.detail && <p className="connection-note">{observation.detail}</p>}
-          {!unavailable && observation?.state === 'unreachable' && <p className="connection-note">账号库解锁期间会在约 1 分钟后自动重试。</p>}
+          {!unavailable && !account.teamQuotaSource && observation?.state === 'unreachable' && <p className="connection-note">账号库解锁期间会在约 1 分钟后自动重试。</p>}
           {!unavailable && observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
           {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
@@ -348,10 +352,10 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
               <Button disabled={!canCancel} onClick={cancelLogin}><X size={15}/> 取消登录</Button>
               {canCopyLink && <Button onClick={copyLoginLink}><Clipboard size={15}/> 复制授权链接</Button>}
             </> : <Button disabled={busyAny || (codexReady && unavailable)} onClick={codexReady ? () => connect(false) : jumpSettings}>
-              <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : observation ? '重新连接' : '连接 Codex'}
+              <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : account.linkProfile ? '重新连接' : '连接 Codex'}
             </Button>}
-            {observation && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
-            {observation && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
+            {(desktopLogin || account.linkProfile) && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
+            {account.linkProfile && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>
         </div>

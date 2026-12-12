@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { AccountAvatar } from './account-avatar';
-import { formatDate, planGroup, subscriptionExpiryDate, type Account } from './domain';
+import { activeObservation, formatDate, planGroup, quotaStale, subscriptionExpiryDate, type Account } from './domain';
 import { PlanPill } from './ui';
 import { useCachedUsage, type UsageCache } from './usage-cache';
 import { copyReceiptImage } from './receipt-image';
@@ -86,6 +86,8 @@ export function AccountReceipt({rows, accountId, close, select, cache, connected
   function content(row: Account) {
     const totals = usage?.[row.id];
     const quotas = row.quotaConsumption;
+    const report = !quotas?.since && row.teamQuotaSource ? activeObservation(row) : null;
+    const used = (minutes: number) => report?.quota?.windows.find(w => w.durationMinutes === minutes)?.usedPercent;
     return <div className="receipt-content">
       <header className="receipt-account">
         <AccountAvatar account={row}/>
@@ -100,13 +102,15 @@ export function AccountReceipt({rows, accountId, close, select, cache, connected
 
         <dl className="receipt-metrics">
           <div><dt>Token</dt><dd>{totals ? number.format(totals.tokens) : '—'}</dd></div>
-          <div><dt>五小时窗消耗</dt><dd>{quotaPercent(quotas?.short)}</dd></div>
-          <div><dt>周窗消耗</dt><dd>{quotaPercent(quotas?.week)}</dd></div>
+          <div><dt>五小时窗消耗</dt><dd>{quotaPercent(quotas?.short ?? used(300))}</dd></div>
+          <div><dt>周窗消耗</dt><dd>{quotaPercent(quotas?.week ?? used(10080))}</dd></div>
         </dl>
         <p className="receipt-note">
           {totals ? `按本地日志估算 · ${totals.pricedRequests}/${totals.requests} 条可计价${error ? ' · 上次统计' : ''}`
-            : error ? '暂无法读取本地用量' : pending && !usage ? '正在统计本地用量…' : '暂无归属到该账号的本地日志'}
-          <br/>{quotas?.since ? `额度统计自 ${formatDate(quotas.since)} · 已核验消耗` : '暂无可累计的额度记录'}
+            : error ? '暂无法读取本地用量' : pending && !usage ? '正在统计本地用量…' : !connected ? '请在用量统计中接入本机日志' : '暂无归属到该账号的本地日志'}
+          <br/>{quotas?.since ? `额度统计自 ${formatDate(quotas.since)} · 已核验消耗`
+            : report ? `团队${quotaStale(report, Date.now() / 1000) ? '上次记录' : '当前窗口'} · ${formatDate(report.onlineVerifiedAt, true)}`
+            : '暂无可累计的额度记录'}
         </p>
       </section>
     </div>;

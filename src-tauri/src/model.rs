@@ -121,6 +121,8 @@ pub struct Account {
     pub password: Zeroizing<String>,
     pub totp: Zeroizing<String>,
     pub link: Option<Link>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<Observation>,
 }
 
 impl Availability {
@@ -227,6 +229,36 @@ impl Account {
         matches!(self.info.availability, Availability::Unavailable)
     }
 
+    pub fn observation(&self) -> Option<&Observation> {
+        let managed = self.link.as_ref().map(|link| &link.observation);
+        let desktop = self.desktop.as_ref().filter(|value| {
+            value
+                .email
+                .as_deref()
+                .is_some_and(|email| email.eq_ignore_ascii_case(&self.info.email))
+        });
+        match (managed, desktop) {
+            (Some(link), Some(local))
+                if !matches!(link.state, ConnectionState::IdentityMismatch)
+                    && local.online_verified_at > link.online_verified_at =>
+            {
+                Some(local)
+            }
+            _ => managed.or(desktop),
+        }
+    }
+
+    pub fn track_observation(&mut self, observation: &Observation) {
+        if let Some(sample) = crate::quota::usage_sample(observation) {
+            let mut tracked = self.tracked_quota().unwrap_or_default();
+            if let Some(before) = self.observation().and_then(crate::quota::usage_sample) {
+                tracked.record(&before, &sample);
+            }
+            tracked.fill_missing(&sample);
+            self.info.tracked_quota = Some(tracked);
+        }
+    }
+
     pub fn tracked_quota(&self) -> Option<crate::quota::QuotaConsumption> {
         let tracked = self.info.tracked_quota.clone();
         let Some(link) = self
@@ -254,7 +286,7 @@ impl Account {
             info: &self.info,
             has_password: !self.password.is_empty(),
             has_totp: !self.totp.is_empty(),
-            observed: self.link.as_ref().map(|link| &link.observation),
+            observed: self.observation(),
             linked_email: self.link.as_ref().map(|link| link.email.as_str()),
             link_profile: self.link.as_ref().map(|link| link.profile),
             quota_history: self
@@ -458,6 +490,9 @@ impl AccountInput {
             .filter(|account| account.info.email.eq_ignore_ascii_case(&email))
             .and_then(Account::tracked_quota);
         Ok(Account {
+            desktop: existing
+                .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
+                .and_then(|e| e.desktop.clone()),
             info: AccountInfo {
                 id: existing.map(|e| e.info.id).unwrap_or_else(Uuid::new_v4),
                 number,

@@ -1119,10 +1119,13 @@ impl TeamSync {
             let account_plan = enum_key(&account.info.plan);
             // Only a real check for this email can supersede a teammate's quota.
             let observation = account
-                .link
-                .as_ref()
-                .filter(|link| link.email.eq_ignore_ascii_case(&account.info.email))
-                .map(|link| &link.observation)
+                .observation()
+                .filter(|_| {
+                    account
+                        .link
+                        .as_ref()
+                        .is_none_or(|link| link.email.eq_ignore_ascii_case(&account.info.email))
+                })
                 .filter(|value| value.checked_at > 0)
                 .map(|value| ObservationUpload {
                     account_id: remote_id.clone(),
@@ -1229,9 +1232,8 @@ fn enum_key<T: Serialize>(value: &T) -> String {
 }
 
 fn share_plan(account: &model::Account) -> String {
-    if let Some(link) = &account.link {
-        if let Some(plan) = link
-            .observation
+    if let Some(observation) = account.observation() {
+        if let Some(plan) = observation
             .plan
             .as_deref()
             .filter(|plan| !plan.is_empty() && !plan.eq_ignore_ascii_case("unknown"))
