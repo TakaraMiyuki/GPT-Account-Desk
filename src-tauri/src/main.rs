@@ -420,6 +420,7 @@ fn import_accounts(
         let mut book = vault.book.clone();
         book.accounts.extend(rows);
         vault.commit(&state.path, book)?;
+        state.team.account_changed();
     }
     vault.activity();
     Ok(
@@ -438,6 +439,7 @@ fn update_import_batch(
     let mut book = vault.book.clone();
     import::update_batch(&mut book.accounts, &ids, &options)?;
     vault.commit(&state.path, book)?;
+    state.team.account_changed();
     vault.activity();
     Ok(state.view(&inner))
 }
@@ -495,6 +497,7 @@ fn save_account(
         book.accounts.push(updated);
     }
     vault.commit(&state.path, book)?;
+    state.team.account_changed();
     vault.activity();
     if unavailable {
         state.cancel_active_login(Some(&[id]));
@@ -528,6 +531,7 @@ fn mark_accounts(
         row.info.updated_at = time;
     }
     vault.commit(&state.path, book)?;
+    state.team.account_changed();
     vault.activity();
     if matches!(availability, Availability::Unavailable) {
         state.cancel_active_login(Some(&ids));
@@ -966,6 +970,7 @@ async fn connect_codex(
         });
         row.info.tracked_quota = row.tracked_quota();
         vault.commit(&state.path, book)?;
+        state.team.account_changed();
         vault.activity();
         Ok(())
     })();
@@ -1042,6 +1047,7 @@ async fn disconnect_codex(state: State<'_, AppState>, id: Uuid) -> Result<Value,
     row.link = None;
     row.info.review_confirmed = false;
     vault.commit(&state.path, book)?;
+    state.team.account_changed();
     vault.activity();
     Ok(state.view(&inner))
 }
@@ -1174,6 +1180,7 @@ async fn refresh_accounts(
             }
         }
         vault.commit(&state.path, book)?;
+        state.team.account_changed();
     }
     Ok(state.view(&inner))
 }

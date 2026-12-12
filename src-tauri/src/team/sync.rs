@@ -5,6 +5,7 @@ use super::{
         AccountView, CreateAccountRequest, EventView, ObservationBatch, TeamInfo,
         UpdateAccountRequest,
     },
+    stream::{Hint, Subscription},
     TeamConfig,
 };
 use crate::{model, vault::Vault, AppState, Inner};
@@ -17,9 +18,6 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 use zeroize::Zeroizing;
-
-const UPLOAD_INTERVAL: Duration = Duration::from_secs(20);
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) struct Session {
     pub(super) config: TeamConfig,
@@ -50,7 +48,7 @@ impl Session {
             config,
             token,
             generation,
-            epoch: state.team.epoch.load(Ordering::Relaxed),
+            epoch: *state.team.epoch.borrow(),
         })
     }
 
@@ -62,7 +60,7 @@ impl Session {
             return Err(crate::LOCKED.into());
         }
         state.team.check_storage()?;
-        if self.epoch != state.team.epoch.load(Ordering::Relaxed) {
+        if self.epoch != *state.team.epoch.borrow() {
             return Err("团队设置或账号已变更，本次同步已停止。".into());
         }
         Ok(inner)
@@ -82,77 +80,208 @@ impl Session {
     }
 }
 
+const RECONCILE: Duration = Duration::from_secs(60);
+const FALLBACK_POLL: Duration = Duration::from_secs(5);
+const FALLBACK_UPLOAD: Duration = Duration::from_secs(20);
+const EDIT_DELAY: Duration = Duration::from_millis(1100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cycle {
+    Usage,
+    Pull,
+    Snapshot,
+    Upload,
+}
+
+struct Schedule {
+    last_pull: Instant,
+    last_upload: Instant,
+    dirty_at: Option<Instant>,
+    retry_at: Instant,
+    failures: u32,
+    pending: Option<Hint>,
+}
+
+impl Schedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_pull: now,
+            last_upload: now,
+            dirty_at: None,
+            retry_at: now,
+            failures: 0,
+            pending: None,
+        }
+    }
+
+    fn due(
+        &mut self,
+        now: Instant,
+        streaming: bool,
+        requested: bool,
+        dirty: bool,
+    ) -> Option<Cycle> {
+        if dirty {
+            // Bound the delay even if a long import keeps changing the vault.
+            self.dirty_at.get_or_insert(now);
+        }
+        if !requested && now < self.retry_at {
+            return None;
+        }
+        if requested
+            || self.failures > 0
+            || self
+                .dirty_at
+                .is_some_and(|t| now.duration_since(t) >= EDIT_DELAY)
+            || now.duration_since(self.last_upload)
+                >= if streaming {
+                    RECONCILE
+                } else {
+                    FALLBACK_UPLOAD
+                }
+        {
+            self.dirty_at = None;
+            self.pending = None;
+            self.last_upload = now;
+            self.last_pull = now;
+            return Some(Cycle::Upload);
+        }
+        let elapsed = now.duration_since(self.last_pull);
+        if !streaming && elapsed >= FALLBACK_POLL {
+            self.pending = self.pending.max(Some(Hint::Events));
+        }
+        let hint = self.pending?;
+        // Bound HTTP traffic during event bursts, including our own writes.
+        let gap = if hint == Hint::Usage {
+            Duration::from_millis(650)
+        } else {
+            Duration::from_secs(2)
+        };
+        if elapsed < gap {
+            return None;
+        }
+        self.pending = None;
+        self.last_pull = now;
+        Some(match hint {
+            Hint::Usage => Cycle::Usage,
+            Hint::Events => Cycle::Pull,
+            Hint::Snapshot => Cycle::Snapshot,
+        })
+    }
+}
+
 pub async fn run(app: AppHandle) {
-    let started = Instant::now();
-    let mut last_upload = started.checked_sub(UPLOAD_INTERVAL).unwrap_or(started);
-    let mut failures = 0u32;
-    let mut next_attempt = started;
-    let mut last_poll = started.checked_sub(POLL_INTERVAL).unwrap_or(started);
+    let state = app.state::<AppState>();
+    let mut epoch = state.team.epoch.subscribe();
+    let mut schedule = Schedule::new(Instant::now());
+    let mut stream: Option<Subscription> = None;
+    let mut reconnect = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let state = app.state::<AppState>();
+        tick.tick().await;
+        let now = Instant::now();
+        let reset = epoch.has_changed().unwrap_or(false);
+        if reset {
+            epoch.borrow_and_update();
+            stream = None;
+            reconnect = now;
+            schedule = Schedule::new(now);
+        }
         let requested = state.team.take_request();
-        if !requested && Instant::now() < next_attempt {
+        let dirty = state.team.dirty.swap(false, Ordering::AcqRel);
+        if reset && !requested && !state.team.config().enabled {
             continue;
         }
-        let uploading = requested || last_upload.elapsed() >= UPLOAD_INTERVAL;
-        if !uploading && last_poll.elapsed() < POLL_INTERVAL {
+        if stream.as_ref().is_some_and(Subscription::finished) {
+            stream = None;
+            reconnect = now + Duration::from_secs(10);
+            schedule.pending = Some(Hint::Snapshot);
+        }
+        let (streaming, hint) = stream.as_ref().map(Subscription::take).unwrap_or_default();
+        schedule.pending = schedule.pending.max(hint);
+        let Some(cycle) = schedule.due(now, streaming, requested || reset, dirty) else {
             continue;
-        }
-        last_poll = Instant::now();
-        if uploading {
-            last_upload = last_poll;
-        }
+        };
         let session = match Session::start(&state) {
             Ok(session) => session,
             Err(error) => {
+                stream = None;
                 if let Ok(inner) = state.guard() {
                     if inner.current.is_none() || !state.team.config().enabled {
                         continue;
                     }
-                    state.team.set_error(error);
+                    // Preserve the specific disk error until the next unlock.
+                    if state.team.check_storage().is_ok() {
+                        state.team.set_error(error);
+                    }
                 }
                 let _ = app.emit("team-changed", ());
                 continue;
             }
         };
-        let cycle = Instant::now();
-        let result = sync_once(&state, &session, uploading).await;
+        let result = sync_once(&state, &session, cycle).await;
         {
             let Ok(_guard) = session.guard(&state) else {
                 continue;
             };
-            let retry_at = if let Err(error) = result {
-                state.team.set_error(error);
-                failures = failures.saturating_add(1);
-                let delay = (5u64 << (failures - 1).min(4)).min(60);
-                next_attempt = Instant::now() + Duration::from_secs(delay);
-                Some(model::now() + delay)
-            } else {
-                failures = 0;
-                next_attempt = Instant::now();
-                None
+            let retry_at = match result {
+                Err(error) => {
+                    stream = None;
+                    state.team.set_error(error);
+                    schedule.failures = schedule.failures.saturating_add(1);
+                    let delay = (5u64 << (schedule.failures - 1).min(4)).min(60);
+                    schedule.retry_at = Instant::now() + Duration::from_secs(delay);
+                    Some(model::now() + delay)
+                }
+                Ok(supported) => {
+                    schedule.failures = 0;
+                    schedule.retry_at = Instant::now();
+                    if !supported {
+                        stream = None;
+                    } else if stream.is_none() && (requested || now >= reconnect) {
+                        stream = Subscription::start(
+                            &session.config.server_url,
+                            session.token.as_str(),
+                            state.team.last_event_id(),
+                            state.team.epoch.subscribe(),
+                        );
+                    }
+                    None
+                }
             };
             if let Ok(mut status) = state.team.status.lock() {
+                status.streaming = streaming && stream.is_some();
                 status.retry_at = retry_at;
-                status.sync_ms = Some(cycle.elapsed().as_millis() as u64);
+                status.sync_ms = Some(now.elapsed().as_millis() as u64);
             }
         }
         let _ = app.emit("team-changed", ());
     }
 }
 
-async fn sync_once(state: &AppState, session: &Session, uploading: bool) -> Result<(), String> {
+async fn sync_once(state: &AppState, session: &Session, cycle: Cycle) -> Result<bool, String> {
     // Verify the destination and reconcile remote revisions before preparing writes.
     session.check(state)?;
     let info = session.verify().await?;
+    let supported = info.capabilities.iter().any(|c| c == "teamStreamV1");
     let role = info.role.clone();
     {
         let _guard = session.guard(state)?;
         state.team.set_team_info(&info);
+        if cycle == Cycle::Usage && supported {
+            state.team.mark_connected();
+            return Ok(true);
+        }
     }
-    poll(state, session, info, uploading).await?;
-    if uploading && role != "viewer" {
+    poll(
+        state,
+        session,
+        info,
+        matches!(cycle, Cycle::Upload | Cycle::Snapshot),
+    )
+    .await?;
+    if cycle == Cycle::Upload && role != "viewer" {
         let shares = {
             let mut inner = session.guard(state)?;
             let mut shares = state.team.shares(&inner.vault()?.book.accounts);
@@ -173,7 +302,7 @@ async fn sync_once(state: &AppState, session: &Session, uploading: bool) -> Resu
         };
         upload(state, session, shares).await?;
     }
-    Ok(())
+    Ok(supported)
 }
 
 async fn upload(
@@ -444,6 +573,9 @@ async fn poll(
             break;
         }
     }
+    // More than ten full pages: resume promptly, but advance only after the
+    // snapshot and durable cursor have both been accepted.
+    let more_pages = events.len() >= 2000;
     let batch = info.capabilities.iter().any(|v| v == "secretBatchV1");
     let receive = config.auto_import && !matches!(info.role.as_str(), "viewer" | "operator");
     let include_secret = {
@@ -600,6 +732,9 @@ async fn poll(
         .collect();
     state.team.apply_poll(events, metadata, Some(info));
     state.team.check_storage()?;
+    if more_pages {
+        state.team.request_sync();
+    }
     if receive {
         let (_, notice) = auto_import(state, config, &full_accounts, inner.vault()?);
         if let Some(notice) = notice {
@@ -1004,6 +1139,25 @@ mod tests {
     const TEAM: &str = "00000000-0000-4000-8000-0000000000aa";
     const KEY_BYTES: [u8; 32] = [7u8; 32];
 
+    #[test]
+    fn schedule_coalesces_edits_and_keeps_a_bounded_reconciliation_interval() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut s = Schedule::new(start);
+        assert_eq!(s.due(at(0), true, false, true), None);
+        assert_eq!(s.due(at(950), true, false, true), None);
+        assert_eq!(s.due(at(1100), true, false, false), Some(Cycle::Upload));
+        assert_eq!(s.due(at(21100), true, false, false), None);
+        s.pending = Some(Hint::Usage);
+        assert_eq!(s.due(at(60100), true, false, false), Some(Cycle::Usage));
+        assert_eq!(s.due(at(61100), true, false, false), Some(Cycle::Upload));
+        assert_eq!(s.due(at(66100), false, false, false), Some(Cycle::Pull));
+        assert_eq!(s.due(at(81100), false, false, false), Some(Cycle::Upload));
+        s.retry_at = at(90000);
+        assert_eq!(s.due(at(82100), false, false, true), None);
+        assert_eq!(s.due(at(83100), false, true, false), Some(Cycle::Upload));
+    }
+
     fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         haystack
             .windows(needle.len())
@@ -1212,6 +1366,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_hint_refreshes_only_team_info_and_preserves_event_cursor() {
+        let info = serde_json::json!({
+            "teamId": TEAM, "teamName": "QA", "userId": "qa", "userName": "Alice",
+            "protocolVersion": 2, "capabilities": ["teamStreamV1", "memberUsageV1"]
+        });
+        let (addr, requests) = mock_server(vec![("/v1/team", 200, info.to_string())]);
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![]);
+        let session = test_session(&state, addr);
+        let before = state.team.last_event_id();
+        assert!(sync_once(&state, &session, Cycle::Usage).await.unwrap());
+        assert_eq!(state.team.last_event_id(), before);
+        assert!(state.team.view().usage_supported);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /v1/team "));
+    }
+
+    #[tokio::test]
     async fn rejects_wrong_team_and_protocol_before_any_account_request() {
         for (team_id, version) in [("wrong-team", 2), (TEAM, 1)] {
             let info = serde_json::json!({
@@ -1225,7 +1398,9 @@ mod tests {
                 vec![sample_account("001", "alice@example.com", "test")],
             );
             let session = test_session(&state, addr);
-            let error = sync_once(&state, &session, true).await.unwrap_err();
+            let error = sync_once(&state, &session, Cycle::Upload)
+                .await
+                .unwrap_err();
             assert!(error.contains("不匹配"));
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -1306,7 +1481,7 @@ mod tests {
             }
             let session = Session::start(&state).unwrap();
             assert!(state.team.links()[&local.info.id.to_string()].restore_pending);
-            sync_once(&state, &session, true).await.unwrap();
+            sync_once(&state, &session, Cycle::Upload).await.unwrap();
             let seen = requests.lock().unwrap();
             assert_eq!(seen.len(), if auto_import { 4 } else { 3 });
             assert!(seen
@@ -1371,7 +1546,7 @@ mod tests {
             ),
         ]);
         let session = test_session(&state, addr);
-        sync_once(&state, &session, true).await.unwrap();
+        sync_once(&state, &session, Cycle::Upload).await.unwrap();
         assert_eq!(
             state.team.link_for(local.info.id).unwrap().owner,
             "Updated name"
@@ -1421,7 +1596,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path(), Vec::new());
         let session = test_session(&state, addr);
-        sync_once(&state, &session, false).await.unwrap();
+        sync_once(&state, &session, Cycle::Pull).await.unwrap();
         let accounts = state.team.accounts_snapshot();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].remote_id, remote_id);

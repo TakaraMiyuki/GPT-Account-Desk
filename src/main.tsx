@@ -209,14 +209,24 @@ function App() {
       invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); }).catch(() => {});
     });
     let refreshingTeam = false;
-    const teamSubscription = listen('team-changed', () => {
-      if (!alive || currentPhase.current !== 'unlocked' || refreshingTeam) return;
+    let teamPending = false;
+    const receiveTeam = () => {
+      if (!alive || currentPhase.current !== 'unlocked') return;
+      if (refreshingTeam) {
+        teamPending = true;
+        return;
+      }
       refreshingTeam = true;
+      teamPending = false;
       const started = epoch.current;
       void invoke<Snapshot>('snapshot').then(snapshot => {
         if (alive && started === epoch.current && currentPhase.current === 'unlocked') applySnapshot(snapshot);
-      }).catch(() => {}).finally(() => { refreshingTeam = false; });
-    });
+      }).catch(() => {}).finally(() => {
+        refreshingTeam = false;
+        if (teamPending) receiveTeam();
+      });
+    };
+    const teamSubscription = listen('team-changed', receiveTeam);
     return () => {
       alive = false;
       void subscription.then(unlisten => unlisten());
@@ -410,7 +420,7 @@ function App() {
   function syncTeam() {
     void run<TeamView>('team-sync', () => invoke('sync_team_now'), result => {
       applyTeam(result);
-      setNotice({text: '团队同步已刷新。'});
+      setNotice({text: '已请求立即同步。'});
     });
   }
 
@@ -451,6 +461,13 @@ function App() {
       setNotice({text: excluded ? '已从团队同步中排除此账号。' : '已恢复共享此账号。'});
     });
   }
+
+  useEffect(() => {
+    if (!current?.team.enabled) return;
+    const resume = () => { void invoke('sync_team_now').catch(() => {}); };
+    window.addEventListener('online', resume);
+    return () => window.removeEventListener('online', resume);
+  }, [current?.team.enabled]);
 
   const refreshDue = useRef(() => {});
   refreshDue.current = () => {

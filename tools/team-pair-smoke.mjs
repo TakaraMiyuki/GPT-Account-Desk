@@ -81,7 +81,8 @@ async function start(name,teamId,publisher) {
   const snap=await until(async()=>{
     const result=await invoke(page,'snapshot');
     last=result.team;
-    return result.team?.usageSupported && result.accounts.slice(0,2).every(a=>a.team) ? result : null;
+    return result.team?.usageSupported && result.team.streaming &&
+      result.accounts.length>=2 && result.accounts.slice(0,2).every(a=>a.team) ? result : null;
   },name+' linked accounts').catch(error=>{
     console.error({error:last?.lastError,conflicts:last?.conflicts.length,linked:last?.accounts.length});
     throw error;
@@ -114,10 +115,27 @@ try {
   const first=a.accounts[0].team.remoteId, second=a.accounts[1].team.remoteId;
   assert.equal(first,b.accounts[0].team.remoteId);
   assert(a.user && b.user && first && second);
-  await mark(a,0);
+  // Allow startup quota observations and the subscription snapshot to settle.
+  await sleep(3500);
+  // An idle stream must not trigger the old five-second polling loop.
+  const idle=(await invoke(b.page,'read_team')).lastSyncAt;
+  await sleep(process.argv.includes('--check-idle') ? 44000 : 5600);
+  const quiet=await invoke(b.page,'read_team');
+  assert(quiet.streaming && quiet.lastSyncAt===idle,'unexpected sync on an idle stream');
+  if (process.argv.includes('--check-idle')) {
+    const next=await until(async()=>{
+      const v=await invoke(b.page,'read_team');
+      return v.streaming && v.lastSyncAt>idle ? v : null;
+    },'one-minute reconciliation');
+    console.log('Idle sync timestamps separated by '+(next.lastSyncAt-idle)+' s');
+  }
   const time=Date.now();
-  await refreshed(b,v=>v.usage.some(m=>m.userId===a.user && m.accountId===first));
-  console.log('Second client saw first mark after refresh in '+(Date.now()-time)+' ms');
+  await mark(a,0);
+  await until(async()=>{
+    const v=await invoke(b.page,'read_team');
+    return v.streaming && v.usage.some(m=>m.userId===a.user && m.accountId===first);
+  },'automatic marker notification');
+  console.log('SSE marker visible without manual refresh in '+(Date.now()-time)+' ms');
   await b.page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
   await b.page.getByRole('button',{name:'查看 GPT-001 详情'}).click();
   await b.page.getByRole('button',{name:'自动切换 Codex 账号'}).click();
@@ -131,16 +149,17 @@ try {
   const editor=b.page.getByRole('dialog',{name:'编辑账号'});
   await editor.getByRole('textbox',{name:'备注',exact:true}).fill('stale edit');
   const updateStatus=async availability=>{
+    const changedAt=Date.now();
     const result=await invoke(a.page,'mark_accounts',{ids:[a.accounts[0].id],availability});
     const source=result.accounts.find(row=>row.id===a.accounts[0].id);
     const oldRevision=source.team.revision;
-    await refreshed(a,v=>v.accounts.some(r=>r.remoteId===first && r.revision>oldRevision));
-    await invoke(b.page,'sync_team_now');
+    // No explicit sync on either side. Exercise both the edit timer and SSE.
     const received=await until(async()=>{
       const snap=await invoke(b.page,'snapshot');
       const row=snap.accounts.find(item=>item.id===b.accounts[0].id);
       return row?.availability===availability && row.team.revision>oldRevision ? row : null;
     },'cross-client manual status '+availability);
+    console.log('Automatic '+availability+' change visible after '+(Date.now()-changedAt)+' ms');
     assert.equal(received.unavailableSince,source.unavailableSince);
     assert.equal(received.reviewConfirmed,source.reviewConfirmed);
     return received;
@@ -172,9 +191,16 @@ try {
   await refreshed(b,split);
   await invoke(a.page,'lock');
   await stop(service);
-  await refreshed(b,v=>!v.connected && split(v));
+  await until(async()=>{
+    const v=await invoke(b.page,'read_team');
+    return !v.streaming && !v.connected && split(v);
+  },'stream disconnected');
   const restarted=await serve();
-  await refreshed(b,v=>v.connected && split(v));
+  await b.page.evaluate(()=>window.dispatchEvent(new Event('online')));
+  await until(async()=>{
+    const v=await invoke(b.page,'read_team');
+    return v.streaming && v.connected && split(v);
+  },'automatic catch-up and resubscribe');
   const diagnostics=admin('diagnostics');
   assert.match(diagnostics,/usage_marks=2/);
   assert.match(admin('device-list','--team',teamId),/Zhou/);

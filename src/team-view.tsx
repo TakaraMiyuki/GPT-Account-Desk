@@ -262,6 +262,7 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
           <span>{team.userName ? `成员 ${team.userName}` : '尚未获取成员身份'}</span></div>
       </div>
       <dl className="team-status-facts">
+        <div><dt>接收方式</dt><dd>{!team.connected ? '—' : team.streaming ? '实时通知' : '定时轮询'}</dd></div>
         <div><dt>最近同步</dt><dd>{team.lastSyncAt ? formatDate(team.lastSyncAt, true) : '尚未同步'}</dd></div>
         <div><dt>服务器</dt><dd title={team.serverUrl || undefined}>{team.serverUrl || '—'}</dd></div>
         <div><dt>凭据共享</dt><dd>{team.credentialsConfigured ? `已配置 · 密钥 v${team.keyVersion}` : '未配置团队密钥'}</dd></div>

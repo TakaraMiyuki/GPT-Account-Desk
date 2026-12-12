@@ -447,6 +447,7 @@ if (mode === 'team') {
   await heading('团队').waitFor();
   await page.getByText('QA Team',{exact:true}).waitFor({timeout:20000});
   await page.getByRole('region',{name:'共享账号'}).getByText('a***@example.com',{exact:true}).first().waitFor({timeout:20000});
+  await page.getByRole('region',{name:'团队同步状态'}).getByText('定时轮询',{exact:true}).waitFor();
   await page.getByRole('region',{name:'共享账号'}).getByText('共享者 Alice',{exact:true}).first().waitFor();
   await page.getByRole('region',{name:'共享账号'}).getByText('Codex 可用',{exact:true}).first().waitFor();
   await button('立即同步').click();
