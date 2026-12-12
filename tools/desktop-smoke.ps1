@@ -54,7 +54,7 @@ try {
         $env:TEAM_SERVER_URL = "http://127.0.0.1:$teamPort"
         $env:NO_PROXY = "127.0.0.1,localhost"
         $env:TEAM_MOCK_LOG = Join-Path $run 'team-mock-requests.jsonl'
-        $mock = Start-Process -FilePath 'node' -ArgumentList @((Join-Path $PSScriptRoot 'team-mock.mjs'), $teamPort) -WindowStyle Hidden -PassThru
+        $mock = Start-Process -FilePath 'node' -ArgumentList @(('"' + (Join-Path $PSScriptRoot 'team-mock.mjs') + '"'), $teamPort) -WindowStyle Hidden -PassThru
         $mockReady = $false
         for ($attempt = 0; $attempt -lt 30; $attempt++) {
             try {

@@ -287,6 +287,7 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
       <ul className="team-conflict-list">{team.conflicts.map(conflict => {
         const local = accounts.find(account => account.id === conflict.localId);
         const pending = conflict.resolution === 'local';
+        const updateKey = (conflict.remoteKeyVersion ?? 0) > team.keyVersion;
         return <li key={conflict.localId}>
           <div className="team-conflict-copy"><strong>{local?.email || conflict.label}</strong>
             <span>{conflict.reason === 'restored'
@@ -294,11 +295,12 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
               : conflict.reason === 'local_changed'
               ? '团队凭据已更新，本地也有修改。'
               : '本地已有同账号，但凭据与团队不同。'}</span>
-            <small>{local ? `${local.number} · ` : ''}团队版本修订 {conflict.remoteRevision}</small></div>
+            <small>{local ? `${local.number} · ` : ''}团队版本修订 {conflict.remoteRevision}</small>
+            {updateKey && <span role="alert">团队密钥已更新至 v{conflict.remoteKeyVersion}，本机为 v{team.keyVersion}。请在设置中更新团队密钥和版本后重试。</span>}</div>
           <div className="team-conflict-actions">
-            <Button disabled={!!busy || pending || !team.autoImport} title={team.autoImport ? undefined : '请先启用自动导入完整账号'} onClick={() => resolveConflict(conflict, 'team')}>
+            <Button disabled={!!busy || pending || updateKey || !team.autoImport} title={team.autoImport ? undefined : '请先启用自动导入完整账号'} onClick={() => resolveConflict(conflict, 'team')}>
               采用团队版本</Button>
-            <Button kind="primary" disabled={!!busy || pending || !team.shareAll || !team.uploadSecrets}
+            <Button kind="primary" disabled={!!busy || pending || updateKey || !team.shareAll || !team.uploadSecrets}
               title={team.shareAll && team.uploadSecrets ? undefined : '请先启用共享全部账号和发送加密凭据'}
               onClick={() => resolveConflict(conflict, 'local')}>
               {pending ? '正在上传本地版本…' : '保留本地并上传'}</Button>

@@ -1500,7 +1500,7 @@ mod tests {
             let accounts = &inner.vault().unwrap().book.accounts;
             assert_eq!(accounts[0].password.as_str(), "revision-three");
             assert!(state.team.shares(accounts).is_empty());
-            state.team.force_local(local.info.id);
+            state.team.force_local(local.info.id, key.version).unwrap();
             assert_eq!(
                 state.team.shares(accounts)[0]
                     .secret
@@ -1510,6 +1510,44 @@ mod tests {
                 Some(5)
             );
         }
+    }
+
+    #[test]
+    fn upload_only_restore_does_not_queue_an_upload_with_an_outdated_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = sample_account("001", "alice@example.com", "restored");
+        let id = local.info.id;
+        let state = test_state(dir.path(), vec![local.clone()]);
+        let key = enable_team(&state, false);
+        state.team.config.lock().unwrap().upload_secrets = Some(true);
+        let mut remote = remote_account(&key, &local, "team", 6);
+        remote.key_version = Some(2);
+        remote.secret = None;
+        state.team.cache_account(remote.clone());
+        state.team.record_conflict(id, remote.clone(), "restored");
+        let error = state.team.force_local(id, key.version).unwrap_err();
+        assert!(error.contains("v2") && error.contains("v1"));
+        state.team.record_conflict(id, remote, "restored");
+        let view = state.team.view();
+        assert_eq!(view.conflicts[0].remote_key_version, Some(2));
+        assert!(view.conflicts[0].resolution.is_none());
+        assert!(state.team.shares(std::slice::from_ref(&local)).is_empty());
+
+        // Updating the key still requires the user's explicit choice.
+        state
+            .team
+            .secrets
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .key_version = 2;
+        assert!(state.team.shares(std::slice::from_ref(&local)).is_empty());
+        state.team.force_local(id, 2).unwrap();
+        let shares = state.team.shares(&[local]);
+        let secret = shares[0].secret.as_ref().unwrap();
+        assert_eq!(secret.key_version, 2);
+        assert_eq!(secret.base_revision, Some(6));
     }
 
     #[test]
@@ -2105,7 +2143,7 @@ mod tests {
         metadata.secret = None;
         state.team.cache_account(metadata);
         assert!(state.team.shares(&book.accounts).is_empty());
-        state.team.force_local(local_id);
+        state.team.force_local(local_id, key.version).unwrap();
         let shares = state.team.shares(&book.accounts);
         assert_eq!(shares.len(), 1);
         let secret = shares[0].secret.as_ref().unwrap();

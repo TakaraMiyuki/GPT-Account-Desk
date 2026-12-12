@@ -106,6 +106,7 @@ pub struct TeamConflict {
     pub label: String,
     pub reason: String,
     pub remote_revision: u64,
+    pub remote_key_version: Option<u32>,
     pub resolution: Option<String>,
 }
 
@@ -650,6 +651,7 @@ impl TeamSync {
                 .filter(|prior| {
                     prior.remote.remote_id == remote.remote_id
                         && prior.remote.revision == remote.revision
+                        && prior.remote.key_version == remote.key_version
                 })
                 .and_then(|prior| prior.view.resolution.clone());
             conflicts.insert(
@@ -661,6 +663,7 @@ impl TeamSync {
                         label: remote.label.clone(),
                         reason: reason.to_owned(),
                         remote_revision: remote.revision,
+                        remote_key_version: remote.key_version,
                         resolution,
                     },
                     remote,
@@ -695,12 +698,19 @@ impl TeamSync {
             .map(|state| state.remote.clone())
     }
 
-    pub(crate) fn force_local(&self, local_id: Uuid) {
-        if let Ok(mut conflicts) = self.conflicts.lock() {
-            if let Some(conflict) = conflicts.get_mut(&local_id) {
-                conflict.view.resolution = Some("local".into());
-            }
+    fn force_local(&self, local_id: Uuid, key_version: u32) -> Result<(), String> {
+        let mut conflicts = self.conflicts.lock().map_err(|_| "无法读取团队冲突。")?;
+        let conflict = conflicts
+            .get_mut(&local_id)
+            .ok_or("冲突已不存在，请重新同步。")?;
+        // Upload-only clients know the remote key version without downloading the bundle.
+        if let Some(remote) = conflict.remote.key_version.filter(|v| *v > key_version) {
+            return Err(format!(
+                "团队密钥已更新至 v{remote}，本机为 v{key_version}。请在设置中更新团队密钥和版本后重试。"
+            ));
         }
+        conflict.view.resolution = Some("local".into());
+        Ok(())
     }
 
     pub(crate) fn unforce_local(&self, local_id: Uuid) {
@@ -1506,7 +1516,7 @@ pub fn resolve_team_conflict(
             if !config.share_all || !config.sends_secrets() {
                 return Err("请先启用共享和凭据发送，再上传本地版本。".into());
             }
-            state.team.force_local(id);
+            state.team.force_local(id, key.version)?;
             state.team.request_sync();
         }
         _ => return Err("未知的冲突处理方式。".into()),

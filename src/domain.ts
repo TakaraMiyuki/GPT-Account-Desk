@@ -120,6 +120,7 @@ export interface TeamConflict {
   label: string;
   reason: 'local_changed' | 'different_credentials' | string;
   remoteRevision: number;
+  remoteKeyVersion: number | null;
   resolution: 'local' | null;
 }
 
