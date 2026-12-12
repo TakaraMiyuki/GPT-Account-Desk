@@ -191,6 +191,7 @@ pub fn valid_id(value: &Value) -> Option<&str> {
 fn read_rollout(
     path: &Path,
     folder_account: Option<Uuid>,
+    mixed_desktop: bool,
     identities: &Identities,
     requests: &mut HashMap<String, Request>,
 ) -> io::Result<()> {
@@ -205,6 +206,8 @@ fn read_rollout(
         .into_owned();
     let mut prior: Option<Tokens> = None;
     let mut explicit = Tokens::default();
+    // Codex writes the billed request immediately before its quota counter.
+    let mut pending: Option<(String, Request, Tokens)> = None;
     while read_line(&mut reader, &mut line)? {
         if line.is_empty() {
             continue;
@@ -229,9 +232,9 @@ fn read_rollout(
         let kind = event["type"].as_str();
         match kind {
             Some("session_meta") => {
-                if data["account_scoped"].as_bool() == Some(true) {
+                if !mixed_desktop && data["account_scoped"].as_bool() == Some(true) {
                     if let Some(user_id) = valid_id(&data["creator_user_id"]) {
-                        account = identities.get(user_id).copied().flatten();
+                        account = identities.users.get(user_id).copied().flatten();
                     }
                 }
                 if let Some(id) = valid_id(&data["id"]) {
@@ -264,7 +267,11 @@ fn read_rollout(
                         format!("record:{thread}:{time}:{}:{}", tokens.input, tokens.output)
                     });
                 let name = model_name(&data["model"]).unwrap_or_else(|| model.clone());
-                insert_request(requests, key, Request::new(time, name, account, tokens));
+                if let Some((key, previous, _)) =
+                    pending.replace((key, Request::new(time, name, account, tokens), tokens))
+                {
+                    insert_request(requests, key, previous);
+                }
                 explicit = explicit.sum(tokens);
             }
             Some("event_msg") if data["type"] == "token_count" => {
@@ -274,6 +281,20 @@ fn read_rollout(
                 };
                 let last = Tokens::read(&info["last_token_usage"]);
                 let total = Tokens::read(&info["total_token_usage"]);
+                let limits = &data["rate_limits"];
+                let owner = if folder_account.is_some() || limits.is_null() {
+                    account
+                } else {
+                    identities.window_owner(limits, time)
+                };
+                if let Some((key, mut request, usage)) = pending.take() {
+                    if time.abs_diff(request.time) <= 60_000 && last == Some(usage) {
+                        request.account_id = owner;
+                    } else if folder_account.is_none() && !limits.is_null() {
+                        request.account_id = None;
+                    }
+                    insert_request(requests, key, request);
+                }
                 if total.is_none() && last.is_none() {
                     continue;
                 }
@@ -318,11 +339,14 @@ fn read_rollout(
                 insert_request(
                     requests,
                     key,
-                    Request::new(time, model.clone(), account, tokens),
+                    Request::new(time, model.clone(), owner, tokens),
                 );
             }
             _ => {}
         }
+    }
+    if let Some((key, request, _)) = pending {
+        insert_request(requests, key, request);
     }
     Ok(())
 }
@@ -338,7 +362,53 @@ fn insert_request(requests: &mut HashMap<String, Request>, key: String, request:
         .or_insert(request);
 }
 
-pub type Identities = BTreeMap<String, Option<Uuid>>;
+#[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Identities {
+    users: BTreeMap<String, Option<Uuid>>,
+    windows: BTreeMap<String, Option<Uuid>>,
+}
+
+fn remember(map: &mut BTreeMap<String, Option<Uuid>>, key: String, id: Uuid) {
+    map.entry(key)
+        .and_modify(|old| {
+            if *old != Some(id) {
+                *old = None;
+            }
+        })
+        .or_insert(Some(id));
+}
+
+pub fn reset_pair(observation: &crate::model::Observation) -> Option<(u64, u64)> {
+    let sample = crate::quota::usage_sample(observation)?;
+    Some((sample.2?, sample.4?))
+}
+
+impl Identities {
+    pub fn add_user(&mut self, user: &str, id: Uuid) {
+        remember(&mut self.users, user.to_owned(), id);
+    }
+    pub fn add_window(&mut self, (short, week): (u64, u64), id: Uuid) {
+        remember(&mut self.windows, format!("{short}/{week}"), id);
+    }
+
+    // A session can outlive multiple desktop logins. Its creator is not the
+    // owner of every subsequent request. Require both reset timestamps.
+    fn window_owner(&self, limits: &Value, at_ms: i64) -> Option<Uuid> {
+        if limits["limit_id"] != "codex" {
+            return None;
+        }
+        let reset = |minutes: u64| {
+            let window = [&limits["primary"], &limits["secondary"]]
+                .into_iter()
+                .find(|w| w["window_minutes"].as_u64() == Some(minutes))?;
+            let end = window["resets_at"].as_u64()?;
+            let at = u64::try_from(at_ms).ok()? / 1000;
+            (end > at && end <= at + minutes * 60 + 60).then_some(end)
+        };
+        let key = format!("{}/{}", reset(300)?, reset(10080)?);
+        self.windows.get(&key).copied().flatten()
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct Index {
@@ -371,6 +441,8 @@ impl Index {
         let mut files = 0;
         let mut inaccessible = 0;
         let mut scanned = HashSet::new();
+        let desktop =
+            crate::codex::local_home().and_then(|home| home.join("sessions").canonicalize().ok());
         for source in sources.iter().chain(managed) {
             let Ok(root) = fs::canonicalize(&source.folder) else {
                 inaccessible += 1;
@@ -410,7 +482,12 @@ impl Index {
                             .iter()
                             .find(|owner| path.starts_with(&owner.folder))
                             .map_or(source.account_id, |owner| owner.account_id);
-                        if read_rollout(&path, account, identities, &mut requests).is_ok() {
+                        let mixed_desktop = account.is_none()
+                            && (source.id.is_nil()
+                                || desktop.as_ref().is_some_and(|root| path.starts_with(root)));
+                        if read_rollout(&path, account, mixed_desktop, identities, &mut requests)
+                            .is_ok()
+                        {
                             files += 1;
                         } else {
                             inaccessible += 1;
@@ -550,4 +627,31 @@ pub struct LocalUsage {
     files: u64,
     inaccessible: u64,
     scanned_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_windows_require_two_unique_unexpired_matches() {
+        let mut owners = Identities::default();
+        let account = Uuid::new_v4();
+        let mut limits = serde_json::json!({
+            "limit_id": "codex",
+            "primary": {"window_minutes":300, "resets_at": 18000},
+            "secondary": {"window_minutes":10080, "resets_at": 604800}
+        });
+        owners.add_window((18000, 604799), account);
+        assert_eq!(owners.window_owner(&limits, 1000), None);
+        owners.add_window((18000, 604800), account);
+        owners.add_window((18000, 604800), account);
+        assert_eq!(owners.window_owner(&limits, 1000), Some(account));
+        assert_eq!(owners.window_owner(&limits, 18000000), None);
+        limits["limit_id"] = serde_json::json!("other");
+        assert_eq!(owners.window_owner(&limits, 1000), None);
+        limits["limit_id"] = serde_json::json!("codex");
+        owners.add_window((18000, 604800), Uuid::new_v4());
+        assert_eq!(owners.window_owner(&limits, 1000), None);
+    }
 }

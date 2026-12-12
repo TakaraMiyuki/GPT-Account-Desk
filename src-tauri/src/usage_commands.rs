@@ -31,7 +31,7 @@ impl Sources {
             .collect::<Vec<_>>();
         profiles.sort_unstable();
         Self {
-            selected: book.usage_sources.clone(),
+            selected: selected_sources(book),
             profiles,
             identities: known_identities(&book.accounts),
         }
@@ -43,6 +43,37 @@ struct StoredUsage {
     sources: Sources,
     managed: Vec<usage::Source>,
     index: usage::Index,
+}
+
+// The nil UUID represents an automatically discovered directory. Only an
+// explicit assignment or opt-out is written to the vault.
+fn default_source(book: &Book) -> Option<usage::Source> {
+    if book.default_usage_disabled {
+        return None;
+    }
+    let folder = crate::codex::local_home()?
+        .join("sessions")
+        .canonicalize()
+        .ok()?;
+    if !folder.is_dir()
+        || book
+            .usage_sources
+            .iter()
+            .any(|source| same_or_nested(&source.folder, &folder))
+    {
+        return None;
+    }
+    Some(usage::Source {
+        id: Uuid::nil(),
+        account_id: None,
+        folder,
+    })
+}
+
+pub fn selected_sources(book: &Book) -> Vec<usage::Source> {
+    let mut selected = book.usage_sources.clone();
+    selected.extend(default_source(book));
+    selected
 }
 
 fn linked_account(row: &Account) -> Option<&Link> {
@@ -92,14 +123,7 @@ pub async fn add_usage_source(
             inner.vault()?;
             inner.generation
         };
-        let home = std::env::var_os("CODEX_HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|path| path.is_absolute() && path.is_dir())
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|profile| std::path::PathBuf::from(profile).join(".codex"))
-            });
-        let sessions = home.map(|path| path.join("sessions"));
+        let sessions = crate::codex::local_home().map(|path| path.join("sessions"));
         let path = if use_default {
             sessions
                 .filter(|path| path.is_dir())
@@ -131,6 +155,9 @@ pub async fn add_usage_source(
             .any(|source| same_or_nested(&source.folder, &folder))
         {
             return Err("该目录和现有日志来源重叠，请先移除原来源。".into());
+        }
+        if use_default {
+            book.default_usage_disabled = true;
         }
         book.usage_sources.push(usage::Source {
             id: Uuid::new_v4(),
@@ -166,12 +193,20 @@ pub fn assign_usage_source(
         get_account(&vault.book.accounts, id)?;
     }
     let mut book = vault.book.clone();
-    let source = book
-        .usage_sources
-        .iter_mut()
-        .find(|source| source.id == id)
-        .ok_or("找不到该日志来源。")?;
-    source.account_id = account;
+    if id.is_nil() {
+        let mut source = default_source(&book).ok_or("找不到默认日志目录。")?;
+        source.id = Uuid::new_v4();
+        source.account_id = account;
+        book.default_usage_disabled = true;
+        book.usage_sources.push(source);
+    } else {
+        let source = book
+            .usage_sources
+            .iter_mut()
+            .find(|source| source.id == id)
+            .ok_or("找不到该日志来源。")?;
+        source.account_id = account;
+    }
     vault.commit(&state.path, book)?;
     vault.activity();
     state.clear_usage_cache();
@@ -183,6 +218,17 @@ pub fn remove_usage_source(state: State<AppState>, id: Uuid) -> Result<Value, St
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
+    if id.is_nil()
+        || book.usage_sources.iter().any(|s| {
+            s.id == id
+                && crate::codex::local_home()
+                    .and_then(|home| home.join("sessions").canonicalize().ok())
+                    .as_ref()
+                    == Some(&s.folder)
+        })
+    {
+        book.default_usage_disabled = true;
+    }
     book.usage_sources.retain(|source| source.id != id);
     vault.commit(&state.path, book)?;
     vault.activity();
@@ -191,16 +237,33 @@ pub fn remove_usage_source(state: State<AppState>, id: Uuid) -> Result<Value, St
 }
 
 fn known_identities(accounts: &[Account]) -> usage::Identities {
-    let mut result = usage::Identities::new();
+    let mut result = usage::Identities::default();
     for row in accounts {
         if row.link.is_some() && linked_account(row).is_none() {
             continue;
         }
+        let id = row.info.id;
         if let Some(user_id) = row.observation().and_then(|value| value.user_id.as_ref()) {
-            result
-                .entry(user_id.clone())
-                .and_modify(|current| *current = None)
-                .or_insert(Some(row.info.id));
+            result.add_user(user_id, id);
+        }
+        for &pair in &row.desktop_windows {
+            result.add_window(pair, id);
+        }
+        for obs in row
+            .desktop
+            .iter()
+            .chain(row.link.iter().map(|link| &link.observation))
+        {
+            if let Some(pair) = usage::reset_pair(obs) {
+                result.add_window(pair, id);
+            }
+        }
+        if let Some(link) = &row.link {
+            for sample in &link.quota_history {
+                if let (Some(short), Some(week)) = (sample.2, sample.4) {
+                    result.add_window((short, week), id);
+                }
+            }
         }
     }
     result

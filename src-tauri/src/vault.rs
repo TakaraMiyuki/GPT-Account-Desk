@@ -230,6 +230,7 @@ impl Vault {
         for row in &mut backup.accounts {
             row.link = None;
             row.desktop = None;
+            row.desktop_windows.clear();
         }
         let bytes = self.encrypt(&backup)?;
         drop(backup);
@@ -277,6 +278,7 @@ impl Vault {
         for row in &mut self.book.accounts {
             row.link = None;
             row.desktop = None;
+            row.desktop_windows.clear();
             if let Some((email, link)) = linked.get(&row.info.id) {
                 if email.eq_ignore_ascii_case(&row.info.email) {
                     row.link = Some((*link).clone());

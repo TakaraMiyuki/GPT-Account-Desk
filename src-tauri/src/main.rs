@@ -185,7 +185,7 @@ impl AppState {
                 json!({
                     "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": accounts,
                     "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
-                    "usageSources": vault.book.usage_sources, "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
+                    "usageSources": usage_commands::selected_sources(&vault.book), "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
                     "team": self.team.view()
                 })
             }
@@ -365,8 +365,7 @@ async fn local_codex_identity(
                     }
                     let mut book = vault.book.clone();
                     let row = get_account_mut(&mut book.accounts, id)?;
-                    row.track_observation(&observation);
-                    row.desktop = Some(observation);
+                    row.record_desktop(observation);
                     vault.commit(&state.path, book)?;
                     state.team.account_changed();
                     let _ = app.emit("team-changed", ());
@@ -784,6 +783,35 @@ fn selected_path(selection: Option<FilePath>) -> Result<Option<PathBuf>, String>
         .transpose()
 }
 
+// Store updates replace the versioned WindowsApps directory. Explorer's PATH
+// normally does not include the embedded CLI, even if a developer shell does.
+async fn recover_codex(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        let missing = |inner: &Inner| inner.codex_exe.as_ref().is_none_or(|path| !path.is_file());
+        if !state.guard().is_ok_and(|inner| missing(&inner)) {
+            continue;
+        }
+        let Some(executable) = codex::discover_executable().await else {
+            continue;
+        };
+        let Ok(mut inner) = state.guard() else { return };
+        if !missing(&inner) {
+            continue;
+        }
+        let _ = vault::write_atomic(
+            &state.executable_config,
+            executable.to_string_lossy().as_bytes(),
+        );
+        inner.codex_exe = Some(executable);
+        drop(inner);
+        let _ = app.emit("team-changed", ());
+    }
+}
+
 #[tauri::command]
 async fn discover_codex(state: State<'_, AppState>) -> Result<Value, String> {
     {
@@ -1132,6 +1160,7 @@ async fn disconnect_codex(state: State<'_, AppState>, id: Uuid) -> Result<Value,
     row.info.tracked_quota = row.tracked_quota();
     row.link = None;
     row.desktop = None;
+    row.desktop_windows.clear();
     row.info.review_confirmed = false;
     vault.commit(&state.path, book)?;
     state.team.account_changed();
@@ -1285,6 +1314,7 @@ fn main() {
             };
             let state = AppState::new(&directory)?;
             app.manage(state);
+            tauri::async_runtime::spawn(recover_codex(app.handle().clone()));
             app.manage(window_behavior::ClosePreference::load(&directory));
             app.manage(compact_window::CompactWindow::default());
             let price_handle = app.handle().clone();

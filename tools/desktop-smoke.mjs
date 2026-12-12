@@ -180,10 +180,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     c,counter(usage(80,0,20),usage(3080,1000,340),-15)];
   await writeFile(join(linked,'rollout-synthetic-a.jsonl'),rows.map(x=>JSON.stringify(x)).join('\n')+'\n');
   await writeFile(join(mixed,'rollout-synthetic-b.jsonl'),[b].map(x=>JSON.stringify(x)).join('\n')+'\n');
-  const usageSources = mode === 'empty-fixture' ? [] : [
+  const usageSources = mode === 'empty-fixture' || mode === 'store-fixture' ? [] : [
     {id:randomUUID(),accountId:accounts[0].id,folder:linked},
     {id:randomUUID(),accountId:null,folder:mixed}
   ];
+  if (mode === 'store-fixture') for (const account of accounts) account.link = null;
   const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
       detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
@@ -196,7 +197,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   cipher.setAAD(header);
   const encrypted = Buffer.concat([header,cipher.update(clear),cipher.final(),cipher.getAuthTag()]);
   await writeFile(join(data,'accounts.vault'),encrypted);
-  await writeFile(join(data,'codex-path.txt'),process.execPath);
+  await writeFile(join(data,'codex-path.txt'),mode === 'store-fixture' ? join(data,'expired','codex.exe') : process.execPath);
   if (mode === 'fixture' || mode === 'team-live-fixture') {
     await mkdir(localHome,{recursive:true});
     await writeFile(join(localHome,'package.json'), JSON.stringify({type:'commonjs'}));
@@ -225,12 +226,20 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     await writeFile(localLoginFile,JSON.stringify(mode === 'fixture' ? {email:'ATLAS@example.com',userId:'user_fixture_0'}
       : process.env.TEAM_JOIN_FIXTURE === '1' ? null : desktop));
     if (mode === 'team-live-fixture') {
-      const scoped = event('session_meta',{id:'desktop_scoped',account_scoped:true,creator_user_id:desktop.userId},0);
-      await writeFile(join(mixed,'rollout-desktop.jsonl'),[scoped,record('resp_desktop',701,0,111,0)]
+      const sessions = join(localHome,'sessions');
+      await mkdir(sessions,{recursive:true});
+      const scoped = event('session_meta',{id:'desktop_scoped',account_scoped:true,creator_user_id:'user_fixture_0'},0);
+      const counted = (short,week,tokens,total) => event('event_msg',{type:'token_count',
+        info:{last_token_usage:tokens,total_token_usage:total},rate_limits:{limit_id:'codex',
+          primary:{window_minutes:300,resets_at:short},secondary:{window_minutes:10080,resets_at:week}}},0);
+      const first = usage(701,0,111);
+      await writeFile(join(sessions,'rollout-desktop.jsonl'),[scoped,record('resp_desktop',701,0,111,0),
+        counted(now+3600,now+86400,first,first),record('resp_other',23,0,17,0),
+        counted(now+3600,now+90000,usage(23,0,17),usage(724,0,128))]
         .map(item=>JSON.stringify(item)).join('\n')+'\n');
     }
   }
-  await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
+  if (accounts[0].link) await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
   if (mode === 'team-fixture') {
     const serverUrl = process.env.TEAM_SERVER_URL;
     if (!serverUrl) throw new Error('TEAM_SERVER_URL is required for team-fixture');
@@ -1080,14 +1089,24 @@ if (mode === 'live') {
   await browser.close();
   process.exit(0);
 }
-if (mode === 'empty') {
+if (mode === 'empty' || mode === 'store') {
+  if (mode === 'store') {
+    await page.locator('.local-login-status').getByText('未登录 ChatGPT',{exact:true}).waitFor({timeout:25000});
+    assert.match(await readFile(join(data,'codex-path.txt'),'utf8'),/WindowsApps.*OpenAI\.Codex.*codex\.exe$/i);
+    console.log('PASS: rediscovered the packaged CLI without PATH or a valid saved executable, using isolated CODEX_HOME');
+  }
   await button('用量统计').click();
-  await button('接入默认 Codex 日志').click();
   await page.getByText(/已扫描 1 个会话日志/).waitFor();
+  assert.equal(await button('接入默认 Codex 日志').count(),0);
   assert.equal(await card('Token 消耗').textContent(),'3,320');
   assert.equal(await logs.count(),2);
   assert.equal(await logs.filter({hasText:'未归属'}).count(),2);
-  console.log('PASS: default CODEX_HOME sessions imported from an old vault without any log source');
+  await button('日志设置').first().click();
+  await page.getByRole('button',{name:/移除日志来源/}).click();
+  await button('完成').click();
+  await button('接入默认 Codex 日志').click();
+  await page.getByText(/已扫描 1 个会话日志/).waitFor();
+  console.log('PASS: automatic default sessions, explicit opt-out and reconnect on an old vault');
   await browser.close();
   process.exit(0);
 }

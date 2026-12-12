@@ -76,6 +76,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
   const [manage, setManage] = useState(false);
   const fromDay = range === 'all' ? null : localDay(offsets[range]);
   const from = fromDay ? new Date(fromDay + 'T00:00').getTime() : null;
+  const autoSource = book.usageSources.find(row => row.id === '00000000-0000-0000-0000-000000000000');
   const hourly = range === 'today';
   const query = useMemo(() => ({from, account: account && account !== 'unassigned' ? account : null,
     unassigned: account === 'unassigned', model: model || null, hourly, page}), [from, account, model, hourly, page]);
@@ -125,7 +126,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
           ' · 上次同步 ' + new Date(data.scannedAt).toLocaleString('zh-CN', {hour12: false}) +
           (pending ? ' · 正在更新…' : error ? ' · ' + error : '') : loading ? '正在读取日志…' : error ??
         '接入 Codex 会话目录后可统计历史请求。多个账号混用的目录可保留为未归属。'}</p>
-      {!!data?.unassigned.requests && <p className="usage-note">未归属的请求可在<button type="button" className="usage-link" onClick={() => setManage(true)}>日志设置</button>中为对应目录指定账号。</p>}
+      {!!data?.unassigned.requests && <p className="usage-note">无法匹配账号的请求已计入总量。可在<button type="button" className="usage-link" onClick={() => setManage(true)}>日志设置</button>中查看来源。</p>}
       {!book.usageSources.length && <div className="usage-toolbar usage-setup">
         <Button kind="primary" disabled={!!busy} onClick={() => void addSource(null, true)}><FolderPlus size={16}/> 接入默认 Codex 日志</Button>
         <Button disabled={!!busy} onClick={() => setManage(true)}>选择其他目录</Button>
@@ -201,9 +202,9 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
             </select>
           </label>
           <Button disabled={!!busy} onClick={() => void addSource(sourceAccount || null, false)}><FolderPlus size={16}/> 选择日志目录</Button>
-          <Button disabled={!!busy} onClick={() => void addSource(sourceAccount || null, true)}>使用默认目录</Button>
+          {!autoSource && <Button disabled={!!busy} onClick={() => void addSource(sourceAccount || null, true)}>使用默认目录</Button>}
         </div>
-        <p className="usage-note">带有可信账号身份的会话或来自独立账号配置的日志可自动归属。默认目录可能包含多个账号，只有确认整个目录属于同一账号时才指定归属。</p>
+        <p className="usage-note">默认目录按每次请求的五小时和周额度重置时间匹配账号。无法唯一匹配时计入未归属。只有整个目录属于一个账号时才手动指定。</p>
         {book.usageManaged.map(source => <div className="usage-source" key={source.folder}>
           <strong>{name(source.accountId)} · 自动识别</strong><span title={source.folder}>{source.folder}</span>
         </div>)}
@@ -213,7 +214,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
               setPage(0);
               void assignSource(source.id, event.target.value || null);
             }}>
-              <option value="">未归属或混用账号</option>
+              <option value="">{source === autoSource ? '默认目录 · 自动归属' : '未归属或混用账号'}</option>
               {book.accounts.map(row => <option value={row.id} key={row.id}>{accountLabel(row)}</option>)}
             </select>
           </label><span title={source.folder}>{source.folder}</span>

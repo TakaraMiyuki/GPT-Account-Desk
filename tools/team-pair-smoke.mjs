@@ -194,6 +194,10 @@ try {
   assert.equal(haven.quotaConsumption.week,38);
   const totals=await invoke(a.page,'account_usage_totals',{mode:'force'});
   assert.equal(totals[haven.id].tokens,812);
+  const report=await invoke(a.page,'local_usage',{mode:'refresh',query:{from:null,account:null,unassigned:false,model:null,hourly:false,page:0}});
+  assert.equal(report.logs.find(row=>row.input===701).accountId,haven.id);
+  assert.equal(report.logs.find(row=>row.input===23).accountId,null);
+  assert.equal(report.logs.filter(row=>row.input===701).length,1);
   const loginFile=join(dir,'Lin','default-codex','login.json');
   const login=JSON.parse(await readFile(loginFile,'utf8'));
   login.limits.primary.usedPercent=29;
