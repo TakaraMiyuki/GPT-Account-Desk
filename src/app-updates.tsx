@@ -80,7 +80,7 @@ export function UpdateReminder({update, view}: {update: ReturnType<typeof useApp
 export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppUpdates>; busy: boolean}) {
   const available = update.info?.available;
   const current = update.info?.currentVersion ?? version;
-  return <section id="pref-4" className="settings-card settings-update" aria-label="应用更新">
+  return <section id="pref-5" className="settings-card settings-update" aria-label="应用更新">
     <div className="settings-heading"><div className="section-icon"><Download size={19}/></div>
       <div><h3>应用更新</h3><p>当前版本 v{current}</p></div></div>
     <div className="settings-row">

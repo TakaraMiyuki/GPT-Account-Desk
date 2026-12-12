@@ -58,6 +58,91 @@ export interface UsageSource {
 
 export type QuotaSample = [at: number, shortUsed: number, shortReset: number | null, weekUsed: number, weekReset: number | null];
 
+export interface TeamQuotaWindow {
+  usedPercent: number;
+  durationMinutes: number | null;
+  resetsAt: number | null;
+}
+
+export interface TeamQuota {
+  windows: TeamQuotaWindow[];
+  resetCards: number | null;
+  nextCardExpiry: number | null;
+  cardExpiries: number[];
+  status: 'available' | 'limitReached' | 'workspaceLimited' | 'unknown';
+}
+
+export interface TeamObservation {
+  observedAt: number;
+  plan: string;
+  availability: 'unchecked' | 'available' | 'unavailable';
+  state: 'connected' | 'reauth' | 'unreachable' | 'identityMismatch';
+  quota: TeamQuota | null;
+  onlineVerifiedAt: number | null;
+  sourceUser: string;
+}
+
+export interface TeamAccount {
+  remoteId: string;
+  label: string;
+  plan: string;
+  owner: string;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  keyVersion: number | null;
+  identityKey: string | null;
+  hasSecret: boolean;
+  latest: TeamObservation | null;
+}
+
+export interface TeamEvent {
+  id: number;
+  kind: string;
+  accountId: string | null;
+  payload: unknown;
+  createdAt: number;
+}
+
+export interface TeamLink {
+  remoteId: string;
+  label: string;
+  plan: string;
+  owner: string;
+  revision: number;
+  hasSecret: boolean;
+}
+
+export interface TeamConflict {
+  localId: string;
+  remoteId: string;
+  label: string;
+  reason: 'local_changed' | 'different_credentials' | string;
+  remoteRevision: number;
+  resolution: 'local' | null;
+}
+
+export interface TeamView {
+  enabled: boolean;
+  configured: boolean;
+  serverUrl: string;
+  teamId: string;
+  deviceLabel: string;
+  shareAll: boolean;
+  autoImport: boolean;
+  excluded: string[];
+  credentialsConfigured: boolean;
+  keyVersion: number;
+  connected: boolean;
+  lastSyncAt: number | null;
+  lastError: string | null;
+  teamName: string | null;
+  userName: string | null;
+  accounts: TeamAccount[];
+  events: TeamEvent[];
+  conflicts: TeamConflict[];
+}
+
 export interface Account {
   id: string;
   number: string;
@@ -67,6 +152,7 @@ export interface Account {
   availability: Availability;
   unavailableSince?: number;
   reviewConfirmed?: boolean;
+  team?: TeamLink;
   rebind: Rebind;
   rebindDate: string;
   subscriptionPurchaseDate?: string;
@@ -85,7 +171,7 @@ export interface Account {
   linkProfile: string | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'team'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -121,6 +207,7 @@ export interface Unlocked {
   accounts: Account[];
   settings: Settings;
   accountFilters: AccountFilters;
+  team: TeamView;
   codexPath: string | null;
   deviceTrusted: boolean;
   manualOrder: boolean;

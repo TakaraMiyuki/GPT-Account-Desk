@@ -14,6 +14,7 @@ mod model;
 mod prices;
 mod quota;
 mod radar;
+mod team;
 mod updater;
 mod usage;
 mod usage_commands;
@@ -79,6 +80,7 @@ struct AppState {
     usage_scan: Mutex<()>,
     prices: prices::PriceStore,
     radar: radar::RadarStore,
+    team: team::TeamSync,
     clipboard: Mutex<Clipboard>,
     _instance: File,
 }
@@ -137,6 +139,7 @@ impl AppState {
             usage_scan: Mutex::new(()),
             prices: prices::PriceStore::new(directory.join("priceai-snapshots.json")),
             radar: radar::RadarStore::new(directory.join("prodclub-radar.json")),
+            team: team::TeamSync::new(directory),
             clipboard: Mutex::new(Clipboard::default()),
             _instance: file,
         })
@@ -153,11 +156,30 @@ impl AppState {
             .filter(|path| path.is_file())
             .map(|path| path.to_string_lossy());
         match &inner.current {
-            Some(vault) => json!({
-                "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": vault.book.accounts.iter().map(Account::view).collect::<Vec<_>>(),
-                "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
-                "usageSources": vault.book.usage_sources, "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order
-            }),
+            Some(vault) => {
+                let accounts: Vec<Value> = vault
+                    .book
+                    .accounts
+                    .iter()
+                    .map(|account| {
+                        let mut value = serde_json::to_value(account.view()).unwrap_or(Value::Null);
+                        if let Some(link) = self.team.link_for(account.info.id) {
+                            if let (Value::Object(map), Ok(link)) =
+                                (&mut value, serde_json::to_value(link))
+                            {
+                                map.insert("team".into(), link);
+                            }
+                        }
+                        value
+                    })
+                    .collect();
+                json!({
+                    "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": accounts,
+                    "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
+                    "usageSources": vault.book.usage_sources, "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
+                    "team": self.team.view()
+                })
+            }
             None => json!({
                 "phase": if self.path.exists() { "locked" } else { "new" },
                 "deviceTrusted": self.path.exists() && self.device_token.is_file()
@@ -399,6 +421,7 @@ async fn lock(app: AppHandle) -> Result<Value, String> {
     };
     state.cancel_active_login(None);
     state.clear_usage_cache();
+    state.team.stop();
     state.clear_clipboard(None);
     credential_window::close_all(&app);
     Ok(view)
@@ -523,6 +546,8 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         }
         vault.commit(&state.path, book)?;
         vault.activity();
+        state.team.clear_conflict(id);
+        state.team.unforce_local(id);
         (profile, exe)
     };
     let warning = match profile {
@@ -1158,6 +1183,10 @@ fn main() {
                         .await;
                 }
             });
+            let team_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                team::run(team_handle).await;
+            });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -1171,6 +1200,7 @@ fn main() {
                     if expired {
                         state.cancel_active_login(None);
                         state.clear_usage_cache();
+                        state.team.stop();
                         state.clear_clipboard(None);
                         credential_window::close_all(&handle);
                         let _ = handle.emit("vault-locked", ());
@@ -1238,13 +1268,21 @@ fn main() {
             usage_commands::local_usage,
             usage_commands::account_usage_totals,
             disconnect_codex,
-            refresh_accounts
+            refresh_accounts,
+            team::read_team,
+            team::save_team_config,
+            team::test_team_connection,
+            team::sync_team_now,
+            team::set_team_exclusion,
+            team::resolve_team_conflict
         ])
         .build(tauri::generate_context!());
     match app {
         Ok(app) => app.run(|handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                handle.state::<AppState>().clear_clipboard(None);
+                let state = handle.state::<AppState>();
+                state.team.stop();
+                state.clear_clipboard(None);
             }
         }),
         Err(error) => {

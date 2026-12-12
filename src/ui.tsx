@@ -3,7 +3,7 @@ import { presentDossier } from './dossier-motion';
 import {
   ArchiveRestore, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard,
   Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Monitor, Pin, Plus, RefreshCw, ShieldCheck,
-  Trash2, Unlink, X,
+  Trash2, Unlink, Users, X,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -232,12 +232,12 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
   </Modal>;
 }
 
-export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
+export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, teamExcluded, setTeamExclusion}:
   {account: Account; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
-    cancelLogin: () => void; copyLoginLink: () => void;}) {
+    cancelLogin: () => void; copyLoginLink: () => void; teamExcluded: boolean; setTeamExclusion: (excluded: boolean) => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
@@ -281,7 +281,9 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
 
       <div className={'detail-identity dossier-pass plan-'+planGroup(account)}>
         <span className="pass-mast"><Fingerprint size={18}/> Codex ID</span><AccountAvatar account={account}/>
-        <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/></div></div>
+        <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/>
+          {account.team && <Pill tone="blue" title={`团队共享：${account.team.label} · ${account.team.owner}${account.team.hasSecret ? ' · 凭据已加密' : ''}`}><Users size={11}/> 团队</Pill>}
+          {account.team?.hasSecret && <Pill tone="good" title="账号凭据已用团队密钥端到端加密"><ShieldCheck size={11}/> 加密凭据</Pill>}</div></div>
       </div>
       <div className="id-file-content">
       <section className="dossier-cover"><div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
@@ -363,6 +365,15 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
         </dl>
         {account.tags.length > 0 && <div className="row-chips wrap">{account.tags.map(tag => <Pill key={tag}>{tag}</Pill>)}</div>}
         <p className="note-text">{account.notes || '暂无备注'}</p>
+        {(account.team || teamExcluded) && <div className="team-share-panel">
+          <div className="team-share-copy"><span className="team-share-title"><Users size={15}/> 团队共享</span>
+            <small>{account.team
+              ? `${account.team.label} · 由 ${account.team.owner || '未知成员'} 共享${account.team.hasSecret ? ' · 凭据已加密' : ''}${teamExcluded ? '（当前已排除）' : ''}`
+              : '此账号当前已从团队同步中排除。'}</small></div>
+          <Button disabled={busyAny} onClick={() => setTeamExclusion(!teamExcluded)}>
+            {teamExcluded ? <Users size={15}/> : <Unlink size={15}/>}
+            {teamExcluded ? '恢复共享' : '从团队同步中排除'}</Button>
+        </div>}
         <div className="connection-actions">
           <Button onClick={() => mark('available')} disabled={busyAny}><Check size={16}/> 确认可用</Button>
           <Button onClick={() => mark('unavailable')} disabled={busyAny}><CircleAlert size={16}/> 标记不可用</Button>
@@ -443,8 +454,8 @@ function WindowSetting({busy}: {busy: boolean}) {
   </>;
 }
 
-export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard, theme, setTheme}:
-  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
+export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, teamCard, updateCard, theme, setTheme}:
+  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; teamCard: ReactNode; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
   const changed = Object.keys(settings).some(key => settings[key as keyof Settings] !== book.settings[key as keyof Settings]);
@@ -494,6 +505,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         <Button disabled={!!busy} onClick={restore}><ArchiveRestore size={16}/> 恢复备份</Button>
       </div></div>
     </section>
+    {teamCard}
     {updateCard}</div>
   </div>;
 }
