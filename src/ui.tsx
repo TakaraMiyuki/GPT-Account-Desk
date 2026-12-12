@@ -1,4 +1,5 @@
 import { ProductMark } from './product-mark';
+import { LocalLoginBadge } from './local-login';
 import { presentDossier } from './dossier-motion';
 import {
   ArchiveRestore, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard,
@@ -9,7 +10,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage,
-  planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
+  manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
 import { AccessPass } from './access-pass';
@@ -281,7 +282,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
 
       <div className={'detail-identity dossier-pass plan-'+planGroup(account)}>
         <span className="pass-mast"><Fingerprint size={18}/> Codex ID</span><AccountAvatar account={account}/>
-        <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/>
+        <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><LocalLoginBadge account={account}/><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/>
           {account.team && <Pill tone="blue" title={`团队共享：${account.team.label} · ${account.team.owner}${account.team.hasSecret ? ' · 凭据已加密' : ''}`}><Users size={11}/> 团队</Pill>}
           {account.team?.hasSecret && <Pill tone="good" title="账号凭据已用团队密钥端到端加密"><ShieldCheck size={11}/> 加密凭据</Pill>}</div></div>
       </div>
@@ -513,8 +514,11 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
       <details className="settings-help"><summary>如何连接账号</summary><p>找到 Codex CLI 后，在账号详情中点「连接 Codex」，再使用该账号的邮箱完成浏览器授权。</p></details>
     </section>
     <section id="pref-3" className="settings-card" aria-label="加密备份"><div className="settings-heading"><div className="section-icon"><ArchiveRestore size={19}/></div><h3>加密备份</h3></div>
+      <div className="settings-row"><span className="path-info"><strong>手动状态</strong>
+        <small>共 {book.accounts.length} 个账号</small></span>
+        <strong>{manualStatusSummary(book.accounts)}</strong></div>
       <div className="settings-row"><span className="path-info"><strong>本地加密文件</strong>
-        <small>备份包含账号资料和凭据。迁移后可逐个重新连接 Codex。</small></span><div className="row-chips wrap">
+        <small>保存账号资料、凭据、手动状态和核验时间。换机后需重新连接 Codex。</small></span><div className="row-chips wrap">
         <Button disabled={!!busy} onClick={exportBackup}><ArrowDownToLine size={16}/> 导出备份</Button>
         <Button disabled={!!busy} onClick={restore}><ArchiveRestore size={16}/> 恢复备份</Button>
       </div></div>

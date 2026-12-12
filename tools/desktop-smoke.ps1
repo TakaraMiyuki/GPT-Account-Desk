@@ -68,8 +68,8 @@ try {
     node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $fixture $data
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the synthetic test vault.' }
 
+    $env:CODEX_HOME = Join-Path $data 'default-codex'
     if ($Scenario -eq 'DefaultLogs') {
-        $env:CODEX_HOME = Join-Path $data 'default-codex'
         $sessions = Join-Path $env:CODEX_HOME 'sessions'
         [void][IO.Directory]::CreateDirectory($sessions)
         Copy-Item -LiteralPath (Join-Path $data 'fixture-sessions-atlas/rollout-synthetic-a.jsonl') -Destination $sessions

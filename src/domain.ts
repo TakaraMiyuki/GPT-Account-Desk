@@ -307,6 +307,12 @@ export function connectionState(account: Account): ConnectionState | undefined {
 }
 
 export const isManuallyUnavailable = (account: Account) => account.availability === 'unavailable';
+export function manualStatusSummary(accounts: Account[]) {
+  const counts = {available: 0, unavailable: 0, unchecked: 0};
+  for (const account of accounts) counts[account.availability]++;
+  return `可用 ${counts.available} · 不可用 ${counts.unavailable} · 待核验 ${counts.unchecked}`;
+}
+
 export const isManuallyConfirmed = (account: Account) => account.reviewConfirmed && account.availability === 'available';
 
 export function needsAttention(account: Account): boolean {

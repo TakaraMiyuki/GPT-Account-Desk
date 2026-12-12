@@ -58,6 +58,8 @@ try {
         'Dev' {
             $data = Join-Path $root ".qa\dev-$Port"
             $webview = $env:WEBVIEW2_USER_DATA_FOLDER
+            $previousCodexHome = $env:CODEX_HOME
+            $env:CODEX_HOME = Join-Path $data 'default-codex'
             $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $data 'webview'
             try {
                 [void][IO.Directory]::CreateDirectory($data)
@@ -72,6 +74,7 @@ try {
                 npm.cmd @tauriArgs -- -- --data-dir $data
                 Assert-Exit 'Tauri dev'
             } finally {
+                $env:CODEX_HOME = $previousCodexHome
                 $env:WEBVIEW2_USER_DATA_FOLDER = $webview
             }
         }
