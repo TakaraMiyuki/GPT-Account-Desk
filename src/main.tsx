@@ -8,11 +8,12 @@ import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, DetailedFilters, effectiveStatus, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
-  needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, type TeamConflict, type TeamView, Unlocked,
+  manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, type TeamConflict, type TeamView, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
 import { AccountAvatar } from './account-avatar';
+import { LocalAccount, LocalLoginBadge, useLocalLogin } from './local-login';
 import { AccountReceipt } from './account-receipt';
 import { QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { useRowReorder } from './reorder';
@@ -313,6 +314,7 @@ function App() {
 
   const current = useMemo(() => book?.phase === 'unlocked'
     ? {...book, accounts: withTeamUsage(book.accounts, book.team)} : null, [book]);
+  const localLogin = useLocalLogin(current, busy === 'switch-desktop');
   const usageKey = usageScope(current);
   const usageCache = useMemo(createUsageCache, [usageKey]);
   const accounts = current?.accounts ?? [];
@@ -351,6 +353,7 @@ function App() {
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
   async function refresh(ids?: string[], automatic = false) {
+    if (!automatic) localLogin.refresh();
     if (!installReady) {
       if (!automatic) setNotice({text: '请先在设置中选择 Codex CLI。', error: true});
       return;
@@ -578,7 +581,8 @@ function App() {
 
   async function save(input: AccountInput) {
     if (!current) return;
-    const result = await perform('save', () => invoke<Saved>('save_account', {account: input}));
+    const {editVersion, ...account} = input;
+    const result = await perform('save', () => invoke<Saved>('save_account', {account, editVersion}));
     if (!result) return;
     setBook(result.snapshot); setEditing(null); setActiveId(result.id); setNotice({text: '账号已保存。'});
   }
@@ -684,7 +688,8 @@ function App() {
       return invoke<Snapshot | null>('restore_backup', {password});
     }, result => {
       if (result?.phase === 'unlocked') {
-        resetView(); setSavedFilters(restoredFilters(result.accountFilters)); applySnapshot(result); setNotice({text: '加密备份已恢复。'});
+        resetView(); setSavedFilters(restoredFilters(result.accountFilters)); applySnapshot(result);
+        setNotice({text: `已恢复加密备份。手动状态 · ${manualStatusSummary(result.accounts)}`});
       }
     });
   }
@@ -733,10 +738,12 @@ function App() {
 
   const updateAction = current && update.info?.available && page !== 'settings' &&
     <Button onClick={() => go('settings')}><ArrowDown size={14}/> 新版本 v{update.info.available.version}</Button>;
-  const frame = desktop ? <WindowFrame unlocked={!!current} action={updateAction}/> : null;
+  const frame = desktop ? <WindowFrame unlocked={!!current} action={updateAction}>{localLogin.status}</WindowFrame> : null;
   if (!book) return <>{frame}<p className="loading" role="status">{gateError || '正在打开账号簿…'}</p></>;
-  if (compact) return <CompactPass accounts={accounts} now={quotaNow} selectedId={passId} select={setPassId}
-    locked={!current} refreshing={refreshing} refresh={installReady && !busy ? id=>void refresh([id]) : undefined} expand={() => void changeMode(false)} error={notice?.error ? notice.text : undefined}/>;
+  if (compact) return <LocalAccount.Provider value={localLogin.accountId}>
+    <CompactPass accounts={accounts} now={quotaNow} selectedId={passId} select={setPassId}
+      locked={!current} refreshing={refreshing} refresh={installReady && !busy ? id=>void refresh([id]) : undefined} expand={() => void changeMode(false)} error={notice?.error ? notice.text : undefined}/>
+  </LocalAccount.Provider>;
   if (!current) return <NoticeContext.Provider value={alert}>{frame}<Gate key={book.phase} create={book.phase === 'new'} working={!!busy} error={gateError} onUnlock={unlock}
     trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}
     {update.installing && <UpdateInProgress/>}</NoticeContext.Provider>;
@@ -754,7 +761,7 @@ function App() {
     {label: '待复核', count: attention.length, icon: Hourglass, tone: 'gold', action: () => go('review')},
   ];
 
-  return <NoticeContext.Provider value={alert}>{frame}<div className="shell">
+  return <LocalAccount.Provider value={localLogin.accountId}><NoticeContext.Provider value={alert}>{frame}<div className="shell">
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
@@ -814,7 +821,9 @@ function App() {
           trust={trusted => void run('trust', () => invoke<Snapshot>('trust_device', {trusted}), result => {
             applySnapshot(result); setNotice({text: trusted ? '已信任此设备。' : '已撤销此设备的信任。'});
           })}
-          exportBackup={() => void run('export', () => invoke<boolean>('export_backup'), result => { if (result) setNotice({text: '加密备份已导出。'}); })}
+          exportBackup={() => void run('export', () => invoke<boolean>('export_backup'), result => {
+            if (result) setNotice({text: `已导出加密备份。手动状态已校验 · ${manualStatusSummary(current.accounts)}`});
+          })}
           restore={() => setConfirmation('restore')}/> : <section className="table-card" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
           <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{displayRows.length}</span></h2>
             {page === 'accounts' && <p>{hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可在同一套餐内排序。'}</p>}</div>
@@ -875,6 +884,7 @@ function App() {
                   onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
                 <AccountAvatar account={row}/>
                 <span className="table-id"><strong>{row.email}</strong><small>{row.number}
+                  <LocalLoginBadge account={row}/>
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
                   <UsageBadge usage={row.teamUsage}/>
                   {row.tags[0] ? ' · ' + row.tags[0] : ''}
@@ -943,7 +953,7 @@ function App() {
     {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
     {!update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
       <UpdateReminder update={update} view={() => go('settings')}/>}
-  </div></NoticeContext.Provider>;
+  </div></NoticeContext.Provider></LocalAccount.Provider>;
 }
 
 function Filter({label, value, options, onChange}: {label: string; value: string; options: Record<string, string>; onChange: (value: string) => void}) {

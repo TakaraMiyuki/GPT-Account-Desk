@@ -3,6 +3,44 @@
 .window-frame:has(~ .shell) .window-drag {margin-left:148px;pointer-events:auto;}
 .window-frame:has(~ .shell) :is(.window-controls,.button) {pointer-events:auto;}
 .window-controls {background:var(--canvas);border-radius:0 0 0 12px;}
+.window-frame .local-login-status {
+  display:flex; align-items:center; align-self:center; gap:5px;
+  min-width:0; max-width:32vw; padding:4px 8px; border:0; border-radius:5px;
+  background:var(--canvas); color:var(--muted); font-size:11px; white-space:nowrap; pointer-events:auto;
+}
+.local-login-status:hover {background:var(--subtle);}
+.local-login-status span {overflow:hidden; text-overflow:ellipsis; color:var(--ink); font-weight:600;}
+.local-login-badge {
+  display:inline-flex; align-items:center; padding:1px 5px; white-space:nowrap;
+  background:#dcf4eb; color:#126047; border-radius:5px; font:650 10px/1.45 var(--display); letter-spacing:0;
+}
+.table-id .local-login-badge,.value-panel .local-login-badge {margin-left:6px;background:#08765d;color:#fff;}
+:is(.table-scroller,.value-panel) tr:has(.local-login-badge) {
+  --login-fill:#e0f6ee;
+  --login-edge:#0a9475;
+}
+:is(.table-scroller,.value-panel) tr:has(.local-login-badge):hover {
+  --login-fill:#d1f1e5;
+}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr:has(.local-login-badge) {
+  border-color:#79c8af;
+  border-left-color:var(--login-edge);
+  background:linear-gradient(105deg,var(--login-fill),#f1fbf8);
+}
+:is(.table-scroller[data-cards="false"],.value-panel) tr:has(.local-login-badge) > td {
+  background:var(--login-fill);
+}
+:is(.table-scroller[data-cards="false"],.value-panel) tr:has(.local-login-badge) > td:first-child {
+  background-image:linear-gradient(to right,var(--login-edge) 4px,transparent 4px);
+}
+.table-scroller[data-cards="false"] tr.selected-row:has(.local-login-badge) > td {
+  background-color:var(--accent-soft);
+}
+.pass-mount > .local-login-badge {
+  position:absolute; top:-9px; left:8px; z-index:3; pointer-events:none;
+  background:#b5f1de; color:#124839; box-shadow:0 1px 4px #112c3b24;
+}
+.compact-grip .local-login-badge {color:#aaf4d9; background:#15463f; letter-spacing:0;}
 .shell {--rail-width:148px;grid-template-columns:var(--rail-width) minmax(0,1fr);min-height:100dvh;}
 .window-frame~.shell {--window-inset:0px;}
 .shell .workspace {min-height:100dvh;background:var(--canvas);}

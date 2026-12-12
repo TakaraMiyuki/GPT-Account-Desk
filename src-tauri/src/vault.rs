@@ -98,6 +98,36 @@ impl Vault {
         Ok(key)
     }
 
+    // A keyed token detects same-second edits (including password-only edits)
+    // without exposing a reusable password hash or the Codex observation state.
+    pub fn edit_version(&self, account: &crate::model::Account) -> Result<String, String> {
+        use hmac::{Hmac, Mac};
+        let key = self.subkey(b"account-desk-editor-v1")?;
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_ref())
+            .map_err(|_| "无法生成编辑版本。")?;
+        let mut info = account.info.clone();
+        info.tracked_quota = None;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&(info, &account.password, &account.totp))
+                .map_err(|_| "无法读取账号版本。")?,
+        );
+        mac.update(&bytes);
+        Ok(data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes()))
+    }
+
+    pub fn check_edit_version(
+        &self,
+        account: &crate::model::Account,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        if Some(self.edit_version(account)?.as_str()) != expected {
+            return Err(
+                "编辑期间账号已更新。请保留需要的修改，关闭编辑器后重新打开并核对。".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn new(password: &str) -> Result<Self, String> {
         if password.chars().count() < 12 || password.len() > 1024 {
             return Err("主密码至少需要 12 个字符，且不能超过 1024 字节。".into());
@@ -119,18 +149,18 @@ impl Vault {
         }
         let salt = contents[MAGIC.len()..MAGIC.len() + 16].try_into().unwrap();
         let key = derive_key(password, &salt)?;
-        Self::decrypt(contents, key)
+        Self::decrypt(&contents, key)
     }
 
     pub fn from_device(path: &Path, token: &Path) -> Result<Self, String> {
-        Self::decrypt(read_file(path)?, crate::device::load(token)?)
+        Self::decrypt(&read_file(path)?, crate::device::load(token)?)
     }
 
     pub fn remember_device(&self, path: &Path) -> Result<(), String> {
         crate::device::remember(path, &self.key)
     }
 
-    fn decrypt(contents: Vec<u8>, key: Zeroizing<[u8; 32]>) -> Result<Self, String> {
+    fn decrypt(contents: &[u8], key: Zeroizing<[u8; 32]>) -> Result<Self, String> {
         if contents.len() < HEADER + 16 || !contents.starts_with(MAGIC) {
             return Err("文件格式无效，或版本暂不支持。".into());
         }
@@ -165,7 +195,7 @@ impl Vault {
         })
     }
 
-    pub fn write(&self, path: &Path, book: &Book) -> Result<(), String> {
+    fn encrypt(&self, book: &Book) -> Result<Vec<u8>, String> {
         let clear = Zeroizing::new(serde_json::to_vec(book).map_err(|_| "无法编码账号资料。")?);
         let mut nonce = [0; 12];
         OsRng.fill_bytes(&mut nonce);
@@ -188,7 +218,70 @@ impl Vault {
         if output.len() as u64 > MAX_BYTES {
             return Err("加密库已超过首版文件大小上限。".into());
         }
-        write_atomic(path, &output)
+        Ok(output)
+    }
+
+    pub fn write(&self, path: &Path, book: &Book) -> Result<(), String> {
+        write_atomic(path, &self.encrypt(book)?)
+    }
+
+    pub fn export_backup(&self, path: &Path) -> Result<(), String> {
+        let mut backup = self.book.clone();
+        for row in &mut backup.accounts {
+            row.link = None;
+        }
+        let bytes = self.encrypt(&backup)?;
+        drop(backup);
+
+        // Verify each account before replacing an existing backup, even if totals match.
+        let decoded = Self::decrypt(&bytes, self.key.clone())?;
+        let manual_state = |row: &crate::model::Account| {
+            let info = &row.info;
+            (
+                info.id,
+                info.availability,
+                info.unavailable_since,
+                info.review_confirmed,
+                info.verified_at,
+                info.updated_at,
+            )
+        };
+        if decoded.book.accounts.iter().any(|row| row.link.is_some())
+            || self.book.accounts.iter().map(manual_state).ne(decoded
+                .book
+                .accounts
+                .iter()
+                .map(manual_state))
+        {
+            return Err("账号备份校验失败，未写入备份文件。".into());
+        }
+        write_atomic(path, &bytes)
+    }
+
+    pub fn prepare_restore(&mut self, current: Option<&Self>) -> Result<(), String> {
+        // Only local authorizations may come from the destination. Keep all manual fields from the backup.
+        let mut linked: std::collections::HashMap<_, _> = current
+            .into_iter()
+            .flat_map(|vault| &vault.book.accounts)
+            .filter_map(|old| {
+                old.link
+                    .as_ref()
+                    .map(|link| (old.info.id, (&old.info.email, link)))
+            })
+            .collect();
+        for row in &mut self.book.accounts {
+            row.link = None;
+            if let Some((email, link)) = linked.get(&row.info.id) {
+                if email.eq_ignore_ascii_case(&row.info.email) {
+                    row.link = Some((*link).clone());
+                    linked.remove(&row.info.id);
+                }
+            }
+        }
+        if !linked.is_empty() {
+            return Err("该备份会覆盖已连接的账号。请先断开这些账号的 Codex 连接。".into());
+        }
+        Ok(())
     }
 
     pub fn commit(&mut self, path: &Path, book: Book) -> Result<(), String> {
@@ -275,6 +368,89 @@ mod tests {
         *contents.last_mut().unwrap() ^= 1;
         fs::write(&path, contents).unwrap();
         assert!(key.read::<Vec<String>>(&path).is_none());
+    }
+
+    #[test]
+    fn encrypted_backup_restores_three_disabled_accounts_and_manual_reviews() {
+        use Availability::{Available, Unavailable, Unchecked};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("backup.vault");
+        let path = dir.path().join("accounts.vault");
+        let password = "Synthetic backup test!";
+        let mut source = Vault::new(password).unwrap();
+        let statuses = [Unavailable, Available, Unavailable, Unchecked, Unavailable];
+        for (index, status) in statuses.iter().copied().enumerate() {
+            let (mut rows, _) = crate::import::plan(
+                &format!("test{index}@example.com----mock----"),
+                &source.book.accounts,
+                &Default::default(),
+            )
+            .unwrap();
+            let mut row = rows.pop().unwrap();
+            let time = 100 + index as u64;
+            row.info.availability = status;
+            row.info.review_confirmed = status == Available;
+            row.info.verified_at = (status != Unchecked).then_some(time);
+            // The last disabled account predates the dedicated disable timestamp.
+            row.info.unavailable_since = (status == Unavailable && index != 4).then_some(time - 10);
+            source.book.accounts.push(row);
+        }
+        let profile = uuid::Uuid::new_v4();
+        source.book.accounts[0].link = Some(
+            serde_json::from_value(serde_json::json!({
+                "profile": profile, "email": "test0@example.com",
+                "observation": {"state":"connected", "checkedAt":120}
+            }))
+            .unwrap(),
+        );
+        let expected: Vec<_> = source
+            .book
+            .accounts
+            .iter()
+            .map(|row| serde_json::to_value(&row.info).unwrap())
+            .collect();
+        let check = |vault: &Vault| {
+            assert_eq!(
+                vault
+                    .book
+                    .accounts
+                    .iter()
+                    .filter(|row| row.is_manually_unavailable())
+                    .count(),
+                3
+            );
+            assert_eq!(
+                vault
+                    .book
+                    .accounts
+                    .iter()
+                    .map(|row| serde_json::to_value(&row.info).unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        };
+        source.export_backup(&file).unwrap();
+        let mut incoming = Vault::from_file(&file, password).unwrap();
+        assert!(incoming.book.accounts.iter().all(|row| row.link.is_none()));
+        incoming.prepare_restore(None).unwrap();
+        incoming.write(&path, &incoming.book).unwrap();
+        check(&Vault::from_file(&path, password).unwrap());
+
+        // A newer local edit must not overwrite any backed-up manual state.
+        source.book.accounts[0].info.availability = Available;
+        source.book.accounts[0].info.unavailable_since = None;
+        source.book.accounts[0].info.review_confirmed = true;
+        incoming.prepare_restore(Some(&source)).unwrap();
+        source.commit(&path, incoming.book).unwrap();
+        let restored = Vault::from_file(&path, password).unwrap();
+        check(&restored);
+        assert_eq!(
+            restored.book.accounts[0].link.as_ref().unwrap().profile,
+            profile
+        );
+        let mut conflict = Vault::from_file(&file, password).unwrap();
+        conflict.book.accounts[0].info.email = "different@example.com".into();
+        assert!(conflict.prepare_restore(Some(&restored)).is_err());
     }
 
     #[test]

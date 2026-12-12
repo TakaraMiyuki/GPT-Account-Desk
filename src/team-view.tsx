@@ -283,12 +283,14 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
         const pending = conflict.resolution === 'local';
         return <li key={conflict.localId}>
           <div className="team-conflict-copy"><strong>{local?.email || conflict.label}</strong>
-            <span>{conflict.reason === 'local_changed'
+            <span>{conflict.reason === 'restored'
+              ? '恢复的备份与同步记录不同，已暂停上传，请核对团队版本。'
+              : conflict.reason === 'local_changed'
               ? '团队凭据已更新，本地也有修改。'
               : '本地已有同账号，但凭据与团队不同。'}</span>
             <small>{local ? `${local.number} · ` : ''}团队版本修订 {conflict.remoteRevision}</small></div>
           <div className="team-conflict-actions">
-            <Button disabled={!!busy || pending} onClick={() => resolveConflict(conflict, 'team')}>
+            <Button disabled={!!busy || pending || !team.autoImport} title={team.autoImport ? undefined : '请先启用自动导入完整账号'} onClick={() => resolveConflict(conflict, 'team')}>
               采用团队版本</Button>
             <Button kind="primary" disabled={!!busy || pending || !team.shareAll || !team.uploadSecrets}
               title={team.shareAll && team.uploadSecrets ? undefined : '请先启用共享全部账号和发送加密凭据'}

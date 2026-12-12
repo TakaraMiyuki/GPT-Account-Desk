@@ -53,6 +53,8 @@ pub struct RemoteLinkState {
     #[serde(default)]
     pub fingerprint: String,
     #[serde(default)]
+    pub restore_pending: bool,
+    #[serde(default)]
     pub synced_at: u64,
 }
 

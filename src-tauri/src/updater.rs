@@ -11,6 +11,7 @@ use std::{
 use tauri::State;
 
 const RELEASES: &str = "https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/latest";
+const TAG_PAGE: &str = "https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/tag/";
 const API: &str = "https://api.github.com/repos/TakaraMiyuki/GPT-Account-Desk/releases";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const EXE: &str = "Account Desk.exe";
@@ -133,8 +134,39 @@ async fn latest(client: &Client) -> Result<Release, String> {
         .send()
         .await
         .map_err(|_| NETWORK_ERROR)?;
+    if matches!(response.status().as_u16(), 403 | 429) {
+        // The public latest-release link resolves without using the REST API quota.
+        // Only API metadata supplies the asset digest required for in-app installation.
+        let limited = format!(
+            "GitHub 更新接口返回 HTTP {}，暂时无法确认最新版本。可打开发布页查看。",
+            response.status().as_u16()
+        );
+        let page = client
+            .head(RELEASES)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|_| limited.clone())?;
+        let tag = page.url().as_str().strip_prefix(TAG_PAGE);
+        let tag = tag
+            .filter(|tag| page.status().is_success() && stable_tag(tag))
+            .ok_or(limited)?;
+        return Ok(Release {
+            tag_name: tag.to_owned(),
+            prerelease: false,
+            draft: false,
+            body: Some("GitHub 更新接口暂不可用。已通过正式发布页确认版本，可点击「打开 GitHub 发布页」下载 Windows x64 安装包。".into()),
+            assets: Vec::new(),
+        });
+    }
     let body = read_body(response, 512 * 1024).await?;
     serde_json::from_slice(&body).map_err(|_| "无法识别 GitHub 发布信息。".into())
+}
+
+fn stable_tag(tag: &str) -> bool {
+    tag.strip_prefix('v')
+        .and_then(|value| Version::parse(value).ok())
+        .is_some_and(|version| version.pre.is_empty())
 }
 
 async fn download_package(client: &Client, asset: &Asset, digest: &str) -> Result<Vec<u8>, String> {
@@ -359,6 +391,15 @@ mod tests {
         .is_err());
         let wrong_machine = tempfile::tempdir().unwrap();
         assert!(stage_package(make_zip(DLL, [0x4c, 0x01]), wrong_machine.path()).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "checks the public Windows release, including when the API is rate-limited"]
+    async fn resolves_the_public_stable_version() {
+        let release = latest(&github_client().unwrap()).await.unwrap();
+        assert!(stable_tag(&release.tag_name));
+        assert!(!release.draft && !release.prerelease);
+        println!("Latest public release: {}", release.tag_name);
     }
 
     #[tokio::test]

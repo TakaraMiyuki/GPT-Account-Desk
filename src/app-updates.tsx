@@ -18,16 +18,17 @@ export function useAppUpdates(enabled: boolean) {
     try { return localStorage.getItem(dismissedUpdateKey); } catch { return null; }
   });
   const operation = useRef(false);
-  const check = useCallback(async (manual = false) => {
+  const check = useCallback(async () => {
     if (operation.current) return;
     operation.current = true;
     setChecking(true);
-    if (manual) setError('');
+    setError('');
     try {
       setInfo(await invoke<UpdateInfo>('check_update'));
       setError('');
     } catch (reason) {
-      if (manual) setError(errorText(reason));
+      setInfo(undefined);
+      setError(errorText(reason));
     } finally {
       setChecking(false);
       operation.current = false;
@@ -85,8 +86,8 @@ export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppU
       <div><h3>应用更新</h3><p>当前版本 v{current}</p></div></div>
     <div className="settings-row">
       <span role="status">{update.checking ? '正在检查更新…' : available ? '发现新版本 v' + available.version
-        : update.info ? '已是最新版本' : '点击检查更新'}</span>
-      <Button disabled={busy || update.checking || update.installing} onClick={() => void update.check(true)}>
+        : update.info ? '已是最新版本' : update.error ? '未能确认最新版本' : '点击检查更新'}</span>
+      <Button disabled={busy || update.checking || update.installing} onClick={() => void update.check()}>
         <RefreshCw size={15} className={update.checking ? 'spin' : ''}/> 检查更新
       </Button>
     </div>

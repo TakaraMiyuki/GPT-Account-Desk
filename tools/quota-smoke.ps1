@@ -13,11 +13,13 @@ node tools/quota-smoke.mjs fixture $data
 if ($LASTEXITCODE -ne 0) { throw 'Cannot generate synthetic test data.' }
 $oldBrowserArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $oldBrowserDir = $env:WEBVIEW2_USER_DATA_FOLDER
+$previousCodexHome = $env:CODEX_HOME
 
 function Invoke-QuotaTest($program, $phase) {
     $endpoint = "http://127.0.0.1:$Port"
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1"
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $run $phase
+    $env:CODEX_HOME = Join-Path $run 'default-codex'
     $app = Start-Process -FilePath $program -ArgumentList '--data-dir', ('"' + $data + '"') -PassThru -WindowStyle Hidden
     try {
         $connected = $false
@@ -49,4 +51,5 @@ try {
 } finally {
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $oldBrowserArgs
     $env:WEBVIEW2_USER_DATA_FOLDER = $oldBrowserDir
+    $env:CODEX_HOME = $previousCodexHome
 }

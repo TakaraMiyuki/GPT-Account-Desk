@@ -33,7 +33,10 @@ Caddy/TLS → account-desk-server (Axum + SQLite + SSE)
 - 网络全部在 Rust 侧；WebView 只 invoke/listen。
 - 客户端 supervisor 只在解锁时运行，锁定立即停止并清空 token/团队密钥。
 - 每轮同步先请求 `GET /v1/team` 核对团队 ID 和协议版本，再拉取变更。修改显示名和删除共享记录前也会核对身份。
-- 每 5 秒轮询。每 20 秒或手动同步时先刷新账号再上传，只上报本机对匹配邮箱的新观测。失败后按 5、10、20、40、60 秒退避，手动同步立即唤醒。未连接 Codex 的导入副本不会覆盖团队额度。
+- 默认约每 5 秒检查团队信息、标记和事件。约每 20 秒先拉取团队快照，再按权限检查要上传的变更。连续相同的额度观测会跳过。未连接 Codex 的导入副本不会覆盖团队额度。桌面端当前使用轮询，服务端另提供 SSE 接口。
+- 解锁、保存团队配置、修改共享排除项、修改显示名、删除团队记录、选择“保留本地并上传”和点击“立即同步”会请求提前执行一轮。调度器空闲时约每秒检查一次请求，同一轮前的多次请求会合并。普通编辑和状态变更等待上传周期。连续失败后按 5、10、20、40、60 秒退避，主动请求可提前重试。
+- 确认登录或切换时单独异步上报本人的标记，不等待下一次上传。上报失败不拦截登录，也不重放旧意向。只打开详情、取消确认或刷新额度都不会改标记。
+- Codex 额度采集有独立的刷新周期，默认智能模式约 5 分钟，可选 15、30 或 60 分钟。客户端每 15 秒检查到期条件，回到前台、窗口聚焦、网络恢复也会检查。自动采集间隔至少 60 秒，缺额度、暂时无法连接、额度窗口已重置时可提前尝试。团队刷新只同步已有观测。
 - 新服务端通过 capabilities 声明 memberUsageV1 与 secretBatchV1。常规轮询只同步标记、事件和需要的元数据，按修订批量读取密文。旧服务端沿用 v2 全量凭据请求，不发送登录标记。
 - 保存设置时，令牌和团队密钥绑定到服务器地址与团队 ID。更换任一项需重新填写令牌，启用自动导入还需填写新团队的密钥。
 - 服务器写事务 `BEGIN IMMEDIATE`，密文更新用 `baseRevision` 做 CAS，冲突返回 409。
@@ -60,6 +63,9 @@ AAD = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision 
 - 服务器只收到 `{ nonce, ciphertext }`；AAD 绑定团队/账号/revision/keyVersion。
 - 带密文创建 revision=1；更新必须匹配 baseRevision 后 revision+1。
 - 客户端用凭据包 SHA-256 指纹判断本地是否修改；远端更新时只覆盖“本地干净”的账号。
+- 恢复旧账号库前，把与上次同步基线不一致的已关联凭据标记为待核对，持久化后再替换账号库。即使修订号没变也重新比对，存在差异时暂停上传。只发送凭据的客户端只获取版本信息，可选择保留本地，采用团队内容前需启用自动导入。
+- 编辑器保留打开时的账号版本。保存前在同一把锁内校验，状态或凭据已改变时保留表单并提示重新核对。额度观测变化不会阻止编辑。
+- 新凭据包保留停用起点和人工复核结果。旧包缺少停用起点时优先沿用已有停用时间，再回退到发送端核验或更新时间。缺少复核字段时沿用本机原有规则。
 - 冲突处理绑定用户确认的账号和修订号。“保留本地并上传”用该修订号作为 `baseRevision`。团队版本再变更时需要重新确认。
 - `canDelete` 由服务端按角色与创建者 ID 计算。
 - 团队显示名可自助修改；显示名只影响展示，权限/加密身份仍使用不可变用户 UUID。
@@ -90,8 +96,8 @@ AAD = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision 
 
 ## 验证
 
-- server：`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（3 protocol + 15 API）。
-- client：`./tools/dev.ps1 -Task Check`（53 passed / 1 ignored）、`-Task Build`、`desktop-smoke.ps1 -Scenario Team`。
+- server：`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（3 protocol + 16 API）。
+- client：`./tools/dev.ps1 -Task Check`（57 passed / 2 ignored）、`-Task Build`、`desktop-smoke.ps1 -Scenario Team`。
 - `node tools/team-pair-smoke.mjs` 使用调试版服务端和两个发布版桌面进程进行本地联调，具体步骤见[开发手册](DEVELOPMENT.md)。
 - Team 冒烟覆盖团队校验、密文上传、自动导入、冲突解决、修改显示名、仅删除共享记录和关闭同步。测试检查请求中没有明文密码、TOTP、完整邮箱或备注。
 - TeamLive 场景需要专用测试服务和模拟账号。当前版本的双端验证在本机完成，公网多机试点待验证。
