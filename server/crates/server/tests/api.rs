@@ -202,6 +202,47 @@ async fn dedup_retains_newest_observation_even_if_received_first() {
 }
 
 #[tokio::test]
+async fn same_timestamp_status_can_return_to_an_earlier_value() {
+    let s = spawn().await;
+    let id = remote_id();
+    create_account(&s, &id).await;
+    let time = account_desk_protocol::now_seconds();
+    let sample = |status: &str| {
+        json!({
+            "accountId": id, "observedAt": time, "plan":"plus",
+            "availability":status, "state":"connected"
+        })
+    };
+    for (status, expected) in [
+        ("available", 1),
+        ("available", 0),
+        ("unavailable", 1),
+        ("available", 1),
+        ("available", 0),
+    ] {
+        let response = observations(&s, json!({"observations":[sample(status)]})).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["accepted"],
+            expected
+        );
+        let rows = db::list_accounts(&s.pool, &s.team_id, false, None)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].latest.as_ref().unwrap().availability, status);
+    }
+    let round_trip =
+        json!({"observations":[sample("unavailable"),sample("available"),sample("unavailable")]});
+    for expected in [3, 0] {
+        let response = observations(&s, round_trip.clone()).await;
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["accepted"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn incremental_secrets_and_read_only_permissions() {
     let s = spawn().await;
     let id = remote_id();

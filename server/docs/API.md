@@ -162,7 +162,7 @@ Add `?include=secret` to include the opaque `secret` envelope for every account 
 - `state`: `connected | reauth | unreachable | identityMismatch`.
 - `quota.status`: `available | limitReached | workspaceLimited | unknown`.
 - Unknown fields are rejected (including any accidental credential field).
-- Returns `{ "accepted": n }` counting newly stored rows. Repeating the same observation for a member is a no-op while the row is retained. Differing observations in the same second remain distinct.
+- Returns `{ "accepted": n }` counting newly stored rows. For each member, account and observation timestamp, the service skips consecutive duplicates and exact replays of the most recent batch sequence. A status change from available to unavailable and back to available records both transitions, even at the same timestamp.
 
 ## GET /v1/events?since={id}&limit={n}
 

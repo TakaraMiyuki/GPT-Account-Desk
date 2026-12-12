@@ -689,6 +689,63 @@ pub async fn delete_account(
     Ok(event)
 }
 
+// A member can change a manual status repeatedly without refreshing quota.
+// Compare only the tail for each timestamp. Matching any historical row would
+// discard the last A of A -> B -> A. Preserve idempotence for whole batches.
+type ObservationData = (String, String, String, Option<String>, Option<i64>);
+
+async fn observation_changes(
+    tx: &mut Transaction<'_, Sqlite>,
+    team_id: &str,
+    user_id: &str,
+    uploads: &[ObservationUpload],
+) -> Result<Vec<Option<ObservationData>>, ApiError> {
+    let mut changes = vec![None; uploads.len()];
+    let mut groups = std::collections::HashMap::<_, Vec<(usize, ObservationData)>>::new();
+    for (index, row) in uploads.iter().enumerate() {
+        let data = (
+            row.plan.trim().to_owned(),
+            row.availability.clone(),
+            row.state.clone(),
+            row.quota
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(ApiError::internal)?,
+            row.online_verified_at,
+        );
+        let group = groups
+            .entry((&row.account_id, row.observed_at))
+            .or_default();
+        if group.last().is_none_or(|(_, last)| *last != data) {
+            group.push((index, data));
+        }
+    }
+    for ((account, time), group) in groups {
+        let history = sqlx::query_as::<_, ObservationData>(
+            "SELECT plan, availability, state, quota_json, online_verified_at
+             FROM observations WHERE account_id=?1 AND observed_at=?2 AND team_id=?3 AND user_id=?4
+             ORDER BY id DESC LIMIT ?5",
+        )
+        .bind(account)
+        .bind(time)
+        .bind(team_id)
+        .bind(user_id)
+        .bind(group.len() as i64)
+        .fetch_all(&mut **tx)
+        .await?;
+        if history.iter().rev().eq(group.iter().map(|(_, data)| data)) {
+            continue;
+        }
+        for (position, (index, data)) in group.into_iter().enumerate() {
+            if position != 0 || history.first() != Some(&data) {
+                changes[index] = Some(data);
+            }
+        }
+    }
+    Ok(changes)
+}
+
 pub async fn insert_observations(
     pool: &SqlitePool,
     team_id: &str,
@@ -699,7 +756,8 @@ pub async fn insert_observations(
 ) -> Result<Vec<EventView>, ApiError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut events = Vec::with_capacity(uploads.len());
-    for upload in uploads {
+    let changes = observation_changes(&mut tx, team_id, user_id, uploads).await?;
+    for (upload, change) in uploads.iter().zip(changes) {
         let exists: Option<String> = sqlx::query_scalar(
             "SELECT remote_id FROM accounts
              WHERE remote_id = ?1 AND team_id = ?2 AND deleted_at IS NULL",
@@ -714,41 +772,32 @@ pub async fn insert_observations(
                 upload.account_id
             )));
         }
-        let quota_json = upload
-            .quota
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(ApiError::internal)?;
-        let result = sqlx::query(
+        let Some((plan, availability, state, quota_json, verified_at)) = change else {
+            continue;
+        };
+        sqlx::query(
             "INSERT INTO observations
              (team_id, account_id, user_id, observed_at, plan, availability, state,
               quota_json, online_verified_at, received_at)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-             WHERE NOT EXISTS (SELECT 1 FROM observations WHERE account_id=?2 AND observed_at=?4
-               AND user_id=?3 AND team_id=?1 AND plan=?5 AND availability=?6 AND state=?7
-               AND quota_json IS ?8 AND online_verified_at IS ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(team_id)
         .bind(&upload.account_id)
         .bind(user_id)
         .bind(upload.observed_at)
-        .bind(upload.plan.trim())
-        .bind(&upload.availability)
-        .bind(&upload.state)
+        .bind(&plan)
+        .bind(&availability)
+        .bind(&state)
         .bind(quota_json)
-        .bind(upload.online_verified_at)
+        .bind(verified_at)
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        if result.rows_affected() == 0 {
-            continue;
-        }
         let view = ObservationView {
             observed_at: upload.observed_at,
-            plan: upload.plan.trim().to_owned(),
-            availability: upload.availability.clone(),
-            state: upload.state.clone(),
+            plan,
+            availability,
+            state,
             quota: upload.quota.clone(),
             online_verified_at: upload.online_verified_at,
             source_user: user_name.to_owned(),
