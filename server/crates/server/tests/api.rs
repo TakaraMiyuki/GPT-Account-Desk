@@ -182,6 +182,76 @@ async fn revoked_expired_or_demoted_invitations_cannot_add_members() {
 }
 
 #[tokio::test]
+async fn merged_ids_redirect_only_status_and_usage() {
+    let s = spawn().await;
+    let (old, target) = (remote_id(), remote_id());
+    create_account(&s, &old).await;
+    create_account(&s, &target).await;
+    let merge = || {
+        sqlx::query("UPDATE accounts SET deleted_at=1,merged_into=? WHERE remote_id=?")
+            .bind(&target)
+            .bind(&old)
+            .execute(&s.pool)
+    };
+    assert!(merge().await.is_err());
+    sqlx::query("UPDATE accounts SET secret_nonce='a',secret_ciphertext='b',identity_key='c',revision=1,key_version=1 WHERE remote_id=?")
+        .bind(&target).execute(&s.pool).await.unwrap();
+    merge().await.unwrap();
+    db::retention(&s.pool, 7).await.unwrap();
+    let http = client();
+    let url = format!("http://{}/v1", s.addr);
+    http.put(format!("{url}/me/usage"))
+        .bearer_auth(&s.token)
+        .json(&json!({"accountId":old}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let time = account_desk_protocol::now_seconds();
+    for (id, accepted) in [(&old, 1), (&target, 0)] {
+        let reply = observations(
+            &s,
+            json!({"observations":[{"accountId":id,"observedAt":time,
+            "plan":"plus","availability":"available","state":"connected"}]}),
+        )
+        .await;
+        assert_eq!(reply.json::<Value>().await.unwrap()["accepted"], accepted);
+    }
+    for (modern, expected) in [(false, &old), (true, &target)] {
+        let get = |path: &str| {
+            let req = http
+                .get(format!("{url}/{path}"))
+                .bearer_auth(&s.token)
+                .header("user-agent", "AccountDesk/2.0.0");
+            if modern {
+                req.header("x-account-desk-aliases", "1")
+            } else {
+                req
+            }
+        };
+        let list: Value = get("accounts").send().await.unwrap().json().await.unwrap();
+        let info: Value = get("team").send().await.unwrap().json().await.unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["remoteId"], *expected);
+        assert_eq!(list[0]["hasSecret"], modern);
+        assert_eq!(list[0]["latest"]["availability"], "available");
+        assert_eq!(info["usage"][0]["accountId"], *expected);
+        if modern {
+            assert_eq!(list[0]["previousIds"], json!([old]));
+        }
+    }
+    assert!(!http
+        .delete(format!("{url}/accounts/{old}"))
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+}
+
+#[tokio::test]
 async fn usage_is_private_to_team_and_one_per_member_without_exclusion() {
     let s = spawn().await;
     let (a, b) = (remote_id(), remote_id());

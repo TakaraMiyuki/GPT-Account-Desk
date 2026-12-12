@@ -27,7 +27,7 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
-import { UsageBadge, UsageWarning, withTeamUsage } from './team-usage';
+import { HubTeamInfo, UsageWarning, withTeamUsage } from './team-usage';
 import { TeamPage, TeamSettingsCard, type TeamConfigInput, type TeamTestInput, type TeamTestResult } from './team-view';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
@@ -519,7 +519,8 @@ function App() {
       if ((rebind && rebind !== row.rebind) || (detailed.rebinds && !detailed.rebinds.includes(row.rebind))) return false;
       if (detailed.tags && !(row.tags.length ? row.tags.some(tag => detailed.tags?.includes(tag)) : detailed.tags.includes(''))) return false;
       if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
-      return !needle || [row.number, row.email, row.previousEmail, row.notes, ...row.tags]
+      return !needle || [row.number, row.email, row.previousEmail, row.notes, ...row.tags,
+        row.team?.owner ?? '', row.teamUsage?.label ?? '', row.teamUsage?.detail ?? '', row.teamReport?.sourceUser ?? '']
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
     if (current.manualOrder) return rows;
@@ -908,10 +909,8 @@ function App() {
                 <span className="table-id"><strong>{row.email}</strong><small>{row.number}
                   <LocalLoginBadge account={row}/>
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
-                  <UsageBadge usage={row.teamUsage}/>
-                  {row.tags[0] ? ' · ' + row.tags[0] : ''}
-                  {row.team && <span className="team-link-badge" title={`团队共享 · ${row.team.label} · ${row.team.owner}`}>
-                    <Users size={9}/>团队</span>}</small></span></button></div></td>
+                  {row.tags[0] ? ' · ' + row.tags[0] : ''}</small>
+                  <HubTeamInfo account={row}/></span></button></div></td>
               <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
               <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
               {page === 'review' ? <td><div className="review-action">

@@ -221,6 +221,11 @@ try {
   },'automatic marker notification');
   console.log('SSE marker visible without manual refresh in '+(Date.now()-time)+' ms');
   await b.page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
+  for (const layout of ['表格视图','卡片视图']) {
+    await b.page.getByRole('button',{name:layout}).click();
+    await b.page.locator('.hub-team .team-usage').filter({hasText:'Lin使用中'}).first().waitFor();
+    await b.page.locator('.hub-team .hub-source').filter({hasText:'Lin'}).first().waitFor();
+  }
   await b.page.getByRole('button',{name:'查看 GPT-005 详情'}).click();
   const details=b.page.getByRole('dialog',{name:'账号详情'});
   await details.getByText('团队额度 · Lin',{exact:true}).waitFor();

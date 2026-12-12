@@ -757,6 +757,14 @@ impl TeamSync {
             .iter()
             .map(|account| account.remote_id.clone())
             .collect();
+        let redirects: HashMap<String, String> = accounts
+            .iter()
+            .flat_map(|row| {
+                row.previous_ids
+                    .iter()
+                    .map(|old| (old.clone(), row.remote_id.clone()))
+            })
+            .collect();
         let deleted_events: Vec<String> = events
             .iter()
             .filter(|event| event.kind == "account.deleted")
@@ -779,6 +787,18 @@ impl TeamSync {
                 state.last_event_id = state.last_event_id.max(id);
             }
             state.deleted.extend(deleted_events);
+            for remote in state.usage_links.values_mut() {
+                if let Some(target) = redirects.get(remote) {
+                    remote.clone_from(target);
+                }
+            }
+            // A status alias must never become a credential baseline.
+            state.links.retain(|_, link| {
+                link.revision != 0
+                    || !link.fingerprint.is_empty()
+                    || link.restore_pending
+                    || !redirects.contains_key(&link.remote_id)
+            });
             let missing: Vec<String> = state
                 .links
                 .values()
@@ -1097,19 +1117,30 @@ impl TeamSync {
                     .values()
                     .find(|a| a.identity_key.as_ref() == Some(key))
             });
+            let local_remote = secrets::remote_id(&config.team_id, account.info.id);
+            let legacy = existing.get(&local_remote).or_else(|| {
+                existing
+                    .values()
+                    .find(|a| a.previous_ids.contains(&local_remote))
+            });
             let remote_id = conflict
                 .as_ref()
                 .map(|(view, _)| view.remote_id.clone())
                 .or_else(|| link.map(|link| link.remote_id.clone()))
                 .filter(|remote_id| !remote_id.is_empty())
                 .or_else(|| matched.map(|a| a.remote_id.clone()))
-                .or_else(|| {
-                    identity_key
-                        .as_ref()
-                        .map(|identity| secrets::remote_id_for_identity(&config.team_id, identity))
+                .or_else(|| legacy.map(|a| a.remote_id.clone()))
+                // New shares from the same export must converge even without a team key.
+                .unwrap_or_else(|| local_remote.clone());
+            let deleted_identity = || {
+                identity_key.as_ref().is_some_and(|identity| {
+                    deleted.contains(&secrets::remote_id_for_identity(&config.team_id, identity))
                 })
-                .unwrap_or_else(|| secrets::remote_id(&config.team_id, account.info.id));
-            if deleted.contains(&remote_id) || !seen.insert(remote_id.clone()) {
+            };
+            if deleted.contains(&remote_id)
+                || (!existing.contains_key(&remote_id) && deleted_identity())
+                || !seen.insert(remote_id.clone())
+            {
                 continue;
             }
             let server = existing.get(&remote_id);
@@ -1146,6 +1177,24 @@ impl TeamSync {
                     quota: value.quota.as_ref().and_then(convert_quota),
                     online_verified_at: value.online_verified_at.map(|value| value as i64),
                 });
+            // A UUID from an old export is enough to coordinate activity, not
+            // to modify somebody else's encrypted account or its metadata.
+            if conflict.is_none() && link.is_none() && matched.is_none() {
+                if let Some(row) = legacy.filter(|row| {
+                    row.has_secret || row.identity_key.is_some() || row.remote_id != local_remote
+                }) {
+                    shares.push(Share {
+                        local_id: account.info.id,
+                        remote_id,
+                        label: row.label.clone(),
+                        plan: row.plan.clone(),
+                        identity_key: None,
+                        secret: None,
+                        observation,
+                    });
+                    continue;
+                }
+            }
             let secret = if config.sends_secrets() {
                 match &team_key {
                     Some(key) => {
@@ -1268,8 +1317,14 @@ pub(crate) fn http_client() -> Result<reqwest::Client, String> {
 }
 
 fn client_builder() -> reqwest::ClientBuilder {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-account-desk-aliases",
+        reqwest::header::HeaderValue::from_static("1"),
+    );
     #[allow(unused_mut)]
     let mut builder = reqwest::Client::builder()
+        .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .user_agent(format!("AccountDesk/{}", env!("CARGO_PKG_VERSION")));

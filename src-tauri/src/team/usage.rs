@@ -13,15 +13,28 @@ impl super::TeamSync {
                 return (!saved.deleted.contains(&link.remote_id)).then(|| link.remote_id.clone());
             }
         }
-        let key = self.team_key()?;
-        let aliases = key.identity_candidates(account);
+        let aliases = self
+            .team_key()
+            .map(|key| key.identity_candidates(account))
+            .unwrap_or_default();
+        let local_remote = super::secrets::remote_id(&self.config().team_id, id);
         let known = self.accounts.lock().ok()?;
-        aliases.iter().find_map(|alias| {
-            known
-                .iter()
-                .find(|a| a.identity_key.as_ref() == Some(alias))
-                .map(|a| a.remote_id.clone())
-        })
+        aliases
+            .iter()
+            .find_map(|alias| {
+                known
+                    .iter()
+                    .find(|a| a.identity_key.as_ref() == Some(alias))
+                    .map(|a| a.remote_id.clone())
+            })
+            .or_else(|| {
+                known
+                    .iter()
+                    .find(|row| {
+                        row.remote_id == local_remote || row.previous_ids.contains(&local_remote)
+                    })
+                    .map(|row| row.remote_id.clone())
+            })
     }
 }
 

@@ -1,4 +1,5 @@
 import { ProductMark } from './product-mark';
+import { teamDetail } from './team-usage';
 import { LocalAccount, LocalLoginBadge } from './local-login';
 import { presentDossier } from './dossier-motion';
 import {
@@ -378,6 +379,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
             <small>{account.team
               ? `${account.team.label} · 由 ${account.team.owner || '未知成员'} 共享${account.team.hasSecret ? ' · 凭据已加密' : ''}${teamExcluded ? '（当前已排除）' : ''}`
               : '此账号当前已从团队同步中排除。'}</small></div>
+          {account.teamReport && !teamExcluded && <small className="team-share-copy">{teamDetail(account)}</small>}
           <Button disabled={busyAny} onClick={() => setTeamExclusion(!teamExcluded)}>
             {teamExcluded ? <Users size={15}/> : <Unlink size={15}/>}
             {teamExcluded ? '恢复共享' : '从团队同步中排除'}</Button>

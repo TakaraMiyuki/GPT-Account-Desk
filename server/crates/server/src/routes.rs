@@ -87,7 +87,32 @@ async fn ready(State(state): State<AppState>) -> Result<Json<HealthView>, ApiErr
     }))
 }
 
+fn needs_legacy_ids(headers: &HeaderMap) -> bool {
+    headers.get("user-agent").and_then(|ua| ua.to_str().ok()) == Some("AccountDesk/2.0.0")
+        && !headers.contains_key("x-account-desk-aliases")
+}
+
+async fn member_info(
+    state: &AppState,
+    user: &AuthUser,
+    headers: &HeaderMap,
+) -> Result<Json<TeamInfo>, ApiError> {
+    let mut info = db::team_info(&state.pool, &user.team_id, &user.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("团队不存在。"))?;
+    if needs_legacy_ids(headers) && !info.usage.is_empty() {
+        let aliases = db::legacy_status_ids(&state.pool, &user.team_id, &user.id).await?;
+        for mark in &mut info.usage {
+            if let Some((id, _, _)) = aliases.get(&mark.account_id) {
+                mark.account_id.clone_from(id);
+            }
+        }
+    }
+    Ok(Json(info))
+}
+
 async fn update_profile(
+    headers: HeaderMap,
     user: AuthUser,
     State(state): State<AppState>,
     Json(request): Json<UpdateProfileRequest>,
@@ -95,17 +120,15 @@ async fn update_profile(
     let name = validate_user_name(&request.name).map_err(ApiError::bad_request)?;
     db::update_user_name(&state.pool, &user.id, &name).await?;
     state.publish(&user.team_id, Change::Profile);
-    let info = db::team_info(&state.pool, &user.team_id, &user.id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("团队不存在。"))?;
-    Ok(Json(info))
+    member_info(&state, &user, &headers).await
 }
 
-async fn team(user: AuthUser, State(state): State<AppState>) -> Result<Json<TeamInfo>, ApiError> {
-    let info = db::team_info(&state.pool, &user.team_id, &user.id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("团队不存在。"))?;
-    Ok(Json(info))
+async fn team(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<TeamInfo>, ApiError> {
+    member_info(&state, &user, &headers).await
 }
 
 #[derive(Deserialize)]
@@ -155,6 +178,7 @@ async fn list_accounts(
     user: AuthUser,
     State(state): State<AppState>,
     Query(query): Query<AccountsQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<AccountView>>, ApiError> {
     let include_secret = query.include.as_deref() == Some("secret");
     if include_secret {
@@ -164,6 +188,24 @@ async fn list_accounts(
         db::list_accounts(&state.pool, &user.team_id, include_secret, Some(&user.id)).await?;
     for account in &mut accounts {
         account.can_delete = user.can_manage() || (account.can_delete && user.role == "member");
+    }
+    if !include_secret && needs_legacy_ids(&headers) {
+        let aliases = db::legacy_status_ids(&state.pool, &user.team_id, &user.id).await?;
+        for row in &mut accounts {
+            if let Some((id, label, plan)) = aliases.get(&row.remote_id) {
+                // Old versions only know this member's status-only record.
+                // Never serve a credential under a different AEAD resource ID.
+                row.remote_id.clone_from(id);
+                row.label.clone_from(label);
+                row.plan.clone_from(plan);
+                row.previous_ids.clear();
+                row.can_delete = false;
+                row.identity_key = None;
+                row.has_secret = false;
+                row.revision = 0;
+                row.key_version = None;
+            }
+        }
     }
     Ok(Json(accounts))
 }

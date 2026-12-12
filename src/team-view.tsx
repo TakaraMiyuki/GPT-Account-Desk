@@ -5,11 +5,11 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { FormEvent, useEffect, useState } from 'react';
 import {
-  connectionLabels, formatDate, planName, plans, statusFilterLabels, type Account, type TeamAccount, type TeamConflict, type TeamEvent,
+  formatDate, planName, plans, type Account, type TeamAccount, type TeamConflict, type TeamEvent,
   type TeamObservation, type TeamQuota, type TeamView,
 } from './domain';
 import { Button, Modal, Pill } from './ui';
-import { usageSummary } from './team-usage';
+import { observationStatus, usageSummary } from './team-usage';
 import { TeamAdvanced, sharingPreferences } from './team-advanced';
 import { TeamInvites } from './team-invites';
 import './team-view.css';
@@ -53,17 +53,6 @@ function planTone(plan: string) {
 
 function planLabel(plan: string) {
   return plan ? planName(plan) : '未知套餐';
-}
-
-function observationStatus(observation: TeamObservation | null): {label: string; tone: string} {
-  if (!observation) return {label: '等待观测', tone: 'neutral'};
-  if (observation.availability === 'unavailable') return {label: '已标记不可用', tone: 'bad'};
-  if (observation.state === 'reauth') return {label: statusFilterLabels.reauth, tone: 'warm'};
-  if (observation.state === 'unreachable') return {label: '检查失败', tone: 'bad'};
-  if (observation.state === 'identityMismatch') return {label: connectionLabels.identityMismatch, tone: 'warm'};
-  if (observation.quota?.status === 'limitReached') return {label: statusFilterLabels.limitReached, tone: 'bad'};
-  if (observation.quota?.status === 'workspaceLimited') return {label: statusFilterLabels.workspaceLimited, tone: 'bad'};
-  return observation.quota ? {label: 'Codex 可用', tone: 'good'} : {label: '已连接', tone: 'good'};
 }
 
 function observationStale(observation: TeamObservation | null, now: number) {
@@ -140,6 +129,7 @@ function TeamAccountRow({account, team, linked, numbers, now, onDelete}: {accoun
       {numbers.length > 0 && <small>{numbers.join("、")}</small>}
       <strong>{account.label || '未命名账号'}</strong>
       <span className={`pill plan-${planTone(account.plan)}`}>{planLabel(account.plan)}</span>
+      {!account.hasSecret && <Pill tone="neutral" title="共享状态与额度，不含登录凭据">仅状态</Pill>}
       {account.hasSecret && <Pill tone="blue" title="账号凭据在离开本机前已使用团队密钥加密">
         <ShieldCheck size={11}/> 加密凭据</Pill>}
       {linked && <Pill tone="good" title="该团队账号已与本地账号关联">
@@ -312,7 +302,7 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
     {ready && <div className="team-board">
       <section className="team-panel team-shared" aria-label="共享账号">
         <div className="team-panel-heading"><div><h2>共享账号 <span>{team.accounts.length}</span></h2>
-          <p>{team.usageSupported ? '登录标记保留到成员下次切换，实际使用情况可能已变化。' : '查看套餐、连接状态和额度。'}</p></div></div>
+          <p>按团队记录计数，含 {team.accounts.filter(row => row.hasSecret).length} 条加密凭据和 {team.accounts.filter(row => !row.hasSecret).length} 条仅状态记录。{team.usageSupported && '登录标记保留到成员下次切换。'}</p></div></div>
         {team.accounts.length
           ? <ul className="team-account-list">{team.accounts.map(account =>
             <TeamAccountRow key={account.remoteId} team={team} account={account} numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}

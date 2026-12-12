@@ -836,7 +836,9 @@ fn auto_import(
             continue;
         }
         let local_account = local_id.and_then(|id| local.iter().find(|row| row.info.id == id));
-        let link = local_id.and_then(|id| links.get(&id.to_string()));
+        let link = local_id
+            .and_then(|id| links.get(&id.to_string()))
+            .filter(|l| l.remote_id == account.remote_id);
         match (local_account, link) {
             (Some(local_account), Some(link)) => {
                 if !account.has_secret {
@@ -1339,6 +1341,7 @@ mod tests {
             label: "a***@example.com".into(),
             plan: "plus".into(),
             owner: "Alice".into(),
+            previous_ids: Vec::new(),
             can_delete: false,
             created_at: 1,
             updated_at: 1,
@@ -1673,6 +1676,7 @@ mod tests {
             label: "a***@example.com".into(),
             plan: "plus".into(),
             owner: "Alice".into(),
+            previous_ids: Vec::new(),
             can_delete: false,
             created_at: 1,
             updated_at: 1,
@@ -1912,6 +1916,7 @@ mod tests {
             label: "a***@example.com".into(),
             plan: "plus".into(),
             owner: "Alice".into(),
+            previous_ids: Vec::new(),
             can_delete: false,
             created_at: 1,
             updated_at: 1,
@@ -1977,6 +1982,7 @@ mod tests {
             label: "a***@example.com".into(),
             plan: "plus".into(),
             owner: "Alice".into(),
+            previous_ids: Vec::new(),
             can_delete: false,
             created_at: 1,
             updated_at: 1,
@@ -1990,6 +1996,70 @@ mod tests {
         let shares = state.team.shares(std::slice::from_ref(&source));
         assert_eq!(shares.len(), 1);
         assert!(shares[0].secret.is_none());
+    }
+
+    #[test]
+    fn old_exports_use_verified_aliases_without_creating_credential_links() {
+        let local = sample_account("001", "alice@example.com", "secret");
+        let old = crate::team::secrets::remote_id(TEAM, local.info.id);
+        for previous_member in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path(), vec![local.clone()]);
+            let key = enable_team(&state, false);
+            let mut remote = remote_account(&key, &local, "new", 1);
+            remote.previous_ids.push(old.clone());
+            *state.team.secrets.lock().unwrap() = None;
+            if previous_member {
+                state.team.record_link(
+                    local.info.id,
+                    old.clone(),
+                    0,
+                    0,
+                    String::new(),
+                    String::new(),
+                );
+                state
+                    .team
+                    .state
+                    .lock()
+                    .unwrap()
+                    .usage_links
+                    .insert(local.info.id, old.clone());
+            }
+            state.team.apply_poll(vec![], vec![remote.clone()], None);
+            assert!(state.team.links().is_empty());
+            if previous_member {
+                assert_eq!(
+                    state.team.state.lock().unwrap().usage_links[&local.info.id],
+                    remote.remote_id
+                );
+            }
+            assert_eq!(
+                state.team.automatic_usage_id(&local),
+                Some(remote.remote_id.clone())
+            );
+            let shares = state.team.shares(std::slice::from_ref(&local));
+            assert_eq!(shares.len(), 1);
+            assert_eq!(shares[0].remote_id, remote.remote_id);
+            assert_eq!(shares[0].plan, remote.plan);
+            assert!(shares[0].secret.is_none() && shares[0].identity_key.is_none());
+            let unrelated = sample_account("002", "adam@example.com", "other");
+            assert!(state.team.automatic_usage_id(&unrelated).is_none());
+        }
+    }
+
+    #[test]
+    fn new_exported_accounts_share_a_stable_id_with_and_without_a_team_key() {
+        let local = sample_account("001", "alice@example.com", "secret");
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![local.clone()]);
+        enable_team(&state, true);
+        let encrypted = state.team.shares(std::slice::from_ref(&local));
+        assert!(encrypted[0].secret.is_some());
+        *state.team.secrets.lock().unwrap() = None;
+        let public = state.team.shares(&[local]);
+        assert_eq!(encrypted[0].remote_id, public[0].remote_id);
+        assert!(public[0].secret.is_none());
     }
 
     #[test]

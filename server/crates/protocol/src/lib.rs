@@ -79,6 +79,8 @@ pub struct SecretEnvelope {
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
     pub remote_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_ids: Vec<String>,
     pub label: String,
     pub plan: String,
     pub owner: String,

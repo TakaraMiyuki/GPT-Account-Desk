@@ -176,6 +176,9 @@ export interface Account {
   team?: TeamLink;
   teamUsageId?: string;
   teamQuotaSource?: string;
+  teamReport?: TeamObservation;
+  teamOffline?: boolean;
+  teamConflict?: boolean;
   teamUsage?: {label: string; detail: string; others: string};
   rebind: Rebind;
   rebindDate: string;
