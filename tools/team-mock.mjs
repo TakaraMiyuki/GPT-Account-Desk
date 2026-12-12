@@ -137,6 +137,7 @@ const atlas = {
   secret: atlasEnvelope,
   latest: null,
 };
+const deleted = new Set();
 const accounts = new Map([[shared.remoteId, shared], [imported.remoteId, imported], [atlas.remoteId, atlas]]);
 const events = [
   {id: 1, kind: 'account.created', accountId: shared.remoteId, payload: {remoteId: shared.remoteId, label: shared.label, plan: shared.plan, owner: shared.owner}, createdAt: shared.createdAt},
@@ -150,6 +151,9 @@ const team = {
   userId: '33333333-3333-4333-8333-333333333333',
   userName: 'Alice',
   protocolVersion: 2,
+  capabilities: ['memberUsageV1','secretBatchV1'],
+  role:'member',
+  usage:[{userId:'44444444-4444-4444-8444-444444444444',userName:'小周',accountId:atlasId,markedAt:now-86400}],
 };
 
 function record(method, path, body) {
@@ -192,6 +196,25 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify(team));
       return;
     }
+    if (url.pathname === '/v1/me/usage' && req.method === 'PUT') {
+      const {accountId} = JSON.parse(body);
+      team.usage = team.usage.filter(row => row.userId !== team.userId);
+      if (accountId) team.usage.push({accountId,userId:team.userId,userName:team.userName,markedAt:now});
+      res.writeHead(204).end();
+      return;
+    }
+    if (url.pathname === '/v1/accounts/secrets' && req.method === 'POST') {
+      res.end(JSON.stringify(JSON.parse(body).map(id => publicAccount(accounts.get(id),true))));
+      return;
+    }
+    if (url.pathname === '/v1/me' && req.method === 'PATCH') {
+      team.userName = JSON.parse(body).name;
+      for (const account of accounts.values()) {
+        if (account.canDelete) account.owner = team.userName;
+      }
+      res.end(JSON.stringify(team));
+      return;
+    }
     if (url.pathname === '/v1/events') {
       const since = Number(url.searchParams.get('since') ?? '0');
       res.end(JSON.stringify(events.filter(event => event.id > since)));
@@ -204,7 +227,7 @@ const server = http.createServer((req, res) => {
     }
     if (url.pathname === '/v1/accounts' && req.method === 'POST') {
       const request = JSON.parse(body || '{}');
-      if (accounts.has(request.remoteId)) {
+      if (accounts.has(request.remoteId) || deleted.has(request.remoteId)) {
         res.statusCode = 409;
         res.end(JSON.stringify({error: {code: 'conflict', message: 'remoteId exists'}}));
         return;
@@ -213,7 +236,8 @@ const server = http.createServer((req, res) => {
         remoteId: request.remoteId,
         label: request.label,
         plan: request.plan,
-        owner: 'QA PC',
+        owner: team.userName,
+        canDelete: true,
         createdAt: now,
         updatedAt: now,
         revision: request.secret ? 1 : 0,
@@ -229,6 +253,18 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify(publicAccount(account, false)));
       return;
     }
+    if (url.pathname.startsWith('/v1/accounts/') && req.method === 'DELETE') {
+      const account = accounts.get(url.pathname.split('/').pop());
+      if (!account?.canDelete) {
+        res.writeHead(account ? 403 : 404).end();
+        return;
+      }
+      accounts.delete(account.remoteId);
+      deleted.add(account.remoteId);
+      pushEvent('account.deleted', account);
+      res.writeHead(204).end();
+      return;
+    }
     if (url.pathname.startsWith('/v1/accounts/') && req.method === 'PATCH') {
       const account = accounts.get(url.pathname.split('/').pop());
       if (!account) {
@@ -242,9 +278,9 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({error: {code: 'conflict', message: 'revision conflict'}}));
         return;
       }
-      if (request.label !== undefined) account.label = request.label;
-      if (request.plan !== undefined) account.plan = request.plan;
-      if (request.identityKey !== undefined) account.identityKey = request.identityKey;
+      if (request.label != null) account.label = request.label;
+      if (request.plan != null) account.plan = request.plan;
+      if (request.identityKey != null) account.identityKey = request.identityKey;
       if (request.secret) {
         account.secret = request.secret;
         account.keyVersion = request.keyVersion;

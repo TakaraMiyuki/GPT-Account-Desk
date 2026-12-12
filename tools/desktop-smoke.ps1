@@ -46,7 +46,7 @@ try {
         foreach ($name in @('TEAM_SERVER_URL','TEAM_ID','TEAM_TOKEN','TEAM_KEY')) {
             if (![Environment]::GetEnvironmentVariable($name)) { throw "$name is required for TeamLive." }
         }
-        $env:NO_PROXY = "127.0.0.1,localhost,acb-vps.tail0ec9ac.ts.net"
+        $env:NO_PROXY = "127.0.0.1,localhost,$(([uri]$env:TEAM_SERVER_URL).Host)"
     }
     if ($Scenario -eq 'Team') {
         $teamPort = if ($Port -lt 65535) { $Port + 1 } else { 19762 }

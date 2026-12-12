@@ -123,7 +123,23 @@ export interface TeamConflict {
   resolution: 'local' | null;
 }
 
+export interface UsageMark {
+  userId: string;
+  userName: string;
+  accountId: string;
+  markedAt: number;
+}
+
 export interface TeamView {
+  userId: string | null;
+  role: string;
+  usage: UsageMark[];
+  usageLinks: Record<string,string>;
+  usageSupported: boolean;
+  retryAt?: number | null;
+  syncMs?: number | null;
+  shareUsage: boolean;
+  uploadSecrets: boolean;
   enabled: boolean;
   configured: boolean;
   serverUrl: string;
@@ -154,6 +170,8 @@ export interface Account {
   unavailableSince?: number;
   reviewConfirmed?: boolean;
   team?: TeamLink;
+  teamUsageId?: string;
+  teamUsage?: {label: string; detail: string; others: string};
   rebind: Rebind;
   rebindDate: string;
   subscriptionPurchaseDate?: string;

@@ -1,119 +1,189 @@
 use super::{
     crypto::{SecretBundle, TeamKey},
     http_client, normalize_server_url,
-    protocol::PROTOCOL_VERSION,
     protocol::{
         AccountView, CreateAccountRequest, EventView, ObservationBatch, TeamInfo,
         UpdateAccountRequest,
     },
     TeamConfig,
 };
-use crate::{model, AppState};
+use crate::{model, vault::Vault, AppState, Inner};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
+    sync::{atomic::Ordering, MutexGuard},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+pub(super) struct Session {
+    pub(super) config: TeamConfig,
+    pub(super) token: Zeroizing<String>,
+    generation: u64,
+    epoch: u64,
+}
+
+impl Session {
+    pub(super) fn start(state: &AppState) -> Result<Self, String> {
+        let mut inner = state.guard()?;
+        inner.expire();
+        let generation = inner.generation;
+        state.team.load(inner.vault()?, generation);
+        state.team.check_storage()?;
+        let config = state.team.config();
+        if !config.enabled {
+            return Err("团队同步未启用。".into());
+        }
+        if config.server_url.is_empty()
+            || config.team_id.is_empty()
+            || normalize_server_url(&config.server_url)? != config.server_url
+        {
+            return Err("团队服务器地址或团队 ID 无效，请重新保存设置。".into());
+        }
+        let token = state.team.token().ok_or("未配置团队访问令牌。")?;
+        Ok(Self {
+            config,
+            token,
+            generation,
+            epoch: state.team.epoch.load(Ordering::Relaxed),
+        })
+    }
+
+    // Hold the vault lock only for local checks and commits, never across HTTP.
+    pub(super) fn guard<'a>(&self, state: &'a AppState) -> Result<MutexGuard<'a, Inner>, String> {
+        let mut inner = state.guard()?;
+        inner.expire();
+        if inner.current.is_none() || inner.generation != self.generation {
+            return Err(crate::LOCKED.into());
+        }
+        state.team.check_storage()?;
+        if self.epoch != state.team.epoch.load(Ordering::Relaxed) {
+            return Err("团队设置或账号已变更，本次同步已停止。".into());
+        }
+        Ok(inner)
+    }
+
+    pub(super) fn check(&self, state: &AppState) -> Result<(), String> {
+        self.guard(state).map(drop)
+    }
+
+    pub(super) async fn verify(&self) -> Result<TeamInfo, String> {
+        super::TeamSync::test_connection(super::TeamTestInput {
+            server_url: self.config.server_url.clone(),
+            team_id: self.config.team_id.clone(),
+            token: self.token.clone(),
+        })
+        .await
+    }
+}
+
 pub async fn run(app: AppHandle) {
     let started = Instant::now();
     let mut last_upload = started.checked_sub(UPLOAD_INTERVAL).unwrap_or(started);
+    let mut failures = 0u32;
+    let mut next_attempt = started;
     let mut last_poll = started.checked_sub(POLL_INTERVAL).unwrap_or(started);
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let state = app.state::<AppState>();
-        let generation = {
-            let mut inner = match state.guard() {
-                Ok(inner) => inner,
-                Err(_) => {
-                    state.team.stop();
-                    continue;
-                }
-            };
-            inner.expire();
-            inner.current.as_ref().map(|_| inner.generation)
-        };
-        let Some(generation) = generation else {
-            state.team.stop();
-            continue;
-        };
-        if let Ok(mut inner) = state.guard() {
-            inner.expire();
-            if let Some(vault) = inner.current.as_mut() {
-                state.team.load(vault, generation);
-            }
-        }
-        if !state.team.enabled() {
-            continue;
-        }
-        let config = state.team.config();
-        if normalize_server_url(&config.server_url).ok().as_deref()
-            != Some(config.server_url.as_str())
-        {
-            state
-                .team
-                .set_error("团队服务器地址不安全，请重新保存设置。");
-            continue;
-        }
-        let Some(token) = state.team.token() else {
-            state.team.set_error("未配置团队访问令牌。");
-            continue;
-        };
-        if config.server_url.is_empty() || config.team_id.is_empty() {
-            continue;
-        }
         let requested = state.team.take_request();
-        if requested || last_upload.elapsed() >= UPLOAD_INTERVAL {
-            last_upload = Instant::now();
-            let shares = {
-                let mut inner = match state.guard() {
-                    Ok(inner) => inner,
-                    Err(_) => {
-                        state.team.set_error("账号库暂时无法读取。");
+        if !requested && Instant::now() < next_attempt {
+            continue;
+        }
+        let uploading = requested || last_upload.elapsed() >= UPLOAD_INTERVAL;
+        if !uploading && last_poll.elapsed() < POLL_INTERVAL {
+            continue;
+        }
+        last_poll = Instant::now();
+        if uploading {
+            last_upload = last_poll;
+        }
+        let session = match Session::start(&state) {
+            Ok(session) => session,
+            Err(error) => {
+                if let Ok(inner) = state.guard() {
+                    if inner.current.is_none() || !state.team.config().enabled {
                         continue;
                     }
-                };
-                inner.expire();
-                let Some(vault) = inner.current.as_ref() else {
-                    continue;
-                };
-                state.team.shares(&vault.book.accounts)
-            };
-            let latest = state.team.config();
-            if !latest.enabled
-                || latest.server_url != config.server_url
-                || latest.team_id != config.team_id
-            {
+                    state.team.set_error(error);
+                }
+                let _ = app.emit("team-changed", ());
                 continue;
             }
-            if let Err(error) = upload(&state, &config, token.as_str(), shares).await {
+        };
+        let cycle = Instant::now();
+        let result = sync_once(&state, &session, uploading).await;
+        {
+            let Ok(_guard) = session.guard(&state) else {
+                continue;
+            };
+            let retry_at = if let Err(error) = result {
                 state.team.set_error(error);
+                failures = failures.saturating_add(1);
+                let delay = (5u64 << (failures - 1).min(4)).min(60);
+                next_attempt = Instant::now() + Duration::from_secs(delay);
+                Some(model::now() + delay)
+            } else {
+                failures = 0;
+                next_attempt = Instant::now();
+                None
+            };
+            if let Ok(mut status) = state.team.status.lock() {
+                status.retry_at = retry_at;
+                status.sync_ms = Some(cycle.elapsed().as_millis() as u64);
             }
         }
-        if requested || last_poll.elapsed() >= POLL_INTERVAL {
-            last_poll = Instant::now();
-            match poll(&state, &config, token.as_str(), generation).await {
-                Ok(true) => {
-                    let _ = app.emit("team-changed", ());
-                }
-                Ok(false) => {}
-                Err(error) => state.team.set_error(error),
-            }
-        }
+        let _ = app.emit("team-changed", ());
     }
+}
+
+async fn sync_once(state: &AppState, session: &Session, uploading: bool) -> Result<(), String> {
+    // Verify the destination and reconcile remote revisions before preparing writes.
+    session.check(state)?;
+    let info = session.verify().await?;
+    let role = info.role.clone();
+    {
+        let _guard = session.guard(state)?;
+        state.team.set_team_info(&info);
+    }
+    poll(state, session, info, uploading).await?;
+    if uploading && role != "viewer" {
+        let shares = {
+            let mut inner = session.guard(state)?;
+            let mut shares = state.team.shares(&inner.vault()?.book.accounts);
+            if role == "operator" {
+                let known = state.team.accounts_snapshot();
+                shares.retain_mut(|share| {
+                    let Some(row) = known.iter().find(|a| a.remote_id == share.remote_id) else {
+                        return false;
+                    };
+                    share.label.clone_from(&row.label);
+                    share.plan.clone_from(&row.plan);
+                    share.secret = None;
+                    share.identity_key = None;
+                    true
+                });
+            }
+            shares
+        };
+        upload(state, session, shares).await?;
+    }
+    Ok(())
 }
 
 async fn upload(
     state: &AppState,
-    config: &TeamConfig,
-    token: &str,
+    session: &Session,
     shares: Vec<super::Share>,
 ) -> Result<(), String> {
+    let config = &session.config;
+    let token = session.token.as_str();
+    session.check(state)?;
     if shares.is_empty() {
         return Ok(());
     }
@@ -133,6 +203,7 @@ async fn upload(
         if !seen.insert(share.remote_id.clone()) {
             continue;
         }
+        session.check(state)?;
         let current = existing.get(&share.remote_id);
         let mut ready = current.is_some();
         if current.is_none() {
@@ -155,6 +226,7 @@ async fn upload(
             let status = response.status();
             if status.is_success() {
                 let view = read_account(response).await?;
+                let _guard = session.guard(state)?;
                 state.team.cache_account(view.clone());
                 let identity = view
                     .identity_key
@@ -170,7 +242,6 @@ async fn upload(
                         identity,
                         secret.fingerprint.clone(),
                     );
-                    state.team.unforce_local(share.local_id);
                     state.team.clear_conflict(share.local_id);
                 } else if !view.has_secret {
                     state.team.record_link(
@@ -184,6 +255,7 @@ async fn upload(
                 }
                 ready = true;
             } else if status == reqwest::StatusCode::CONFLICT {
+                let _guard = session.guard(state)?;
                 // Another member created this identity first; the next poll
                 // fetches it and links/imports it without overwriting anything.
                 state.team.unforce_local(share.local_id);
@@ -219,11 +291,13 @@ async fn upload(
                     .map_err(|error| format!("更新共享账号失败: {error}"))?;
                 let status = response.status();
                 if status == reqwest::StatusCode::CONFLICT {
+                    let _guard = session.guard(state)?;
                     if share.secret.is_some() {
                         state.team.unforce_local(share.local_id);
                     }
                     notices.push("账号凭据已被其他成员更新，本地版本未覆盖团队版本。".to_string());
                 } else if status == reqwest::StatusCode::NOT_FOUND {
+                    let _guard = session.guard(state)?;
                     state.team.unforce_local(share.local_id);
                     notices.push("共享账号已被删除，等待下一次同步。".to_string());
                     ready = false;
@@ -231,6 +305,7 @@ async fn upload(
                     return Err(format!("更新共享账号失败: HTTP {status}"));
                 } else {
                     let view = read_account(response).await?;
+                    let _guard = session.guard(state)?;
                     state.team.cache_account(view.clone());
                     let identity = view
                         .identity_key
@@ -246,7 +321,6 @@ async fn upload(
                             identity,
                             secret.fingerprint.clone(),
                         );
-                        state.team.unforce_local(share.local_id);
                         state.team.clear_conflict(share.local_id);
                     } else if !view.has_secret && !links.contains_key(&share.local_id.to_string()) {
                         state.team.record_link(
@@ -259,14 +333,37 @@ async fn upload(
                         );
                     }
                 }
+            } else if !account.has_secret && !links.contains_key(&share.local_id.to_string()) {
+                // A metadata-only account may already match without needing a PATCH.
+                let _guard = session.guard(state)?;
+                state.team.record_link(
+                    share.local_id,
+                    account.remote_id.clone(),
+                    account.revision,
+                    0,
+                    account.identity_key.clone().unwrap_or_default(),
+                    String::new(),
+                );
             }
         }
-        if ready {
-            observations.push(share.observation);
+        if let Some(observation) = share.observation.filter(|_| ready) {
+            let bytes = body(&observation)?;
+            let sent = state
+                .team
+                .sent_observations
+                .lock()
+                .map_err(|_| "无法读取上报记录。")?;
+            if sent.get(&observation.account_id) != Some(&bytes) {
+                observations.push(observation);
+            }
         }
     }
-    if !observations.is_empty() {
-        let batch = ObservationBatch { observations };
+    // The server accepts at most 500 observations and 256 KiB per request.
+    for chunk in observations.chunks(100) {
+        session.check(state)?;
+        let batch = ObservationBatch {
+            observations: chunk.to_vec(),
+        };
         let response = client
             .post(format!("{base}/v1/observations"))
             .bearer_auth(token)
@@ -278,9 +375,18 @@ async fn upload(
         if !response.status().is_success() {
             return Err(format!("上传团队状态失败: HTTP {}", response.status()));
         }
+        let _guard = session.guard(state)?;
+        let mut sent = state
+            .team
+            .sent_observations
+            .lock()
+            .map_err(|_| "无法保存上报记录。")?;
+        for row in chunk {
+            sent.insert(row.account_id.clone(), body(row)?);
+        }
     }
-    state.team.mark_connected();
     if !notices.is_empty() {
+        let _guard = session.guard(state)?;
         notices.sort();
         notices.dedup();
         state.team.set_notice(notices.join(" "));
@@ -290,68 +396,69 @@ async fn upload(
 
 async fn poll(
     state: &AppState,
-    config: &TeamConfig,
-    token: &str,
-    generation: u64,
-) -> Result<bool, String> {
+    session: &Session,
+    info: TeamInfo,
+    refresh_accounts: bool,
+) -> Result<(), String> {
+    let config = &session.config;
+    let token = session.token.as_str();
+    session.check(state)?;
     let client = http_client()?;
     let base = config.server_url.trim_end_matches('/');
-    let since = state.team.last_event_id();
-    let events_response = client
-        .get(format!("{base}/v1/events?since={since}"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|error| format!("读取团队事件失败: {error}"))?;
-    if events_response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("团队访问令牌已失效，请在设置中重新填写。".into());
-    }
-    if !events_response.status().is_success() {
-        return Err(format!(
-            "读取团队事件失败: HTTP {}",
-            events_response.status()
-        ));
-    }
-    let events_body = events_response
-        .text()
-        .await
-        .map_err(|_| "无法读取团队事件。".to_string())?;
-    let events: Vec<EventView> =
-        serde_json::from_str(&events_body).map_err(|_| "团队事件格式无法识别。".to_string())?;
+    let mut since = state.team.last_event_id();
+    let expired = since < info.event_floor;
+    let mut events = Vec::new();
+    // Limit work per cycle, resuming at the last committed id if a busy team has more.
+    for _ in 0..10 {
+        session.check(state)?;
+        let events_response = client
+            .get(format!("{base}/v1/events?since={since}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|error| format!("读取团队事件失败: {error}"))?;
+        if events_response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err("团队访问令牌已失效，请在设置中重新填写。".into());
+        }
+        if !events_response.status().is_success() {
+            return Err(format!(
+                "读取团队事件失败: HTTP {}",
+                events_response.status()
+            ));
+        }
+        let events_body = events_response
+            .text()
+            .await
+            .map_err(|_| "无法读取团队事件。".to_string())?;
+        let page: Vec<EventView> =
+            serde_json::from_str(&events_body).map_err(|_| "团队事件格式无法识别。".to_string())?;
 
-    let info_response = client
-        .get(format!("{base}/v1/team"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|error| format!("读取团队信息失败: {error}"))?;
-    if !info_response.status().is_success() {
-        return Err(format!("读取团队信息失败: HTTP {}", info_response.status()));
+        let more = page.len() >= 200;
+        for event in page {
+            if event.id > since {
+                since = event.id;
+                events.push(event);
+            }
+        }
+        if !more {
+            break;
+        }
     }
-    let info_body = info_response
-        .text()
-        .await
-        .map_err(|_| "无法读取团队信息。".to_string())?;
-    let info: TeamInfo =
-        serde_json::from_str(&info_body).map_err(|_| "团队信息格式无法识别。".to_string())?;
-    if info.protocol_version != PROTOCOL_VERSION {
-        return Err(format!(
-            "协议版本不匹配：服务器 {}，客户端 {}。",
-            info.protocol_version, PROTOCOL_VERSION
-        ));
-    }
-    if info.team_id != config.team_id {
-        return Err("访问令牌与团队 ID 不匹配。".into());
-    }
-
-    let need_accounts =
-        config.auto_import || !events.is_empty() || state.team.accounts_snapshot().is_empty();
-    if !need_accounts {
-        state.team.set_team_info(&info);
-        state.team.mark_connected();
-        return Ok(false);
-    }
-    let include_secret = config.auto_import && state.team.team_key().is_some();
+    let batch = info.capabilities.iter().any(|v| v == "secretBatchV1");
+    let receive = config.auto_import && !matches!(info.role.as_str(), "viewer" | "operator");
+    let include_secret = {
+        let _guard = session.guard(state)?;
+        let need_accounts = refresh_accounts
+            || expired
+            || !events.is_empty()
+            || state.team.accounts_snapshot().is_empty();
+        if !need_accounts {
+            state.team.set_team_info(&info);
+            state.team.mark_connected();
+            return Ok(());
+        }
+        receive && !batch && state.team.team_key().is_some()
+    };
     let accounts_url = if include_secret {
         format!("{base}/v1/accounts?include=secret")
     } else {
@@ -373,12 +480,127 @@ async fn poll(
         .text()
         .await
         .map_err(|_| "无法读取共享账号。".to_string())?;
-    let accounts: Vec<AccountView> =
+    let mut accounts: Vec<AccountView> =
         serde_json::from_str(&accounts_body).map_err(|_| "共享账号格式无法识别。".to_string())?;
-    let full_accounts = accounts.clone();
-    state.team.apply_poll(events, accounts, Some(info));
-    if config.auto_import {
-        let (_, notice) = auto_import(state, config, &full_accounts, generation);
+    if receive && batch {
+        // Reuse a still-pending encrypted conflict until its server revision changes.
+        {
+            let _guard = session.guard(state)?;
+            let conflicts = state
+                .team
+                .conflicts
+                .lock()
+                .map_err(|_| "无法读取团队冲突。")?;
+            for conflict in conflicts.values() {
+                let cached = &conflict.remote;
+                if let Some(row) = accounts.iter_mut().find(|row| {
+                    row.remote_id == cached.remote_id
+                        && row.revision == cached.revision
+                        && row.identity_key == cached.identity_key
+                        && row.key_version == cached.key_version
+                }) {
+                    row.secret.clone_from(&cached.secret);
+                }
+            }
+        }
+        let ids: Vec<_> = {
+            let guard = session.guard(state)?;
+            let links = state.team.links();
+            let synced: HashMap<_, _> = links
+                .values()
+                .map(|l| (l.remote_id.as_str(), l.revision))
+                .collect();
+            let deleted = state.team.deleted_remotes();
+            let mut skip = HashSet::new();
+            if let Some(vault) = &guard.current {
+                for (id, link) in &links {
+                    if !vault.book.accounts.iter().any(|a| {
+                        a.info.id.to_string() == *id && !config.excluded.contains(&a.info.id)
+                    }) {
+                        skip.insert(link.remote_id.clone());
+                    }
+                }
+                if let Some(key) = state.team.team_key() {
+                    let private: HashSet<_> = vault
+                        .book
+                        .accounts
+                        .iter()
+                        .filter(|a| config.excluded.contains(&a.info.id))
+                        .flat_map(|a| key.identity_candidates(a))
+                        .collect();
+                    for a in &accounts {
+                        if a.identity_key
+                            .as_ref()
+                            .is_some_and(|alias| private.contains(alias))
+                        {
+                            skip.insert(a.remote_id.clone());
+                        }
+                    }
+                }
+            }
+            accounts
+                .iter()
+                .filter(|row| {
+                    row.has_secret
+                        && row.secret.is_none()
+                        && row.identity_key.is_some()
+                        && !deleted.contains(&row.remote_id)
+                        && !skip.contains(&row.remote_id)
+                        && synced
+                            .get(row.remote_id.as_str())
+                            .is_none_or(|&revision| revision < row.revision)
+                })
+                .map(|row| row.remote_id.clone())
+                .collect()
+        };
+        for chunk in ids.chunks(100) {
+            session.check(state)?;
+            let response = client
+                .post(format!("{base}/v1/accounts/secrets"))
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body(&chunk)?)
+                .send()
+                .await
+                .map_err(|_| "读取更新的团队凭据失败。")?;
+            if !response.status().is_success() {
+                return Err(format!("读取团队凭据失败: HTTP {}", response.status()));
+            }
+            let bytes = response.bytes().await.map_err(|_| "无法读取凭据批次。")?;
+            let changed: Vec<AccountView> =
+                serde_json::from_slice(&bytes).map_err(|_| "凭据批次格式无效。")?;
+            for id in chunk {
+                let target = accounts
+                    .iter_mut()
+                    .find(|a| &a.remote_id == id)
+                    .ok_or("团队账号不存在。")?;
+                let row = changed
+                    .iter()
+                    .find(|a| {
+                        &a.remote_id == id
+                            && a.revision == target.revision
+                            && a.identity_key == target.identity_key
+                    })
+                    .ok_or("下载期间团队账号已变更，将重新同步。")?;
+                target.secret = Some(row.secret.clone().ok_or("团队凭据缺失。")?);
+            }
+        }
+    }
+    let mut inner = session.guard(state)?;
+    let mut full_accounts = accounts;
+    let metadata = full_accounts
+        .iter_mut()
+        .map(|row| {
+            let secret = row.secret.take();
+            let metadata = row.clone();
+            row.secret = secret;
+            metadata
+        })
+        .collect();
+    state.team.apply_poll(events, metadata, Some(info));
+    state.team.check_storage()?;
+    if receive {
+        let (_, notice) = auto_import(state, config, &full_accounts, inner.vault()?);
         if let Some(notice) = notice {
             state.team.set_notice(notice);
         }
@@ -388,7 +610,7 @@ async fn poll(
             .collect();
         state.team.prune_conflicts(&remote_ids);
     }
-    Ok(true)
+    Ok(())
 }
 
 struct PendingUpdate {
@@ -396,7 +618,6 @@ struct PendingUpdate {
     remote_id: String,
     identity_key: String,
     account: model::Account,
-    expected_fingerprint: String,
     revision: u64,
     key_version: u32,
     fingerprint: String,
@@ -415,29 +636,16 @@ fn auto_import(
     state: &AppState,
     config: &TeamConfig,
     remote: &[AccountView],
-    generation: u64,
+    vault: &mut Vault,
 ) -> (bool, Option<String>) {
     let Some(key) = state.team.team_key() else {
         return (false, Some("自动导入需要有效的团队密钥。".into()));
     };
-    let (local_generation, local) = {
-        let mut inner = match state.guard() {
-            Ok(inner) => inner,
-            Err(_) => return (false, None),
-        };
-        inner.expire();
-        match inner.current.as_ref() {
-            Some(vault) => (inner.generation, vault.book.accounts.clone()),
-            None => return (false, None),
-        }
-    };
-    if local_generation != generation {
-        return (false, None);
-    }
+    let local = &vault.book.accounts;
     let links = state.team.links();
     let deleted = state.team.deleted_remotes();
     let mut local_by_identity: HashMap<String, Uuid> = HashMap::new();
-    for account in &local {
+    for account in local {
         for identity in key.identity_candidates(account) {
             local_by_identity.entry(identity).or_insert(account.info.id);
         }
@@ -461,13 +669,11 @@ fn auto_import(
             .or_else(|| local_by_identity.get(&identity_key).copied());
         if let Some(excluded) = local_id.filter(|id| config.excluded.contains(id)) {
             state.team.clear_conflict(excluded);
-            state.team.unforce_local(excluded);
             continue;
         }
         if deleted.contains(&account.remote_id) {
             if let Some(local_id) = local_id {
                 state.team.clear_conflict(local_id);
-                state.team.unforce_local(local_id);
             }
             continue;
         }
@@ -540,7 +746,6 @@ fn auto_import(
                             remote_id: account.remote_id.clone(),
                             identity_key: link.identity_key.clone(),
                             account: updated,
-                            expected_fingerprint: local_fingerprint,
                             revision: account.revision,
                             key_version: account.key_version.unwrap_or(key.version),
                             fingerprint,
@@ -551,17 +756,26 @@ fn auto_import(
             }
             (Some(local_account), None) => {
                 if account.has_secret {
-                    let bundle = match decrypt_remote(&key, config, account) {
+                    let mut bundle = match decrypt_remote(&key, config, account) {
                         Ok(bundle) => bundle,
                         Err(error) => {
                             notices.push(error);
                             continue;
                         }
                     };
-                    let local_fingerprint = SecretBundle::from_account(local_account)
-                        .fingerprint()
-                        .unwrap_or_default();
-                    let remote_fingerprint = bundle.fingerprint().unwrap_or_default();
+                    // A first link keeps the local number and review timestamps.
+                    // Never make those differences alone require a credential replacement.
+                    bundle.number.clone_from(&local_account.info.number);
+                    bundle.updated_at = local_account.info.updated_at;
+                    bundle.verified_at = local_account.info.verified_at;
+                    let local_fingerprint = SecretBundle::from_account(local_account).fingerprint();
+                    let remote_fingerprint = bundle.fingerprint();
+                    let (Ok(local_fingerprint), Ok(remote_fingerprint)) =
+                        (local_fingerprint, remote_fingerprint)
+                    else {
+                        notices.push("无法比对团队凭据。".into());
+                        continue;
+                    };
                     if local_fingerprint != remote_fingerprint {
                         state.team.record_conflict(
                             local_account.info.id,
@@ -599,7 +813,6 @@ fn auto_import(
                 // do not resurrect deleted accounts from the team snapshot.
                 if let Some(deleted) = local_id {
                     state.team.clear_conflict(deleted);
-                    state.team.unforce_local(deleted);
                 }
                 if local_id.is_some() || !account.has_secret {
                     continue;
@@ -612,7 +825,7 @@ fn auto_import(
                     }
                 };
                 let mut input = bundle.to_input();
-                input.number = next_number(&local, &creates);
+                input.number = next_number(local, &creates);
                 match input.into_account(None) {
                     Ok(created) => {
                         let fingerprint = SecretBundle::from_account(&created)
@@ -640,35 +853,8 @@ fn auto_import(
         };
         return (false, notice);
     }
-    let mut inner = match state.guard() {
-        Ok(inner) => inner,
-        Err(_) => return (false, notices.first().cloned()),
-    };
-    inner.expire();
-    if inner.generation != generation {
-        return (false, None);
-    }
-    let Some(vault) = inner.current.as_mut() else {
-        return (false, None);
-    };
     let mut book = vault.book.clone();
-    let mut applied_updates = Vec::new();
-    for update in updates {
-        let Some(current) = book
-            .accounts
-            .iter()
-            .find(|row| row.info.id == update.local_id)
-        else {
-            notices.push("本地账号已被删除，跳过团队凭据更新。".to_string());
-            continue;
-        };
-        let current_fingerprint = SecretBundle::from_account(current)
-            .fingerprint()
-            .unwrap_or_default();
-        if current_fingerprint != update.expected_fingerprint {
-            notices.push("本地账号在导入前被修改，未自动覆盖。".to_string());
-            continue;
-        }
+    for update in &updates {
         if let Some(row) = book
             .accounts
             .iter_mut()
@@ -676,28 +862,14 @@ fn auto_import(
         {
             *row = update.account.clone();
         }
-        applied_updates.push(update);
     }
-    let mut applied_creates = Vec::new();
-    for create in creates {
-        let mut create = create;
-        create.account.info.number = next_number(&book.accounts, &[]);
-        book.accounts.push(create.account.clone());
-        applied_creates.push(create);
-    }
-    if applied_updates.is_empty() && applied_creates.is_empty() {
-        let notice = if notices.is_empty() {
-            None
-        } else {
-            Some(notices.join(" "))
-        };
-        return (false, notice);
-    }
+    book.accounts
+        .extend(creates.iter().map(|create| create.account.clone()));
     if let Err(error) = vault.commit(&state.path, book) {
         return (false, Some(error));
     }
-    vault.activity();
-    for update in applied_updates {
+    // Background imports must not extend the user's idle lock timer.
+    for update in updates {
         state.team.record_link(
             update.local_id,
             update.remote_id,
@@ -707,7 +879,7 @@ fn auto_import(
             update.fingerprint,
         );
     }
-    for create in applied_creates {
+    for create in creates {
         state.team.record_link(
             create.account.info.id,
             create.remote_id,
@@ -797,7 +969,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
-    use zeroize::Zeroizing;
 
     const TEAM: &str = "00000000-0000-4000-8000-0000000000aa";
     const KEY_BYTES: [u8; 32] = [7u8; 32];
@@ -890,8 +1061,14 @@ mod tests {
             device_label: "qa".into(),
             share_all: true,
             auto_import: false,
-            excluded: Vec::new(),
+            ..Default::default()
         }
+    }
+
+    fn test_session(state: &AppState, addr: std::net::SocketAddr) -> Session {
+        enable_team(state, false);
+        *state.team.config.lock().unwrap() = config(addr);
+        Session::start(state).unwrap()
     }
 
     fn sample_account(number: &str, email: &str, password: &str) -> Account {
@@ -927,6 +1104,7 @@ mod tests {
         vault.commit(&state.path, book).unwrap();
         {
             let mut inner = state.guard().unwrap();
+            state.team.load(&vault, inner.generation);
             inner.current = Some(vault);
         }
         state
@@ -938,6 +1116,7 @@ mod tests {
         if let Ok(mut secrets) = state.team.secrets.lock() {
             *secrets = Some(crate::team::secrets::TeamSecrets {
                 token: Zeroizing::new("acb_test".into()),
+                endpoint: None,
                 team_key: Zeroizing::new(encoded),
                 key_version: 1,
             });
@@ -950,7 +1129,7 @@ mod tests {
                 device_label: "qa".into(),
                 share_all: true,
                 auto_import,
-                excluded: Vec::new(),
+                ..Default::default()
             };
         }
         key
@@ -1002,6 +1181,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_wrong_team_and_protocol_before_any_account_request() {
+        for (team_id, version) in [("wrong-team", 2), (TEAM, 1)] {
+            let info = serde_json::json!({
+                "teamId": team_id, "teamName": "QA", "userId": "qa",
+                "userName": "Alice", "protocolVersion": version
+            });
+            let (addr, requests) = mock_server(vec![("/v1/team", 200, info.to_string())]);
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(
+                dir.path(),
+                vec![sample_account("001", "alice@example.com", "test")],
+            );
+            let session = test_session(&state, addr);
+            let error = sync_once(&state, &session, true).await.unwrap_err();
+            assert!(error.contains("不匹配"));
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("GET /v1/team "));
+        }
+    }
+
+    #[test]
+    fn a_pending_sync_cannot_commit_after_exclusion_or_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![]);
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let session = test_session(&state, addr);
+        state.team.set_exclusion(Uuid::new_v4(), true).unwrap();
+        assert!(session.guard(&state).is_err());
+        let new_session = Session::start(&state).unwrap();
+        state.guard().unwrap().lock();
+        assert!(new_session.guard(&state).is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_updates_metadata_without_events_or_reuploading() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = sample_account("001", "alice@example.com", "test");
+        let state = test_state(dir.path(), vec![local.clone()]);
+        let key = enable_team(&state, false);
+        let mut remote = remote_account(&key, &local, "test", 0);
+        remote.has_secret = false;
+        remote.key_version = None;
+        remote.secret = None;
+        state.team.cache_account(remote.clone());
+        remote.owner = "Updated name".into();
+        let team = serde_json::json!({
+            "teamId": TEAM, "teamName": "QA", "userId": "qa",
+            "userName": "Updated name", "protocolVersion": 2
+        });
+        let (addr, requests) = mock_server(vec![
+            ("/v1/team", 200, team.to_string()),
+            ("/v1/events", 200, "[]".into()),
+            (
+                "/v1/accounts",
+                200,
+                serde_json::to_string(&[remote]).unwrap(),
+            ),
+        ]);
+        let session = test_session(&state, addr);
+        sync_once(&state, &session, true).await.unwrap();
+        assert_eq!(
+            state.team.link_for(local.info.id).unwrap().owner,
+            "Updated name"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn poll_caches_accounts_and_events() {
         let remote_id = "00000000-0000-4000-8000-0000000000bb";
         let event = serde_json::json!({
@@ -1028,12 +1276,12 @@ mod tests {
             "protocolVersion": 2
         });
         let (addr, requests) = mock_server(vec![
+            ("/v1/team", 200, team.to_string()),
             (
                 "/v1/events",
                 200,
                 serde_json::to_string(&vec![event]).unwrap(),
             ),
-            ("/v1/team", 200, serde_json::to_string(&team).unwrap()),
             (
                 "/v1/accounts",
                 200,
@@ -1041,9 +1289,9 @@ mod tests {
             ),
         ]);
         let dir = tempfile::tempdir().unwrap();
-        let state = crate::AppState::new(dir.path()).unwrap();
-        let changed = poll(&state, &config(addr), "acb_test", 0).await.unwrap();
-        assert!(changed);
+        let state = test_state(dir.path(), Vec::new());
+        let session = test_session(&state, addr);
+        sync_once(&state, &session, false).await.unwrap();
         let accounts = state.team.accounts_snapshot();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].remote_id, remote_id);
@@ -1105,7 +1353,7 @@ mod tests {
                 key_version: 1,
                 fingerprint: fingerprint.clone(),
             }),
-            observation: super::super::protocol::ObservationUpload {
+            observation: Some(super::super::protocol::ObservationUpload {
                 account_id: remote_id.clone(),
                 observed_at: 100,
                 plan: "plus".into(),
@@ -1113,11 +1361,10 @@ mod tests {
                 state: "connected".into(),
                 quota: None,
                 online_verified_at: None,
-            },
+            }),
         };
-        upload(&state, &config(addr), "acb_test", vec![share])
-            .await
-            .unwrap();
+        let session = test_session(&state, addr);
+        upload(&state, &session, vec![share]).await.unwrap();
         let requests = requests.lock().unwrap();
         let create = requests
             .iter()
@@ -1145,7 +1392,12 @@ mod tests {
         let key = enable_team(&state, true);
         let source = sample_account("001", "alice@example.com", "secret-password");
         let remote = remote_account(&key, &source, "secret-password", 1);
-        let (changed, notice) = auto_import(&state, &state.team.config(), &[remote.clone()], 0);
+        let (changed, notice) = auto_import(
+            &state,
+            &state.team.config(),
+            &[remote.clone()],
+            state.guard().unwrap().vault().unwrap(),
+        );
         assert!(changed);
         assert!(notice.is_none());
         let book = {
@@ -1170,6 +1422,103 @@ mod tests {
         let shares = state.team.shares(&book.accounts);
         assert_eq!(shares.len(), 1);
         assert!(shares[0].secret.is_none());
+        assert!(shares[0].observation.is_none());
+    }
+
+    fn saved_config(state: &AppState) -> crate::team::TeamConfigInput {
+        serde_json::from_value(serde_json::to_value(state.team.config()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn switching_servers_requires_new_credentials_even_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![]);
+        enable_team(&state, true);
+        let mut inner = state.guard().unwrap();
+        let vault = inner.vault().unwrap();
+        state.team.save_config(saved_config(&state), vault).unwrap();
+        let mut input = saved_config(&state);
+        input.server_url = "https://other.example.com".into();
+        assert!(state.team.save_config(input, vault).is_err());
+        let mut input = saved_config(&state);
+        input.team_id = Uuid::new_v4().to_string();
+        input.token = Some(Zeroizing::new("new-token".into()));
+        assert!(state.team.save_config(input, vault).is_err());
+
+        state.team.stop();
+        state.team.load(vault, 1);
+        assert!(state.team.view().configured);
+        state.team.config.lock().unwrap().server_url = "https://other.example.com".into();
+        state.team.load(vault, 2);
+        assert!(state.team.token().is_none());
+        assert!(state.team.team_key().is_none());
+    }
+
+    #[test]
+    fn rekey_does_not_overwrite_a_conflicting_team_secret() {
+        let local = sample_account("001", "alice@example.com", "local-password");
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![local.clone()]);
+        let key = enable_team(&state, true);
+        let remote = remote_account(&key, &local, "remote-password", 2);
+        state.team.cache_account(remote.clone());
+        let mut input = saved_config(&state);
+        input.key_version = Some(2);
+        state
+            .team
+            .save_config(input, state.guard().unwrap().vault().unwrap())
+            .unwrap();
+        let (changed, _) = auto_import(
+            &state,
+            &state.team.config(),
+            &[remote],
+            state.guard().unwrap().vault().unwrap(),
+        );
+        assert!(!changed);
+        let shares = state.team.shares(&[local]);
+        assert!(shares.is_empty());
+        assert_eq!(state.team.view().conflicts.len(), 1);
+    }
+
+    #[test]
+    fn replacing_alias_key_keeps_the_same_link_and_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = sample_account("001", "qa@example.com", "test");
+        let state = test_state(dir.path(), vec![local.clone()]);
+        let old = enable_team(&state, true);
+        let mut row = remote_account(&old, &local, "test", 3);
+        let remote = row.remote_id.clone();
+        row.secret = None;
+        let fingerprint = SecretBundle::from_account(&local).fingerprint().unwrap();
+        state.team.record_link(
+            local.info.id,
+            remote.clone(),
+            3,
+            1,
+            old.identity_key(&local),
+            fingerprint,
+        );
+        let mut input = saved_config(&state);
+        input.team_key = Some(Zeroizing::new(BASE64.encode(&[11; 32])));
+        assert!(state
+            .team
+            .save_config(input, state.guard().unwrap().vault().unwrap())
+            .is_err());
+        let mut input = saved_config(&state);
+        input.team_key = Some(Zeroizing::new(BASE64.encode(&[11; 32])));
+        input.key_version = Some(2);
+        state
+            .team
+            .save_config(input, state.guard().unwrap().vault().unwrap())
+            .unwrap();
+        state.team.cache_account(row);
+        let key = state.team.team_key().unwrap();
+        let shares = state.team.shares(std::slice::from_ref(&local));
+        assert_eq!(shares[0].remote_id, remote);
+        assert_eq!(shares[0].identity_key, Some(key.identity_key(&local)));
+        let secret = shares[0].secret.as_ref().unwrap();
+        assert_eq!(secret.base_revision, Some(3));
+        key.decrypt(TEAM, &remote, 4, 2, &secret.envelope).unwrap();
     }
 
     #[test]
@@ -1180,6 +1529,14 @@ mod tests {
         let source = sample_account("001", "alice@example.com", "secret-password");
         let identity = key.identity_key(&source);
         let remote_id = crate::team::secrets::remote_id_for_identity(TEAM, &identity);
+        state.team.record_link(
+            source.info.id,
+            remote_id.clone(),
+            3,
+            1,
+            identity.clone(),
+            SecretBundle::from_account(&source).fingerprint().unwrap(),
+        );
         state.team.cache_account(AccountView {
             remote_id: remote_id.clone(),
             label: "a***@example.com".into(),
@@ -1189,18 +1546,25 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             revision: 3,
-            key_version: Some(0),
+            key_version: Some(1),
             identity_key: Some(identity),
             has_secret: true,
             secret: None,
             latest: None,
         });
+        let mut input = saved_config(&state);
+        input.key_version = Some(2);
+        state
+            .team
+            .save_config(input, state.guard().unwrap().vault().unwrap())
+            .unwrap();
+        let key = state.team.team_key().unwrap();
         let shares = state.team.shares(std::slice::from_ref(&source));
         assert_eq!(shares.len(), 1);
         let secret = shares[0].secret.as_ref().unwrap();
         assert_eq!(secret.base_revision, Some(3));
-        assert_eq!(secret.key_version, 1);
-        key.decrypt(TEAM, &remote_id, 4, 1, &secret.envelope)
+        assert_eq!(secret.key_version, 2);
+        key.decrypt(TEAM, &remote_id, 4, 2, &secret.envelope)
             .unwrap();
     }
 
@@ -1218,7 +1582,12 @@ mod tests {
             .team
             .record_link(local_id, remote_id.clone(), 1, 1, identity, fingerprint);
         let remote = remote_account(&key, &local, "same-password", 2);
-        let (changed, notice) = auto_import(&state, &state.team.config(), &[remote], 0);
+        let (changed, notice) = auto_import(
+            &state,
+            &state.team.config(),
+            &[remote],
+            state.guard().unwrap().vault().unwrap(),
+        );
         assert!(!changed);
         assert!(notice.is_none());
         let link = state.team.links();
@@ -1265,7 +1634,12 @@ mod tests {
         let shares = state.team.shares(std::slice::from_ref(&source));
         assert!(shares.is_empty());
         let remote = remote_account(&key, &source, "secret-password", 1);
-        let (changed, _) = auto_import(&state, &state.team.config(), &[remote], 0);
+        let (changed, _) = auto_import(
+            &state,
+            &state.team.config(),
+            &[remote],
+            state.guard().unwrap().vault().unwrap(),
+        );
         assert!(!changed);
     }
 
@@ -1285,13 +1659,84 @@ mod tests {
             key.identity_key(&source),
             "deleted".into(),
         );
-        let (changed, _) = auto_import(&state, &state.team.config(), &[remote], 0);
+        let (changed, _) = auto_import(
+            &state,
+            &state.team.config(),
+            &[remote],
+            state.guard().unwrap().vault().unwrap(),
+        );
         assert!(!changed);
         let book = {
             let inner = state.guard().unwrap();
             inner.current.as_ref().unwrap().book.clone()
         };
         assert!(book.accounts.is_empty());
+    }
+
+    #[test]
+    fn credential_directions_and_old_config_are_independent() {
+        let local = sample_account("001", "qa@example.com", "test");
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![local.clone()]);
+        enable_team(&state, true);
+        let mut cfg = state.team.config();
+        assert!(cfg.sends_secrets());
+        cfg.upload_secrets = Some(false);
+        *state.team.config.lock().unwrap() = cfg.clone();
+        assert!(state.team.shares(std::slice::from_ref(&local))[0]
+            .secret
+            .is_none());
+        cfg.auto_import = false;
+        cfg.upload_secrets = Some(true);
+        *state.team.config.lock().unwrap() = cfg;
+        assert!(state.team.shares(&[local])[0].secret.is_some());
+    }
+
+    #[tokio::test]
+    async fn marking_an_excluded_account_clears_without_identifying_it() {
+        let local = sample_account("001", "qa@example.com", "mock-login-password");
+        let id = local.info.id;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![local]);
+        let info = serde_json::json!({"teamId":TEAM,"teamName":"QA","userId":"member","userName":"QA","protocolVersion":2,"capabilities":["memberUsageV1"]});
+        let (addr, requests) = mock_server(vec![
+            ("/v1/team", 200, info.to_string()),
+            ("/v1/me/usage", 204, String::new()),
+        ]);
+        test_session(&state, addr);
+        state.team.set_exclusion(id, true).unwrap();
+        crate::team::usage::publish(&state, id).await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("PUT /v1/me/usage "));
+        assert_eq!(
+            requests[1].split_once("\r\n\r\n").unwrap().1,
+            r#"{"accountId":""}"#
+        );
+    }
+
+    #[test]
+    fn first_link_ignores_local_number_and_timestamps_but_not_content() {
+        let local = sample_account("001", "alice@example.com", "test");
+        let mut peer = local.clone();
+        peer.info.number = "009".into();
+        peer.info.updated_at = 100;
+        peer.info.verified_at = Some(99);
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![local.clone()]);
+        let key = enable_team(&state, true);
+        let remote = remote_account(&key, &peer, "test", 1);
+        let (changed, error) = auto_import(
+            &state,
+            &state.team.config(),
+            &[remote],
+            state.guard().unwrap().vault().unwrap(),
+        );
+        assert!(!changed && error.is_none());
+        assert_eq!(
+            state.team.links()[&local.info.id.to_string()].fingerprint,
+            SecretBundle::from_account(&local).fingerprint().unwrap()
+        );
     }
 
     #[test]
@@ -1303,7 +1748,12 @@ mod tests {
         let key = enable_team(&state, true);
         let source = sample_account("009", "alice@example.com", "remote-password");
         let remote = remote_account(&key, &source, "remote-password", 1);
-        let (changed, notice) = auto_import(&state, &state.team.config(), &[remote.clone()], 0);
+        let (changed, notice) = auto_import(
+            &state,
+            &state.team.config(),
+            &[remote.clone()],
+            state.guard().unwrap().vault().unwrap(),
+        );
         assert!(!changed);
         assert!(notice.is_some_and(|notice| notice.contains("不一致")));
         let view = state.team.view();
@@ -1322,9 +1772,7 @@ mod tests {
         let mut metadata = remote;
         metadata.secret = None;
         state.team.cache_account(metadata);
-        let shares = state.team.shares(&book.accounts);
-        assert_eq!(shares.len(), 1);
-        assert!(shares[0].secret.is_none());
+        assert!(state.team.shares(&book.accounts).is_empty());
         state.team.force_local(local_id);
         let shares = state.team.shares(&book.accounts);
         assert_eq!(shares.len(), 1);
@@ -1334,5 +1782,15 @@ mod tests {
             state.team.view().conflicts[0].resolution.as_deref(),
             Some("local")
         );
+        let newer = remote_account(&key, &source, "another-change", 2);
+        state.team.cache_account(newer.clone());
+        auto_import(
+            &state,
+            &state.team.config(),
+            &[newer],
+            state.guard().unwrap().vault().unwrap(),
+        );
+        assert!(state.team.view().conflicts[0].resolution.is_none());
+        assert!(state.team.shares(&book.accounts).is_empty());
     }
 }

@@ -5,10 +5,11 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { FormEvent, useEffect, useState } from 'react';
 import {
-  connectionLabels, formatDate, planName, plans, statusFilterLabels, type Account, type TeamAccount, type TeamEvent,
+  connectionLabels, formatDate, planName, plans, statusFilterLabels, type Account, type TeamAccount, type TeamConflict, type TeamEvent,
   type TeamObservation, type TeamQuota, type TeamView,
 } from './domain';
 import { Button, Modal, Pill } from './ui';
+import { usageSummary } from './team-usage';
 import './team-view.css';
 
 export interface TeamConfigInput {
@@ -20,6 +21,8 @@ export interface TeamConfigInput {
   teamKey?: string | null;
   keyVersion?: number;
   shareAll: boolean;
+  shareUsage: boolean;
+  uploadSecrets: boolean;
   autoImport: boolean;
   excluded: string[];
 }
@@ -34,6 +37,7 @@ export type TeamTestResult = {teamName: string; userName: string; protocolVersio
 
 const emptyTeam: TeamView = {
   enabled: false, configured: false, serverUrl: '', teamId: '', deviceLabel: '', shareAll: false,
+  userId: null, role: '', usage: [], usageSupported: false, usageLinks: {}, shareUsage: true, uploadSecrets: false,
   autoImport: false, excluded: [], credentialsConfigured: false, keyVersion: 1, connected: false,
   lastSyncAt: null, lastError: null, teamName: null, userName: null, accounts: [], events: [], conflicts: [],
 };
@@ -123,20 +127,23 @@ function TeamQuotaBars({quota, now, stale}: {quota: TeamQuota | null; now: numbe
   </div>;
 }
 
-function TeamAccountRow({account, linked, now, onDelete}: {account: TeamAccount; linked: boolean; now: number; onDelete: () => void}) {
+function TeamAccountRow({account, team, linked, numbers, now, onDelete}: {account: TeamAccount; team: TeamView; numbers: string[]; linked: boolean; now: number; onDelete: () => void}) {
+  const usage = usageSummary(team, account.remoteId);
   const observation = account.latest;
   const status = observationStatus(observation);
   const stale = observationStale(observation, now);
   return <li className="team-account">
     <div className="team-account-head">
+      {numbers.length > 0 && <small>{numbers.join("、")}</small>}
       <strong>{account.label || '未命名账号'}</strong>
       <span className={`pill plan-${planTone(account.plan)}`}>{planLabel(account.plan)}</span>
       {account.hasSecret && <Pill tone="blue" title="账号凭据在离开本机前已使用团队密钥加密">
         <ShieldCheck size={11}/> 加密凭据</Pill>}
       {linked && <Pill tone="good" title="该团队账号已与本地账号关联">
         <Check size={11}/> 已在本机</Pill>}
-      <span className="team-account-owner">共享者 {account.owner || '未知成员'}</span>
+      <span className="team-account-owner">共享者 {account.owner || '未知成员'}</span><small>#{account.remoteId.slice(0,8)}</small>
     </div>
+    {usage && <div className="team-account-meta"><Pill tone="warm">{usage.label}</Pill><span>{usage.detail}</span></div>}
     <div className="team-account-meta">
       <Pill dot tone={status.tone}>{status.label}</Pill>
       <span>{observation
@@ -222,10 +229,16 @@ function SetupCard({view, busy, test, openSettings}: {
 export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount}: {
   view?: TeamView; accounts?: Account[]; now: number; busy: string;
   refresh: () => void; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
-  resolveConflict: (localId: string, choice: 'team' | 'local') => void;
+  resolveConflict: (conflict: TeamConflict, choice: 'team' | 'local') => void;
   deleteAccount: (remoteId: string) => void;
 }) {
   const team = view ?? emptyTeam;
+  const usageNumbers = new Map<string,string[]>();
+  for (const row of accounts) {
+    const remote = team.usageLinks[row.id] ?? row.team?.remoteId ?? row.teamUsageId;
+    if (remote && !team.excluded.includes(row.id)) usageNumbers.set(remote,[...(usageNumbers.get(remote) ?? []),row.number]);
+  }
+  const roles:Record<string,string> = {viewer:'观察者',operator:'状态协作员',member:'成员',admin:'管理员',owner:'所有者'};
   const linkedRemotes = new Set(accounts.map(account => account.team?.remoteId).filter(Boolean));
   const [deleting, setDeleting] = useState<TeamAccount | null>(null);
   const ready = team.enabled && team.configured;
@@ -253,8 +266,11 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
         <div><dt>服务器</dt><dd title={team.serverUrl || undefined}>{team.serverUrl || '—'}</dd></div>
         <div><dt>凭据共享</dt><dd>{team.credentialsConfigured ? `已配置 · 密钥 v${team.keyVersion}` : '未配置团队密钥'}</dd></div>
         <div><dt>本机标识</dt><dd>{team.deviceLabel || '—'}</dd></div>
+        <div><dt>成员权限</dt><dd>{roles[team.role] ?? '—'}</dd></div>
+        <div><dt>本轮耗时</dt><dd>{team.syncMs != null ? team.syncMs + ' ms' : '—'}</dd></div>
       </dl>
-      {team.lastError && <p className="team-status-error" role="alert"><CircleAlert size={15}/><span>{team.lastError}</span></p>}
+      {team.connected && !team.usageSupported && <p>服务器暂不支持登录标记，本机登录不受影响。</p>}
+      {team.lastError && <p className="team-status-error" role="alert"><CircleAlert size={15}/><span>{team.lastError}{team.retryAt ? ` · 预计 ${formatDate(team.retryAt,true)} 重试` : ''}</span></p>}
     </section>
 
     {!ready && <SetupCard view={team} busy={busy} test={test} openSettings={openSettings}/>}
@@ -272,9 +288,11 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
               : '本地已有同账号，但凭据与团队不同。'}</span>
             <small>{local ? `${local.number} · ` : ''}团队版本修订 {conflict.remoteRevision}</small></div>
           <div className="team-conflict-actions">
-            <Button disabled={!!busy || pending} onClick={() => resolveConflict(conflict.localId, 'team')}>
+            <Button disabled={!!busy || pending} onClick={() => resolveConflict(conflict, 'team')}>
               采用团队版本</Button>
-            <Button kind="primary" disabled={!!busy || pending} onClick={() => resolveConflict(conflict.localId, 'local')}>
+            <Button kind="primary" disabled={!!busy || pending || !team.shareAll || !team.uploadSecrets}
+              title={team.shareAll && team.uploadSecrets ? undefined : '请先启用共享全部账号和发送加密凭据'}
+              onClick={() => resolveConflict(conflict, 'local')}>
               {pending ? '正在上传本地版本…' : '保留本地并上传'}</Button>
           </div>
         </li>;
@@ -284,10 +302,10 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
     {ready && <div className="team-board">
       <section className="team-panel team-shared" aria-label="共享账号">
         <div className="team-panel-heading"><div><h2>共享账号 <span>{team.accounts.length}</span></h2>
-          <p>掩码标签、套餐、连接状态和额度；凭据仅以密文存储。</p></div></div>
+          <p>{team.usageSupported ? '登录标记保留到成员下次切换，实际使用情况可能已变化。' : '查看套餐、连接状态和额度。'}</p></div></div>
         {team.accounts.length
           ? <ul className="team-account-list">{team.accounts.map(account =>
-            <TeamAccountRow key={account.remoteId} account={account} linked={linkedRemotes.has(account.remoteId)} now={now}
+            <TeamAccountRow key={account.remoteId} team={team} account={account} numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}
               onDelete={() => setDeleting(account)}/>)}</ul>
           : <div className="empty"><div className="section-icon"><Users size={22}/></div>
             <h3>没有共享账号</h3><p>开启团队同步并选择共享范围后，团队账号会出现在这里。</p></div>}
@@ -310,10 +328,11 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
   </div>;
 }
 
-export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion, updateDisplayName}: {
+export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion, setUsageLink, updateDisplayName}: {
   view?: TeamView; accounts: Account[]; busy: string;
   save: (input: TeamConfigInput) => Promise<TeamView | undefined>;
   test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>;
+  setUsageLink: (id: string, remoteId: string | null) => void;
   setExclusion: (id: string, excluded: boolean) => void;
   updateDisplayName: (name: string) => Promise<TeamView | undefined>;
 }) {
@@ -326,6 +345,9 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   const [teamKey, setTeamKey] = useState('');
   const [keyVersion, setKeyVersion] = useState(team.keyVersion || 1);
   const [shareAll, setShareAll] = useState(team.shareAll);
+  const [shareUsage, setShareUsage] = useState(team.shareUsage);
+  const [uploadSecrets, setUploadSecrets] = useState(team.uploadSecrets);
+  const [mapLocal, setMapLocal] = useState('');
   const [autoImport, setAutoImport] = useState(team.autoImport);
   const [consent, setConsent] = useState(false);
   const [importConsent, setImportConsent] = useState(false);
@@ -343,10 +365,19 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   const [testResult, setTestResult] = useState<TeamTestResult>();
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const consentRequired = enabled && !team.enabled;
-  const importConsentRequired = autoImport && !team.autoImport;
-  const hasTeamKey = team.credentialsConfigured || !!teamKey.trim();
+  const endpointChanged = serverUrl.trim().replace(/\/+$/, '') !== team.serverUrl || teamId.trim().toLowerCase() !== team.teamId;
+  const switchingTeam = team.configured && endpointChanged;
+  const consentRequired = enabled && (!team.enabled || switchingTeam);
+  const importConsentRequired = (autoImport && (!team.autoImport || switchingTeam)) ||
+    (uploadSecrets && (!team.uploadSecrets || switchingTeam || (shareAll && !team.shareAll)));
+  const hasTeamKey = (!endpointChanged && team.credentialsConfigured) || !!teamKey.trim();
+  const canRename = enabled && team.enabled && team.configured && !endpointChanged && !token.trim();
   const working = !!busy || testing || saving || updatingName;
+
+  function resetConnectionCheck() {
+    setConsent(false); setImportConsent(false); setTestResult(undefined);
+    setMessage(''); setError('');
+  }
 
   async function check() {
     if (!serverUrl.trim() || !teamId.trim()) { setError('请填写服务器地址和团队 ID。'); return; }
@@ -399,9 +430,9 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   async function submit() {
     if (consentRequired && !consent) { setError('请先阅读并勾选同意共享范围。'); return; }
     if (enabled && (!serverUrl.trim() || !teamId.trim())) { setError('启用团队同步需要填写服务器地址和团队 ID。'); return; }
-    if (enabled && !team.configured && !token.trim()) { setError('启用团队同步需要填写访问令牌。'); return; }
-    if (autoImport && !enabled) { setError('自动导入完整账号需要先启用团队同步。'); return; }
-    if (autoImport && !hasTeamKey) { setError('自动导入完整账号需要填写或生成团队密钥。'); return; }
+    if (enabled && (!team.configured || endpointChanged) && !token.trim()) { setError('启用团队同步需要填写访问令牌。'); return; }
+    if ((autoImport || uploadSecrets) && !enabled) { setError('自动导入完整账号需要先启用团队同步。'); return; }
+    if ((autoImport || uploadSecrets) && !hasTeamKey) { setError('自动导入完整账号需要填写或生成团队密钥。'); return; }
     if (importConsentRequired && !importConsent) { setError('请先阅读并勾选同意端到端凭据共享。'); return; }
     if (teamKey.trim() && !keyConfirm) { setError('请先复制并确认已安全保存团队密钥。'); return; }
     setSaving(true); setError(''); setMessage(''); setTestResult(undefined);
@@ -410,11 +441,12 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
         enabled, serverUrl: serverUrl.trim(), teamId: teamId.trim(), deviceLabel: deviceLabel.trim(),
         token: token.trim() ? token.trim() : null,
         teamKey: teamKey.trim() ? teamKey.trim() : null, keyVersion: Math.max(1, Math.trunc(keyVersion) || 1),
-        shareAll, autoImport, excluded: team.excluded,
+        shareAll, shareUsage, uploadSecrets, autoImport, excluded: team.excluded,
       });
       if (!result) { setError('保存未完成，请查看右下角提示。'); return; }
       setEnabled(result.enabled); setServerUrl(result.serverUrl); setTeamId(result.teamId);
       setDeviceLabel(result.deviceLabel); setShareAll(result.shareAll);
+      setShareUsage(result.shareUsage); setUploadSecrets(result.uploadSecrets);
       setAutoImport(result.autoImport); setKeyVersion(result.keyVersion);
       setToken(''); setTeamKey(''); setConsent(false); setImportConsent(false); setKeyConfirm(false);
       setMessage(result.enabled ? '团队同步设置已保存。' : '已关闭团队同步。');
@@ -430,10 +462,14 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
     <label className="settings-row"><span className="path-info"><strong>启用团队同步</strong>
       <small>{team.enabled ? '当前已启用。关闭后停止上传并隐藏团队数据。' : '默认关闭，首次启用前需要确认共享范围。'}</small></span>
       <input type="checkbox" role="switch" checked={enabled} disabled={working}
-        onChange={event => { setEnabled(event.target.checked); setMessage(''); setError(''); }}/></label>
+        onChange={event => {
+          setEnabled(event.target.checked);
+          if (!event.target.checked) {setAutoImport(false); setUploadSecrets(false);}
+          resetConnectionCheck();
+        }}/></label>
 
     {consentRequired && <div className="team-consent">
-      <p role="alert">{autoImport
+      <p role="alert">{uploadSecrets && shareAll
         ? '启用后，除排除列表外的账号会将掩码标签、套餐、状态和额度上传到团队服务器；完整账号凭据只会以团队密钥加密后的密文上传，服务器无法解密。'
         : '启用后，除排除列表外的账号会将掩码标签、套餐、状态和额度上传到团队服务器；不会上传密码/TOTP/备注/完整邮箱。'}</p>
       <label className="checkbox-text"><input type="checkbox" checked={consent} disabled={working}
@@ -443,27 +479,28 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
     <div className="team-settings-fields">
       <label className="field"><span>服务器地址</span><input type="url" value={serverUrl} maxLength={512}
         placeholder="https://team.example.com" autoComplete="off" disabled={working}
-        onChange={event => setServerUrl(event.target.value)}/></label>
+        onChange={event => { setServerUrl(event.target.value); resetConnectionCheck(); }}/></label>
       <label className="field"><span>团队 ID</span><input value={teamId} maxLength={128} placeholder="团队 UUID"
-        autoComplete="off" disabled={working} onChange={event => setTeamId(event.target.value)}/></label>
+        autoComplete="off" disabled={working} onChange={event => { setTeamId(event.target.value); resetConnectionCheck(); }}/></label>
       <label className="field"><span>设备标识</span><input value={deviceLabel} maxLength={80} placeholder="例如 办公室 PC"
         autoComplete="off" disabled={working} onChange={event => setDeviceLabel(event.target.value)}/></label>
       <label className="field"><span>访问令牌</span><input type="password" value={token} maxLength={4096}
         autoComplete="new-password" disabled={working}
-        placeholder={team.configured ? '已配置，留空保持不变' : '团队访问令牌'}
-        onChange={event => setToken(event.target.value)}/></label>
+        placeholder={team.configured && !endpointChanged ? '已配置，留空保持不变' : '团队访问令牌'}
+        onChange={event => { setToken(event.target.value); setTestResult(undefined); }}/></label>
+      {switchingTeam && <p className="team-key-note span-two" role="alert">更换服务器或团队后，原令牌和团队密钥将不再保留。请先备份原密钥，并填写新团队的凭据。</p>}
       <label className="field span-two"><span>团队密钥 <em className="team-secret-note">base64 · 32 字节 · 仅团队成员持有</em></span>
         <div className="team-key-input">
           <input type="text" value={teamKey} maxLength={128} autoComplete="off" spellCheck={false} disabled={working}
-            placeholder={team.credentialsConfigured ? '已配置，留空保持不变' : '粘贴团队密钥或点击生成'}
-            onChange={event => { setTeamKey(event.target.value); setMessage(''); setError(''); }}/>
+            placeholder={team.credentialsConfigured && !endpointChanged ? '已配置，留空保持不变' : '粘贴团队密钥或点击生成'}
+            onChange={event => { setTeamKey(event.target.value); setKeyConfirm(false); setImportConsent(false); setMessage(''); setError(''); }}/>
           <Button type="button" disabled={working} onClick={generateKey}><KeyRound size={15}/> 生成</Button>
           <Button type="button" disabled={working || !teamKey.trim()} onClick={() => void copyKey()}><Clipboard size={15}/> 复制</Button>
         </div></label>
-      <label className="field"><span>密钥版本</span><input type="number" min={1} max={999999} value={keyVersion}
+      <label className="field"><span>密钥版本</span><input type="number" min={1} max={1000000} value={keyVersion}
         disabled={working} onChange={event => setKeyVersion(Number(event.target.value) || 1)}/></label>
     </div>
-    <p className="team-key-note"><ShieldCheck size={14}/> 团队密钥只保存在本机加密库，不会上传服务器，也不会通过团队页回显。只递增版本会自动重新加密；更换密钥字节会重建共享账号，旧记录需在服务器清理。</p>
+    <p className="team-key-note"><ShieldCheck size={14}/> 团队密钥仅保存在本机加密库。换密钥时请提高版本号，先备份原密钥并完成同步。已关联账号保留团队编号，开启发送后按修订重新加密。未迁移的旧凭据仍需原密钥。</p>
     {teamKey.trim() && <div className="team-consent">
       <p role="alert">保存后浏览器/应用不会再显示这份团队密钥。丢失后共享凭据无法解密，只能重新生成并分发给所有成员。</p>
       <label className="checkbox-text"><input type="checkbox" checked={keyConfirm} disabled={working}
@@ -472,9 +509,9 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
 
     <div className="team-display-name">
       <label className="field"><span>团队显示名</span><input value={displayName} maxLength={40}
-        placeholder="例如 小明" disabled={working || !team.configured}
+        placeholder="例如 小明" disabled={working || !canRename}
         onChange={event => { setDisplayName(event.target.value); setNameDirty(true); setNameError(''); setNameMessage(''); }}/></label>
-      <Button disabled={working || !team.configured || !displayName.trim()} onClick={() => void updateName()}>
+      <Button disabled={working || !canRename || !displayName.trim()} onClick={() => void updateName()}>
         {updatingName ? '更新中…' : '更新显示名'}</Button>
     </div>
     <p className="team-key-note">显示名只影响团队页、共享者和观测来源的展示，不改变成员 ID、token、权限或凭据加密。</p>
@@ -486,16 +523,42 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
       <input type="checkbox" checked={shareAll} disabled={working}
         onChange={event => setShareAll(event.target.checked)}/></label>
 
+    <label className="settings-row"><span className="path-info"><strong>同步我的登录标记</strong>
+      <small>确认登录后标记团队账号，直到下次切换。切到已排除或未关联的账号只清除旧标记。关闭后停止上报，已发出的标记保留。</small></span>
+      <input type="checkbox" role="switch" checked={shareUsage} disabled={working || !enabled}
+        onChange={event => setShareUsage(event.target.checked)}/></label>
+
+    {team.enabled && team.usageSupported && team.accounts.length > 0 && !endpointChanged &&
+      <div className="team-settings-fields team-setup-grid">
+        <label className="field"><span>本机账号</span>
+          <select value={mapLocal} disabled={working} onChange={event => setMapLocal(event.target.value)}>
+            <option value="">选择需要手动关联的账号</option>
+            {accounts.filter(a => !team.excluded.includes(a.id)).map(a => <option value={a.id} key={a.id}>{a.number} · {a.email}</option>)}
+          </select></label>
+        <label className="field"><span>登录标记对应的团队记录</span>
+          <select value={team.usageLinks[mapLocal] ?? ''} disabled={working || !mapLocal || team.excluded.includes(mapLocal)}
+            onChange={event => setUsageLink(mapLocal, event.target.value || null)}>
+            <option value="">沿用自动关联</option>
+            {team.accounts.map(a => <option key={a.remoteId} value={a.remoteId}>{a.label} · {a.owner} · {a.remoteId.slice(0,8)}</option>)}
+          </select></label>
+        <p className="team-key-note span-two">关联立即保存，仅用于登录标记，不会更改账号或凭据。可在团队页核对记录编号。</p>
+      </div>}
+
+    <label className="settings-row"><span className="path-info"><strong>发送加密凭据</strong>
+      <small>仅对开启共享且未排除的账号发送完整凭据。接收设置独立生效。</small></span>
+      <input type="checkbox" role="switch" checked={uploadSecrets} disabled={working || !enabled || (!hasTeamKey && !uploadSecrets)}
+        onChange={event => {setUploadSecrets(event.target.checked); setImportConsent(false);}}/></label>
+
     <label className="settings-row"><span className="path-info"><strong>自动导入完整账号</strong>
-      <small>团队成员新共享的账号会自动导入本机，并把本机凭据以团队密钥加密后共享。团队服务器只保存密文，无法读取密码或 TOTP。</small></span>
-      <input type="checkbox" role="switch" checked={autoImport} disabled={working || (!hasTeamKey && !autoImport)}
+      <small>用团队密钥解密并导入团队成员共享的账号。不会自动开启凭据发送。</small></span>
+      <input type="checkbox" role="switch" checked={autoImport} disabled={working || !enabled || (!hasTeamKey && !autoImport)}
         aria-label="自动导入完整账号" onChange={event => { setAutoImport(event.target.checked); setImportConsent(false); setMessage(''); setError(''); }}/></label>
 
     {autoImport && !hasTeamKey && <p className="form-error" role="alert">自动导入完整账号需要先填写或生成团队密钥。</p>}
     {importConsentRequired && <div className="team-consent">
-      <p role="alert">开启后，本机账号的完整邮箱、密码、TOTP、备注、标签等字段会序列化为凭据包，在本机使用团队密钥加密后上传；团队成员可自动导入。请确认所有团队成员都可信，并妥善保管团队密钥。</p>
+      <p role="alert">{uploadSecrets && '共享范围内的完整邮箱、密码、TOTP、备注、标签将加密上传。'}{autoImport && '团队账号凭据将解密保存到本机。'}请确认团队成员可信，并妥善保管团队密钥。</p>
       <label className="checkbox-text"><input type="checkbox" checked={importConsent} disabled={working}
-        onChange={event => setImportConsent(event.target.checked)}/>我理解凭据将端到端加密共享，并同意自动导入团队账号</label>
+        onChange={event => setImportConsent(event.target.checked)}/>我理解并同意所选的凭据共享范围</label>
     </div>}
 
     <div className="team-exclusions">

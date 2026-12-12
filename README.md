@@ -13,6 +13,12 @@
 - 从本机 Codex 会话日志统计 **Token、请求数、缓存命中率和估算成本**。
 - 通过 **PriceAI** 查看 ChatGPT Plus 报价、历史区间和库存。
 
+## 可选团队同步
+
+团队同步默认关闭。团队可以自行部署[配套服务端](server/README.md)，在「设置 → 团队同步」中配置连接，分别选择是否共享状态、登录标记和加密凭据。自动导入凭据需要单独同意。
+
+登录标记表示成员上次准备登录的账号。其他成员刷新后可见，准备登录同一账号时会收到提示，仍可继续。成员切换账号时只会移动自己的标记。详见[同步设计](docs/TEAM_SYNC.md)和[验证记录与后续计划](docs/TEAM_ROADMAP.md)。
+
 ## 安装与升级
 
 1. 从 [最新正式版](https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/latest) 下载 Windows x64 ZIP。同页提供版本说明与 SHA-256。

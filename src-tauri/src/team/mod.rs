@@ -2,6 +2,7 @@ mod crypto;
 mod protocol;
 mod secrets;
 mod sync;
+pub mod usage;
 
 use crate::{model, vault::Vault, AppState};
 use crypto::{SecretBundle, TeamKey};
@@ -14,7 +15,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     time::Duration,
@@ -35,7 +36,16 @@ pub struct TeamConfig {
     pub device_label: String,
     pub share_all: bool,
     pub auto_import: bool,
+    pub upload_secrets: Option<bool>,
+    pub share_usage: bool,
     pub excluded: Vec<Uuid>,
+}
+
+impl TeamConfig {
+    // Legacy configurations used autoImport for both directions.
+    pub fn sends_secrets(&self) -> bool {
+        self.upload_secrets.unwrap_or(self.auto_import)
+    }
 }
 
 impl Default for TeamConfig {
@@ -47,6 +57,8 @@ impl Default for TeamConfig {
             device_label: "Windows".into(),
             share_all: true,
             auto_import: false,
+            upload_secrets: None,
+            share_usage: true,
             excluded: Vec::new(),
         }
     }
@@ -60,6 +72,12 @@ pub struct TeamStatus {
     pub last_error: Option<String>,
     pub team_name: Option<String>,
     pub user_name: Option<String>,
+    pub user_id: Option<String>,
+    pub role: String,
+    pub usage: Vec<protocol::UsageMark>,
+    pub usage_supported: bool,
+    pub retry_at: Option<u64>,
+    pub sync_ms: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -99,6 +117,8 @@ pub struct TeamView {
     pub device_label: String,
     pub share_all: bool,
     pub auto_import: bool,
+    pub upload_secrets: bool,
+    pub share_usage: bool,
     pub excluded: Vec<Uuid>,
     pub credentials_configured: bool,
     pub key_version: u32,
@@ -107,6 +127,13 @@ pub struct TeamView {
     pub last_error: Option<String>,
     pub team_name: Option<String>,
     pub user_name: Option<String>,
+    pub user_id: Option<String>,
+    pub role: String,
+    pub usage: Vec<protocol::UsageMark>,
+    pub usage_supported: bool,
+    pub usage_links: HashMap<Uuid, String>,
+    pub retry_at: Option<u64>,
+    pub sync_ms: Option<u64>,
     pub accounts: Vec<AccountView>,
     pub events: Vec<EventView>,
     pub conflicts: Vec<TeamConflict>,
@@ -127,6 +154,10 @@ pub struct TeamConfigInput {
     pub share_all: bool,
     #[serde(default)]
     pub auto_import: bool,
+    #[serde(default)]
+    pub upload_secrets: Option<bool>,
+    #[serde(default = "default_share_all")]
+    pub share_usage: bool,
     #[serde(default)]
     pub excluded: Vec<Uuid>,
     #[serde(default)]
@@ -156,7 +187,7 @@ pub(crate) struct Share {
     pub plan: String,
     pub identity_key: Option<String>,
     pub secret: Option<ShareSecret>,
-    pub observation: ObservationUpload,
+    pub observation: Option<ObservationUpload>,
 }
 
 pub(crate) struct ShareSecret {
@@ -176,9 +207,12 @@ pub struct TeamSync {
     accounts: Mutex<Vec<AccountView>>,
     events: Mutex<VecDeque<EventView>>,
     conflicts: Mutex<HashMap<Uuid, ConflictState>>,
-    forced: Mutex<HashSet<Uuid>>,
+    epoch: AtomicU64,
     generation: Mutex<Option<u64>>,
     request: AtomicBool,
+    storage_failed: AtomicBool,
+    usage_lock: tokio::sync::Mutex<()>,
+    sent_observations: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl TeamSync {
@@ -197,9 +231,12 @@ impl TeamSync {
             accounts: Mutex::new(Vec::new()),
             events: Mutex::new(VecDeque::new()),
             conflicts: Mutex::new(HashMap::new()),
-            forced: Mutex::new(HashSet::new()),
+            epoch: AtomicU64::new(0),
             generation: Mutex::new(None),
             request: AtomicBool::new(false),
+            storage_failed: AtomicBool::new(false),
+            usage_lock: tokio::sync::Mutex::new(()),
+            sent_observations: Mutex::default(),
         }
     }
 
@@ -209,6 +246,26 @@ impl TeamSync {
 
     fn secrets_path(&self) -> PathBuf {
         self.data_dir.join("team-secrets.cache")
+    }
+
+    fn batch_path(&self) -> PathBuf {
+        self.data_dir.join("team-save.pending")
+    }
+
+    fn check_storage(&self) -> Result<(), String> {
+        if self.storage_failed.load(Ordering::Relaxed) {
+            return Err(
+                "团队同步文件保存或恢复失败，已暂停同步。请检查磁盘后锁定并重新解锁。".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn storage_error(&self, error: String) -> String {
+        self.storage_failed.store(true, Ordering::Relaxed);
+        self.invalidate();
+        self.set_error(format!("团队同步已暂停，请检查磁盘后重新解锁。{error}"));
+        error
     }
 
     fn state_path(&self) -> PathBuf {
@@ -222,8 +279,9 @@ impl TeamSync {
             .unwrap_or_default()
     }
 
-    pub fn enabled(&self) -> bool {
-        self.config().enabled
+    // Mutations under AppState::guard invalidate pending network responses.
+    pub(crate) fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn request_sync(&self) {
@@ -259,25 +317,26 @@ impl TeamSync {
             .lock()
             .map(|events| events.iter().cloned().collect())
             .unwrap_or_default();
-        let forced = self.forced_snapshot();
         let mut conflicts: Vec<TeamConflict> = self
             .conflicts
             .lock()
-            .map(|conflicts| {
-                conflicts
-                    .values()
-                    .map(|state| {
-                        let mut view = state.view.clone();
-                        if forced.contains(&view.local_id) {
-                            view.resolution = Some("local".into());
-                        }
-                        view
-                    })
-                    .collect()
-            })
+            .map(|conflicts| conflicts.values().map(|state| state.view.clone()).collect())
             .unwrap_or_default();
         conflicts.sort_by(|left, right| left.label.cmp(&right.label));
         TeamView {
+            upload_secrets: config.sends_secrets(),
+            share_usage: config.share_usage,
+            user_id: status.user_id,
+            role: status.role,
+            retry_at: status.retry_at,
+            sync_ms: status.sync_ms,
+            usage: status.usage,
+            usage_supported: status.usage_supported,
+            usage_links: self
+                .state
+                .lock()
+                .map(|s| s.usage_links.clone())
+                .unwrap_or_default(),
             enabled: config.enabled,
             configured,
             server_url: config.server_url,
@@ -341,14 +400,37 @@ impl TeamSync {
         *current = Some(generation);
         drop(current);
 
+        self.storage_failed.store(false, Ordering::Relaxed);
+        self.sent_observations
+            .lock()
+            .map(|mut map| map.clear())
+            .ok();
+        if let Err(error) = secrets::SaveBatch::recover(self, vault) {
+            self.storage_error(error);
+            return;
+        }
         let Ok(secrets_key) = vault.subkey(b"account-desk-team-secrets-v1") else {
             return;
         };
         let Ok(state_key) = vault.subkey(b"account-desk-team-state-v1") else {
             return;
         };
-        let secrets = secrets::read_secrets(&self.secrets_path(), &secrets_key);
-        let state = secrets::read_state(&self.state_path(), &state_key).unwrap_or_default();
+        let config = self.config();
+        if config.enabled {
+            self.request_sync();
+        }
+        let secrets = secrets::read_secrets(&self.secrets_path(), &secrets_key).filter(|saved| {
+            saved
+                .endpoint
+                .as_ref()
+                .is_none_or(|(url, team)| url == &config.server_url && team == &config.team_id)
+        });
+        let state = secrets::read_state(&self.state_path(), &state_key);
+        if state.is_none() && self.state_path().exists() && secrets.is_some() {
+            self.storage_error("同步基线无法解密，请从备份恢复。".into());
+            return;
+        }
+        let state = state.unwrap_or_default();
         if let Ok(mut slot) = self.secrets.lock() {
             *slot = secrets;
         }
@@ -369,9 +451,6 @@ impl TeamSync {
         }
         if let Ok(mut conflicts) = self.conflicts.lock() {
             conflicts.clear();
-        }
-        if let Ok(mut forced) = self.forced.lock() {
-            forced.clear();
         }
     }
 
@@ -400,9 +479,10 @@ impl TeamSync {
         if let Ok(mut conflicts) = self.conflicts.lock() {
             conflicts.clear();
         }
-        if let Ok(mut forced) = self.forced.lock() {
-            forced.clear();
-        }
+        self.sent_observations
+            .lock()
+            .map(|mut map| map.clear())
+            .ok();
         self.request.store(false, Ordering::Relaxed);
     }
 
@@ -473,6 +553,7 @@ impl TeamSync {
     pub(crate) fn forget_remote(&self, remote_id: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.deleted.insert(remote_id.to_owned());
+            state.usage_links.retain(|_, remote| remote != remote_id);
         }
         if let Ok(mut cache) = self.accounts.lock() {
             cache.retain(|account| account.remote_id != remote_id);
@@ -503,6 +584,13 @@ impl TeamSync {
 
     pub(crate) fn record_conflict(&self, local_id: Uuid, remote: AccountView, reason: &str) {
         if let Ok(mut conflicts) = self.conflicts.lock() {
+            let resolution = conflicts
+                .get(&local_id)
+                .filter(|prior| {
+                    prior.remote.remote_id == remote.remote_id
+                        && prior.remote.revision == remote.revision
+                })
+                .and_then(|prior| prior.view.resolution.clone());
             conflicts.insert(
                 local_id,
                 ConflictState {
@@ -512,7 +600,7 @@ impl TeamSync {
                         label: remote.label.clone(),
                         reason: reason.to_owned(),
                         remote_revision: remote.revision,
-                        resolution: None,
+                        resolution,
                     },
                     remote,
                 },
@@ -529,9 +617,6 @@ impl TeamSync {
     pub(crate) fn clear_conflicts(&self) {
         if let Ok(mut conflicts) = self.conflicts.lock() {
             conflicts.clear();
-        }
-        if let Ok(mut forced) = self.forced.lock() {
-            forced.clear();
         }
     }
 
@@ -550,22 +635,19 @@ impl TeamSync {
     }
 
     pub(crate) fn force_local(&self, local_id: Uuid) {
-        if let Ok(mut forced) = self.forced.lock() {
-            forced.insert(local_id);
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            if let Some(conflict) = conflicts.get_mut(&local_id) {
+                conflict.view.resolution = Some("local".into());
+            }
         }
     }
 
     pub(crate) fn unforce_local(&self, local_id: Uuid) {
-        if let Ok(mut forced) = self.forced.lock() {
-            forced.remove(&local_id);
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            if let Some(conflict) = conflicts.get_mut(&local_id) {
+                conflict.view.resolution = None;
+            }
         }
-    }
-
-    fn forced_snapshot(&self) -> HashSet<Uuid> {
-        self.forced
-            .lock()
-            .map(|forced| forced.clone())
-            .unwrap_or_default()
     }
 
     pub(crate) fn cache_account(&self, mut account: AccountView) {
@@ -588,6 +670,10 @@ impl TeamSync {
         accounts: Vec<AccountView>,
         info: Option<TeamInfo>,
     ) {
+        let floor = info.as_ref().map_or(0, |i| i.event_floor);
+        if let Some(info) = info {
+            self.set_team_info(&info);
+        }
         if let Ok(mut ring) = self.events.lock() {
             for event in events.iter().cloned() {
                 ring.push_back(event);
@@ -617,6 +703,7 @@ impl TeamSync {
         let last_event_id = events.iter().map(|event| event.id).max();
         let now = model::now();
         if let Ok(mut state) = self.state.lock() {
+            state.last_event_id = state.last_event_id.max(floor);
             if let Some(id) = last_event_id {
                 state.last_event_id = state.last_event_id.max(id);
             }
@@ -628,16 +715,13 @@ impl TeamSync {
                 .map(|link| link.remote_id.clone())
                 .collect();
             state.deleted.extend(missing);
+            state.usage_links.retain(|_, remote| live.contains(remote));
             state.last_sync_at = Some(now);
         }
         if let Ok(mut status) = self.status.lock() {
             status.connected = true;
             status.last_sync_at = Some(now);
             status.last_error = None;
-            if let Some(info) = info {
-                status.team_name = Some(info.team_name);
-                status.user_name = Some(info.user_name);
-            }
         }
         self.persist_state();
     }
@@ -645,6 +729,7 @@ impl TeamSync {
     pub(crate) fn set_error(&self, error: impl Into<String>) {
         if let Ok(mut status) = self.status.lock() {
             status.connected = false;
+            status.retry_at = None;
             status.last_error = Some(error.into());
         }
     }
@@ -656,9 +741,16 @@ impl TeamSync {
     }
 
     pub(crate) fn set_team_info(&self, info: &TeamInfo) {
+        if matches!(info.role.as_str(), "viewer" | "operator") {
+            self.clear_conflicts();
+        }
         if let Ok(mut status) = self.status.lock() {
             status.team_name = Some(info.team_name.clone());
             status.user_name = Some(info.user_name.clone());
+            status.user_id = Some(info.user_id.clone());
+            status.role = info.role.clone();
+            status.usage_supported = info.capabilities.iter().any(|v| v == "memberUsageV1");
+            status.usage = info.usage.clone();
         }
     }
 
@@ -679,11 +771,12 @@ impl TeamSync {
             Err(_) => return,
         };
         if let Err(error) = secrets::write_state(&self.state_path(), &key, &state) {
-            eprintln!("团队同步状态写入失败: {error}");
+            self.storage_error(error);
         }
     }
 
     pub fn save_config(&self, input: TeamConfigInput, vault: &Vault) -> Result<TeamView, String> {
+        self.check_storage()?;
         let server_url = normalize_server_url(&input.server_url)?;
         let team_id_input = input.team_id.trim();
         let team_id = if team_id_input.is_empty() {
@@ -711,7 +804,8 @@ impl TeamSync {
             .collect();
         let current = self.config();
         let current_secrets = self.secrets.lock().ok().and_then(|secrets| secrets.clone());
-        let existing_token = self.token();
+        let endpoint_changed = current.server_url != server_url || current.team_id != team_id;
+        let existing_token = if endpoint_changed { None } else { self.token() };
         let token = match input.token {
             Some(value) if value.is_empty() => None,
             Some(value) => Some(Zeroizing::new(value.trim().to_owned())),
@@ -724,7 +818,9 @@ impl TeamSync {
         let team_key = match input.team_key {
             Some(value) if value.trim().is_empty() => None,
             Some(value) => Some(Zeroizing::new(value.trim().to_owned())),
-            None if !existing_team_key.is_empty() => Some(existing_team_key.clone()),
+            None if !endpoint_changed && !existing_team_key.is_empty() => {
+                Some(existing_team_key.clone())
+            }
             None => None,
         };
         let key_version = input.key_version.unwrap_or_else(|| {
@@ -756,13 +852,11 @@ impl TeamSync {
                 return Err("请填写团队访问令牌。".into());
             }
         }
-        if input.auto_import && !input.enabled {
-            return Err("自动导入完整账号需要先启用团队同步。".into());
+        let upload_secrets = input.upload_secrets.unwrap_or(input.auto_import);
+        if (input.auto_import || upload_secrets) && (!input.enabled || team_key.is_none()) {
+            return Err("发送或接收完整账号需要启用团队同步并填写团队密钥。".into());
         }
-        if input.auto_import && team_key.is_none() {
-            return Err("启用自动导入完整账号需要团队密钥。".into());
-        }
-        let endpoint_changed = current.server_url != server_url || current.team_id != team_id;
+        let token_changed = self.token().as_deref() != token.as_deref();
         let next = TeamConfig {
             enabled: input.enabled,
             server_url: server_url.clone(),
@@ -770,39 +864,63 @@ impl TeamSync {
             device_label,
             share_all: input.share_all,
             auto_import: input.auto_import,
-            excluded: excluded.clone(),
+            upload_secrets: Some(upload_secrets),
+            share_usage: input.share_usage,
+            excluded,
         };
-        let bytes =
-            serde_json::to_vec_pretty(&next).map_err(|_| "无法保存团队设置。".to_string())?;
-        crate::vault::write_atomic(&self.config_path(), &bytes)?;
-
-        let secrets_key = vault.subkey(b"account-desk-team-secrets-v1")?;
         let secrets = secrets::TeamSecrets {
             token: token.unwrap_or_default(),
+            endpoint: Some((server_url, team_id)),
             team_key: team_key.unwrap_or_default(),
             key_version,
         };
-        if secrets.token.is_empty() && secrets.team_key.is_empty() {
-            let _ = std::fs::remove_file(self.secrets_path());
-            if let Ok(mut slot) = self.secrets.lock() {
-                *slot = None;
+        let reset_state = endpoint_changed || key_bytes_changed;
+        let mut baseline = self.state.lock().map_err(|_| "同步状态不可用。")?.clone();
+        if endpoint_changed {
+            baseline = secrets::TeamState::default();
+        } else if key_bytes_changed {
+            // Preserve stable resource IDs, revision baselines and tombstones.
+            // New aliases are published only after the normal CAS checks.
+            if !existing_team_key.is_empty()
+                && !secrets.team_key.is_empty()
+                && baseline
+                    .links
+                    .values()
+                    .any(|link| link.revision > 0 && link.key_version >= key_version)
+            {
+                return Err("更换已同步的团队密钥时，请使用高于原密钥的版本号。".into());
             }
-        } else {
-            secrets::write_secrets(&self.secrets_path(), &secrets_key, &secrets)?;
-            if let Ok(mut slot) = self.secrets.lock() {
-                *slot = Some(secrets);
+            if !secrets.team_key.is_empty() {
+                for link in baseline.links.values_mut() {
+                    link.identity_key.clear();
+                }
             }
+        }
+        let batch = secrets::SaveBatch {
+            config: next.clone(),
+            secrets: secrets.clone(),
+            state: baseline,
+        };
+        batch
+            .save(self, vault)
+            .map_err(|error| self.storage_error(error))?;
+        self.sent_observations
+            .lock()
+            .map(|mut map| map.clear())
+            .ok();
+        self.invalidate();
+        if let Ok(mut slot) = self.secrets.lock() {
+            *slot = Some(secrets);
         }
         if let Ok(mut config) = self.config.lock() {
             *config = next;
         }
-        if endpoint_changed || key_bytes_changed {
-            let state = secrets::TeamState::default();
-            let state_key = vault.subkey(b"account-desk-team-state-v1")?;
-            secrets::write_state(&self.state_path(), &state_key, &state)?;
+        if reset_state {
             if let Ok(mut slot) = self.state.lock() {
-                *slot = state;
+                *slot = batch.state;
             }
+        }
+        if !input.enabled || reset_state || token_changed {
             if let Ok(mut accounts) = self.accounts.lock() {
                 accounts.clear();
             }
@@ -812,31 +930,24 @@ impl TeamSync {
             if let Ok(mut status) = self.status.lock() {
                 *status = TeamStatus::default();
             }
-        } else if key_version_changed {
-            // Keep the account snapshot so the next upload can re-encrypt at
-            // the server's current revision; old links used the old version.
-            if let Ok(mut slot) = self.state.lock() {
-                slot.links.clear();
-            }
-            self.persist_state();
         }
-        if !self.config().auto_import
-            || endpoint_changed
-            || key_bytes_changed
+        // A version-only change preserves identity, deletion markers and the
+        // last synchronized revision needed for optimistic concurrency.
+        if !input.auto_import
+            || !input.share_all
+            || reset_state
             || key_version_changed
+            || token_changed
+            || !upload_secrets
         {
             self.clear_conflicts();
-        }
-        if endpoint_changed || key_bytes_changed {
-            if let Ok(mut generation) = self.generation.lock() {
-                *generation = None;
-            }
         }
         self.request_sync();
         Ok(self.view())
     }
 
     pub fn set_exclusion(&self, id: Uuid, excluded: bool) -> Result<TeamView, String> {
+        self.check_storage()?;
         let mut config = self.config();
         if excluded {
             if !config.excluded.contains(&id) {
@@ -851,9 +962,9 @@ impl TeamSync {
         if let Ok(mut slot) = self.config.lock() {
             *slot = config;
         }
+        self.invalidate();
         if excluded {
             self.clear_conflict(id);
-            self.unforce_local(id);
         }
         self.request_sync();
         Ok(self.view())
@@ -872,7 +983,6 @@ impl TeamSync {
             .collect();
         let links = self.links();
         let deleted = self.deleted_remotes();
-        let forced = self.forced_snapshot();
         let mut seen = HashSet::new();
         let mut shares = Vec::new();
         for account in accounts {
@@ -880,13 +990,31 @@ impl TeamSync {
                 continue;
             }
             let link = links.get(&account.info.id.to_string());
-            let identity_key = link
-                .map(|link| link.identity_key.clone())
+            let conflict = self.conflicts.lock().ok().and_then(|conflicts| {
+                conflicts
+                    .get(&account.info.id)
+                    .map(|entry| (entry.view.clone(), entry.remote.identity_key.clone()))
+            });
+            let identity_key = conflict
+                .as_ref()
+                .and_then(|(_, identity)| identity.clone())
                 .filter(|identity| !identity.is_empty())
+                .or_else(|| {
+                    link.map(|link| link.identity_key.clone())
+                        .filter(|v| !v.is_empty())
+                })
                 .or_else(|| team_key.as_ref().map(|key| key.identity_key(account)));
-            let remote_id = link
-                .map(|link| link.remote_id.clone())
+            let matched = identity_key.as_ref().and_then(|key| {
+                existing
+                    .values()
+                    .find(|a| a.identity_key.as_ref() == Some(key))
+            });
+            let remote_id = conflict
+                .as_ref()
+                .map(|(view, _)| view.remote_id.clone())
+                .or_else(|| link.map(|link| link.remote_id.clone()))
                 .filter(|remote_id| !remote_id.is_empty())
+                .or_else(|| matched.map(|a| a.remote_id.clone()))
                 .or_else(|| {
                     identity_key
                         .as_ref()
@@ -896,59 +1024,49 @@ impl TeamSync {
             if deleted.contains(&remote_id) || !seen.insert(remote_id.clone()) {
                 continue;
             }
-            let label = secrets::mask_email(&account.info.email);
-            let availability = enum_key(&account.info.availability);
-            let account_plan = enum_key(&account.info.plan);
-            let (state, observed_at, quota, online_verified_at) = match &account.link {
-                Some(link) => {
-                    let observation = &link.observation;
-                    (
-                        enum_key(&observation.state),
-                        observation.checked_at as i64,
-                        observation.quota.as_ref().and_then(convert_quota),
-                        observation.online_verified_at.map(|value| value as i64),
-                    )
+            let server = existing.get(&remote_id);
+            // Do not patch labels or plans from a version awaiting a decision.
+            if let Some((view, _)) = &conflict {
+                if view.resolution.as_deref() != Some("local")
+                    || server.is_none_or(|row| row.revision != view.remote_revision)
+                {
+                    continue;
                 }
-                None => ("unreachable".into(), model::now() as i64, None, None),
-            };
-            let observed_at = if observed_at > 0 {
-                observed_at
-            } else {
-                model::now() as i64
-            };
-            let secret = if config.auto_import {
+            }
+            let label = secrets::mask_email(&account.info.email);
+            let account_plan = enum_key(&account.info.plan);
+            // Only a real check for this email can supersede a teammate's quota.
+            let observation = account
+                .link
+                .as_ref()
+                .filter(|link| link.email.eq_ignore_ascii_case(&account.info.email))
+                .map(|link| &link.observation)
+                .filter(|value| value.checked_at > 0)
+                .map(|value| ObservationUpload {
+                    account_id: remote_id.clone(),
+                    observed_at: value.checked_at as i64,
+                    plan: share_plan(account),
+                    availability: enum_key(&account.info.availability),
+                    state: enum_key(&value.state),
+                    quota: value.quota.as_ref().and_then(convert_quota),
+                    online_verified_at: value.online_verified_at.map(|value| value as i64),
+                });
+            let secret = if config.sends_secrets() {
                 match &team_key {
                     Some(key) => {
                         let bundle = SecretBundle::from_account(account);
                         let fingerprint = bundle.fingerprint().ok();
-                        let server = existing.get(&remote_id);
-                        let action = if forced.contains(&account.info.id) {
-                            match server {
-                                Some(server) => Some((server.revision + 1, Some(server.revision))),
-                                None => Some((1u64, None)),
-                            }
-                        } else {
-                            match (server, link) {
-                                (Some(server), _) if !server.has_secret => {
-                                    Some((server.revision + 1, Some(server.revision)))
-                                }
-                                (Some(server), _)
-                                    if server.key_version.unwrap_or(0) < key.version =>
-                                {
-                                    Some((server.revision + 1, Some(server.revision)))
-                                }
-                                (None, _) => Some((1u64, None)),
-                                (Some(server), Some(link)) if server.revision == link.revision => {
-                                    if fingerprint
-                                        .as_deref()
-                                        .is_some_and(|fingerprint| fingerprint != link.fingerprint)
-                                    {
-                                        Some((link.revision + 1, Some(link.revision)))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
+                        let action = match server {
+                            None => Some((1u64, None)),
+                            Some(row) if row.key_version.unwrap_or(0) > key.version => None,
+                            Some(row) => {
+                                let changed = link.is_some_and(|link| {
+                                    row.revision == link.revision
+                                        && (row.key_version.unwrap_or(0) < key.version
+                                            || fingerprint.as_ref() != Some(&link.fingerprint))
+                                });
+                                (!row.has_secret || conflict.is_some() || changed)
+                                    .then_some((row.revision + 1, Some(row.revision)))
                             }
                         };
                         match (action, fingerprint) {
@@ -971,20 +1089,12 @@ impl TeamSync {
             };
             shares.push(Share {
                 local_id: account.info.id,
-                remote_id: remote_id.clone(),
+                remote_id,
                 label,
                 plan: account_plan,
                 identity_key,
                 secret,
-                observation: ObservationUpload {
-                    account_id: remote_id,
-                    observed_at,
-                    plan: share_plan(account),
-                    availability,
-                    state,
-                    quota,
-                    online_verified_at,
-                },
+                observation,
             });
         }
         shares
@@ -1095,8 +1205,10 @@ pub async fn run(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub fn read_team(state: State<AppState>) -> TeamView {
-    state.team.view()
+pub fn read_team(state: State<AppState>) -> Result<TeamView, String> {
+    let mut inner = state.guard()?;
+    inner.vault()?;
+    Ok(state.team.view())
 }
 
 #[tauri::command]
@@ -1137,29 +1249,16 @@ pub async fn update_team_display_name(
     if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
         return Err("团队显示名需为 1-40 个字符且不能包含控制字符。".into());
     }
-    let (config, token) = {
-        let mut inner = state.guard()?;
-        inner.expire();
-        let generation = inner.generation;
-        let vault = inner.vault()?;
-        state.team.load(vault, generation);
-        let config = state.team.config();
-        if !config.enabled {
-            return Err("团队同步未启用。".into());
-        }
-        let token = state
-            .team
-            .token()
-            .ok_or_else(|| "未配置团队访问令牌。".to_string())?;
-        (config, token)
-    };
-    let base = normalize_server_url(&config.server_url)?;
+    let session = sync::Session::start(&state)?;
+    session.verify().await?;
+    session.check(&state)?;
+    let base = &session.config.server_url;
     let request = UpdateProfileRequest {
         name: name.to_owned(),
     };
     let response = http_client()?
         .patch(format!("{base}/v1/me"))
-        .bearer_auth(token.as_str())
+        .bearer_auth(session.token.as_str())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(serde_json::to_vec(&request).map_err(|_| "无法编码团队显示名请求。".to_string())?)
         .send()
@@ -1184,9 +1283,11 @@ pub async fn update_team_display_name(
         .map_err(|_| "无法读取团队服务器响应。".to_string())?;
     let info: TeamInfo = serde_json::from_str(&body)
         .map_err(|_| "团队服务器返回了无法识别的成员信息。".to_string())?;
-    if info.team_id != config.team_id {
+    if info.team_id != session.config.team_id || info.protocol_version != PROTOCOL_VERSION {
         return Err("访问令牌与团队 ID 不匹配。".into());
     }
+    let _guard = session.guard(&state)?;
+    state.team.invalidate();
     state.team.set_team_info(&info);
     state.team.mark_connected();
     state.team.request_sync();
@@ -1201,26 +1302,13 @@ pub async fn delete_team_account(
     let remote_id = Uuid::parse_str(remote_id.trim())
         .map_err(|_| "共享账号 ID 无效。".to_string())?
         .to_string();
-    let (config, token) = {
-        let mut inner = state.guard()?;
-        inner.expire();
-        let generation = inner.generation;
-        let vault = inner.vault()?;
-        state.team.load(vault, generation);
-        let config = state.team.config();
-        if !config.enabled {
-            return Err("团队同步未启用。".into());
-        }
-        let token = state
-            .team
-            .token()
-            .ok_or_else(|| "未配置团队访问令牌。".to_string())?;
-        (config, token)
-    };
-    let base = normalize_server_url(&config.server_url)?;
+    let session = sync::Session::start(&state)?;
+    session.verify().await?;
+    session.check(&state)?;
+    let base = &session.config.server_url;
     let response = http_client()?
         .delete(format!("{base}/v1/accounts/{remote_id}"))
-        .bearer_auth(token.as_str())
+        .bearer_auth(session.token.as_str())
         .send()
         .await
         .map_err(|error| format!("删除团队账号失败: {error}"))?;
@@ -1233,6 +1321,8 @@ pub async fn delete_team_account(
         reqwest::StatusCode::FORBIDDEN => return Err("只有共享账号的创建者可以从团队删除。".into()),
         status => return Err(format!("删除团队账号失败: HTTP {status}")),
     }
+    let _guard = session.guard(&state)?;
+    state.team.invalidate();
     state.team.forget_remote(&remote_id);
     state.team.request_sync();
     Ok(state.team.view())
@@ -1249,6 +1339,8 @@ pub fn copy_team_key(app: tauri::AppHandle, value: String) -> Result<(), String>
 pub fn resolve_team_conflict(
     state: State<AppState>,
     id: Uuid,
+    remote_id: String,
+    remote_revision: u64,
     choice: String,
 ) -> Result<TeamView, String> {
     let mut inner = state.guard()?;
@@ -1264,6 +1356,9 @@ pub fn resolve_team_conflict(
         .team
         .conflict_remote(id)
         .ok_or_else(|| "冲突已不存在，请先立即同步。".to_string())?;
+    if remote.remote_id != remote_id || remote.revision != remote_revision {
+        return Err("团队版本已更新，请核对最新冲突后重新选择。".into());
+    }
     let key = state
         .team
         .team_key()
@@ -1318,14 +1413,17 @@ pub fn resolve_team_conflict(
                 fingerprint,
             );
             state.team.clear_conflict(id);
-            state.team.unforce_local(id);
         }
         "local" => {
+            if !config.share_all || !config.sends_secrets() {
+                return Err("请先启用共享和凭据发送，再上传本地版本。".into());
+            }
             state.team.force_local(id);
             state.team.request_sync();
         }
         _ => return Err("未知的冲突处理方式。".into()),
     }
+    state.team.invalidate();
     Ok(state.team.view())
 }
 

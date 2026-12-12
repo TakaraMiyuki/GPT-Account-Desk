@@ -8,7 +8,7 @@ import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, DetailedFilters, effectiveStatus, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
-  needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, type TeamView, Unlocked,
+  needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, type TeamConflict, type TeamView, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
@@ -26,6 +26,7 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
+import { UsageBadge, UsageWarning, withTeamUsage } from './team-usage';
 import { TeamPage, TeamSettingsCard, type TeamConfigInput, type TeamTestInput, type TeamTestResult } from './team-view';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
@@ -126,7 +127,7 @@ function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [receiptId, setReceiptId] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | null>(null);
+  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'connect-auto' | 'connect-manual' | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [refreshing, setRefreshing] = useState(false);
@@ -191,7 +192,10 @@ function App() {
   }
 
   function refreshSnapshot() {
-    void invoke<Snapshot>('snapshot').then(applySnapshot).catch(() => {});
+    const started = epoch.current;
+    void invoke<Snapshot>('snapshot').then(snapshot => {
+      if (started === epoch.current) applySnapshot(snapshot);
+    }).catch(() => {});
   }
 
   useEffect(() => {
@@ -207,15 +211,10 @@ function App() {
     const teamSubscription = listen('team-changed', () => {
       if (!alive || currentPhase.current !== 'unlocked' || refreshingTeam) return;
       refreshingTeam = true;
-      void Promise.all([
-        invoke<Snapshot>('snapshot').catch(() => null),
-        invoke<TeamView>('read_team').catch(() => null),
-      ]).then(([snapshot, team]) => {
-        if (!alive || currentPhase.current !== 'unlocked') return;
-        if (snapshot?.phase === 'unlocked') setBook(team ? {...snapshot, team} : snapshot);
-        else if (snapshot) applySnapshot(snapshot);
-        else if (team) applyTeam(team);
-      }).finally(() => { refreshingTeam = false; });
+      const started = epoch.current;
+      void invoke<Snapshot>('snapshot').then(snapshot => {
+        if (alive && started === epoch.current && currentPhase.current === 'unlocked') applySnapshot(snapshot);
+      }).catch(() => {}).finally(() => { refreshingTeam = false; });
     });
     return () => {
       alive = false;
@@ -312,7 +311,8 @@ function App() {
     try { applySnapshot(await invoke<Snapshot>('lock')); } catch (reason) { setNotice({text: errText(reason), error: true}); }
   }
 
-  const current = book?.phase === 'unlocked' ? book : null;
+  const current = useMemo(() => book?.phase === 'unlocked'
+    ? {...book, accounts: withTeamUsage(book.accounts, book.team)} : null, [book]);
   const usageKey = usageScope(current);
   const usageCache = useMemo(createUsageCache, [usageKey]);
   const accounts = current?.accounts ?? [];
@@ -411,8 +411,9 @@ function App() {
     });
   }
 
-  function resolveTeamConflict(id: string, choice: 'team' | 'local') {
-    void run<TeamView>('team-conflict', () => invoke('resolve_team_conflict', {id, choice}), result => {
+  function resolveTeamConflict(conflict: TeamConflict, choice: 'team' | 'local') {
+    const {localId: id, remoteId, remoteRevision} = conflict;
+    void run<TeamView>('team-conflict', () => invoke('resolve_team_conflict', {id, remoteId, remoteRevision, choice}), result => {
       applyTeam(result);
       refreshSnapshot();
       setNotice({text: choice === 'team' ? '已采用团队版本，并更新本地账号。' : '已排队上传本地版本。'});
@@ -628,10 +629,24 @@ function App() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [loginId]);
 
-  function connect(account: Account, automatic: boolean) {
+  function reportSelection(account: Account) {
+    if (!current?.team.enabled || !current.team.shareUsage) return;
+    const started = epoch.current;
+    // Reporting is advisory. A timeout or an older server must never block local sign-in.
+    void invoke('mark_team_usage', {id: account.id}).catch(error => {
+      if (started === epoch.current) setNotice({text: '登录不受影响。' + errText(error), error: true});
+    });
+  }
+
+  function connect(account: Account, automatic: boolean, confirmed = false) {
     if (isManuallyUnavailable(account)) return;
     if (!installReady) { setNotice({text: '请先在设置中选择 Codex CLI。', error: true}); return; }
     if (busyRef.current) return;
+    if (!confirmed && account.teamUsage?.others) {
+      setConfirmation(automatic ? 'connect-auto' : 'connect-manual');
+      return;
+    }
+    reportSelection(account);
     const attempt = crypto.randomUUID();
     setLogin({attempt, account: account.id, automatic, stage: null});
     void run('connect', () => invoke<Changed & {cancelled: boolean}>('connect_codex', {
@@ -696,7 +711,10 @@ function App() {
     if (action === 'switch-desktop') {
       setQuickSwitchId(null);
       setNotice(null);
-      void run('switch-desktop', () => invoke('switch_desktop_account', {id: account.id}),
+      void run('switch-desktop', () => {
+        reportSelection(account);
+        return invoke('switch_desktop_account', {id: account.id});
+      },
         () => setNotice({text: '已核对 Codex 桌面客户端的目标账号。'}));
     }
   }
@@ -785,6 +803,7 @@ function App() {
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           teamCard={<TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
             save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}
+            setUsageLink={(id, remoteId) => void run<TeamView>('team-link', () => invoke('set_team_usage_link', {id, remoteId}), applyTeam)}
             updateDisplayName={updateTeamDisplayName}/>}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           theme={theme} setTheme={setTheme}
@@ -857,6 +876,7 @@ function App() {
                 <AccountAvatar account={row}/>
                 <span className="table-id"><strong>{row.email}</strong><small>{row.number}
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
+                  <UsageBadge usage={row.teamUsage}/>
                   {row.tags[0] ? ' · ' + row.tags[0] : ''}
                   {row.team && <span className="team-link-badge" title={`团队共享 · ${row.team.label} · ${row.team.owner}`}>
                     <Users size={9}/>团队</span>}</small></span></button></div></td>
@@ -906,8 +926,16 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={confirmAction}>{confirmation === 'remove' ? '删除账号' : '断开连接'}</Button></div>
     </Modal>}
+    {(confirmation === 'connect-auto' || confirmation === 'connect-manual') && active &&
+      <Modal title="确认登录" close={() => setConfirmation(null)}>
+        <div className="modal-body small-modal-body"><UsageWarning account={active}/>
+          <strong className="confirm-email">{active.email}</strong></div>
+        <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
+          <Button kind="primary" onClick={() => {setConfirmation(null); connect(active, confirmation === 'connect-auto', true);}}>继续登录</Button></div>
+      </Modal>}
     {confirmation === 'switch-desktop' && switchTarget && <Modal title="自动切换 Codex 账号" close={dismissSwitch}>
       <div className="modal-body small-modal-body"><p>将退出当前 Windows Codex 客户端，随后用无痕窗口和已保存的凭据登录下方账号。请先结束 Codex 中正在运行的任务。</p>
+        <UsageWarning account={switchTarget}/>
         <strong className="confirm-email">{switchTarget.email}</strong></div>
       <div className="modal-footer"><Button onClick={dismissSwitch}>取消</Button>
         <Button kind="danger" onClick={confirmAction}>退出并自动登录</Button></div>

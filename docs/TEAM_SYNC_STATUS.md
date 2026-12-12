@@ -2,13 +2,7 @@
 
 更新日期：2026-12-12
 
-状态：Phase 1–3 已实现并通过本地/端到端验证；Phase 4 已通过 Tailscale Funnel 完成公网接入，真实 Windows 客户端到 VPS 的加密自动导入已通过。Cloudflare Tunnel 仍是无域名/token 时的备选。
-
-- 客户端：`D:\acb\acb`，分支 `feat/team-sync`
-- 服务器：`D:\acb\acb\server`，独立 git 仓库，分支 `main`
-- 两个仓库的提交都只在本地，尚未 push；服务器仓库尚未创建 GitHub 远端
-
----
+> 下文保留早期方案的设计背景。新版本的登录标记、角色权限、密钥轮换与增量同步以[现行设计](TEAM_SYNC.md)和[服务端协议](../server/docs/API.md)为准。验证结果和待实现功能见[团队协作路线图](TEAM_ROADMAP.md)。
 
 ## 一、希望这个系统实现的功能
 
@@ -33,7 +27,7 @@ Account Desk 原本是本地优先的 Windows 账号管理工具：账号、密�
 | 全局共享 + 排除列表 | 默认共享全部账号，可按账号排除 | 排除后停止上传/导入，不覆盖该账号 |
 | 冲突安全 | 本地和团队凭据不一致时不能静默覆盖 | 冲突在团队页展示，由用户选择“采用团队版本”或“保留本地并上传” |
 | 默认关闭与明确同意 | 不启用时完全保持本地-only；启用和自动导入分别有同意文案 | 首次启用需勾选；关闭后停止网络同步 |
-| 低资源可部署 | 能跑在 2GB 内存的 Debian 13 腾讯云 VPS | 服务器不在 VPS 上编译；systemd 内存上限；Caddy TLS |
+| 低资源可部署 | 能跑在 2GB 内存的 Debian 主机 | 服务器不在 VPS 上编译；systemd 内存上限；Caddy TLS |
 | 轮换与移除 | 可撤销成员 token；可升级 key version 重新加密；更换团队密钥有明确影响说明 | 撤销后 401；key version 升级自动 rekey；密钥字节更换需清理旧记录 |
 
 ### 1.3 非目标
@@ -104,15 +98,15 @@ Account Desk 原本是本地优先的 Windows 账号管理工具：账号、密�
 | 文件 | 内容 | 保护方式 |
 | --- | --- | --- |
 | `team-config.json` | enabled、serverUrl、teamId、deviceLabel、shareAll、autoImport、excluded 本地 UUID | 非敏感配置，原子写 |
-| `team-secrets.cache` | bearer token、团队密钥、keyVersion | vault key + HKDF + AES-256-GCM |
+| `team-secrets.cache` | bearer token、团队密钥、keyVersion、保存时的服务器地址和团队 ID | vault key + HKDF + AES-256-GCM |
 | `team-state.cache` | lastEventId、lastSyncAt、本地 UUID ↔ remote/revision/keyVersion/identity/fingerprint | vault key + HKDF + AES-256-GCM |
 
 后台 supervisor 只在 vault 解锁时运行：
 
-1. 每秒检查 generation/解锁状态；锁定立即 `stop()` 并清空 token、团队密钥、状态缓存。
-2. 每 20 秒或收到 `request_sync` 时上传变化；每 5 秒轮询事件/账号。
+1. 请求之间及写入结果前检查账号库和团队设置是否仍有效。锁定时清空缓存，旧请求的返回值不写入新会话。
+2. 每 5 秒轮询。每轮先核对团队 ID 和协议版本，每 20 秒或收到 `request_sync` 时先拉取完整账号列表再上传变化。
 3. 上传完成后把 `AccountView` 写入内存缓存（剥离 secret）；轮询后同样剥离 secret 再进 `TeamView`。
-4. 锁定时不清除磁盘 sidecar，解锁后按 generation 重新加载。
+4. 锁定时保留磁盘 sidecar，解锁后按 generation 重新加载。旧格式可继续读取，重新保存团队设置后将凭据绑定到服务器地址和团队 ID。
 
 前端：
 
@@ -219,16 +213,17 @@ vault accounts
   → 计算 identity / remoteId / SecretBundle / fingerprint
   → 若服务器无记录：POST（带密文）
   → 若服务器有记录且 revision 与 link 一致、本地指纹变化：PATCH（baseRevision）
-  → 若服务器 keyVersion 较旧：PATCH 重新加密
+  → 若服务器 keyVersion 较旧且同步修订匹配，PATCH 重新加密
   → 成功：记录 link（remote/revision/keyVersion/identity/fingerprint）
   → 409：不覆盖，等待下一次轮询/冲突处理
-  → 批量 POST observations（只对已存在/已创建的账号）
+  → 批量 POST observations（仅上传与本地账号邮箱匹配的实际观测）
 ```
 
 轮询与自动导入：
 
 ```text
-GET /v1/events?since → 有事件或缓存为空/自动导入开启
+GET /v1/team → 校验团队与协议版本
+  → GET /v1/events?since → 有事件、缓存为空、开启自动导入或本轮需要上传
   → GET /v1/accounts?include=secret（仅自动导入 + 团队密钥）
   → 缓存剥离 secret
   → auto_import:
@@ -243,12 +238,12 @@ GET /v1/events?since → 有事件或缓存为空/自动导入开启
 冲突处理（团队页）：
 
 - **采用团队版本**：用当前团队密钥解密远端密文，保留本地编号，覆盖本地凭据并记录 link。
-- **保留本地并上传**：把本地账号标记为 forced，下一次上传携带 `baseRevision = 服务器当前 revision`；成功后清除冲突并记录新 link；409 时清除 forced，重新进入冲突。
+- **保留本地并上传** 使用用户确认的远端修订号作为 `baseRevision`。修订号变化或服务器返回 409 时取消本次选择，等待用户重新确认。
 
 删除与轮换：
 
 - 本地删除账号不会删除远端共享记录（远端由 owner/管理员删除）；link 保留用于阻止自动复活。
-- 只递增 keyVersion：保留账号快照、清空 link，下一次上传按服务器 revision 重新加密。
+- 只递增 keyVersion 时保留 link 和本地删除记录，用原版本的 AAD 验证旧密文，确认无冲突后再重新加密。
 - 更换团队密钥字节：身份别名改变，客户端会重建共享账号；旧记录用服务器管理 CLI `account-delete` 清理。
 - 撤销成员：`token-revoke`；已下载的旧密文无法撤回，文档明确。
 
@@ -271,171 +266,14 @@ GET /v1/events?since → 有事件或缓存为空/自动导入开启
 - 服务器管理员可以删除/停用数据、读取密文和元数据，但不能解密凭据。
 - 团队密钥丢失不可恢复；泄露则所有共享凭据暴露，需要立即轮换并清理旧记录。
 
-### 2.7 部署架构（Phase 4）
+## 三、交付与验证
 
-```text
-GitHub Actions (x86_64-unknown-linux-musl)   [CI 待推送]
-  → scp 到 /opt/account-desk-server
-  → systemd (accountdesk, MemoryMax=256M, ProtectSystem=strict)
-  → 127.0.0.1:8787
-  → Tailscale Funnel（出站连接，Tailscale 边缘 TLS）
-  → SQLite WAL + VACUUM INTO 备份 + age 加密 + 本地异机副本
-```
-
-当前入口是 Tailscale Funnel `https://acb-vps.tail0ec9ac.ts.net`，VPS 不需要开放入站 80/443；应用层 Bearer token 是唯一鉴权。Cloudflare Tunnel 是未来有域名/token 时的备选。详见 [../server/deploy/tailscale-funnel.md](../server/deploy/tailscale-funnel.md)。
-
-VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 可用、无 swap、无防火墙、无 TLS、root-only SSH、25 个待升级包、Asia/Shanghai。
-
-当前已用 Tailscale Funnel 绕过域名/ICP 和入站 443；后续仍需确认安全组 22、SSH 加固、110 个待升级包/unattended-upgrades 策略、备份异机轮转和恢复演练。安全组、重启、大版本升级、数据库变更必须先获得用户确认。
-
----
-
-## 三、取得成果
-
-### 3.1 阶段状态
-
-| 阶段 | 状态 | 说明 |
-| --- | --- | --- |
-| Phase 0 设计/评审 | 完成 | `docs/TEAM_SYNC.md` 设计稿；VPS 只读审计 |
-| Phase 1 服务器核心 | 完成 | Axum + SQLite + SSE + token 认证 + CLI |
-| Phase 2 客户端状态/额度 | 完成 | 团队页、设置、sidecar、轮询、排除列表、Team 冒烟 |
-| Phase 3 凭据 E2E / 自动导入 | 完成 | 团队密钥、密文、身份去重、revision 冲突、自动导入、冲突处理 UI |
-| Phase 4 VPS 部署 | 进行中 | Funnel 已上线；静态二进制/systemd/备份完成；未改安全组、未重启 |
-
-### 3.2 已交付能力
-
-**服务器**
-
-- 团队/成员/token 管理 CLI：`team-create`、`token-create`、`token-revoke`、`account-list`、`account-delete`、`db-backup`。
-- 账号元数据、最新观测/额度、事件、SSE、`include=secret`。
-- identity 唯一约束、revision CAS、tombstone 拒绝重建、客户端 deleted 集合、按团队隔离 SSE。
-- 请求体/字段校验、密文大小限制、每 token 限流、观测/事件保留策略。
-- 部署资产：systemd、Caddyfile、deploy/backup 脚本、CI。
-
-**客户端**
-
-- 独立 sidecar，不改 vault schema；token/团队密钥 sealed。
-- 成员可自助修改团队显示名；权限仍按不可变用户 UUID，显示名不参与鉴权/加密。
-- 默认关闭；启用/自动导入分别同意；全局共享 + 排除。
-- 5 秒轮询；20 秒上传；锁定立即停止并清空敏感内存。
-- 团队页：状态、额度、来源、新账号动态、待解决冲突。
-- 设置页：团队密钥生成/复制/确认、keyVersion、自动导入、排除列表。
-- 冲突处理：采用团队版本 / 保留本地并上传。
-- 团队页支持创建者从团队删除共享记录（本地账号和成员已导入的副本不会被远程删除）。
-- 账号详情/列表：团队、加密凭据、已在本机标识。
-
-**测试工具**
-
-- `tools/team-mock.mjs`：有状态 mock（team/accounts/secret/revision/events/observation）。
-- `tools/desktop-smoke.ps1 -Scenario Team`：合成 vault → 密文上传 → 自动导入 → 冲突解决 → 密码明文断言。
-
-### 3.3 验证结果
-
-| 检查 | 结果 |
+| 内容 | 位置 |
 | --- | --- |
-| 客户端 `dev.ps1 -Task Check` | **43 passed / 1 ignored**（前端 build + fmt + Rust tests） |
-| 客户端团队模块 | **16 个测试**：密文/AAD、上传无明文、自动导入、冲突不覆盖、删除不复活、key version rekey、强制本地上传 |
-| 客户端 `dev.ps1 -Task Build` | 成功（Windows x64 release） |
-| Team E2E 冒烟 | **PASS**：密文上传、自动导入、冲突“采用团队版本”、密码解密断言、请求无明文泄漏 |
-| TeamLive 冒烟 | **PASS**：真实 Windows 客户端 → Funnel → VPS → 解密自动导入 → 团队删除 |
-| 显示名 UI 验证 | **PASS**：客户端改名 → 团队页显示新名字 → 恢复原名 |
-| 服务器 `cargo test` | **3 protocol + 9 API**：密文/identity/revision、tombstone 拒绝重建、SSE 跨团队隔离、显示名权限 |
-| 服务器 fmt / clippy | `cargo fmt --check`、`cargo clippy -D warnings` 通过 |
+| 客户端同步、加密、配置与标记 | [src-tauri/src/team](../src-tauri/src/team/) |
+| 团队视图和登录提醒 | [团队视图](../src/team-view.tsx)、[标记组件](../src/team-usage.tsx) |
+| 服务端、API 和迁移 | [Rust 工作区](../server/README.md)、[协议](../server/docs/API.md)、[迁移脚本](../server/migrations/) |
+| 双端回归 | [运行说明](DEVELOPMENT.md#双客户端回归)、[模拟联调脚本](../tools/team-pair-smoke.mjs) |
+| 部署、升级和备份 | [部署手册](../server/docs/DEPLOY.md) |
 
-冒烟证据：`.qa/desktop-*` 下的 `team-sync.png` 和 `team-mock-requests.jsonl`（断言请求中不含 password/TOTP/完整邮箱/备注）。
-
-部署侧已验证：VPS 静态 musl 二进制启动、`/healthz` 返回 v2、账号创建/观测/SSE 事件、加密备份 `PRAGMA integrity_check=ok`、备份私钥异机保存、服务重启后健康；公网 Funnel 的 health/ready/账号/观测/SSE/删除全部通过。
-
-### 3.7 Phase 4 当前进度（2026-12-12）
-
-| 项目 | 状态 |
-| --- | --- |
-| `/etc` 与包状态备份 | 完成（`/root/predeploy-20261212-102726`） |
-| 2GB swap + swappiness | 完成 |
-| `accountdesk` 系统用户/目录权限 | 完成 |
-| Rust 1.100 + musl 构建 | 完成（2 分 06 秒，8.5MB static-pie） |
-| systemd 服务 | 已启用并运行，MemoryMax=256M |
-| `/healthz` / 账号 / 观测 / SSE | 通过 |
-| journald 200M 限额 | 完成 |
-| age 加密备份 + 每日 03:30 cron | 完成，已做完整性校验 |
-| 备份私钥 | 已复制到本机并删除 VPS 副本 |
-| 当前备份异机副本 | `C:/Users/boing/account-desk-backups` |
-| cloudflared 2026.12.0 | 已安装，未配置；作为未来备选 |
-| Tailscale Funnel | 已开启，`https://acb-vps.tail0ec9ac.ts.net` |
-| 公网 health/ready/API/SSE | 通过 |
-| 真实客户端 TeamLive | 通过（加密自动导入） |
-| 安全组 / 重启 / 110 个待升级包 | 未改，等待维护窗口确认 |
-
-### 3.4 代码位置
-
-- 客户端：`D:\acb\acb`，分支 `feat/team-sync`
-  - Phase 3 提交：`Add Phase 3 encrypted team credential sync`
-  - 基于 `main` @ `2a8cfc9`（v2.0.0）；未推送、未开 PR
-- 服务器：`D:\acb\acb\server`，分支 `main`
-  - Phase 3 提交：`Add end-to-end encrypted credential sync`
-  - 独立 git 仓库；客户端 `.git/info/exclude` 忽略 `/server/`
-
-### 3.5 已知限制
-
-- Phase 4 公网入口为 Tailscale Funnel；Cloudflare Tunnel/自有域名尚未配置。
-- 服务器 GitHub 远端未创建、未 push；客户端也未 push/PR。
-- 客户端仍是 5 秒轮询；服务器 SSE 已就绪并按团队隔离，但客户端 SSE 连接尚未接入。
-- Phase 2 旧共享记录使用本机 UUID remoteId 且没有 identityKey；Phase 2 未部署，因此没有做自动迁移。
-- 更换团队密钥字节会改变身份别名，旧共享记录需要管理员 `account-delete` 清理；只递增 keyVersion 会自动 rekey。
-- 冲突处理是账号级的“团队版/本地版”二选一；没有字段级合并。
-- 从团队删除只删除服务器共享记录；其他成员已经自动导入的本地副本需要各自删除。
-- 团队密钥丢失不可恢复；成员泄露密钥需要轮换并清理旧记录。
-- 任意持有 token 的成员可读取全部密文（设计如此）；当前没有只读/管理员角色区分。
-
-### 3.6 剩余工作与阻塞
-
-| 事项 | 状态 | 阻塞/下一步 |
-| --- | --- | --- |
-| Cloudflare Tunnel（可选） | 未做 | 需要完整子域名 + Tunnel token；Funnel 已可先用 |
-| 两客户端真实试点 | 部分 | 单客户端 TeamLive 已通过；第二个客户端需加入同一团队 |
-| 安全组/重启/110 个待升级包 | 未动 | 需要单独维护窗口确认 |
-| GitHub 服务器仓库/CI 推送 | 未做 | 需要用户确认远端与推送授权 |
-| 客户端 SSE | 未做 | 可用现有 5 秒轮询；SSE 作为优化 |
-| Phase 2 旧数据迁移 | 未做 | Phase 2 未部署，暂不需要 |
-| 团队密钥字节轮换自动清理 | 部分 | 已提供 admin `account-delete`，客户端不自动删除 |
-
-
----
-
-## 四、复现与验证命令
-
-```powershell
-# 客户端
-cd D:\acb\acb
-./tools/dev.ps1 -Task Check
-./tools/dev.ps1 -Task Build
-./tools/desktop-smoke.ps1 -Scenario Team -Port 19755
-
-# 服务器（使用客户端仓库内的便携工具链）
-cd D:\acb\acb\server
-powershell -NoProfile -ExecutionPolicy Bypass -Command ". ..\tools\rust-env.ps1; cargo test"
-powershell -NoProfile -ExecutionPolicy Bypass -Command ". ..\tools\rust-env.ps1; cargo clippy --all-targets -- -D warnings"
-```
-
-服务器快速启动：
-
-```powershell
-Copy-Item deploy\server.toml.example server.toml
-# 编辑 server.toml：database 路径 + token_pepper（openssl rand -hex 32）
-cargo run -- --config server.toml admin team-create --name "My Team"
-cargo run -- --config server.toml admin token-create --team <team-id> --name "Alice"
-cargo run -- --config server.toml serve
-```
-
----
-
-## 五、风险与决策记录
-
-1. **团队密钥是单点**：丢失不可恢复；泄露则全部共享凭据暴露；成员移除后旧副本无法撤回。
-2. **全局共享误操作**：新账号会在用户注意前共享；首次同意、常驻标识、排除列表必须保留。
-3. **ICP/域名**：大陆腾讯云公网 TLS 可能卡在备案；Tailscale/Cloudflare Tunnel 是备选。
-4. **VPS 加固**：当前无防火墙/备份/TLS，root-only SSH；生产前必须加固，安全组/重启先问用户。
-5. **2GB 内存**：server/Caddy/SQLite 足够；禁止在 VPS 上编译，使用 CI musl；systemd MemoryMax 防拖垮主机。
-6. **协议版本**：已升级到 v2；新客户端拒绝 v1 服务器，避免把凭据发给不理解密文的旧后端。
-7. **写权限**：同团队任意成员可更新共享账号，revision CAS 防覆盖；只有 owner 可删除。
-8. **隐私/合规**：服务器存储掩码/HMAC/额度/密文属于个人信息；确认 PIPL 告知/同意/保留/删除策略，不做公网 SaaS。
+旧版试点已验证 HTTPS 接入和加密凭据自动导入。本次新增的设备、角色、登录标记和增量拉取在隔离的本地环境验证。上线前还需完成异机加密恢复、跨机器联调与长时间运行测试。

@@ -6,7 +6,7 @@ export function QuotaUseBadge({at, now}: {at: number | undefined; now: number}) 
   if (!at || now >= at + recentUseSeconds) return null;
   const minutes = Math.max(0, Math.floor((now - at) / 60));
   return <span className="quota-use" title={`最近检测到额度下降 · ${formatDate(at, true)}`}>
-    <span className="quota-use-badge">正在被使用</span>
+    <span className="quota-use-badge">最近有消耗</span>
     <small>{minutes === 0 ? '刚刚消耗' : `${minutes} 分钟前消耗`}</small>
   </span>;
 }

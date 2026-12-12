@@ -304,6 +304,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
           }}>{otp ? <EyeOff size={16}/> : <Fingerprint size={16}/>}</Button>
           <Button aria-label="复制验证码" className="icon-button" onClick={() => copy('totp')}><Clipboard size={15}/></Button></div>}
         </div>
+        {account.teamUsage && <p className="login-progress">{account.teamUsage.label} · {account.teamUsage.detail}</p>}
         {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
         <div className="connection-actions">
           <Button kind="primary" disabled={busyAny || !account.hasPassword} onClick={switchDesktop}
@@ -497,8 +498,8 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         <div className="row-chips wrap"><Button disabled={!!busy} onClick={discover}>{busy === 'discover' ? '查找中…' : '自动查找'}</Button>
         <Button disabled={!!busy} onClick={choose}>选择程序</Button></div></div>
       <label className="settings-row"><span className="path-info"><strong>登录浏览器</strong>
-        <small>自动连接/切换账号时使用。选择 Firefox 后固定调用 Firefox，不再依赖 Windows 默认浏览器；无痕窗口仍由账号详情的复选框控制。</small></span>
-        <span className="select-wrap"><select aria-label="登录浏览器" value={settings.browser}
+        <small>自动登录和切换账号始终使用无痕窗口。手动授权时，可在账号详情中选择是否使用无痕窗口。</small></span>
+        <span className="select-wrap"><select aria-label="登录浏览器" value={settings.browser} disabled={!!busy}
           onChange={event => setSettings({...settings, browser: event.target.value})}>
           <option value="system">系统默认</option>
           <option value="firefox">Firefox</option>
@@ -506,6 +507,9 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
           <option value="chrome">Google Chrome</option>
           <option value="brave">Brave</option>
         </select><ChevronDown size={14}/></span></label>
+      {settings.browser !== book.settings.browser && <div className="settings-actions">
+        <Button kind="primary" disabled={!!busy} onClick={() => void onSave(settings)}><Check size={16}/> 保存所有设置</Button>
+      </div>}
       <details className="settings-help"><summary>如何连接账号</summary><p>找到 Codex CLI 后，在账号详情中点「连接 Codex」，再使用该账号的邮箱完成浏览器授权。</p></details>
     </section>
     <section id="pref-3" className="settings-card" aria-label="加密备份"><div className="settings-heading"><div className="section-icon"><ArchiveRestore size={19}/></div><h3>加密备份</h3></div>

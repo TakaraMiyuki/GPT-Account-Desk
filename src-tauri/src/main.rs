@@ -157,6 +157,8 @@ impl AppState {
             .map(|path| path.to_string_lossy());
         match &inner.current {
             Some(vault) => {
+                self.team.load(vault, inner.generation);
+                let team_config = self.team.config();
                 let accounts: Vec<Value> = vault
                     .book
                     .accounts
@@ -168,6 +170,12 @@ impl AppState {
                                 (&mut value, serde_json::to_value(link))
                             {
                                 map.insert("team".into(), link);
+                            }
+                        } else if team_config.enabled
+                            && !team_config.excluded.contains(&account.info.id)
+                        {
+                            if let Some(remote) = self.team.automatic_usage_id(account) {
+                                value["teamUsageId"] = Value::String(remote);
                             }
                         }
                         value
@@ -261,11 +269,6 @@ fn get_account_mut(accounts: &mut [Account], id: Uuid) -> Result<&mut Account, S
 fn snapshot(state: State<AppState>) -> Result<Value, String> {
     let mut inner = state.guard()?;
     inner.expire();
-    let generation = inner.generation;
-    if let Some(vault) = inner.current.as_ref() {
-        state.team.load(vault, generation);
-        crate::browser::set_preference(&vault.book.settings.browser);
-    }
     Ok(state.view(&inner))
 }
 
@@ -281,11 +284,6 @@ async fn unlock(
         let mut inner = state.guard()?;
         inner.expire();
         if inner.current.is_some() {
-            let generation = inner.generation;
-            if let Some(vault) = inner.current.as_ref() {
-                state.team.load(vault, generation);
-                crate::browser::set_preference(&vault.book.settings.browser);
-            }
             return Ok(json!({"snapshot": state.view(&inner), "warning": null}));
         }
         let vault = if create && !state.path.exists() {
@@ -305,11 +303,6 @@ async fn unlock(
         inner.current = Some(vault);
         inner.notify_lock = false;
         inner.generation += 1;
-        let generation = inner.generation;
-        if let Some(vault) = inner.current.as_ref() {
-            state.team.load(vault, generation);
-            crate::browser::set_preference(&vault.book.settings.browser);
-        }
         Ok(json!({"snapshot": state.view(&inner), "warning": warning}))
     })
     .await
@@ -329,11 +322,6 @@ async fn unlock_device(app: AppHandle) -> Result<Value, String> {
             );
             inner.notify_lock = false;
             inner.generation += 1;
-            let generation = inner.generation;
-            if let Some(vault) = inner.current.as_ref() {
-                state.team.load(vault, generation);
-                crate::browser::set_preference(&vault.book.settings.browser);
-            }
         }
         Ok(state.view(&inner))
     })
@@ -437,11 +425,11 @@ async fn lock(app: AppHandle) -> Result<Value, String> {
     let view = {
         let mut inner = state.guard()?;
         inner.lock();
+        state.team.stop();
         state.view(&inner)
     };
     state.cancel_active_login(None);
     state.clear_usage_cache();
-    state.team.stop();
     state.clear_clipboard(None);
     credential_window::close_all(&app);
     Ok(view)
@@ -570,7 +558,7 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
             state.team.mark_deleted(&remote.remote_id);
         }
         state.team.clear_conflict(id);
-        state.team.unforce_local(id);
+        state.team.invalidate();
         (profile, exe)
     };
     let warning = match profile {
@@ -590,9 +578,7 @@ fn save_settings(state: State<AppState>, settings: Settings) -> Result<Value, St
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     book.settings = settings;
-    let browser = book.settings.browser.clone();
     vault.commit(&state.path, book)?;
-    crate::browser::set_preference(&browser);
     vault.activity();
     Ok(state.view(&inner))
 }
@@ -880,7 +866,7 @@ async fn connect_codex(
         .try_lock()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let pending = Arc::new(login::Attempt::new());
-    let (exe, expected_email, generation, old_profile) = {
+    let (exe, expected_email, generation, old_profile, browser) = {
         let mut inner = state.guard()?;
         inner.expire();
         let exe = inner
@@ -911,16 +897,19 @@ async fn connect_codex(
             row.info.email.clone(),
             generation,
             row.link.as_ref().map(|link| link.profile),
+            vault.book.settings.browser.clone(),
         )
     };
     let profile = Uuid::new_v4();
     let app_state = state.inner();
     let email = expected_email.as_str();
+    let browser = browser.as_str();
     let authorized = codex::authorize(
         &exe,
         &state.profile(profile),
         &expected_email,
         &pending,
+        browser,
         private_window,
         automatic.then_some(move |url: Zeroizing<String>| async move {
             // If autofill stops, the same OAuth attempt stays available for manual completion.
@@ -929,6 +918,7 @@ async fn connect_codex(
                 id,
                 email,
                 generation,
+                browser,
                 Some(url.as_str()),
             )
             .await;
@@ -1223,12 +1213,15 @@ fn main() {
                     let state = handle.state::<AppState>();
                     let expired = state.guard().is_ok_and(|mut inner| {
                         inner.expire();
-                        std::mem::take(&mut inner.notify_lock)
+                        let expired = std::mem::take(&mut inner.notify_lock);
+                        if expired {
+                            state.team.stop();
+                        }
+                        expired
                     });
                     if expired {
                         state.cancel_active_login(None);
                         state.clear_usage_cache();
-                        state.team.stop();
                         state.clear_clipboard(None);
                         credential_window::close_all(&handle);
                         let _ = handle.emit("vault-locked", ());
@@ -1297,6 +1290,8 @@ fn main() {
             usage_commands::account_usage_totals,
             disconnect_codex,
             refresh_accounts,
+            team::usage::mark_team_usage,
+            team::usage::set_team_usage_link,
             team::read_team,
             team::save_team_config,
             team::test_team_connection,

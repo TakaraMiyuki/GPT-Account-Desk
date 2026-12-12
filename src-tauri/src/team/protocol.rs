@@ -11,6 +11,23 @@ pub struct TeamInfo {
     pub user_id: String,
     pub user_name: String,
     pub protocol_version: u32,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub usage: Vec<UsageMark>,
+    #[serde(default)]
+    pub event_floor: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageMark {
+    pub user_id: String,
+    pub user_name: String,
+    pub account_id: String,
+    pub marked_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

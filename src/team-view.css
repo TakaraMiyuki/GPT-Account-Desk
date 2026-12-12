@@ -134,3 +134,7 @@
 .settings-team .team-display-name {display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;margin:2px 0 6px;}
 .settings-team .team-display-name .field {flex:1;min-width:180px;font-size:12px;}
 .settings-team .team-display-name .button {flex:none;min-height:32px;font-size:11px;}
+.team-usage {max-width:11em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.team-usage-warning {overflow-wrap:anywhere;color:var(--ink);}
+.team-usage-warning small {color:var(--muted);}
+.settings-team .team-setup-grid select {max-width:100%;min-width:0;}

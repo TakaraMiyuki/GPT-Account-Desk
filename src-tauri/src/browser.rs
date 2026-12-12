@@ -4,7 +4,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr::{null, null_mut},
-    sync::{Mutex, OnceLock},
 };
 
 #[link(name = "shlwapi")]
@@ -34,29 +33,6 @@ extern "system" {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
-}
-
-static PREFERENCE: OnceLock<Mutex<String>> = OnceLock::new();
-
-fn preference_slot() -> &'static Mutex<String> {
-    PREFERENCE.get_or_init(|| Mutex::new("system".into()))
-}
-
-pub fn set_preference(value: &str) {
-    let value = match value {
-        "firefox" | "edge" | "chrome" | "brave" => value,
-        _ => "system",
-    };
-    if let Ok(mut slot) = preference_slot().lock() {
-        *slot = value.into();
-    }
-}
-
-fn preference() -> String {
-    preference_slot()
-        .lock()
-        .map(|value| value.clone())
-        .unwrap_or_else(|_| "system".into())
 }
 
 fn known_browser(name: &str) -> Option<PathBuf> {
@@ -96,12 +72,11 @@ fn known_browser(name: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-fn selected_browser() -> Option<PathBuf> {
-    let preference = preference();
+fn selected_browser(preference: &str) -> Option<PathBuf> {
     if preference == "system" {
         return default_browser();
     }
-    known_browser(&preference).or_else(default_browser)
+    known_browser(preference)
 }
 
 fn default_browser() -> Option<PathBuf> {
@@ -163,6 +138,11 @@ fn private_mode(executable: &Path) -> Option<PrivateMode> {
             r"SOFTWARE\Policies\Google\Chrome",
             "IncognitoModeAvailability",
         ),
+        "brave.exe" => (
+            "--incognito",
+            r"SOFTWARE\Policies\BraveSoftware\Brave",
+            "IncognitoModeAvailability",
+        ),
         "firefox.exe" => (
             "--private-window",
             r"SOFTWARE\Policies\Mozilla\Firefox",
@@ -201,8 +181,8 @@ fn registry_disables_private_mode(mode: &PrivateMode) -> bool {
     })
 }
 
-fn private_command(url: &str, fresh_window: bool) -> Option<Command> {
-    let executable = selected_browser()?;
+fn private_command(preference: &str, url: &str, fresh_window: bool) -> Option<Command> {
+    let executable = selected_browser(preference)?;
     let mode = private_mode(&executable)?;
     if registry_disables_private_mode(&mode) {
         return None;
@@ -240,12 +220,16 @@ fn private_command(url: &str, fresh_window: bool) -> Option<Command> {
     Some(command)
 }
 
-pub fn open_authorization(url: &str, private_window: bool) -> bool {
+pub fn open_authorization(preference: &str, url: &str, private_window: bool) -> bool {
     if private_window {
         // A direct process call sends the URL as one argument and avoids the shell and ordinary-mode fallback.
-        return private_command(url, false).is_some_and(|mut command| command.spawn().is_ok());
+        return private_command(preference, url, false)
+            .is_some_and(|mut command| command.spawn().is_ok());
     }
-    if let Some(executable) = selected_browser() {
+    if preference == "system" {
+        return open::that_detached(url).is_ok();
+    }
+    if let Some(executable) = known_browser(preference) {
         let mut command = Command::new(executable);
         command
             .arg(url)
@@ -255,15 +239,15 @@ pub fn open_authorization(url: &str, private_window: bool) -> bool {
             .creation_flags(0x0800_0000);
         return command.spawn().is_ok();
     }
-    open::that_detached(url).is_ok()
+    false
 }
 
-pub fn open_fresh_private_window(url: &str) -> bool {
-    private_command(url, true).is_some_and(|mut command| command.spawn().is_ok())
+pub fn open_fresh_private_window(preference: &str, url: &str) -> bool {
+    private_command(preference, url, true).is_some_and(|mut command| command.spawn().is_ok())
 }
 
-pub fn private_browser_available() -> bool {
-    private_command("", false).is_some()
+pub fn private_browser_available(preference: &str) -> bool {
+    private_command(preference, "", false).is_some()
 }
 
 #[cfg(test)]
@@ -271,11 +255,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_browser_preferences() {
-        set_preference("firefox");
-        assert_eq!(preference(), "firefox");
-        set_preference("unknown");
-        assert_eq!(preference(), "system");
+    fn missing_explicit_browser_does_not_fall_back_to_default() {
+        assert!(selected_browser("missing").is_none());
+        assert!(!private_browser_available("missing"));
     }
 
     #[test]
@@ -283,14 +265,11 @@ mod tests {
         if Path::new("C:/Program Files/Mozilla Firefox/firefox.exe").is_file()
             || Path::new("C:/Program Files (x86)/Mozilla Firefox/firefox.exe").is_file()
         {
-            set_preference("firefox");
-            let browser = selected_browser().expect("installed Firefox should resolve");
+            let browser = selected_browser("firefox").expect("installed Firefox should resolve");
             assert_eq!(
                 browser.file_name().and_then(|name| name.to_str()),
                 Some("firefox.exe")
             );
-            assert!(private_browser_available());
-            set_preference("system");
         }
     }
 
@@ -299,6 +278,7 @@ mod tests {
         for (exe, flag) in [
             ("msedge.exe", "--inprivate"),
             ("chrome.exe", "--incognito"),
+            ("brave.exe", "--incognito"),
             ("firefox.exe", "--private-window"),
         ] {
             assert_eq!(private_mode(Path::new(exe)).unwrap().flag, flag);
@@ -314,7 +294,7 @@ mod tests {
                 resolved.as_deref().and_then(Path::file_name),
                 Some(wanted.as_os_str())
             );
-            assert!(private_command("https://auth.openai.com/fixture", false).is_some());
+            assert!(private_command("system", "https://auth.openai.com/fixture", false).is_some());
         }
         let Some(executable) = resolved else {
             return;
@@ -323,11 +303,11 @@ mod tests {
             return;
         };
         let url = "https://auth.openai.com/fixture?example=a%20b&mode=test";
-        if let Some(command) = private_command(url, false) {
+        if let Some(command) = private_command("system", url, false) {
             assert_eq!(command.get_program(), executable.as_os_str());
             assert_eq!(command.get_args().collect::<Vec<_>>(), [mode.flag, url]);
         }
-        if let Some(command) = private_command(url, true) {
+        if let Some(command) = private_command("system", url, true) {
             let mut expected = vec![mode.flag];
             if mode.flag != "--private-window" {
                 expected.push("--new-window");

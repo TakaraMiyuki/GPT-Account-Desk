@@ -181,7 +181,7 @@ export function AccessPass({accounts = [], now = 0, onOpen, onSwitch, switchBusy
           <span className="pass-rotor" data-flipped={flipped}>
             <span className="pass-face pass-front" aria-hidden={flipped}>
               <span className="pass-top"><ProductMark size={17}/> ACCOUNT DESK {account && recommendedIds.has(account.id) && <RecommendationStamp/>}</span>
-              <span className="pass-word">Codex<span>Access Pass</span></span>
+              <span className="pass-word">Codex<span title={account?.teamUsage?.detail}>{account?.teamUsage ? '团队已标记' : 'Access Pass'}</span></span>
               <PassLight seed={account?.id ?? 'workspace'}/>
               <span className="pass-id" key={account?.id}><b>{plan}</b><small>{awaitingScore ? '正在评分…' : account?.number ?? 'LOCAL VAULT'}</small></span>
             </span>

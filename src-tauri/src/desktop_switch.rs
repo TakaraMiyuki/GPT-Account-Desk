@@ -24,7 +24,7 @@ pub async fn switch_desktop_account(
     if window.label() != "main" {
         return Err("请在账号详情中发起换号。".into());
     }
-    let (email, generation) = {
+    let (email, browser, generation) = {
         let mut inner = state.guard()?;
         let vault = inner.vault()?;
         let account = get_account(&vault.book.accounts, id)?;
@@ -33,9 +33,9 @@ pub async fn switch_desktop_account(
         }
         let email = account.info.email.clone();
         vault.activity();
-        (email, inner.generation)
+        (email, vault.book.settings.browser.clone(), inner.generation)
     };
-    fill_browser_login(&state, id, &email, generation, None).await
+    fill_browser_login(&state, id, &email, generation, &browser, None).await
 }
 
 pub async fn fill_browser_login(
@@ -43,6 +43,7 @@ pub async fn fill_browser_login(
     id: Uuid,
     email: &str,
     generation: u64,
+    browser: &str,
     authorization_url: Option<&str>,
 ) -> Result<(), String> {
     let _browser = BROWSER_LOGIN
@@ -62,11 +63,8 @@ pub async fn fill_browser_login(
     let system = std::env::var_os("SystemRoot").ok_or("找不到 Windows PowerShell。")?;
     let powershell =
         std::path::PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    if !browser::private_browser_available() {
-        return Err(
-            "默认浏览器不支持自动打开无痕窗口，或无痕模式已被禁用。请检查默认浏览器设置后重试。"
-                .into(),
-        );
+    if !browser::private_browser_available(browser) {
+        return Err("未找到所选登录浏览器，或无法使用无痕模式。请检查登录浏览器设置。".into());
     }
     let bootstrap: Vec<u8> = r"$source = $env:ACCOUNT_DESK_SWITCH_SOURCE; Remove-Item Env:ACCOUNT_DESK_SWITCH_SOURCE; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($source))))"
         .encode_utf16()
@@ -137,10 +135,11 @@ pub async fn fill_browser_login(
                 let opened = !private_opened
                     && match authorization_url {
                         Some(expected) => {
-                            expected == url && browser::open_fresh_private_window(url)
+                            expected == url && browser::open_fresh_private_window(browser, url)
                         }
                         None => {
-                            is_authorization_link(url) && browser::open_authorization(url, true)
+                            is_authorization_link(url)
+                                && browser::open_authorization(browser, url, true)
                         }
                     };
                 private_opened |= opened;
@@ -235,7 +234,7 @@ pub async fn fill_browser_login(
                 Some("link") => {
                     return Err("无法从 Codex 取得登录链接，请检查 Codex 显示的登录提示。".into())
                 }
-                Some("private") => return Err("无法用默认浏览器打开无痕登录窗口。".into()),
+                Some("private") => return Err("无法用所选浏览器打开无痕登录窗口。".into()),
                 Some("challenge") => {
                     return Err("登录页需要额外验证或未识别到输入框，请查看登录页。".into())
                 }

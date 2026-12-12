@@ -118,7 +118,9 @@ impl TeamKey {
         key_version: u32,
         envelope: &SecretEnvelope,
     ) -> Result<SecretBundle, String> {
-        if key_version != self.version {
+        // A version bump keeps the key bytes. Authenticate older data with
+        // its original AAD before deciding whether it is safe to re-encrypt.
+        if key_version == 0 || key_version > self.version {
             return Err(format!(
                 "团队密钥版本不匹配：数据 v{key_version}，本地 v{}。",
                 self.version

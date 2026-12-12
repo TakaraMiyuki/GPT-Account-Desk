@@ -303,6 +303,7 @@ pub async fn authorize<F: Future<Output = ()>>(
     home: &Path,
     expected_email: &str,
     attempt: &login::Attempt,
+    browser: &str,
     private_window: bool,
     autofill: Option<impl FnOnce(Zeroizing<String>) -> F>,
 ) -> Result<Observation, login::Error> {
@@ -316,7 +317,7 @@ pub async fn authorize<F: Future<Output = ()>>(
         .login(
             attempt,
             &mut signal,
-            |url| browser::open_authorization(url, private_window),
+            |url| browser::open_authorization(browser, url, private_window),
             autofill,
         )
         .await?;
@@ -540,6 +541,7 @@ mod tests {
         for name in ["first", "second"] {
             let home = directory.path().join(name);
             std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
             std::fs::write(home.join("app-server"), mock).unwrap();
         }
         let prior = Observation {

@@ -16,6 +16,9 @@ const MAX_BYTES: usize = 1024 * 1024;
 #[serde(rename_all = "camelCase")]
 pub struct TeamSecrets {
     pub token: Zeroizing<String>,
+    // Older sidecars did not record the destination.
+    #[serde(default)]
+    pub endpoint: Option<(String, String)>,
     #[serde(default)]
     pub team_key: Zeroizing<String>,
     #[serde(default = "default_key_version")]
@@ -26,6 +29,7 @@ impl Default for TeamSecrets {
     fn default() -> Self {
         Self {
             token: Zeroizing::new(String::new()),
+            endpoint: None,
             team_key: Zeroizing::new(String::new()),
             key_version: 1,
         }
@@ -58,11 +62,52 @@ pub struct TeamState {
     #[serde(default)]
     pub last_event_id: i64,
     #[serde(default)]
+    pub usage_links: std::collections::HashMap<Uuid, String>,
+    #[serde(default)]
     pub last_sync_at: Option<u64>,
     #[serde(default)]
     pub links: std::collections::HashMap<String, RemoteLinkState>,
     #[serde(default)]
     pub deleted: std::collections::HashSet<String>,
+}
+
+const BATCH_MAGIC: &[u8] = b"ACCOUNT-DESK-TEAM-BATCH\x01";
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct SaveBatch {
+    pub config: super::TeamConfig,
+    pub secrets: TeamSecrets,
+    pub state: TeamState,
+}
+
+impl SaveBatch {
+    pub fn save(&self, team: &super::TeamSync, vault: &crate::vault::Vault) -> Result<(), String> {
+        let key = vault.subkey(b"account-desk-team-batch-v1")?;
+        write(&team.batch_path(), BATCH_MAGIC, &key, self)?;
+        self.finish(team, vault)
+    }
+
+    pub fn recover(team: &super::TeamSync, vault: &crate::vault::Vault) -> Result<(), String> {
+        if !team.batch_path().try_exists().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        let key = vault.subkey(b"account-desk-team-batch-v1")?;
+        let batch: Self = read(&team.batch_path(), BATCH_MAGIC, &key)
+            .ok_or("无法恢复上次保存的团队设置，请检查账号库和同步文件。")?;
+        batch.finish(team, vault)?;
+        *team.config.lock().map_err(|_| "团队设置不可用。")? = batch.config;
+        Ok(())
+    }
+
+    fn finish(&self, team: &super::TeamSync, vault: &crate::vault::Vault) -> Result<(), String> {
+        let secrets_key = vault.subkey(b"account-desk-team-secrets-v1")?;
+        let state_key = vault.subkey(b"account-desk-team-state-v1")?;
+        let config = serde_json::to_vec_pretty(&self.config).map_err(|e| e.to_string())?;
+        write_state(&team.state_path(), &state_key, &self.state)?;
+        write_secrets(&team.secrets_path(), &secrets_key, &self.secrets)?;
+        crate::vault::write_atomic(&team.config_path(), &config)?;
+        std::fs::remove_file(team.batch_path()).map_err(|e| format!("无法完成团队设置保存: {e}"))
+    }
 }
 
 pub fn read_secrets(path: &Path, key: &[u8; 32]) -> Option<TeamSecrets> {
@@ -190,6 +235,38 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_save_is_replayed_only_by_its_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = crate::team::TeamSync::new(dir.path());
+        let vault = crate::vault::Vault::new("test-passphrase").unwrap();
+        let other = crate::vault::Vault::new("different-passphrase").unwrap();
+        let batch = SaveBatch {
+            config: crate::team::TeamConfig {
+                team_id: "qa".into(),
+                ..Default::default()
+            },
+            secrets: TeamSecrets {
+                token: Zeroizing::new("qa-marker".into()),
+                ..Default::default()
+            },
+            state: TeamState {
+                last_event_id: 42,
+                ..Default::default()
+            },
+        };
+        let key = vault.subkey(b"account-desk-team-batch-v1").unwrap();
+        write(&team.batch_path(), BATCH_MAGIC, &key, &batch).unwrap();
+        assert!(SaveBatch::recover(&team, &other).is_err());
+        assert!(team.batch_path().exists());
+        SaveBatch::recover(&team, &vault).unwrap();
+        assert!(!team.batch_path().exists());
+        team.load(&vault, 1);
+        assert_eq!(team.config().team_id, "qa");
+        assert_eq!(team.token().unwrap().as_str(), "qa-marker");
+        assert_eq!(team.last_event_id(), 42);
+    }
+
+    #[test]
     fn sealed_sidecars_roundtrip_and_reject_other_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("team-secrets.cache");
@@ -207,6 +284,7 @@ mod tests {
 
         let state_path = dir.path().join("team-state.cache");
         let state = TeamState {
+            usage_links: Default::default(),
             last_event_id: 42,
             last_sync_at: Some(100),
             links: std::collections::HashMap::new(),
