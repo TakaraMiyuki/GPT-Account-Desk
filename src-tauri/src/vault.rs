@@ -229,6 +229,7 @@ impl Vault {
         let mut backup = self.book.clone();
         for row in &mut backup.accounts {
             row.link = None;
+            row.desktop = None;
         }
         let bytes = self.encrypt(&backup)?;
         drop(backup);
@@ -246,7 +247,11 @@ impl Vault {
                 info.updated_at,
             )
         };
-        if decoded.book.accounts.iter().any(|row| row.link.is_some())
+        if decoded
+            .book
+            .accounts
+            .iter()
+            .any(|row| row.link.is_some() || row.desktop.is_some())
             || self.book.accounts.iter().map(manual_state).ne(decoded
                 .book
                 .accounts
@@ -271,6 +276,7 @@ impl Vault {
             .collect();
         for row in &mut self.book.accounts {
             row.link = None;
+            row.desktop = None;
             if let Some((email, link)) = linked.get(&row.info.id) {
                 if email.eq_ignore_ascii_case(&row.info.email) {
                     row.link = Some((*link).clone());

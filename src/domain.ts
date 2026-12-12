@@ -174,6 +174,7 @@ export interface Account {
   reviewConfirmed?: boolean;
   team?: TeamLink;
   teamUsageId?: string;
+  teamQuotaSource?: string;
   teamUsage?: {label: string; detail: string; others: string};
   rebind: Rebind;
   rebindDate: string;

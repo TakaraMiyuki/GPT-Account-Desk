@@ -197,7 +197,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const encrypted = Buffer.concat([header,cipher.update(clear),cipher.final(),cipher.getAuthTag()]);
   await writeFile(join(data,'accounts.vault'),encrypted);
   await writeFile(join(data,'codex-path.txt'),process.execPath);
-  if (mode === 'fixture') {
+  if (mode === 'fixture' || mode === 'team-live-fixture') {
     await mkdir(localHome,{recursive:true});
     await writeFile(join(localHome,'package.json'), JSON.stringify({type:'commonjs'}));
     await writeFile(join(localHome,'app-server'), String.raw`
@@ -210,11 +210,25 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (method === 'account/read' && params.refreshToken === false) {
     const login = JSON.parse(fs.readFileSync('login.json','utf8'));
     result = login ? {account:{type:'chatgpt',email:login.email},userId:login.userId} : {account:null};
+  } else if (method === 'account/rateLimits/read') {
+    const login = JSON.parse(fs.readFileSync('login.json','utf8'));
+    if (!login?.limits) process.exit(1);
+    result = {rateLimits:login.limits};
+    if (login.switchTo) fs.writeFileSync('login.json',JSON.stringify(login.switchTo));
   } else if (method !== 'initialize') process.exit(1);
   console.log(JSON.stringify({id,result}));
 });
 `);
-    await writeFile(localLoginFile,JSON.stringify({email:'ATLAS@example.com',userId:'user_fixture_0'}));
+    const desktop = {email:'haven@example.com',userId:'user_haven',limits:{planType:'plus',
+      primary:{usedPercent:17,windowDurationMins:300,resetsAt:now+3600},
+      secondary:{usedPercent:38,windowDurationMins:10080,resetsAt:now+86400}}};
+    await writeFile(localLoginFile,JSON.stringify(mode === 'fixture' ? {email:'ATLAS@example.com',userId:'user_fixture_0'}
+      : process.env.TEAM_JOIN_FIXTURE === '1' ? null : desktop));
+    if (mode === 'team-live-fixture') {
+      const scoped = event('session_meta',{id:'desktop_scoped',account_scoped:true,creator_user_id:desktop.userId},0);
+      await writeFile(join(mixed,'rollout-desktop.jsonl'),[scoped,record('resp_desktop',701,0,111,0)]
+        .map(item=>JSON.stringify(item)).join('\n')+'\n');
+    }
   }
   await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
   if (mode === 'team-fixture') {

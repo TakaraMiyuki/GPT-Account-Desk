@@ -15,7 +15,9 @@ export function usageScope(book: Unlocked | null) {
   if (!book) return '';
   const profiles = book.accounts.filter(row => row.linkProfile && row.email.toLowerCase() === row.linkedEmail?.toLowerCase()
     && row.observed?.state !== 'identityMismatch').map(row => [row.id, row.linkProfile, row.observed?.userId]).sort();
-  return book.usageSources.length || profiles.length ? JSON.stringify([book.vaultGeneration, book.usageSources, profiles]) : '';
+  const desktop = book.accounts.filter(row => !row.linkProfile && row.observed?.userId)
+    .map(row => [row.id, row.observed?.userId]).sort();
+  return book.usageSources.length || profiles.length ? JSON.stringify([book.vaultGeneration, book.usageSources, profiles, desktop]) : '';
 }
 
 export const createUsageCache = () => ({reports: new Map<string, LocalUsage>(), receipts: new Map<string, Record<string, Totals>>()});
@@ -41,7 +43,10 @@ export function useCachedUsage<T>(cache: Map<string, T>, key: string, command: '
       }
     };
 
+    let busy = false;
     async function update() {
+      if (busy) return;
+      busy = true;
       setStatus({...target, pending: true});
       try {
         if (!cache.has(key)) {
@@ -60,10 +65,21 @@ export function useCachedUsage<T>(cache: Map<string, T>, key: string, command: '
         setStatus({...target, pending: false});
       } catch (error) {
         if (active) setStatus({...target, pending: false, error: String(error)});
+      } finally {
+        busy = false;
       }
     }
     void update();
-    return () => { active = false; };
+    const visible = () => { if (!document.hidden) void update(); };
+    const timer = window.setInterval(visible, 61_000);
+    window.addEventListener('focus', visible);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', visible);
+      document.removeEventListener('visibilitychange', visible);
+    };
   }, [cache, key, command, query, revision]);
 
   return {data, pending: !!key && (current?.pending ?? true), error: current?.error};

@@ -11,7 +11,7 @@ const cardUrgencyDays = 3;
 export const recentUseSeconds = 30 * 60;
 
 export function quotaWasConsumed(previous: Account, current: Account) {
-  if (!current.linkProfile || previous.linkProfile !== current.linkProfile) return false;
+  if (previous.linkProfile !== current.linkProfile || previous.email.toLowerCase() !== current.email.toLowerCase()) return false;
   const before = activeObservation(previous);
   const after = activeObservation(current);
   const checkedAt = after?.onlineVerifiedAt;

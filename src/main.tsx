@@ -324,15 +324,16 @@ function App() {
 
   const current = useMemo(() => book?.phase === 'unlocked'
     ? {...book, accounts: withTeamUsage(book.accounts, book.team)} : null, [book]);
-  const localLogin = useLocalLogin(current, busy === 'switch-desktop');
-  const usageKey = usageScope(current);
+  const localBook = book?.phase === 'unlocked' ? book : null;
+  const localLogin = useLocalLogin(localBook, busy === 'switch-desktop');
+  const usageKey = usageScope(localBook);
   const usageCache = useMemo(createUsageCache, [usageKey]);
   const accounts = current?.accounts ?? [];
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
   const active = accounts.find(account => account.id === activeId) ?? null;
   const editingAccount = accounts.find(account => account.id === editing) ?? null;
   const attention = useMemo(() => (current?.accounts ?? []).filter(needsAttention), [current]);
-  const totalLinked = accounts.filter(row => row.observed && !isManuallyUnavailable(row)).length;
+  const totalLinked = accounts.filter(row => (row.linkProfile || row.id === localLogin.accountId) && !isManuallyUnavailable(row)).length;
   const [quotaNow, setQuotaNow] = useState(seconds);
   const previousQuotaAccounts = useRef(new Map<string, Account>());
   const [usedAt, setUsedAt] = useState<ReadonlyMap<string, number>>(new Map());
@@ -363,7 +364,6 @@ function App() {
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
   async function refresh(ids?: string[], automatic = false) {
-    if (!automatic) localLogin.refresh();
     if (!installReady) {
       if (!automatic) setNotice({text: '请先在设置中选择 Codex CLI。', error: true});
       return;
@@ -373,7 +373,11 @@ function App() {
     setRefreshing(true);
     const started = epoch.current;
     try {
-      const result = await invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic});
+      const checkDesktop = !automatic && (!ids || ids.includes(localLogin.accountId ?? ''));
+      const [result, desktopError] = await Promise.all([
+        invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic}),
+        checkDesktop ? localLogin.refresh() : undefined,
+      ]);
       if (started !== epoch.current || result.phase !== 'unlocked') return;
       const observations = new Map(result.accounts.map(row => [row.id, row]));
       setBook(latest => latest?.phase !== 'unlocked' ? latest : {...latest, accounts: latest.accounts.map(row => {
@@ -383,7 +387,8 @@ function App() {
           ? {...row, observed: updated.observed, quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
       })});
       setQuotaNow(seconds());
-      if (!automatic) setNotice({text: 'Codex 刷新完成，可在详情查看结果。'});
+      if (!automatic) setNotice(desktopError ? {text: '本机额度未更新。' + desktopError, error: true}
+        : {text: 'Codex 刷新完成，可在详情查看结果。'});
     } catch (reason) {
       if (!automatic && started === epoch.current) setNotice({text: errText(reason), error: true});
     } finally {
@@ -472,8 +477,8 @@ function App() {
   const refreshDue = useRef(() => {});
   refreshDue.current = () => {
     const now = seconds();
-    const due = accounts.filter(row => {
-      if (isManuallyUnavailable(row)) return false;
+    const due = (localBook?.accounts ?? []).filter(row => {
+      if (!row.linkProfile || isManuallyUnavailable(row)) return false;
       const observation = row.observed;
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
       const age = now - observation.checkedAt;
