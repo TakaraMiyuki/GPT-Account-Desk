@@ -635,7 +635,7 @@ function App() {
     const attempt = crypto.randomUUID();
     setLogin({attempt, account: account.id, automatic, stage: null});
     void run('connect', () => invoke<Changed & {cancelled: boolean}>('connect_codex', {
-      id: account.id, attempt, privateWindow, automatic,
+      id: account.id, attempt, privateWindow: automatic ? true : privateWindow, automatic,
     }), result => {
       setQuotaNow(seconds());
       updateChanged(result, result.cancelled ? '已取消 Codex 登录。' : '已绑定 Codex 账号，请查看额度与连接状态。');

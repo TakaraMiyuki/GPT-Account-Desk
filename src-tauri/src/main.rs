@@ -872,6 +872,9 @@ async fn connect_codex(
     automatic: Option<bool>,
 ) -> Result<Value, String> {
     let automatic = automatic.unwrap_or(false);
+    // Automatic credential filling always uses a fresh private window; the
+    // checkbox only applies to manual authorization.
+    let private_window = private_window || automatic;
     let _job = state
         .codex_jobs
         .try_lock()
