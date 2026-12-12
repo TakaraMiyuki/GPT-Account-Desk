@@ -21,7 +21,7 @@ Missing/invalid/revoked token: `401`. Rate limit: 120 requests per token per min
   "userName": "Alice",
   "protocolVersion": 2,
   "role": "member",
-  "capabilities": ["memberUsageV1", "secretBatchV1"],
+  "capabilities": ["memberUsageV1", "secretBatchV1", "teamStreamV1"],
   "eventFloor": 0,
   "usage": [{"userId":"member-uuid","userName":"Alice","accountId":"remote-uuid","markedAt":1700000100}]
 }
@@ -176,6 +176,8 @@ Returns up to 500 events with `id > since`. Event kinds:
 ## GET /v1/stream
 
 `text/event-stream`. Send `Last-Event-ID` or `?since=` to resume from the durable event log in pages of 200. Each page rechecks the device and membership. A `snapshot.required` event indicates an expired cursor. Broadcasts wake the reader, with a five-second fallback for CLI updates or missed notifications. Heartbeat every 15 seconds. Use polling as a fallback if a proxy buffers SSE.
+
+With `teamStreamV1`, changes to the current member selection and profile also send team-scoped `usage.changed` and `team.changed` hints. These carry an empty JSON object and no event ID. They never enter the event log or advance the replay cursor. Refresh `GET /v1/team` for a usage hint. Refresh the team and account snapshots on a profile hint and after connecting or reconnecting, as transient hints cannot be replayed.
 
 ## GET /healthz
 

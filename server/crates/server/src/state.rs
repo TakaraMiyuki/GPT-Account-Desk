@@ -1,20 +1,20 @@
 use crate::auth::RateLimiter;
-use account_desk_protocol::EventView;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-#[derive(Clone)]
-pub struct PublishedEvent {
-    pub team_id: String,
-    pub event: EventView,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Events,
+    Usage,
+    Profile,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
     pub pepper: Arc<[u8]>,
-    pub events: broadcast::Sender<PublishedEvent>,
+    pub events: broadcast::Sender<(String, Change)>,
     pub rate_limit: Arc<RateLimiter>,
     pub retention_days: u32,
 }
@@ -31,10 +31,7 @@ impl AppState {
         }
     }
 
-    pub fn publish(&self, team_id: &str, event: EventView) {
-        let _ = self.events.send(PublishedEvent {
-            team_id: team_id.to_owned(),
-            event,
-        });
+    pub fn publish(&self, team_id: &str, change: Change) {
+        let _ = self.events.send((team_id.to_owned(), change));
     }
 }

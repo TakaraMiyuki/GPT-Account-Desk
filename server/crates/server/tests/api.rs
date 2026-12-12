@@ -716,6 +716,70 @@ async fn create_account_for_stream(s: &TestServer) {
 }
 
 #[tokio::test]
+async fn usage_hints_are_transient_scoped_and_do_not_advance_the_cursor() {
+    let s = spawn().await;
+    let id = remote_id();
+    create_account(&s, &id).await;
+    let events = db::list_events(&s.pool, &s.team_id, 0, 100).await.unwrap();
+    let last = events.last().unwrap().id;
+    let other = db::create_team(&s.pool, "Other").await.unwrap();
+    let token = auth::generate_token();
+    db::create_user(
+        &s.pool,
+        &other.id,
+        "Observer",
+        &auth::hash_token(&[0xab; 32], &token),
+        &token[..12],
+    )
+    .await
+    .unwrap();
+    let http = client();
+    let subscribe = |token: &str| {
+        http.get(format!("http://{}/v1/stream", s.addr))
+            .bearer_auth(token)
+            .header("Last-Event-ID", last)
+            .send()
+    };
+    let mut mine = subscribe(&s.token).await.unwrap();
+    let mut unrelated = subscribe(&token).await.unwrap();
+    let info = db::team_info(&s.pool, &s.team_id, &s.user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(info.capabilities.iter().any(|v| v == "teamStreamV1"));
+    for value in [id.as_str(), ""] {
+        let result = http
+            .put(format!("http://{}/v1/me/usage", s.addr))
+            .bearer_auth(&s.token)
+            .json(&json!({"accountId":value}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 204);
+        let frame = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut frame = String::new();
+            while !frame.contains("\n\n") {
+                let bytes = mine.chunk().await.unwrap().unwrap();
+                frame.push_str(std::str::from_utf8(&bytes).unwrap());
+            }
+            frame
+        })
+        .await
+        .unwrap();
+        assert_eq!(frame, "event: usage.changed\ndata: {}\n\n");
+    }
+    assert!(db::list_events(&s.pool, &s.team_id, last, 100)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(350), unrelated.chunk())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn streams_events() {
     let server = spawn().await;
     let id = remote_id();

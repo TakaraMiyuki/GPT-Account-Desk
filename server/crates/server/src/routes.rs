@@ -1,4 +1,9 @@
-use crate::{auth::AuthUser, db, error::ApiError, state::AppState};
+use crate::{
+    auth::AuthUser,
+    db,
+    error::ApiError,
+    state::{AppState, Change},
+};
 use account_desk_protocol::{
     now_seconds, validate_identity_key, validate_key_version, validate_label, validate_observation,
     validate_plan, validate_remote_id, validate_user_name, AccountView, CreateAccountRequest,
@@ -88,6 +93,7 @@ async fn update_profile(
 ) -> Result<Json<TeamInfo>, ApiError> {
     let name = validate_user_name(&request.name).map_err(ApiError::bad_request)?;
     db::update_user_name(&state.pool, &user.id, &name).await?;
+    state.publish(&user.team_id, Change::Profile);
     let info = db::team_info(&state.pool, &user.team_id, &user.id)
         .await?
         .ok_or_else(|| ApiError::not_found("团队不存在。"))?;
@@ -118,6 +124,7 @@ async fn update_usage(
         validate_remote_id(id).map_err(ApiError::bad_request)?;
     }
     db::mark_usage(&state.pool, &user, account).await?;
+    state.publish(&user.team_id, Change::Usage);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -189,7 +196,7 @@ async fn create_account(
         key_version: request.key_version,
         secret: request.secret,
     };
-    let (view, event) = db::create_account(
+    let (view, _) = db::create_account(
         &state.pool,
         &user.team_id,
         &user.id,
@@ -198,7 +205,7 @@ async fn create_account(
         now_seconds(),
     )
     .await?;
-    state.publish(&user.team_id, event);
+    state.publish(&user.team_id, Change::Events);
     Ok((StatusCode::CREATED, Json(view)))
 }
 
@@ -243,7 +250,7 @@ async fn update_account(
             "keyVersion 变更必须同时提供新的加密凭据。",
         ));
     }
-    let (view, event) = db::update_account(
+    let (view, _) = db::update_account(
         &state.pool,
         &user.team_id,
         &user.id,
@@ -252,7 +259,7 @@ async fn update_account(
         now_seconds(),
     )
     .await?;
-    state.publish(&user.team_id, event);
+    state.publish(&user.team_id, Change::Events);
     Ok(Json(view))
 }
 
@@ -263,7 +270,7 @@ async fn delete_account(
 ) -> Result<StatusCode, ApiError> {
     user.require_member()?;
     validate_remote_id(&remote_id).map_err(ApiError::bad_request)?;
-    let event = db::delete_account(
+    db::delete_account(
         &state.pool,
         &user.team_id,
         Some(&user),
@@ -271,7 +278,7 @@ async fn delete_account(
         now_seconds(),
     )
     .await?;
-    state.publish(&user.team_id, event);
+    state.publish(&user.team_id, Change::Events);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -302,8 +309,8 @@ async fn post_observations(
         now,
     )
     .await?;
-    for event in &events {
-        state.publish(&user.team_id, event.clone());
+    if !events.is_empty() {
+        state.publish(&user.team_id, Change::Events);
     }
     Ok(Json(json!({ "accepted": events.len() })))
 }
@@ -346,9 +353,22 @@ async fn stream_events(
     let pages = stream::unfold(
         (state, user, receiver, since, false),
         |(state, user, mut receiver, mut after, wait)| async move {
-            if wait {
-                let _ = tokio::time::timeout(Duration::from_secs(5), receiver.recv()).await;
-            }
+            let change = if wait {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match receiver.recv().await {
+                            Ok((team, change)) if team == user.team_id => return change,
+                            Ok(_) => continue,
+                            // A slow reader may have missed a transient notification.
+                            Err(_) => return Change::Profile,
+                        }
+                    }
+                })
+                .await
+                .unwrap_or(Change::Events)
+            } else {
+                Change::Events
+            };
             let floor: i64 = sqlx::query_scalar(
                 "SELECT t.event_floor FROM devices d JOIN users u ON u.id=d.user_id
             JOIN teams t ON t.id=u.team_id WHERE d.id=?1 AND u.id=?2 AND t.id=?3
@@ -361,6 +381,16 @@ async fn stream_events(
             .await
             .ok()??;
             let mut page = Vec::new();
+            // Marker and name changes are snapshot hints only, never durable
+            // login history. They have no ID and cannot advance Last-Event-ID.
+            if change != Change::Events {
+                let kind = if change == Change::Usage {
+                    "usage.changed"
+                } else {
+                    "team.changed"
+                };
+                page.push(Ok(Event::default().event(kind).data("{}")));
+            }
             if after < floor {
                 after = floor;
                 page.push(Ok(Event::default()

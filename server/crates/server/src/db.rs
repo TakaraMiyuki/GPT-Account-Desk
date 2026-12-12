@@ -249,7 +249,11 @@ pub async fn team_info(
         usage,
         role: row.get("role"),
         event_floor: row.get("event_floor"),
-        capabilities: vec!["memberUsageV1".into(), "secretBatchV1".into()],
+        capabilities: vec![
+            "memberUsageV1".into(),
+            "secretBatchV1".into(),
+            "teamStreamV1".into(),
+        ],
         team_id: row.get("team_id"),
         team_name: row.get("team_name"),
         user_id: row.get("user_id"),
