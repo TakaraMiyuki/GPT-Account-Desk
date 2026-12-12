@@ -10,7 +10,7 @@ use protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -72,6 +72,22 @@ pub struct TeamLinkView {
     pub has_secret: bool,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamConflict {
+    pub local_id: Uuid,
+    pub remote_id: String,
+    pub label: String,
+    pub reason: String,
+    pub remote_revision: u64,
+    pub resolution: Option<String>,
+}
+
+struct ConflictState {
+    view: TeamConflict,
+    remote: AccountView,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamView {
@@ -92,6 +108,7 @@ pub struct TeamView {
     pub user_name: Option<String>,
     pub accounts: Vec<AccountView>,
     pub events: Vec<EventView>,
+    pub conflicts: Vec<TeamConflict>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +174,8 @@ pub struct TeamSync {
     state_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
     accounts: Mutex<Vec<AccountView>>,
     events: Mutex<VecDeque<EventView>>,
+    conflicts: Mutex<HashMap<Uuid, ConflictState>>,
+    forced: Mutex<HashSet<Uuid>>,
     generation: Mutex<Option<u64>>,
     request: AtomicBool,
 }
@@ -176,6 +195,8 @@ impl TeamSync {
             state_key: Mutex::new(None),
             accounts: Mutex::new(Vec::new()),
             events: Mutex::new(VecDeque::new()),
+            conflicts: Mutex::new(HashMap::new()),
+            forced: Mutex::new(HashSet::new()),
             generation: Mutex::new(None),
             request: AtomicBool::new(false),
         }
@@ -237,6 +258,24 @@ impl TeamSync {
             .lock()
             .map(|events| events.iter().cloned().collect())
             .unwrap_or_default();
+        let forced = self.forced_snapshot();
+        let mut conflicts: Vec<TeamConflict> = self
+            .conflicts
+            .lock()
+            .map(|conflicts| {
+                conflicts
+                    .values()
+                    .map(|state| {
+                        let mut view = state.view.clone();
+                        if forced.contains(&view.local_id) {
+                            view.resolution = Some("local".into());
+                        }
+                        view
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        conflicts.sort_by(|left, right| left.label.cmp(&right.label));
         TeamView {
             enabled: config.enabled,
             configured,
@@ -255,6 +294,7 @@ impl TeamSync {
             user_name: status.user_name,
             accounts,
             events,
+            conflicts,
         }
     }
 
@@ -326,6 +366,12 @@ impl TeamSync {
         if let Ok(mut events) = self.events.lock() {
             events.clear();
         }
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            conflicts.clear();
+        }
+        if let Ok(mut forced) = self.forced.lock() {
+            forced.clear();
+        }
     }
 
     pub fn stop(&self) {
@@ -349,6 +395,12 @@ impl TeamSync {
         }
         if let Ok(mut events) = self.events.lock() {
             events.clear();
+        }
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            conflicts.clear();
+        }
+        if let Ok(mut forced) = self.forced.lock() {
+            forced.clear();
         }
         self.request.store(false, Ordering::Relaxed);
     }
@@ -417,6 +469,73 @@ impl TeamSync {
         self.accounts
             .lock()
             .map(|accounts| accounts.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record_conflict(&self, local_id: Uuid, remote: AccountView, reason: &str) {
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            conflicts.insert(
+                local_id,
+                ConflictState {
+                    view: TeamConflict {
+                        local_id,
+                        remote_id: remote.remote_id.clone(),
+                        label: remote.label.clone(),
+                        reason: reason.to_owned(),
+                        remote_revision: remote.revision,
+                        resolution: None,
+                    },
+                    remote,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn clear_conflict(&self, local_id: Uuid) {
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            conflicts.remove(&local_id);
+        }
+    }
+
+    pub(crate) fn clear_conflicts(&self) {
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            conflicts.clear();
+        }
+        if let Ok(mut forced) = self.forced.lock() {
+            forced.clear();
+        }
+    }
+
+    pub(crate) fn prune_conflicts(&self, remote_ids: &HashSet<String>) {
+        if let Ok(mut conflicts) = self.conflicts.lock() {
+            conflicts.retain(|_, state| remote_ids.contains(&state.remote.remote_id));
+        }
+    }
+
+    pub(crate) fn conflict_remote(&self, local_id: Uuid) -> Option<AccountView> {
+        self.conflicts
+            .lock()
+            .ok()?
+            .get(&local_id)
+            .map(|state| state.remote.clone())
+    }
+
+    pub(crate) fn force_local(&self, local_id: Uuid) {
+        if let Ok(mut forced) = self.forced.lock() {
+            forced.insert(local_id);
+        }
+    }
+
+    pub(crate) fn unforce_local(&self, local_id: Uuid) {
+        if let Ok(mut forced) = self.forced.lock() {
+            forced.remove(&local_id);
+        }
+    }
+
+    fn forced_snapshot(&self) -> HashSet<Uuid> {
+        self.forced
+            .lock()
+            .map(|forced| forced.clone())
             .unwrap_or_default()
     }
 
@@ -655,6 +774,13 @@ impl TeamSync {
             }
             self.persist_state();
         }
+        if !self.config().auto_import
+            || endpoint_changed
+            || key_bytes_changed
+            || key_version_changed
+        {
+            self.clear_conflicts();
+        }
         if endpoint_changed || key_bytes_changed {
             if let Ok(mut generation) = self.generation.lock() {
                 *generation = None;
@@ -679,6 +805,10 @@ impl TeamSync {
         if let Ok(mut slot) = self.config.lock() {
             *slot = config;
         }
+        if excluded {
+            self.clear_conflict(id);
+            self.unforce_local(id);
+        }
         self.request_sync();
         Ok(self.view())
     }
@@ -695,6 +825,7 @@ impl TeamSync {
             .map(|account| (account.remote_id.clone(), account))
             .collect();
         let links = self.links();
+        let forced = self.forced_snapshot();
         let mut seen = HashSet::new();
         let mut shares = Vec::new();
         for account in accounts {
@@ -744,25 +875,34 @@ impl TeamSync {
                         let bundle = SecretBundle::from_account(account);
                         let fingerprint = bundle.fingerprint().ok();
                         let server = existing.get(&remote_id);
-                        let action = match (server, link) {
-                            (Some(server), _) if !server.has_secret => {
-                                Some((server.revision + 1, Some(server.revision)))
+                        let action = if forced.contains(&account.info.id) {
+                            match server {
+                                Some(server) => Some((server.revision + 1, Some(server.revision))),
+                                None => Some((1u64, None)),
                             }
-                            (Some(server), _) if server.key_version.unwrap_or(0) < key.version => {
-                                Some((server.revision + 1, Some(server.revision)))
-                            }
-                            (None, _) => Some((1u64, None)),
-                            (Some(server), Some(link)) if server.revision == link.revision => {
-                                if fingerprint
-                                    .as_deref()
-                                    .is_some_and(|fingerprint| fingerprint != link.fingerprint)
-                                {
-                                    Some((link.revision + 1, Some(link.revision)))
-                                } else {
-                                    None
+                        } else {
+                            match (server, link) {
+                                (Some(server), _) if !server.has_secret => {
+                                    Some((server.revision + 1, Some(server.revision)))
                                 }
+                                (Some(server), _)
+                                    if server.key_version.unwrap_or(0) < key.version =>
+                                {
+                                    Some((server.revision + 1, Some(server.revision)))
+                                }
+                                (None, _) => Some((1u64, None)),
+                                (Some(server), Some(link)) if server.revision == link.revision => {
+                                    if fingerprint
+                                        .as_deref()
+                                        .is_some_and(|fingerprint| fingerprint != link.fingerprint)
+                                    {
+                                        Some((link.revision + 1, Some(link.revision)))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
                             }
-                            _ => None,
                         };
                         match (action, fingerprint) {
                             (Some((next_revision, base_revision)), Some(fingerprint)) => key
@@ -938,6 +1078,90 @@ pub fn sync_team_now(state: State<AppState>) -> Result<TeamView, String> {
     inner.expire();
     inner.vault()?;
     state.team.request_sync();
+    Ok(state.team.view())
+}
+
+#[tauri::command]
+pub fn resolve_team_conflict(
+    state: State<AppState>,
+    id: Uuid,
+    choice: String,
+) -> Result<TeamView, String> {
+    let mut inner = state.guard()?;
+    inner.expire();
+    let generation = inner.generation;
+    let vault = inner.vault()?;
+    state.team.load(vault, generation);
+    let config = state.team.config();
+    if !config.enabled || !config.auto_import {
+        return Err("请先启用团队同步和自动导入完整账号。".into());
+    }
+    let remote = state
+        .team
+        .conflict_remote(id)
+        .ok_or_else(|| "冲突已不存在，请先立即同步。".to_string())?;
+    let key = state
+        .team
+        .team_key()
+        .ok_or_else(|| "未配置团队密钥。".to_string())?;
+    match choice.as_str() {
+        "team" => {
+            let envelope = remote
+                .secret
+                .as_ref()
+                .ok_or_else(|| "团队账号缺少加密凭据。".to_string())?;
+            let key_version = remote
+                .key_version
+                .ok_or_else(|| "团队账号缺少密钥版本。".to_string())?;
+            let bundle = key.decrypt(
+                &config.team_id,
+                &remote.remote_id,
+                remote.revision,
+                key_version,
+                envelope,
+            )?;
+            let mut book = vault.book.clone();
+            let local = book
+                .accounts
+                .iter()
+                .find(|account| account.info.id == id)
+                .ok_or_else(|| "本地账号不存在。".to_string())?;
+            let mut input = bundle.to_input();
+            input.number = local.info.number.clone();
+            let updated = input.into_account(Some(local))?;
+            let fingerprint = SecretBundle::from_account(&updated)
+                .fingerprint()
+                .unwrap_or_default();
+            let identity = remote
+                .identity_key
+                .clone()
+                .unwrap_or_else(|| key.identity_key(&updated));
+            if let Some(row) = book
+                .accounts
+                .iter_mut()
+                .find(|account| account.info.id == id)
+            {
+                *row = updated;
+            }
+            vault.commit(&state.path, book)?;
+            vault.activity();
+            state.team.record_link(
+                id,
+                remote.remote_id,
+                remote.revision,
+                key_version,
+                identity,
+                fingerprint,
+            );
+            state.team.clear_conflict(id);
+            state.team.unforce_local(id);
+        }
+        "local" => {
+            state.team.force_local(id);
+            state.team.request_sync();
+        }
+        _ => return Err("未知的冲突处理方式。".into()),
+    }
     Ok(state.team.view())
 }
 

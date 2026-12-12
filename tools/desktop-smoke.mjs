@@ -374,9 +374,19 @@ if (mode === 'team') {
   await page.getByRole('region',{name:'共享账号'}).getByText('i***@example.com',{exact:true}).waitFor({timeout:30000});
   await page.getByRole('region',{name:'共享账号'}).getByText('加密凭据',{exact:true}).first().waitFor();
   await page.getByRole('region',{name:'共享账号'}).getByText('已在本机',{exact:true}).first().waitFor();
+  const conflicts = page.getByRole('region',{name:'凭据冲突'});
+  await conflicts.getByText('atlas@example.com',{exact:true}).waitFor({timeout:30000});
+  await conflicts.getByRole('button',{name:'采用团队版本',exact:true}).click();
+  await conflicts.waitFor({state:'detached',timeout:20000});
   await page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
   await heading('账号枢纽').waitFor();
   await page.getByRole('region',{name:'账号列表',exact:true}).getByText('imported@example.com',{exact:true}).waitFor({timeout:30000});
+  await button('查看 GPT-001 详情').click();
+  const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
+  await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
+  await atlasDetail.getByRole('button',{name:'显示密码'}).click();
+  await atlasDetail.getByText('team-conflict-password',{exact:true}).waitFor();
+  await atlasDetail.getByRole('button',{name:'关闭',exact:true}).click();
   await button('查看 001 详情').click();
   const importedDetail = page.getByRole('dialog',{name:'账号详情'});
   await importedDetail.getByText('imported@example.com',{exact:true}).first().waitFor();
@@ -387,7 +397,7 @@ if (mode === 'team') {
   if (!mockLog) throw new Error('TEAM_MOCK_LOG is required for the team scenario');
   const requests = await readFile(mockLog,'utf8');
   for (const secret of ['mock-login-password','GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ','atlas@example.com','用于验证的模拟账号',
-    'imported-password','imported@example.com','团队自动导入测试']) {
+    'imported-password','imported@example.com','团队自动导入测试','team-conflict-password','团队冲突版本']) {
     assert.equal(requests.includes(secret), false, `team request leaked ${secret}`);
   }
   assert.equal(requests.includes('/v1/accounts'), true);

@@ -411,6 +411,14 @@ function App() {
     });
   }
 
+  function resolveTeamConflict(id: string, choice: 'team' | 'local') {
+    void run<TeamView>('team-conflict', () => invoke('resolve_team_conflict', {id, choice}), result => {
+      applyTeam(result);
+      refreshSnapshot();
+      setNotice({text: choice === 'team' ? '已采用团队版本，并更新本地账号。' : '已排队上传本地版本。'});
+    });
+  }
+
   function setTeamExclusion(id: string, excluded: boolean) {
     void run<TeamView>('team-exclusion', () => invoke('set_team_exclusion', {id, excluded}), result => {
       applyTeam(result);
@@ -751,7 +759,7 @@ function App() {
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
         : page === 'team' ? <TeamPage view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
-          test={testTeamConnection} openSettings={() => go('settings')}/>
+          test={testTeamConnection} openSettings={() => go('settings')} resolveConflict={resolveTeamConflict}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           teamCard={<TeamSettingsCard view={current.team} accounts={accounts} busy={busy}
             save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}/>}

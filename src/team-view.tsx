@@ -34,7 +34,7 @@ export type TeamTestResult = {teamName: string; userName: string; protocolVersio
 const emptyTeam: TeamView = {
   enabled: false, configured: false, serverUrl: '', teamId: '', deviceLabel: '', shareAll: false,
   autoImport: false, excluded: [], credentialsConfigured: false, keyVersion: 1, connected: false,
-  lastSyncAt: null, lastError: null, teamName: null, userName: null, accounts: [], events: [],
+  lastSyncAt: null, lastError: null, teamName: null, userName: null, accounts: [], events: [], conflicts: [],
 };
 
 function planTone(plan: string) {
@@ -216,9 +216,10 @@ function SetupCard({view, busy, test, openSettings}: {
   </section>;
 }
 
-export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings}: {
+export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict}: {
   view?: TeamView; accounts?: Account[]; now: number; busy: string;
   refresh: () => void; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
+  resolveConflict: (localId: string, choice: 'team' | 'local') => void;
 }) {
   const team = view ?? emptyTeam;
   const linkedRemotes = new Set(accounts.map(account => account.team?.remoteId).filter(Boolean));
@@ -252,6 +253,28 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
     </section>
 
     {!ready && <SetupCard view={team} busy={busy} test={test} openSettings={openSettings}/>}
+
+    {ready && team.conflicts.length > 0 && <section className="team-panel team-conflicts" aria-label="凭据冲突">
+      <div className="team-panel-heading"><div><h2>待解决冲突 <span>{team.conflicts.length}</span></h2>
+        <p>本地账号与团队凭据不一致。选择保留哪一份，客户端不会自动覆盖。</p></div></div>
+      <ul className="team-conflict-list">{team.conflicts.map(conflict => {
+        const local = accounts.find(account => account.id === conflict.localId);
+        const pending = conflict.resolution === 'local';
+        return <li key={conflict.localId}>
+          <div className="team-conflict-copy"><strong>{local?.email || conflict.label}</strong>
+            <span>{conflict.reason === 'local_changed'
+              ? '团队凭据已更新，本地也有修改。'
+              : '本地已有同账号，但凭据与团队不同。'}</span>
+            <small>{local ? `${local.number} · ` : ''}团队版本修订 {conflict.remoteRevision}</small></div>
+          <div className="team-conflict-actions">
+            <Button disabled={!!busy || pending} onClick={() => resolveConflict(conflict.localId, 'team')}>
+              采用团队版本</Button>
+            <Button kind="primary" disabled={!!busy || pending} onClick={() => resolveConflict(conflict.localId, 'local')}>
+              {pending ? '正在上传本地版本…' : '保留本地并上传'}</Button>
+          </div>
+        </li>;
+      })}</ul>
+    </section>}
 
     {ready && <div className="team-board">
       <section className="team-panel team-shared" aria-label="共享账号">
@@ -401,7 +424,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
       <label className="field"><span>密钥版本</span><input type="number" min={1} max={999999} value={keyVersion}
         disabled={working} onChange={event => setKeyVersion(Number(event.target.value) || 1)}/></label>
     </div>
-    <p className="team-key-note"><ShieldCheck size={14}/> 团队密钥只保存在本机加密库，不会上传服务器，也不会通过团队页回显。更换密钥或版本后，旧密文需要重新同步。</p>
+    <p className="team-key-note"><ShieldCheck size={14}/> 团队密钥只保存在本机加密库，不会上传服务器，也不会通过团队页回显。只递增版本会自动重新加密；更换密钥字节会重建共享账号，旧记录需在服务器清理。</p>
     {teamKey.trim() && <div className="team-consent">
       <p role="alert">保存后浏览器/应用不会再显示这份团队密钥。丢失后共享凭据无法解密，只能重新生成并分发给所有成员。</p>
       <label className="checkbox-text"><input type="checkbox" checked={keyConfirm} disabled={working}

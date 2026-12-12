@@ -161,6 +161,8 @@ async fn upload(
                         identity,
                         secret.fingerprint.clone(),
                     );
+                    state.team.unforce_local(share.local_id);
+                    state.team.clear_conflict(share.local_id);
                 } else if !view.has_secret {
                     state.team.record_link(
                         share.local_id,
@@ -175,6 +177,7 @@ async fn upload(
             } else if status == reqwest::StatusCode::CONFLICT {
                 // Another member created this identity first; the next poll
                 // fetches it and links/imports it without overwriting anything.
+                state.team.unforce_local(share.local_id);
                 notices.push("共享账号已存在，等待下一次同步。".to_string());
                 ready = true;
             } else {
@@ -230,6 +233,8 @@ async fn upload(
                             identity,
                             secret.fingerprint.clone(),
                         );
+                        state.team.unforce_local(share.local_id);
+                        state.team.clear_conflict(share.local_id);
                     } else if !view.has_secret && !links.contains_key(&share.local_id.to_string()) {
                         state.team.record_link(
                             share.local_id,
@@ -361,6 +366,11 @@ async fn poll(
         if let Some(notice) = notice {
             state.team.set_notice(notice);
         }
+        let remote_ids: HashSet<String> = full_accounts
+            .iter()
+            .map(|account| account.remote_id.clone())
+            .collect();
+        state.team.prune_conflicts(&remote_ids);
     }
     Ok(true)
 }
@@ -432,19 +442,28 @@ fn auto_import(
             .get(&account.remote_id)
             .copied()
             .or_else(|| local_by_identity.get(&identity_key).copied());
-        if local_id.is_some_and(|id| config.excluded.contains(&id)) {
+        if let Some(excluded) = local_id.filter(|id| config.excluded.contains(id)) {
+            state.team.clear_conflict(excluded);
+            state.team.unforce_local(excluded);
             continue;
         }
         let local_account = local_id.and_then(|id| local.iter().find(|row| row.info.id == id));
         let link = local_id.and_then(|id| links.get(&id.to_string()));
         match (local_account, link) {
             (Some(local_account), Some(link)) => {
-                if account.revision <= link.revision || !account.has_secret {
+                if !account.has_secret {
+                    state.team.clear_conflict(local_account.info.id);
                     continue;
                 }
                 let local_fingerprint = SecretBundle::from_account(local_account)
                     .fingerprint()
                     .unwrap_or_default();
+                if account.revision <= link.revision {
+                    if local_fingerprint == link.fingerprint {
+                        state.team.clear_conflict(local_account.info.id);
+                    }
+                    continue;
+                }
                 let bundle = match decrypt_remote(&key, config, account) {
                     Ok(bundle) => bundle,
                     Err(error) => {
@@ -469,11 +488,19 @@ fn auto_import(
                         identity,
                         local_fingerprint,
                     );
+                    state.team.clear_conflict(local_account.info.id);
                     continue;
                 }
                 if local_fingerprint != link.fingerprint {
-                    notices
-                        .push("团队账号凭据已更新，但本地账号也有修改，未自动覆盖。".to_string());
+                    state.team.record_conflict(
+                        local_account.info.id,
+                        account.clone(),
+                        "local_changed",
+                    );
+                    notices.push(
+                        "团队账号凭据已更新，但本地账号也有修改，请在团队页选择保留哪一份。"
+                            .to_string(),
+                    );
                     continue;
                 }
                 let mut input = bundle.to_input();
@@ -483,6 +510,7 @@ fn auto_import(
                         let fingerprint = SecretBundle::from_account(&updated)
                             .fingerprint()
                             .unwrap_or_default();
+                        state.team.clear_conflict(local_account.info.id);
                         updates.push(PendingUpdate {
                             local_id: local_account.info.id,
                             remote_id: account.remote_id.clone(),
@@ -511,8 +539,13 @@ fn auto_import(
                         .unwrap_or_default();
                     let remote_fingerprint = bundle.fingerprint().unwrap_or_default();
                     if local_fingerprint != remote_fingerprint {
+                        state.team.record_conflict(
+                            local_account.info.id,
+                            account.clone(),
+                            "different_credentials",
+                        );
                         notices.push(
-                            "本地账号与团队账号凭据不一致，请手动确认要保留的版本。".to_string(),
+                            "本地账号与团队账号凭据不一致，请在团队页选择保留哪一份。".to_string(),
                         );
                         continue;
                     }
@@ -524,6 +557,7 @@ fn auto_import(
                         identity_key,
                         remote_fingerprint,
                     );
+                    state.team.clear_conflict(local_account.info.id);
                 } else {
                     state.team.record_link(
                         local_account.info.id,
@@ -533,11 +567,16 @@ fn auto_import(
                         identity_key,
                         String::new(),
                     );
+                    state.team.clear_conflict(local_account.info.id);
                 }
             }
             (None, _) => {
                 // A link without a local account means the user deleted it;
                 // do not resurrect deleted accounts from the team snapshot.
+                if let Some(deleted) = local_id {
+                    state.team.clear_conflict(deleted);
+                    state.team.unforce_local(deleted);
+                }
                 if local_id.is_some() || !account.has_secret {
                     continue;
                 }
@@ -1223,6 +1262,12 @@ mod tests {
         let (changed, notice) = auto_import(&state, &state.team.config(), &[remote.clone()], 0);
         assert!(!changed);
         assert!(notice.is_some_and(|notice| notice.contains("不一致")));
+        let view = state.team.view();
+        assert_eq!(view.conflicts.len(), 1);
+        assert_eq!(view.conflicts[0].local_id, local_id);
+        assert_eq!(view.conflicts[0].reason, "different_credentials");
+        let conflict = state.team.conflict_remote(local_id).unwrap();
+        assert!(conflict.secret.is_some());
         let book = {
             let inner = state.guard().unwrap();
             inner.current.as_ref().unwrap().book.clone()
@@ -1236,5 +1281,14 @@ mod tests {
         let shares = state.team.shares(&book.accounts);
         assert_eq!(shares.len(), 1);
         assert!(shares[0].secret.is_none());
+        state.team.force_local(local_id);
+        let shares = state.team.shares(&book.accounts);
+        assert_eq!(shares.len(), 1);
+        let secret = shares[0].secret.as_ref().unwrap();
+        assert_eq!(secret.base_revision, Some(1));
+        assert_eq!(
+            state.team.view().conflicts[0].resolution.as_deref(),
+            Some("local")
+        );
     }
 }

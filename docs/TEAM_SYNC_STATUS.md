@@ -1,159 +1,376 @@
-# 团队同步项目状态与下一阶段规划
+# Account Desk 团队同步：目标、架构与交付结果
 
 更新日期：2026-12-12
-适用仓库：`D:\acb\acb`（Account Desk 客户端） + `D:\acb\acb\server`（独立团队服务器）
 
-## 一、当前状态一览
+状态：Phase 1–3 已实现并通过本地/端到端验证；Phase 4（腾讯云 VPS 部署）未执行，仍受域名/ICP、安全组和重启授权约束。
+
+- 客户端：`D:\acb\acb`，分支 `feat/team-sync`
+- 服务器：`D:\acb\acb\server`，独立 git 仓库，分支 `main`
+- 两个仓库的提交都只在本地，尚未 push；服务器仓库尚未创建 GitHub 远端
+
+---
+
+## 一、希望这个系统实现的功能
+
+### 1.1 背景
+
+Account Desk 原本是本地优先的 Windows 账号管理工具：账号、密码、TOTP 只保存在本机加密 vault，不依赖服务器。团队协作时需要在不放弃本地加密的前提下，解决三个问题：
+
+1. 成员之间无法实时知道某个账号现在是否可用、额度还剩多少；
+2. 新账号加入后，其他人只能线下等待账号密码，无法及时使用；
+3. 如果为了共享而把凭据上传到服务器，会破坏“服务器不可见明文”的安全边界。
+
+因此目标不是把 Account Desk 改成云端账号库，而是增加一个**可选的、默认关闭的团队同步层**：状态/额度可以近实时共享，完整凭据只在团队成员之间端到端加密传输，服务器只保存密文和元数据。
+
+### 1.2 核心功能需求
+
+| 需求 | 期望行为 | 验收标准 |
+| --- | --- | --- |
+| 实时状态/额度 | 成员打开团队页即可看到其他人共享账号的连接状态、套餐、额度窗口、重置卡、观测时间和来源成员 | 5 秒级刷新；新观测在团队页可见 |
+| 新账号发现 | 团队新增账号后，其他成员在团队页看到动态 | 不需要手动刷新；事件流/轮询可恢复 |
+| 完整账号自动导入 | 开启后，新共享账号连同密码、TOTP、备注、标签等自动进入本地 vault | 导入后可直接在本地详情中查看密码/TOTP；不导入 Codex profile/link |
+| 端到端凭据加密 | 服务器始终看不到明文凭据 | 抓包/数据库只能看到 AES-GCM 密文、nonce、revision、keyVersion |
+| 全局共享 + 排除列表 | 默认共享全部账号，可按账号排除 | 排除后停止上传/导入，不覆盖该账号 |
+| 冲突安全 | 本地和团队凭据不一致时不能静默覆盖 | 冲突在团队页展示，由用户选择“采用团队版本”或“保留本地并上传” |
+| 默认关闭与明确同意 | 不启用时完全保持本地-only；启用和自动导入分别有同意文案 | 首次启用需勾选；关闭后停止网络同步 |
+| 低资源可部署 | 能跑在 2GB 内存的 Debian 13 腾讯云 VPS | 服务器不在 VPS 上编译；systemd 内存上限；Caddy TLS |
+| 轮换与移除 | 可撤销成员 token；可升级 key version 重新加密；更换团队密钥有明确影响说明 | 撤销后 401；key version 升级自动 rekey；密钥字节更换需清理旧记录 |
+
+### 1.3 非目标
+
+- 不做公网 SaaS、Web 管理后台、账号交易平台。
+- 不共享 Codex profile/link、会话日志、本地用量目录、本地路径。
+- 不在服务器保存明文密码/TOTP/备注/完整邮箱。
+- 不实现系统级推送通知；先做应用内团队页与 toast。
+- 不自动删除团队成员名下的账号；删除仍由 owner 或服务器管理员执行。
+
+---
+
+## 二、架构设计
+
+### 2.1 总体拓扑
+
+```text
+┌─────────────────────────────┐        ┌─────────────────────────────┐
+│ Client A: Account Desk      │        │ Client B: Account Desk      │
+│ Tauri 2 + React + Rust      │        │ Tauri 2 + React + Rust      │
+│                             │        │                             │
+│ vault (AES-256-GCM+Argon2)  │        │ vault                       │
+│ team-config.json            │        │ team sidecars               │
+│ team-secrets.cache (sealed) │        │                             │
+│ team-state.cache (sealed)   │        │                             │
+└──────────────┬──────────────┘        └──────────────┬──────────────┘
+               │ HTTPS REST + SSE                      │
+               │ Authorization: Bearer <token>         │
+               └───────────────┬───────────────────────┘
+                               │
+                      Caddy (TLS, SSE flush)
+                               │ 127.0.0.1:8787
+                 ┌─────────────▼─────────────┐
+                 │ account-desk-server        │
+                 │ Rust + Axum + Tokio        │
+                 │ SQLite (WAL) + broadcast   │
+                 └─────────────┬─────────────┘
+                               │
+                 ┌─────────────▼─────────────┐
+                 │ SQLite                     │
+                 │ teams/users/accounts       │
+                 │ observations/events        │
+                 │ accounts: opaque ciphertext│
+                 └───────────────────────────┘
+```
+
+关键边界：
+
+- 所有网络请求在 Rust 侧发出；WebView 只 `invoke`/`listen`，CSP 不需要放开外部 `connect-src`。
+- 服务器只监听 `127.0.0.1:8787`，TLS 由 Caddy 终止。
+- 团队功能默认关闭；没有配置时客户端完全不发网络请求。
+- 服务器不保存 token 明文，只保存 HMAC(pepper, token)。
+
+### 2.2 客户端设计
+
+代码位置：`src-tauri/src/team/`
+
+| 模块 | 职责 |
+| --- | --- |
+| `protocol.rs` | v2 wire 类型：TeamInfo、AccountView、Observation、SecretEnvelope、Event 等 |
+| `crypto.rs` | TeamKey、HKDF 子密钥、身份 HMAC、UUIDv5 remoteId、AES-GCM 凭据包、指纹 |
+| `secrets.rs` | 加密 sidecar（token/team key/state links）、掩码邮箱、remoteId 辅助 |
+| `sync.rs` | 后台 supervisor：上传、轮询、自动导入、冲突检测、SSE 预留 |
+| `mod.rs` | 配置/状态/命令：读取团队视图、保存配置、测试连接、排除、冲突处理 |
+
+持久化采用独立 sidecar，不改 vault schema：
+
+| 文件 | 内容 | 保护方式 |
+| --- | --- | --- |
+| `team-config.json` | enabled、serverUrl、teamId、deviceLabel、shareAll、autoImport、excluded 本地 UUID | 非敏感配置，原子写 |
+| `team-secrets.cache` | bearer token、团队密钥、keyVersion | vault key + HKDF + AES-256-GCM |
+| `team-state.cache` | lastEventId、lastSyncAt、本地 UUID ↔ remote/revision/keyVersion/identity/fingerprint | vault key + HKDF + AES-256-GCM |
+
+后台 supervisor 只在 vault 解锁时运行：
+
+1. 每秒检查 generation/解锁状态；锁定立即 `stop()` 并清空 token、团队密钥、状态缓存。
+2. 每 20 秒或收到 `request_sync` 时上传变化；每 5 秒轮询事件/账号。
+3. 上传完成后把 `AccountView` 写入内存缓存（剥离 secret）；轮询后同样剥离 secret 再进 `TeamView`。
+4. 锁定时不清除磁盘 sidecar，解锁后按 generation 重新加载。
+
+前端：
+
+- `TeamPage`：连接状态、共享账号列表、额度条、新账号动态、待解决冲突。
+- `TeamSettingsCard`：服务器地址、团队 ID、token、团队密钥（生成/复制/确认）、keyVersion、共享全部、自动导入、排除列表。
+- 账号详情/列表：团队 badge、“加密凭据”“已在本机”标识。
+
+### 2.3 服务器设计
+
+技术栈：Rust 1.100+、Axum 0.8、Tokio、SQLite（sqlx）、SSE；不引入 Redis/Postgres/Docker。
+
+数据模型：
+
+| 表 | 关键字段 | 说明 |
+| --- | --- | --- |
+| `teams` | id、name、created_at | 团队 |
+| `users` | team_id、name、token_hash、token_prefix、disabled | 成员 token 只存 HMAC |
+| `accounts` | remote_id、team_id、label、plan、owner_user_id、revision、key_version、identity_key、secret_nonce、secret_ciphertext、deleted_at | 元数据 + 不透明密文；`(team_id, identity_key)` 对 live 行唯一 |
+| `observations` | account_id、observed_at、plan、availability、state、quota_json、online_verified_at | latest-wins；保留最新 + 7 天历史 |
+| `events` | team_id、kind、account_id、payload_json、created_at | `account.created/updated/deleted`、`observation.updated`；保留 30 天 |
+
+API（`/v1`，camelCase）：
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/v1/team` | 测试连接，返回 team/user/protocol v2 |
+| POST | `/v1/accounts` | 创建共享账号（可带 identityKey/keyVersion/密文） |
+| PATCH | `/v1/accounts/{id}` | 更新元数据/身份/密文；密文必须带 baseRevision |
+| GET | `/v1/accounts?include=secret` | 快照；include=secret 才返回密文 |
+| DELETE | `/v1/accounts/{id}` | owner tombstone |
+| POST | `/v1/observations` | 批量状态/额度，latest-wins |
+| GET | `/v1/events?since=` | 轮询 fallback |
+| GET | `/v1/stream` | SSE，按团队过滤，Last-Event-ID，15s heartbeat |
+| GET | `/healthz` | DB/version 健康检查 |
+
+认证与并发：
+
+- Bearer token；HMAC-SHA256(pepper) 存储；每 token 120 req/min。
+- 同一团队任意成员可更新共享账号（凭据更新受 revision CAS 保护）；只有创建者可删除。
+- 写事务使用 `BEGIN IMMEDIATE`；密文更新带 `baseRevision`，不符返回 409，不静默覆盖。
+- 创建时如果 remoteId 命中同团队 tombstone，会复活该行、清空旧观测、revision 重置。
+- 迁移在 `BEGIN IMMEDIATE` 中执行，并校验 5 个 Phase 3 列；不完整时拒绝启动而不是带病运行。
+
+### 2.4 身份与凭据加密
+
+密钥层次：
+
+```text
+32-byte team key (base64, user generated, never sent to server)
+        │
+        ├── HKDF-SHA256(salt="account-desk-team", info="account-desk-aead-v1")  → AES-256-GCM key
+        └── HKDF-SHA256(salt="account-desk-team", info="account-desk-alias-v1") → HMAC identity key
+```
+
+身份与 remoteId：
+
+```text
+identity_key = HMAC-SHA256(alias_key, "email\0" + lowercase(trim(email)))   # 64 hex
+remote_id    = UUIDv5(NAMESPACE_URL, "account-desk:" + team_id + ":" + identity_key)
+```
+
+- 规范身份使用邮箱，因为每个客户端都有邮箱，即使从未连接过 Codex 也能匹配。
+- `previousEmail` 和 Codex `userId` 作为匹配候选，兼容改绑/旧记录。
+- 客户端一旦建立 link，就沿用 link 中的 identity/remoteId，避免账号连接后身份漂移。
+- 服务器只保存 HMAC，不保存邮箱明文。
+
+凭据包 `SecretBundle`（JSON，camelCase）：
+
+```text
+schema, number, email, previousEmail, plan, availability, rebind, rebindDate,
+subscriptionPurchaseDate, subscriptionPurchaseTime, twoFactor, notes, tags,
+verifiedAt, updatedAt, password, totp
+```
+
+加密：
+
+```text
+AES-256-GCM(
+  key   = aead_key,
+  nonce = 12 random bytes,
+  aad   = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision + "\0" + key_version
+)
+```
+
+服务器只收到 `{ nonce, ciphertext }`（base64）、`keyVersion`、`revision`。AAD 绑定团队/账号/修订/密钥版本，任何一项被篡改都会导致解密失败。
+
+版本与冲突：
+
+- 带密文创建：`revision = 1`；无密文：`revision = 0`。
+- 更新密文：必须提供 `baseRevision == 当前 revision`；成功则 revision+1。
+- 客户端用 `SecretBundle` 的 SHA-256 指纹判断“本地是否修改”。
+- 远端 revision 更新且本地指纹仍等于 link 基线：自动应用远端；
+- 本地指纹与 link 基线不同：记录冲突，不覆盖；
+- 本地没有 link 且与远端指纹不同：记录冲突，不覆盖。
+
+### 2.5 同步流程
+
+上传：
+
+```text
+vault accounts
+  → 过滤 excluded
+  → 计算 identity / remoteId / SecretBundle / fingerprint
+  → 若服务器无记录：POST（带密文）
+  → 若服务器有记录且 revision 与 link 一致、本地指纹变化：PATCH（baseRevision）
+  → 若服务器 keyVersion 较旧：PATCH 重新加密
+  → 成功：记录 link（remote/revision/keyVersion/identity/fingerprint）
+  → 409：不覆盖，等待下一次轮询/冲突处理
+  → 批量 POST observations（只对已存在/已创建的账号）
+```
+
+轮询与自动导入：
+
+```text
+GET /v1/events?since → 有事件或缓存为空/自动导入开启
+  → GET /v1/accounts?include=secret（仅自动导入 + 团队密钥）
+  → 缓存剥离 secret
+  → auto_import:
+      新身份 + 有密文 → 解密 → 新建本地账号（编号取下一个空闲值，link 为空）
+      本地已有 + link 且远端更新 + 本地干净 → 更新本地
+      本地已有 + 无 link + 指纹相同 → 只建立 link
+      指纹不同/本地脏 → 记录冲突（保留远端密文供用户选择）
+      已删除本地账号（link 仍在）→ 不复活
+      排除账号 → 完全跳过
+```
+
+冲突处理（团队页）：
+
+- **采用团队版本**：用当前团队密钥解密远端密文，保留本地编号，覆盖本地凭据并记录 link。
+- **保留本地并上传**：把本地账号标记为 forced，下一次上传携带 `baseRevision = 服务器当前 revision`；成功后清除冲突并记录新 link；409 时清除 forced，重新进入冲突。
+
+删除与轮换：
+
+- 本地删除账号不会删除远端共享记录（远端由 owner/管理员删除）；link 保留用于阻止自动复活。
+- 只递增 keyVersion：保留账号快照、清空 link，下一次上传按服务器 revision 重新加密。
+- 更换团队密钥字节：身份别名改变，客户端会重建共享账号；旧记录用服务器管理 CLI `account-delete` 清理。
+- 撤销成员：`token-revoke`；已下载的旧密文无法撤回，文档明确。
+
+### 2.6 安全边界与信任模型
+
+| 数据 | 服务器可见 | 说明 |
+| --- | --- | --- |
+| 掩码 label、plan、owner 名称 | 是 | 用于团队列表 |
+| 连接状态、额度、观测时间 | 是 | latest-wins |
+| identity_key（HMAC） | 是 | 不含邮箱明文 |
+| 凭据密文、nonce、revision、keyVersion | 是 | 服务器无法解密 |
+| 密码、TOTP、备注、完整邮箱、previousEmail | 否 | 只在加密凭据包内 |
+| token 明文 | 否 | 只存 HMAC |
+| 团队密钥 | 否 | 只存在客户端 sealed sidecar |
+
+信任模型：
+
+- 持有团队 token 的成员可以读取团队内所有共享账号元数据和密文；这是“全局共享 + 排除列表”的产品选择。
+- 持有团队密钥的成员可以解密所有共享凭据；因此团队密钥只应线下分发给可信成员。
+- 服务器管理员可以删除/停用数据、读取密文和元数据，但不能解密凭据。
+- 团队密钥丢失不可恢复；泄露则所有共享凭据暴露，需要立即轮换并清理旧记录。
+
+### 2.7 部署架构（Phase 4）
+
+```text
+GitHub Actions (x86_64-unknown-linux-musl)
+  → scp 到 /opt/account-desk-server
+  → systemd (非 root, MemoryMax=256M, ProtectSystem=strict)
+  → 127.0.0.1:8787
+  → Caddy 自动 TLS + SSE flush
+  → SQLite WAL + VACUUM INTO 备份 + age 加密 + 异地
+```
+
+VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 可用、无 swap、无防火墙、无 TLS、root-only SSH、25 个待升级包、Asia/Shanghai。
+
+部署前必须确认：域名/DNS、ICP 备案或 Tailscale/Cloudflare 替代、腾讯云安全组 80/443/22、swap/非 root/SSH 加固/unattended-upgrades 策略、备份目的地和恢复演练。安全组、重启、大版本升级、数据库变更必须先获得用户确认。
+
+---
+
+## 三、取得成果
+
+### 3.1 阶段状态
 
 | 阶段 | 状态 | 说明 |
 | --- | --- | --- |
-| Phase 0 设计/评审 | 已完成（待 owner 正式回复） | `docs/TEAM_SYNC.md` 设计评审稿；VPS 只读审计基线 |
-| Phase 1 服务器核心 | 已完成 | 独立 `account-desk-server`：Axum + SQLite + SSE + token 认证 + CLI |
-| Phase 2 客户端状态/额度同步 | 已完成 | 团队页、设置、sidecar、后台轮询、排除列表、Team 冒烟 |
-| Phase 3 凭据 E2E / 自动导入 | 已实现，待 E2E 冒烟 | 团队密钥、AES-GCM 凭据包、身份去重、revision 冲突、自动导入、设置 UI |
+| Phase 0 设计/评审 | 完成 | `docs/TEAM_SYNC.md` 设计稿；VPS 只读审计 |
+| Phase 1 服务器核心 | 完成 | Axum + SQLite + SSE + token 认证 + CLI |
+| Phase 2 客户端状态/额度 | 完成 | 团队页、设置、sidecar、轮询、排除列表、Team 冒烟 |
+| Phase 3 凭据 E2E / 自动导入 | 完成 | 团队密钥、密文、身份去重、revision 冲突、自动导入、冲突处理 UI |
 | Phase 4 VPS 部署 | 未开始 | 域名/ICP/443 未确认；未改安全组、未重启、未部署 |
 
-### 代码位置与分支
+### 3.2 已交付能力
+
+**服务器**
+
+- 团队/成员/token 管理 CLI：`team-create`、`token-create`、`token-revoke`、`account-list`、`account-delete`、`db-backup`。
+- 账号元数据、最新观测/额度、事件、SSE、`include=secret`。
+- identity 唯一约束、revision CAS、tombstone 复活、按团队隔离 SSE。
+- 请求体/字段校验、密文大小限制、每 token 限流、观测/事件保留策略。
+- 部署资产：systemd、Caddyfile、deploy/backup 脚本、CI。
+
+**客户端**
+
+- 独立 sidecar，不改 vault schema；token/团队密钥 sealed。
+- 默认关闭；启用/自动导入分别同意；全局共享 + 排除。
+- 5 秒轮询；20 秒上传；锁定立即停止并清空敏感内存。
+- 团队页：状态、额度、来源、新账号动态、待解决冲突。
+- 设置页：团队密钥生成/复制/确认、keyVersion、自动导入、排除列表。
+- 冲突处理：采用团队版本 / 保留本地并上传。
+- 账号详情/列表：团队、加密凭据、已在本机标识。
+
+**测试工具**
+
+- `tools/team-mock.mjs`：有状态 mock（team/accounts/secret/revision/events/observation）。
+- `tools/desktop-smoke.ps1 -Scenario Team`：合成 vault → 密文上传 → 自动导入 → 冲突解决 → 密码明文断言。
+
+### 3.3 验证结果
+
+| 检查 | 结果 |
+| --- | --- |
+| 客户端 `dev.ps1 -Task Check` | **40 passed / 1 ignored**（前端 build + fmt + Rust tests） |
+| 客户端团队模块 | **15 个测试**：密文/AAD、上传无明文、自动导入、冲突不覆盖、删除不复活、key version rekey、强制本地上传 |
+| 客户端 `dev.ps1 -Task Build` | 成功（Windows x64 release） |
+| Team E2E 冒烟 | **PASS**：密文上传、自动导入、冲突“采用团队版本”、密码解密断言、请求无明文泄漏 |
+| 服务器 `cargo test` | **3 protocol + 7 API**：密文/identity/revision、tombstone 复活、SSE 跨团队隔离 |
+| 服务器 fmt / clippy | `cargo fmt --check`、`cargo clippy -D warnings` 通过 |
+
+冒烟证据：`.qa/desktop-*` 下的 `team-sync.png` 和 `team-mock-requests.jsonl`（断言请求中不含 password/TOTP/完整邮箱/备注）。
+
+### 3.4 代码位置
 
 - 客户端：`D:\acb\acb`，分支 `feat/team-sync`
-  - `7adbf09` Document Phase 1 team sync design
-  - `43614b4` Add Phase 2 team status and quota sync
-  - Phase 3 变更尚未提交（工作区）
+  - Phase 3 提交：`Add Phase 3 encrypted team credential sync`
   - 基于 `main` @ `2a8cfc9`（v2.0.0）；未推送、未开 PR
-- 服务器：`D:\acb\acb\server`，分支 `main`，Phase 1 提交 `989c7b4`，Phase 3 变更尚未提交（独立 git 仓库）
-  - 客户端仓库通过本地 `.git/info/exclude` 忽略 `/server/`，不会把服务器代码混进客户端提交
-- 目录约定：项目全部位于 `D:\acb\acb`；工作区根 `D:\acb` 不放项目文件（`ops`、`zcode2pc.pem` 为用户原有内容，未动）
+- 服务器：`D:\acb\acb\server`，分支 `main`
+  - Phase 3 提交：`Add end-to-end encrypted credential sync`
+  - 独立 git 仓库；客户端 `.git/info/exclude` 忽略 `/server/`
 
-## 二、Phase 1 服务器已交付
+### 3.5 已知限制
 
-### 技术栈
+- Phase 4 未部署：域名/ICP/安全组/重启授权未解决。
+- 服务器 GitHub 远端未创建、未 push；客户端也未 push/PR。
+- 客户端仍是 5 秒轮询；服务器 SSE 已就绪并按团队隔离，但客户端 SSE 连接尚未接入。
+- Phase 2 旧共享记录使用本机 UUID remoteId 且没有 identityKey；Phase 2 未部署，因此没有做自动迁移。
+- 更换团队密钥字节会改变身份别名，旧共享记录需要管理员 `account-delete` 清理；只递增 keyVersion 会自动 rekey。
+- 冲突处理是账号级的“团队版/本地版”二选一；没有字段级合并。
+- 团队密钥丢失不可恢复；成员泄露密钥需要轮换并清理旧记录。
+- 任意持有 token 的成员可读取全部密文（设计如此）；当前没有只读/管理员角色区分。
 
-Rust 1.100 + Axum 0.8 + Tokio + SQLite（sqlx）+ SSE；无 Redis/Postgres/Docker。约 4,500 行，26 个文件。
+### 3.6 剩余工作与阻塞
 
-### 已有能力
+| 事项 | 状态 | 阻塞/下一步 |
+| --- | --- | --- |
+| Phase 4 VPS 部署 | 阻塞 | 需要域名/ICP/443 决策、安全组/重启授权、备份目的地 |
+| GitHub 服务器仓库/CI 推送 | 未做 | 需要用户确认远端与推送授权 |
+| 客户端 SSE | 未做 | 可用现有 5 秒轮询；SSE 作为优化 |
+| Phase 2 旧数据迁移 | 未做 | Phase 2 未部署，暂不需要 |
+| 团队密钥字节轮换自动清理 | 部分 | 已提供 admin `account-delete`，客户端不自动删除 |
+| 真实两客户端试点 | 未做 | 需要部署后执行 |
 
-- Bearer token 认证；token 只存 HMAC(pepper)；管理 CLI 创建团队/令牌/撤销/列账号/备份
-- 账号元数据：`remoteId`、掩码 label、plan、owner
-- 观测：状态、套餐、额度窗口、重置卡、`observedAt`，latest-wins
-- 事件与 SSE：`Last-Event-ID`、15s heartbeat；轮询 `/v1/events?since=`
-- 保留：观测最新 + 7 天历史；事件 30 天；tombstone 30 天
-- 限制：单团队 ≤500 账号、≤10 客户端；body 64KB（观测批次 256KB）；每 token 120 req/min
-- 部署资产：`deploy/account-desk-server.service`、`Caddyfile`、`backup.sh`、`deploy.sh`；GitHub Actions fmt/clippy/test + musl release
-- 文档：`README.md`、`docs/API.md`、`docs/DEPLOY.md`
+---
 
-### 服务器验证
-
-- `cargo test`：3 个 protocol 测试 + 6 个集成测试全部通过（含密文/revision/identity 测试）
-- `cargo clippy --all-targets -- -D warnings` 通过；`cargo fmt --check` 通过
-- 本地 curl/SSE 冒烟：health、team/token、创建账号、上传观测、读取最新额度、SSE 收到 `observation.updated`、`db-backup` 成功
-- Windows GNU 本地测试为 `socket2` 固定 `0.6.5`（0.6.6 在 `x86_64-pc-windows-gnu` 上会错误编译 IUCV cfg；Linux 生产构建不受影响）
-
-## 三、Phase 2 客户端已交付
-
-### 数据共享范围
-
-只共享：掩码标签、套餐、Codex 连接状态、额度窗口/重置卡/重置时间、观测时间、来源成员。
-
-不上传：密码、TOTP、备注、完整邮箱、`user_id`、本地 Codex profile/link、会话日志、用量目录。功能默认关闭。
-
-### 客户端能力
-
-- 独立 sidecar，不改 vault 结构：
-  - `team-config.json`：安全配置（enabled、server URL、team ID、device label、share all、auto import、排除的本地 UUID）
-  - `team-secrets.cache`：bearer token，vault key + HKDF + AES-256-GCM 加密
-  - `team-state.cache`：最后事件 ID、最后同步时间，vault key + HKDF 加密
-- Rust 后台 supervisor：解锁后运行，锁定立即停止并清空 token；5 秒轮询团队事件/账号，20 秒上传变化观测
-- 首次启用有明确同意提示；全局共享 + 排除列表；排除账号立即停止上传
-- 团队页：连接状态、共享账号列表（掩码/套餐/状态/额度条/owner/来源）、新账号动态、立即同步
-- 设置页「团队同步」：服务器地址、团队 ID、设备标识、访问令牌（写入后不回显）、共享全部、排除列表、测试连接、保存
-- 账号列表/详情：团队 badge、owner/掩码标签、从团队同步排除/恢复
-- `state.view` 只增加安全投影 `team`/`teamLinks`，token 永不进入 IPC、备份或日志
-
-### 客户端验证
-
-- `./tools/dev.ps1 -Task Check`：**31 passed / 1 ignored**
-- `./tools/dev.ps1 -Task Build`：成功
-- `./tools/desktop-smoke.ps1 -Scenario Team -Port 19755`：**PASS**
-  - 团队页显示 `QA Team`、`a***@example.com`、`Codex 可用`、额度条
-  - 上传请求断言不含 `mock-login-password`、TOTP seed、完整邮箱、备注
-  - 截图：`.qa/desktop-4ee2d9616aa0438c9ed4c4524ee4296f/team-sync.png`
-- 新增 `tools/team-mock.mjs`（本地 HTTP 模拟团队服务器）和 `-Scenario Team` 冒烟场景
-
-### 已知限制
-
-- 客户端目前用 5 秒轮询；服务端 SSE 已实现并测试，客户端 SSE 连接尚未接入（下一步小改）
-- Phase 2 阶段账号同一性按本机 UUID 生成 remoteId；Phase 3 已改为团队密钥 HMAC 邮箱身份别名（`previousEmail`/`userId` 作为匹配候选）
-- 功能默认关闭；没有 owner 正式合并/发布，未推送 GitHub
-- Phase 2 不共享凭据；Phase 3 已在开启自动导入时共享端到端加密凭据包
-
-## 四、Phase 3 已实现（E2E 冒烟通过）
-
-目标：新账号连同凭据自动导入团队成员的本地 vault，服务器全程看不到明文。
-
-### 安全模型（已落地）
-
-1. **团队密钥**：32 字节随机 base64，用户在客户端设置页生成/粘贴；只存 `team-secrets.cache`（vault key + HKDF + AES-256-GCM），不发送服务器，不回显。
-2. **子密钥派生**：HKDF-SHA256(team_key) 派生 `aead_key`（`account-desk-aead-v1`）与 `alias_key`（`account-desk-alias-v1`）；`key_version` 随轮换递增。
-3. **身份别名**：HMAC(alias_key, `email\0`+规范化邮箱) 作为规范身份；`previousEmail`/Codex `userId` 作为跨客户端匹配候选。`remote_id = UUIDv5(team_id + identity_key)`；服务器只存 HMAC，`(team_id, identity_key)` 唯一。
-4. **凭据密文**：AES-256-GCM；AAD 绑定 `account-desk-secret-v1\0team\0remote\0revision\0key_version`；服务器只存 nonce + ciphertext（base64）与 `key_version`、`revision`。
-5. **版本/冲突**：创建带密文时 revision=1；更新带 `baseRevision`，服务器不符返回 409；客户端不覆盖团队版本，只提示冲突。本地侧用凭据包 SHA-256 指纹作为“本地是否修改”的基线。
-6. **自动导入**：`GET /v1/accounts?include=secret` → 解密 → 校验 → 新建本地账号（`link` 为空，不导入 Codex profile；编号自动取下一个空闲值）。已删除的本地账号不会被自动复活。本地已有同身份账号时分三种情况：
-   - 指纹相同：只建立 link，不覆盖；
-   - 本地无 link 且指纹不同：提示冲突，不覆盖；
-   - 已有 link 且远端 revision 更新：仅当本地指纹仍等于 link 基线时自动更新，否则提示冲突。
-7. **轮换/移除成员**：只递增 key version 时保留账号快照、清空 link，下一次上传会按服务器当前 revision 重新加密（baseRevision 冲突保护）。更换团队密钥字节会改变身份别名，客户端会重建共享账号；旧共享记录不会被自动删除，需要服务端清理。已下载的旧密文无法撤回。
-8. **写权限**：同一团队内任何成员都可以更新共享账号的凭据/元数据（revision 冲突检查）；只有创建者可以删除账号。这样自动导入后的成员也能把本地修改同步回团队。
-9. **同意与护栏**：启用同步与开启自动导入分别有独立同意文案；全局共享 + 排除列表；团队密钥丢失不可恢复。
-
-### 客户端实现
-
-- `team/crypto.rs`：TeamKey、身份别名、AES-GCM 加解密、SecretBundle、SHA-256 指纹、单元测试。
-- `team/mod.rs`：`TeamSecrets` 增加 team key/key version；`TeamState.links` 保存 local UUID ↔ remote/revision/keyVersion/identity/fingerprint；`shares()` 生成密文更新；`save_config` 校验密钥，key version 升级时保留快照以便重新加密。
-- `team/sync.rs`：上传创建/更新带 identity/secret/baseRevision，成功后记录 link；409 冲突不覆盖；轮询 `include=secret`；自动导入/合并/冲突；缓存剥离 secret。
-- 前端：团队密钥生成/粘贴 + key version、自动导入开关与独立同意、团队页“加密凭据/已在本机”徽标、账号详情“加密凭据”徽标。
-
-### 已知限制
-
-- 本地已有同身份账号、但没有 link 且凭据不同：客户端只提示冲突，不自动覆盖；当前需要用户手工对齐或重建账号，后续再加“保留本地/采用团队”操作。
-- 更换团队密钥字节会改变身份别名，旧共享记录留在服务器，需要手工清理；只递增 key version 才会自动重新加密。
-- Phase 2 的旧共享记录使用本机 UUID remoteId 且没有 identityKey，升级后会被当成新账号共享；Phase 2 尚未部署，因此未做自动迁移。
-
-### 测试
-
-- 服务器：`cargo test` 3 + 7 通过（含 SSE 跨团队隔离、tombstone 复活）；clippy `-D warnings`、fmt 通过。
-- 客户端 team 模块：15 个测试通过，覆盖密文编解码/AAD 绑定、上传请求不含明文、自动导入、冲突不覆盖、导入后不重复上传、key version 重新加密、已删除本地账号不复活。
-- 全量 `dev.ps1 -Task Check`：**40 passed / 1 ignored**；`Build` 成功；Team 冒烟已覆盖密文上传、自动导入、密码解密断言。
-
-### 协议版本
-
-- 协议升级到 v2（新增 `identityKey`/`keyVersion`/`revision`/加密凭据）；新客户端会拒绝 v1 服务器，避免把凭据发给不理解密文的旧后端。
-
-### 客户端 SSE 升级
-
-- 用 `GET /v1/stream` + `Last-Event-ID` 替代/补充 5 秒轮询；保留轮询作为代理缓冲/断网 fallback；心跳 15s；401 停止并要求重配。
-
-### Phase 4：VPS 部署
-
-现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 可用、无 swap、无防火墙、无 TLS、root-only SSH、25 个待升级包、Asia/Shanghai。
-
-部署前必须确认：
-
-- 域名 + DNS A 记录到 `43.142.124.100`
-- 大陆实例绑域名很可能需要 ICP 备案；若无，推荐 Tailscale + `tailscale cert` 私有网络，或 Cloudflare Tunnel
-- 腾讯云安全组 80/443/22；修改前需用户确认
-- swap、非 root 用户、SSH 加固、unattended-upgrades 重启策略
-- 备份目的地/密钥/恢复演练；监控与 journald 限额
-
-部署方式：GitHub Actions 构建 `x86_64-unknown-linux-musl` 静态二进制 → `scp` 到 `/opt/account-desk-server` → systemd 非 root 运行 → Caddy 自动 TLS → `/healthz` + 备份 cron。不在 2GB VPS 上编译 Rust。
-
-### Owner / 上游协作
-
-- 将 `docs/TEAM_SYNC.md` 与 Phase 2 结果发给 owner 评审；功能默认关闭，不改变本地-only 模式
-- 客户端改动走 fork + PR（当前 GitHub 账号对上游只读）
-- 服务器独立仓库需要创建 GitHub 仓库/远端后才能推送 CI 与 Release；本次未推送
-- 发布前确认 `README`/`DEVELOPMENT` 文档、版本号与更新器流程
-
-## 五、复现与验证命令
+## 四、复现与验证命令
 
 ```powershell
 # 客户端
@@ -178,21 +395,15 @@ cargo run -- --config server.toml admin token-create --team <team-id> --name "Al
 cargo run -- --config server.toml serve
 ```
 
-## 六、风险与待确认
+---
 
-1. **团队密钥是单点**：丢失则共享凭据不可恢复；泄露则全部共享凭据暴露；成员移除后旧副本无法撤回。
+## 五、风险与决策记录
+
+1. **团队密钥是单点**：丢失不可恢复；泄露则全部共享凭据暴露；成员移除后旧副本无法撤回。
 2. **全局共享误操作**：新账号会在用户注意前共享；首次同意、常驻标识、排除列表必须保留。
-3. **ICP/域名**：大陆腾讯云公网 TLS 可能卡在备案；Tailscale 是最稳的私有网络备选。
-4. **VPS 加固**：当前无防火墙/备份/TLS，root-only SSH；生产前必须加固，但安全组/重启/大版本升级先问用户。
-5. **2GB 内存**：server/Caddy/SQLite 足够；禁止在 VPS 上编译，使用 CI musl；systemd `MemoryMax` 防拖垮主机。
-6. **旧客户端长期存在**：API `/v1` 必须版本化；Team 功能默认关闭，不能影响本地-only 流程。
-7. **隐私/合规**：服务器存储掩码/HMAC/额度属于个人信息；确认 PIPL 告知/同意/保留/删除策略，不做公网 SaaS。
-
-## 七、下一步顺序
-
-1. 跑全量客户端 Check/Build/Team 冒烟，并把密文自动导入加入 `tools/team-mock.mjs` + Team 场景。
-2. 两客户端本地 E2E：A 上传 → 服务器只见到密文 → B 自动导入 → B 修改后 revision 递增 → A 冲突不覆盖。
-3. 将本文件与 `docs/TEAM_SYNC.md` 发给 owner 评审；确认团队密钥分发/轮换与冲突 UX。
-4. 客户端 SSE 升级（可与 E2E 并行）。
-5. 创建服务器 GitHub 仓库、推送 CI；准备 Phase 4 域名/ICP/安全组确认。
-6. 备份恢复 + 试点，再进入正式发布。
+3. **ICP/域名**：大陆腾讯云公网 TLS 可能卡在备案；Tailscale/Cloudflare Tunnel 是备选。
+4. **VPS 加固**：当前无防火墙/备份/TLS，root-only SSH；生产前必须加固，安全组/重启先问用户。
+5. **2GB 内存**：server/Caddy/SQLite 足够；禁止在 VPS 上编译，使用 CI musl；systemd MemoryMax 防拖垮主机。
+6. **协议版本**：已升级到 v2；新客户端拒绝 v1 服务器，避免把凭据发给不理解密文的旧后端。
+7. **写权限**：同团队任意成员可更新共享账号，revision CAS 防覆盖；只有 owner 可删除。
+8. **隐私/合规**：服务器存储掩码/HMAC/额度/密文属于个人信息；确认 PIPL 告知/同意/保留/删除策略，不做公网 SaaS。

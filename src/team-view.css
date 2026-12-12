@@ -117,3 +117,13 @@
 .settings-team .team-secret-note {margin-inline-start:6px;color:var(--muted);font-size:10px;font-style:normal;font-weight:400;}
 .settings-team .team-key-note {display:flex;align-items:flex-start;gap:6px;margin:2px 0 10px;color:var(--muted);font-size:11px;line-height:1.6;}
 .settings-team .team-key-note svg {flex:none;margin-top:2px;}
+
+.team-conflicts {grid-column:1/-1;border-left:2px solid #b58947;}
+.team-conflict-list {list-style:none;margin:0;padding:0;display:grid;gap:8px;}
+.team-conflict-list li {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--subtle,#f6f7f9);}
+.team-conflict-copy {display:grid;gap:2px;min-width:0;}
+.team-conflict-copy strong {font-size:12px;overflow-wrap:anywhere;}
+.team-conflict-copy span,.team-conflict-copy small {color:var(--muted,#626c7c);font-size:11px;line-height:1.5;}
+.team-conflict-actions {display:flex;gap:8px;flex-wrap:wrap;}
+.team-conflict-actions .button {min-height:30px;font-size:11px;}

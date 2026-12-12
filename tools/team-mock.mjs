@@ -20,37 +20,53 @@ function uuidv5(name) {
 
 const aliasKey = Buffer.from(hkdfSync('sha256', teamKey, Buffer.from('account-desk-team'),
   Buffer.from('account-desk-alias-v1'), 32));
-const identity = createHmac('sha256', aliasKey).update(Buffer.from('email\0imported@example.com')).digest('hex');
-const importedId = uuidv5(`account-desk:${teamId}:${identity}`);
-const bundle = {
-  schema: 1,
-  number: '777',
-  email: 'imported@example.com',
-  previousEmail: '',
-  plan: 'plus',
-  availability: 'available',
-  rebind: 'unchanged',
-  rebindDate: '',
-  subscriptionPurchaseDate: '',
-  subscriptionPurchaseTime: '',
-  twoFactor: 'authenticator',
-  notes: '团队自动导入测试',
-  tags: ['team'],
-  verifiedAt: null,
-  updatedAt: now - 5,
-  password: 'imported-password',
-  totp: 'GEZDGNBVGY3TQOJQ',
-};
-const secretNonce = randomBytes(12);
-const cipher = createCipheriv('aes-256-gcm',
-  Buffer.from(hkdfSync('sha256', teamKey, Buffer.from('account-desk-team'),
-    Buffer.from('account-desk-aead-v1'), 32)), secretNonce);
-cipher.setAAD(Buffer.from(`account-desk-secret-v1\0${teamId}\0${importedId}\0${1}\0${1}`));
-const secretEnvelope = {
-  nonce: secretNonce.toString('base64'),
-  ciphertext: Buffer.concat([cipher.update(Buffer.from(JSON.stringify(bundle))), cipher.final(), cipher.getAuthTag()])
-    .toString('base64'),
-};
+const aeadKey = Buffer.from(hkdfSync('sha256', teamKey, Buffer.from('account-desk-team'),
+  Buffer.from('account-desk-aead-v1'), 32));
+function identityFor(email) {
+  return createHmac('sha256', aliasKey).update(Buffer.from(`email\0${email}`)).digest('hex');
+}
+function remoteIdFor(identity) {
+  return uuidv5(`account-desk:${teamId}:${identity}`);
+}
+function encryptSecret(remoteId, bundle, revision = 1, keyVersion = 1) {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', aeadKey, nonce);
+  cipher.setAAD(Buffer.from(`account-desk-secret-v1\0${teamId}\0${remoteId}\0${revision}\0${keyVersion}`));
+  return {
+    nonce: nonce.toString('base64'),
+    ciphertext: Buffer.concat([cipher.update(Buffer.from(JSON.stringify(bundle))), cipher.final(), cipher.getAuthTag()])
+      .toString('base64'),
+  };
+}
+function bundleFor(number, email, password, notes) {
+  return {
+    schema: 1,
+    number,
+    email,
+    previousEmail: '',
+    plan: 'plus',
+    availability: 'available',
+    rebind: 'unchanged',
+    rebindDate: '',
+    subscriptionPurchaseDate: '',
+    subscriptionPurchaseTime: '',
+    twoFactor: 'authenticator',
+    notes,
+    tags: ['team'],
+    verifiedAt: null,
+    updatedAt: now - 5,
+    password,
+    totp: 'GEZDGNBVGY3TQOJQ',
+  };
+}
+const importedIdentity = identityFor('imported@example.com');
+const importedId = remoteIdFor(importedIdentity);
+const secretEnvelope = encryptSecret(importedId,
+  bundleFor('777', 'imported@example.com', 'imported-password', '团队自动导入测试'));
+const atlasIdentity = identityFor('atlas@example.com');
+const atlasId = remoteIdFor(atlasIdentity);
+const atlasEnvelope = encryptSecret(atlasId,
+  bundleFor('GPT-001', 'atlas@example.com', 'team-conflict-password', '团队冲突版本'));
 
 const shared = {
   remoteId,
@@ -88,7 +104,7 @@ const imported = {
   updatedAt: now - 5,
   revision: 1,
   keyVersion: 1,
-  identityKey: identity,
+  identityKey: importedIdentity,
   hasSecret: true,
   secret: secretEnvelope,
   latest: {
@@ -107,12 +123,27 @@ const imported = {
     sourceUser: 'Alice',
   },
 };
-const accounts = new Map([[shared.remoteId, shared], [imported.remoteId, imported]]);
+const atlas = {
+  remoteId: atlasId,
+  label: 'a***@example.com',
+  plan: 'plus',
+  owner: 'Alice',
+  createdAt: now - 30,
+  updatedAt: now - 3,
+  revision: 1,
+  keyVersion: 1,
+  identityKey: atlasIdentity,
+  hasSecret: true,
+  secret: atlasEnvelope,
+  latest: null,
+};
+const accounts = new Map([[shared.remoteId, shared], [imported.remoteId, imported], [atlas.remoteId, atlas]]);
 const events = [
   {id: 1, kind: 'account.created', accountId: shared.remoteId, payload: {remoteId: shared.remoteId, label: shared.label, plan: shared.plan, owner: shared.owner}, createdAt: shared.createdAt},
   {id: 2, kind: 'account.created', accountId: imported.remoteId, payload: {remoteId: imported.remoteId, label: imported.label, plan: imported.plan, owner: imported.owner}, createdAt: imported.createdAt},
+  {id: 3, kind: 'account.created', accountId: atlas.remoteId, payload: {remoteId: atlas.remoteId, label: atlas.label, plan: atlas.plan, owner: atlas.owner}, createdAt: atlas.createdAt},
 ];
-let nextEvent = 3;
+let nextEvent = 4;
 const team = {
   teamId,
   teamName: 'QA Team',

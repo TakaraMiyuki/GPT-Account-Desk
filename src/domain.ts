@@ -113,6 +113,15 @@ export interface TeamLink {
   hasSecret: boolean;
 }
 
+export interface TeamConflict {
+  localId: string;
+  remoteId: string;
+  label: string;
+  reason: 'local_changed' | 'different_credentials' | string;
+  remoteRevision: number;
+  resolution: 'local' | null;
+}
+
 export interface TeamView {
   enabled: boolean;
   configured: boolean;
@@ -131,6 +140,7 @@ export interface TeamView {
   userName: string | null;
   accounts: TeamAccount[];
   events: TeamEvent[];
+  conflicts: TeamConflict[];
 }
 
 export interface Account {

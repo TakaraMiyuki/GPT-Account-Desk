@@ -546,6 +546,8 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         }
         vault.commit(&state.path, book)?;
         vault.activity();
+        state.team.clear_conflict(id);
+        state.team.unforce_local(id);
         (profile, exe)
     };
     let warning = match profile {
@@ -1271,7 +1273,8 @@ fn main() {
             team::save_team_config,
             team::test_team_connection,
             team::sync_team_now,
-            team::set_team_exclusion
+            team::set_team_exclusion,
+            team::resolve_team_conflict
         ])
         .build(tauri::generate_context!());
     match app {
