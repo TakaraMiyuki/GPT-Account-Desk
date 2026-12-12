@@ -577,8 +577,7 @@ async fn poll(
     // snapshot and durable cursor have both been accepted.
     let more_pages = events.len() >= 2000;
     let batch = info.capabilities.iter().any(|v| v == "secretBatchV1");
-    let receive = config.auto_import && !matches!(info.role.as_str(), "viewer" | "operator");
-    let include_secret = {
+    let receive = {
         let _guard = session.guard(state)?;
         let need_accounts = refresh_accounts
             || expired
@@ -589,9 +588,11 @@ async fn poll(
             state.team.mark_connected();
             return Ok(());
         }
-        receive && !batch && state.team.team_key().is_some()
+        config.auto_import
+            && !matches!(info.role.as_str(), "viewer" | "operator")
+            && state.team.team_key().is_some()
     };
-    let accounts_url = if include_secret {
+    let accounts_url = if receive && !batch {
         format!("{base}/v1/accounts?include=secret")
     } else {
         format!("{base}/v1/accounts")
@@ -1246,6 +1247,7 @@ mod tests {
             device_label: "qa".into(),
             share_all: true,
             auto_import: false,
+            upload_secrets: Some(false),
             ..Default::default()
         }
     }
@@ -1314,6 +1316,7 @@ mod tests {
                 device_label: "qa".into(),
                 share_all: true,
                 auto_import,
+                upload_secrets: Some(auto_import),
                 ..Default::default()
             };
         }
@@ -1735,6 +1738,28 @@ mod tests {
     }
 
     #[test]
+    fn sharing_preferences_wait_for_a_key_and_explicit_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = sample_account("001", "sample@example.com", "test");
+        let state = test_state(dir.path(), vec![local.clone()]);
+        let mut inner = state.guard().unwrap();
+        let vault = inner.vault().unwrap();
+        let mut input = saved_config(&state);
+        input.enabled = true;
+        input.server_url = "https://team.example.com".into();
+        input.team_id = TEAM.into();
+        input.token = Some(Zeroizing::new("mock-device".into()));
+        let view = state.team.save_config(input, vault).unwrap();
+        assert!(view.auto_import && view.upload_secrets && view.share_all && view.share_usage);
+        assert!(!view.credentials_configured);
+        assert!(state.team.shares(&[local])[0].secret.is_none());
+        let mut input = saved_config(&state);
+        input.team_key = Some(Zeroizing::new(BASE64.encode(&KEY_BYTES)));
+        assert!(matches!(state.team.save_config(input, vault),Err(e) if e.contains("确认")));
+        assert!(state.team.team_key().is_none());
+    }
+
+    #[test]
     fn switching_servers_requires_new_credentials_even_after_reload() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path(), vec![]);
@@ -1805,12 +1830,14 @@ mod tests {
         );
         let mut input = saved_config(&state);
         input.team_key = Some(Zeroizing::new(BASE64.encode(&[11; 32])));
+        input.credential_consent = true;
         assert!(state
             .team
             .save_config(input, state.guard().unwrap().vault().unwrap())
             .is_err());
         let mut input = saved_config(&state);
         input.team_key = Some(Zeroizing::new(BASE64.encode(&[11; 32])));
+        input.credential_consent = true;
         input.key_version = Some(2);
         state
             .team

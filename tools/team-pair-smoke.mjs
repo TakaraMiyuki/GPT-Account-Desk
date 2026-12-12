@@ -108,17 +108,31 @@ async function start(name,teamId,publisher,code) {
     await click(modal,'下一步');
     await modal.getByText(url,{exact:true}).waitFor();
     await modal.getByLabel('团队显示名',{exact:true}).fill(name);
+    const advanced=modal.locator('details.team-advanced');
+    assert.equal(await advanced.getAttribute('open'),null);
+    await advanced.getByText('高级设置',{exact:true}).click();
+    for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','自动导入完整账号']) {
+      assert(await advanced.getByRole('switch',{name:label,exact:true}).isChecked());
+    }
+    // Keep this client receive-only for the remainder of the pair test.
+    await advanced.getByRole('switch',{name:'共享全部账号'}).uncheck();
+    await advanced.getByRole('switch',{name:'发送加密凭据'}).uncheck();
+    await advanced.getByText('高级设置',{exact:true}).click();
     await click(modal,'确认加入');
     await modal.waitFor({state:'hidden'});
     await page.getByText('成员 '+name,{exact:true}).waitFor();
     const view=await invoke(page,'read_team');
     assert(view.teamId===teamId && view.role==='member' && !view.credentialsConfigured);
-    assert(!view.autoImport && !view.shareAll && !view.uploadSecrets && view.shareUsage);
+    assert(view.autoImport && !view.shareAll && !view.uploadSecrets && view.shareUsage);
+    assert.equal(view.excluded.length,0);
+    assert.deepEqual(view.usageLinks,{});
     assert(!/acbi1\.|acb_|inv_/.test(await readFile(configPath,'utf8')));
     assert.equal(await page.getByRole('button',{name:'邀请成员'}).count(),0);
-    await invoke(page,'save_team_config',{input:{enabled:true,serverUrl:url,teamId,deviceLabel:'QA',teamKey,
-      shareAll:false,autoImport:true,uploadSecrets:false,shareUsage:true}});
-    console.log('PASS: issue, revoke, join, verify privacy defaults and add the team key separately');
+    const input={enabled:true,serverUrl:url,teamId,deviceLabel:'QA',teamKey,
+      shareAll:false,autoImport:true,uploadSecrets:false,shareUsage:true};
+    await assert.rejects(invoke(page,'save_team_config',{input}),/凭据共享范围/);
+    await invoke(page,'save_team_config',{input:{...input,credentialConsent:true}});
+    console.log('PASS: issue, revoke, join, customize defaults and confirm receipt of encrypted records');
   }
   let last;
   const snap=await until(async()=>{

@@ -481,6 +481,20 @@ if (mode === 'team') {
   await importedDetail.getByRole('button',{name:'关闭',exact:true}).click();
   await navigation.getByRole('button',{name:'设置',exact:true}).click();
   const settings = page.getByRole('region',{name:'团队同步',exact:true});
+  const advanced = settings.locator('details.team-advanced');
+  assert.equal(await advanced.getAttribute('open'),null);
+  assert.equal(await settings.getByRole('switch',{name:'发送加密凭据'}).count(),0);
+  await advanced.getByText('高级设置',{exact:true}).click();
+  for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','自动导入完整账号']) {
+    assert(await advanced.getByRole('switch',{name:label,exact:true}).isChecked());
+  }
+  await advanced.getByText('排除账号',{exact:true}).waitFor();
+  assert.equal(await advanced.getByRole('combobox',{name:'本机账号',exact:true}).inputValue(),'');
+  await advanced.getByRole('switch',{name:'发送加密凭据'}).uncheck();
+  await advanced.getByText('高级设置',{exact:true}).click();
+  await advanced.getByText('高级设置',{exact:true}).click();
+  assert(!await advanced.getByRole('switch',{name:'发送加密凭据'}).isChecked());
+  assert(await advanced.getByRole('switch',{name:'自动导入完整账号'}).isChecked());
   const teamId = settings.getByLabel('团队 ID',{exact:true});
   const originalId = await teamId.inputValue();
   await teamId.fill('11111111-1111-4111-8111-111111111112');
@@ -502,14 +516,12 @@ if (mode === 'team') {
   await screenshot('team-sync.png');
   await navigation.getByRole('button',{name:'设置',exact:true}).click();
   await settings.getByRole('switch',{name:/启用团队同步/}).uncheck();
-  const autoImport = settings.getByRole('switch',{name:'自动导入完整账号',exact:true});
-  assert(!await autoImport.isChecked());
-  assert(await autoImport.isDisabled());
+  assert.equal(await advanced.getAttribute('open'),null);
   await settings.getByRole('button',{name:'保存团队设置'}).click();
   await settings.getByText(/默认关闭，首次启用/).waitFor();
   const disabled = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('snapshot'));
   assert.equal(disabled.team.enabled, false);
-  assert.equal(disabled.team.autoImport, false);
+  assert.equal(disabled.team.autoImport, true);
   assert.equal(disabled.team.connected, false);
   assert.equal(disabled.team.accounts.length, 0);
   assert(disabled.accounts.some(account => account.email === 'lumen@example.com'));

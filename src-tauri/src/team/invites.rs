@@ -168,13 +168,22 @@ struct Joined {
     token: Zeroizing<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinPreferences {
+    share_usage: bool,
+    share_all: bool,
+    auto_import: bool,
+    upload_secrets: bool,
+}
+
 #[tauri::command]
 pub async fn join_team(
     state: State<'_, AppState>,
     value: String,
     name: String,
     request_id: Uuid,
-    share_usage: bool,
+    preferences: JoinPreferences,
 ) -> Result<TeamView, String> {
     let (dest, code) = parse(&value)?;
     let _busy = state
@@ -228,10 +237,11 @@ pub async fn join_team(
             team_key: None,
             key_version: Some(1),
             device_label: "Windows".into(),
-            share_all: false,
-            auto_import: false,
-            upload_secrets: Some(false),
-            share_usage,
+            share_all: preferences.share_all,
+            auto_import: preferences.auto_import,
+            upload_secrets: Some(preferences.upload_secrets),
+            share_usage: preferences.share_usage,
+            credential_consent: false,
             excluded: state.team.config().excluded,
         },
         vault,
