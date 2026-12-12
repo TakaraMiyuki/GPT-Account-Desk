@@ -53,19 +53,42 @@ async function serve(path = config) {
   return child;
 }
 const invoke = (page,cmd,args = {}) => page.evaluate(([cmd,args]) => window.__TAURI_INTERNALS__.invoke(cmd,args), [cmd,args]);
-async function start(name,teamId,publisher) {
+const teamPage=page=>page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'团队',exact:true}).click();
+const click=(view,name)=>view.getByRole('button',{name,exact:true}).click();
+async function invite(page) {
+  await teamPage(page);
+  await click(page,'邀请成员');
+  const modal=page.getByRole('dialog',{name:'邀请成员'});
+  await click(modal,'生成邀请码');
+  const field=modal.getByRole('textbox',{name:'邀请码',exact:true});
+  await field.or(modal.getByRole('alert')).waitFor({timeout:8000});
+  if (await modal.getByRole('alert').count()) throw new Error(await modal.getByRole('alert').innerText());
+  await field.waitFor();
+  const first=await field.inputValue();
+  await click(modal,'撤销');
+  await click(modal,'确认撤销');
+  await click(modal,'生成邀请码');
+  await field.waitFor();
+  const code=await field.inputValue();
+  assert(code!==first && code.startsWith('acbi1.'));
+  await click(modal,'完成');
+  return code;
+}
+async function start(name,teamId,publisher,code) {
   const data = join(dir,name);
-  const token = field(admin('token-create','--team',teamId,'--name',name),'token');
+  const token = publisher?field(admin('token-create','--team',teamId,'--name',name,'--role','owner'),'token'):'';
   const debugPort = await port();
   const endpoint = 'http://127.0.0.1:'+debugPort;
   const env = {...process.env,NO_PROXY:'127.0.0.1,localhost',CODEX_HOME:join(data,'mock-home'),
     WEBVIEW2_USER_DATA_FOLDER:join(data,'webview'),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-address=127.0.0.1 --remote-debugging-port='+debugPort};
   execFileSync(process.execPath,['tools/desktop-smoke.mjs','team-live-fixture',data],{windowsHide:true,
-    env:{...env,TEAM_SERVER_URL:url,TEAM_ID:teamId,TEAM_TOKEN:token,TEAM_KEY:teamKey}});
+    env:{...env,TEAM_SERVER_URL:url,TEAM_ID:teamId,TEAM_TOKEN:token,TEAM_KEY:publisher?teamKey:'',TEAM_JOIN_FIXTURE:publisher?'0':'1'}});
   const configPath=join(data,'team-config.json');
-  const settings=JSON.parse(await readFile(configPath,'utf8'));
-  await writeFile(configPath,JSON.stringify({...settings,shareAll:publisher,uploadSecrets:publisher,autoImport:!publisher,shareUsage:true}));
+  if (publisher) {
+    const settings=JSON.parse(await readFile(configPath,'utf8'));
+    await writeFile(configPath,JSON.stringify({...settings,shareAll:true,uploadSecrets:true,autoImport:false,shareUsage:true}));
+  }
   launch(desktop,['--data-dir',data],env);
   await until(async()=> {
     const response=await fetch(endpoint+'/json/list').catch(()=>null);
@@ -77,6 +100,26 @@ async function start(name,teamId,publisher) {
   await page.getByLabel('主密码',{exact:true}).fill('Synthetic quota regression vault!42');
   await page.getByRole('button',{name:'解锁',exact:true}).click();
   await page.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
+  if (!publisher) {
+    await teamPage(page);
+    await click(page,'加入团队');
+    const modal=page.getByRole('dialog',{name:'加入团队'});
+    await modal.getByLabel('邀请码',{exact:true}).fill(code);
+    await click(modal,'下一步');
+    await modal.getByText(url,{exact:true}).waitFor();
+    await modal.getByLabel('团队显示名',{exact:true}).fill(name);
+    await click(modal,'确认加入');
+    await modal.waitFor({state:'hidden'});
+    await page.getByText('成员 '+name,{exact:true}).waitFor();
+    const view=await invoke(page,'read_team');
+    assert(view.teamId===teamId && view.role==='member' && !view.credentialsConfigured);
+    assert(!view.autoImport && !view.shareAll && !view.uploadSecrets && view.shareUsage);
+    assert(!/acbi1\.|acb_|inv_/.test(await readFile(configPath,'utf8')));
+    assert.equal(await page.getByRole('button',{name:'邀请成员'}).count(),0);
+    await invoke(page,'save_team_config',{input:{enabled:true,serverUrl:url,teamId,deviceLabel:'QA',teamKey,
+      shareAll:false,autoImport:true,uploadSecrets:false,shareUsage:true}});
+    console.log('PASS: issue, revoke, join, verify privacy defaults and add the team key separately');
+  }
   let last;
   const snap=await until(async()=>{
     const result=await invoke(page,'snapshot');
@@ -109,7 +152,7 @@ try {
   const teamId=field(admin('team-create','--name','QA'),'team_id');
   const service=await serve();
   const a=await start('Lin',teamId,true);
-  const b=await start('Zhou',teamId,false);
+  const b=await start('Zhou',teamId,false,await invite(a.page));
   assert.notEqual(a.user,b.user);
   assert.notEqual(a.accounts[0].id,b.accounts[0].id);
   const first=a.accounts[0].team.remoteId, second=a.accounts[1].team.remoteId;

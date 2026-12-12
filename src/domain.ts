@@ -139,6 +139,7 @@ export interface TeamView {
   retryAt?: number | null;
   syncMs?: number | null;
   streaming?: boolean;
+  invitesSupported?: boolean;
   shareUsage: boolean;
   uploadSecrets: boolean;
   enabled: boolean;

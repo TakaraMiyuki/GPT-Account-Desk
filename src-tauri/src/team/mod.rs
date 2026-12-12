@@ -1,4 +1,5 @@
 mod crypto;
+pub mod invites;
 mod protocol;
 mod secrets;
 mod stream;
@@ -77,6 +78,7 @@ pub struct TeamStatus {
     pub role: String,
     pub usage: Vec<protocol::UsageMark>,
     pub usage_supported: bool,
+    pub invites_supported: bool,
     pub retry_at: Option<u64>,
     pub sync_ms: Option<u64>,
     pub streaming: bool,
@@ -133,6 +135,7 @@ pub struct TeamView {
     pub role: String,
     pub usage: Vec<protocol::UsageMark>,
     pub usage_supported: bool,
+    pub invites_supported: bool,
     pub usage_links: HashMap<Uuid, String>,
     pub retry_at: Option<u64>,
     pub sync_ms: Option<u64>,
@@ -345,6 +348,7 @@ impl TeamSync {
             streaming: status.streaming,
             usage: status.usage,
             usage_supported: status.usage_supported,
+            invites_supported: status.invites_supported,
             usage_links: self
                 .state
                 .lock()
@@ -802,6 +806,7 @@ impl TeamSync {
             status.user_id = Some(info.user_id.clone());
             status.role = info.role.clone();
             status.usage_supported = info.capabilities.iter().any(|v| v == "memberUsageV1");
+            status.invites_supported = info.capabilities.iter().any(|v| v == "teamInvitesV1");
             status.usage = info.usage.clone();
         }
     }
