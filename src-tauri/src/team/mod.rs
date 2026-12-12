@@ -510,6 +510,41 @@ impl TeamSync {
             .unwrap_or_default()
     }
 
+    /// Persist the hold before replacing the vault. A crash between writes can
+    /// require an extra comparison, but can never authorize a restored secret.
+    pub(crate) fn guard_restore(
+        &self,
+        vault: &Vault,
+        incoming: &[model::Account],
+        generation: u64,
+    ) -> Result<(), String> {
+        self.load(vault, generation);
+        self.check_storage()?;
+        let mut state = self.state.lock().map_err(|_| "同步状态不可用。")?;
+        let mut next = state.clone();
+        let mut changed = false;
+        for account in incoming {
+            let Some(link) = next.links.get_mut(&account.info.id.to_string()) else {
+                continue;
+            };
+            if link.revision == 0 || link.restore_pending {
+                continue;
+            }
+            let bundle = SecretBundle::from_account(account);
+            if !bundle.matches_baseline(&bundle.fingerprint()?, &link.fingerprint) {
+                link.restore_pending = true;
+                changed = true;
+            }
+        }
+        if changed {
+            let key = self.state_key().ok_or("同步状态不可用，已取消恢复。")?;
+            secrets::write_state(&self.state_path(), &key, &next)?;
+            *state = next;
+            self.invalidate();
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_link(
         &self,
         local_id: Uuid,
@@ -529,6 +564,7 @@ impl TeamSync {
                     key_version,
                     identity_key,
                     fingerprint,
+                    restore_pending: false,
                     synced_at: model::now(),
                 },
             );
@@ -1025,6 +1061,10 @@ impl TeamSync {
                 continue;
             }
             let server = existing.get(&remote_id);
+            // A restore hold survives restarts, lost responses and disabled imports.
+            if link.is_some_and(|l| l.restore_pending) && conflict.is_none() {
+                continue;
+            }
             // Do not patch labels or plans from a version awaiting a decision.
             if let Some((view, _)) = &conflict {
                 if view.resolution.as_deref() != Some("local")
@@ -1063,7 +1103,9 @@ impl TeamSync {
                                 let changed = link.is_some_and(|link| {
                                     row.revision == link.revision
                                         && (row.key_version.unwrap_or(0) < key.version
-                                            || fingerprint.as_ref() != Some(&link.fingerprint))
+                                            || fingerprint.as_ref().is_some_and(|fp| {
+                                                !bundle.matches_baseline(fp, &link.fingerprint)
+                                            }))
                                 });
                                 (!row.has_secret || conflict.is_some() || changed)
                                     .then_some((row.revision + 1, Some(row.revision)))
@@ -1349,7 +1391,7 @@ pub fn resolve_team_conflict(
     let vault = inner.vault()?;
     state.team.load(vault, generation);
     let config = state.team.config();
-    if !config.enabled || !config.auto_import {
+    if !config.enabled || (!config.auto_import && choice != "local") {
         return Err("请先启用团队同步和自动导入完整账号。".into());
     }
     let remote = state
@@ -1385,9 +1427,7 @@ pub fn resolve_team_conflict(
                 .iter()
                 .find(|account| account.info.id == id)
                 .ok_or_else(|| "本地账号不存在。".to_string())?;
-            let mut input = bundle.to_input();
-            input.number = local.info.number.clone();
-            let updated = input.into_account(Some(local))?;
+            let updated = bundle.to_account(local.info.number.clone(), Some(local))?;
             let fingerprint = SecretBundle::from_account(&updated)
                 .fingerprint()
                 .unwrap_or_default();

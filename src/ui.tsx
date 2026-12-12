@@ -140,6 +140,8 @@ export function Gate({create, working, error, trusted, onUnlock, onDevice, onRes
 export function Editor({account, suggested, onSave, onClose, busy}: {
   account: Account | null; suggested: string; onSave: (input: AccountInput) => Promise<void>; onClose: () => void; busy: boolean;
 }) {
+  // Keep the version of the form, even if a team refresh replaces the prop.
+  const [editVersion] = useState(account?.editVersion);
   const [number, setNumber] = useState(account?.number ?? suggested);
   const [email, setEmail] = useState(account?.email ?? '');
   const [previousEmail, setPreviousEmail] = useState(account?.previousEmail ?? '');
@@ -163,7 +165,7 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
     setError('');
     try {
       await onSave({
-        id: account?.id ?? null, number, email, previousEmail, plan, availability, rebind, rebindDate,
+        id: account?.id ?? null, editVersion, number, email, previousEmail, plan, availability, rebind, rebindDate,
         subscriptionPurchaseDate, subscriptionPurchaseTime: subscriptionPurchaseDate ? subscriptionPurchaseTime : '',
         twoFactor: factor, notes, tags: tags.split(/[,，]/), verifiedAt: account?.availability === availability ? account.verifiedAt : null,
         password: removePassword ? '' : password || undefined, totp: removeTotp ? '' : totp || undefined,

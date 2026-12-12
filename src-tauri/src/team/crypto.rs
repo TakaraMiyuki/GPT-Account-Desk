@@ -184,6 +184,10 @@ pub struct SecretBundle {
     pub previous_email: String,
     pub plan: Plan,
     pub availability: Availability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_confirmed: Option<bool>,
     pub rebind: Rebind,
     pub rebind_date: String,
     #[serde(default)]
@@ -212,6 +216,8 @@ impl SecretBundle {
             previous_email: account.info.previous_email.clone(),
             plan: account.info.plan,
             availability: account.info.availability,
+            unavailable_since: account.info.unavailable_since,
+            review_confirmed: Some(account.info.review_confirmed),
             rebind: account.info.rebind,
             rebind_date: account.info.rebind_date.clone(),
             subscription_purchase_date: account.info.subscription_purchase_date.clone(),
@@ -233,10 +239,26 @@ impl SecretBundle {
         Ok(HEXLOWER.encode(&Sha256::digest(bytes.as_slice())))
     }
 
-    pub fn to_input(&self) -> AccountInput {
-        AccountInput {
+    // Existing sealed baselines were computed before the manual status fields
+    // were serialized. Do not publish every linked account on upgrade.
+    pub fn matches_baseline(&self, fingerprint: &str, baseline: &str) -> bool {
+        if fingerprint == baseline {
+            return true;
+        }
+        let mut legacy = self.clone();
+        legacy.unavailable_since = None;
+        legacy.review_confirmed = None;
+        legacy.fingerprint().is_ok_and(|old| old == baseline)
+    }
+
+    pub fn to_account(
+        &self,
+        number: String,
+        previous: Option<&Account>,
+    ) -> Result<Account, String> {
+        let input = AccountInput {
             id: None,
-            number: self.number.clone(),
+            number,
             email: self.email.clone(),
             previous_email: self.previous_email.clone(),
             plan: self.plan,
@@ -251,7 +273,28 @@ impl SecretBundle {
             verified_at: self.verified_at,
             password: Some(self.password.clone()),
             totp: Some(self.totp.clone()),
+        };
+        let mut row = input.into_account(previous)?;
+        match self.availability {
+            Availability::Unavailable => {
+                // For older bundles prefer the existing start of the same outage,
+                // then the sender's verification/update time over the import time.
+                let ongoing = previous.filter(|a| a.info.availability == Availability::Unavailable);
+                let since = self
+                    .unavailable_since
+                    .or_else(|| ongoing.and_then(|a| a.info.unavailable_since))
+                    .or(self.verified_at)
+                    .unwrap_or(self.updated_at);
+                row.info.unavailable_since = Some(since.min(row.info.updated_at));
+            }
+            Availability::Available => {
+                if let Some(confirmed) = self.review_confirmed {
+                    row.info.review_confirmed = confirmed;
+                }
+            }
+            Availability::Unchecked => {}
         }
+        Ok(row)
     }
 }
 
@@ -271,6 +314,8 @@ mod tests {
             previous_email: String::new(),
             plan: Plan::Plus,
             availability: Availability::Available,
+            unavailable_since: None,
+            review_confirmed: Some(true),
             rebind: Rebind::Unchanged,
             rebind_date: String::new(),
             subscription_purchase_date: String::new(),
@@ -297,6 +342,47 @@ mod tests {
         assert!(key.decrypt("team", &remote, 4, 1, &envelope).is_err());
         assert!(key.decrypt("other", &remote, 3, 1, &envelope).is_err());
         assert!(key.decrypt("team", &remote, 3, 2, &envelope).is_err());
+    }
+
+    #[test]
+    fn manual_status_survives_import_and_legacy_bundles_still_open() {
+        let mut current = bundle();
+        let confirmed = current.to_account("001".into(), None).unwrap();
+        assert!(confirmed.info.review_confirmed);
+        current.availability = Availability::Unavailable;
+        current.unavailable_since = Some(86_400);
+        current.verified_at = Some(172_800);
+        current.updated_at = 259_200;
+        current.review_confirmed = Some(false);
+        let disabled = current.to_account("002".into(), None).unwrap();
+        assert_eq!(disabled.info.unavailable_since, Some(86_400));
+        assert!(!disabled.info.review_confirmed);
+        let mut data = serde_json::to_value(&current).unwrap();
+        let fields = data.as_object_mut().unwrap();
+        fields.remove("unavailableSince");
+        fields.remove("reviewConfirmed");
+        let old: SecretBundle = serde_json::from_value(data).unwrap();
+        let legacy = old.to_account("003".into(), None).unwrap();
+        assert_eq!(legacy.info.unavailable_since, Some(172_800));
+        assert_eq!(
+            old.to_account("002".into(), Some(&disabled))
+                .unwrap()
+                .info
+                .unavailable_since,
+            Some(86_400)
+        );
+        assert!(
+            current.matches_baseline(&current.fingerprint().unwrap(), &old.fingerprint().unwrap())
+        );
+        let mut updated = bundle();
+        updated.review_confirmed = Some(false);
+        assert!(
+            !updated
+                .to_account("001".into(), Some(&confirmed))
+                .unwrap()
+                .info
+                .review_confirmed
+        );
     }
 
     #[test]

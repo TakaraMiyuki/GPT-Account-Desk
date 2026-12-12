@@ -581,7 +581,8 @@ function App() {
 
   async function save(input: AccountInput) {
     if (!current) return;
-    const result = await perform('save', () => invoke<Saved>('save_account', {account: input}));
+    const {editVersion, ...account} = input;
+    const result = await perform('save', () => invoke<Saved>('save_account', {account, editVersion}));
     if (!result) return;
     setBook(result.snapshot); setEditing(null); setActiveId(result.id); setNotice({text: '账号已保存。'});
   }

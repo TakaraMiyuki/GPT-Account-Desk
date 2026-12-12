@@ -165,6 +165,7 @@ impl AppState {
                     .iter()
                     .map(|account| {
                         let mut value = serde_json::to_value(account.view()).unwrap_or(Value::Null);
+                        value["editVersion"] = json!(vault.edit_version(account).ok());
                         if let Some(link) = self.team.link_for(account.info.id) {
                             if let (Value::Object(map), Ok(link)) =
                                 (&mut value, serde_json::to_value(link))
@@ -465,7 +466,11 @@ fn keep_active(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn save_account(state: State<AppState>, account: AccountInput) -> Result<Value, String> {
+fn save_account(
+    state: State<AppState>,
+    account: AccountInput,
+    edit_version: Option<String>,
+) -> Result<Value, String> {
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
@@ -473,6 +478,9 @@ fn save_account(state: State<AppState>, account: AccountInput) -> Result<Value, 
         .id
         .map(|id| get_account(&book.accounts, id))
         .transpose()?;
+    if let Some(current) = existing {
+        vault.check_edit_version(current, edit_version.as_deref())?;
+    }
     let updated = account.into_account(existing)?;
     if book.accounts.iter().any(|row| {
         row.info.id != updated.info.id && row.info.number.eq_ignore_ascii_case(&updated.info.number)
@@ -805,6 +813,11 @@ async fn restore_backup(
             return Err(LOCKED.into());
         }
         incoming.prepare_restore(inner.current.as_ref())?;
+        state.team.guard_restore(
+            inner.current.as_ref().unwrap_or(&incoming),
+            &incoming.book.accounts,
+            generation,
+        )?;
         if let Some(vault) = inner.current.as_mut() {
             vault.commit(&state.path, std::mem::take(&mut incoming.book))?;
             vault.activity();

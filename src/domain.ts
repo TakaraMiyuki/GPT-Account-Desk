@@ -162,6 +162,7 @@ export interface TeamView {
 
 export interface Account {
   id: string;
+  editVersion?: string;
   number: string;
   email: string;
   previousEmail: string;

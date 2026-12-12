@@ -98,6 +98,36 @@ impl Vault {
         Ok(key)
     }
 
+    // A keyed token detects same-second edits (including password-only edits)
+    // without exposing a reusable password hash or the Codex observation state.
+    pub fn edit_version(&self, account: &crate::model::Account) -> Result<String, String> {
+        use hmac::{Hmac, Mac};
+        let key = self.subkey(b"account-desk-editor-v1")?;
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_ref())
+            .map_err(|_| "无法生成编辑版本。")?;
+        let mut info = account.info.clone();
+        info.tracked_quota = None;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&(info, &account.password, &account.totp))
+                .map_err(|_| "无法读取账号版本。")?,
+        );
+        mac.update(&bytes);
+        Ok(data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes()))
+    }
+
+    pub fn check_edit_version(
+        &self,
+        account: &crate::model::Account,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        if Some(self.edit_version(account)?.as_str()) != expected {
+            return Err(
+                "编辑期间账号已更新。请保留需要的修改，关闭编辑器后重新打开并核对。".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn new(password: &str) -> Result<Self, String> {
         if password.chars().count() < 12 || password.len() > 1024 {
             return Err("主密码至少需要 12 个字符，且不能超过 1024 字节。".into());

@@ -508,6 +508,7 @@ async fn poll(
             let links = state.team.links();
             let synced: HashMap<_, _> = links
                 .values()
+                .filter(|link| !link.restore_pending)
                 .map(|l| (l.remote_id.as_str(), l.revision))
                 .collect();
             let deleted = state.team.deleted_remotes();
@@ -609,6 +610,27 @@ async fn poll(
             .map(|account| account.remote_id.clone())
             .collect();
         state.team.prune_conflicts(&remote_ids);
+    } else if config.sends_secrets() && config.share_all {
+        // An upload-only client must not download secrets to resolve a restore.
+        // Bind the decision to the current metadata revision instead.
+        let links = state.team.links();
+        for local in &inner.vault()?.book.accounts {
+            let id = local.info.id;
+            if config.excluded.contains(&id) {
+                continue;
+            }
+            if let Some(link) = links.get(&id.to_string()).filter(|l| l.restore_pending) {
+                if let Some(row) = full_accounts
+                    .iter()
+                    .find(|a| a.remote_id == link.remote_id && a.has_secret)
+                {
+                    state.team.record_conflict(id, row.clone(), "restored");
+                }
+            }
+        }
+        state
+            .team
+            .prune_conflicts(&full_accounts.iter().map(|a| a.remote_id.clone()).collect());
     }
     Ok(())
 }
@@ -685,11 +707,14 @@ fn auto_import(
                     state.team.clear_conflict(local_account.info.id);
                     continue;
                 }
-                let local_fingerprint = SecretBundle::from_account(local_account)
-                    .fingerprint()
-                    .unwrap_or_default();
-                if account.revision <= link.revision {
-                    if local_fingerprint == link.fingerprint {
+                let local_bundle = SecretBundle::from_account(local_account);
+                let Ok(local_fingerprint) = local_bundle.fingerprint() else {
+                    notices.push("无法比对团队凭据。".into());
+                    continue;
+                };
+                let clean = local_bundle.matches_baseline(&local_fingerprint, &link.fingerprint);
+                if !link.restore_pending && account.revision <= link.revision {
+                    if clean {
                         state.team.clear_conflict(local_account.info.id);
                     }
                     continue;
@@ -721,11 +746,15 @@ fn auto_import(
                     state.team.clear_conflict(local_account.info.id);
                     continue;
                 }
-                if local_fingerprint != link.fingerprint {
+                if link.restore_pending || !clean {
                     state.team.record_conflict(
                         local_account.info.id,
                         account.clone(),
-                        "local_changed",
+                        if link.restore_pending {
+                            "restored"
+                        } else {
+                            "local_changed"
+                        },
                     );
                     notices.push(
                         "团队账号凭据已更新，但本地账号也有修改，请在团队页选择保留哪一份。"
@@ -733,9 +762,7 @@ fn auto_import(
                     );
                     continue;
                 }
-                let mut input = bundle.to_input();
-                input.number = local_account.info.number.clone();
-                match input.into_account(Some(local_account)) {
+                match bundle.to_account(local_account.info.number.clone(), Some(local_account)) {
                     Ok(updated) => {
                         let fingerprint = SecretBundle::from_account(&updated)
                             .fingerprint()
@@ -768,6 +795,12 @@ fn auto_import(
                     bundle.number.clone_from(&local_account.info.number);
                     bundle.updated_at = local_account.info.updated_at;
                     bundle.verified_at = local_account.info.verified_at;
+                    if bundle.review_confirmed.is_none() {
+                        bundle.review_confirmed = Some(local_account.info.review_confirmed);
+                        bundle.unavailable_since = bundle
+                            .unavailable_since
+                            .or(local_account.info.unavailable_since);
+                    }
                     let local_fingerprint = SecretBundle::from_account(local_account).fingerprint();
                     let remote_fingerprint = bundle.fingerprint();
                     let (Ok(local_fingerprint), Ok(remote_fingerprint)) =
@@ -824,9 +857,7 @@ fn auto_import(
                         continue;
                     }
                 };
-                let mut input = bundle.to_input();
-                input.number = next_number(local, &creates);
-                match input.into_account(None) {
+                match bundle.to_account(next_number(local, &creates), None) {
                     Ok(created) => {
                         let fingerprint = SecretBundle::from_account(&created)
                             .fingerprint()
@@ -1213,6 +1244,105 @@ mod tests {
         let new_session = Session::start(&state).unwrap();
         state.guard().unwrap().lock();
         assert!(new_session.guard(&state).is_err());
+    }
+
+    #[tokio::test]
+    async fn restored_credentials_stay_on_hold_through_reload_and_manual_sync() {
+        for auto_import in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let local = sample_account("001", "alice@example.com", "revision-five");
+            let state = test_state(dir.path(), vec![local.clone()]);
+            let key = enable_team(&state, auto_import);
+            let remote = remote_account(&key, &local, "revision-five", 5);
+            let team = serde_json::json!({
+                "teamId": TEAM, "teamName": "QA", "userId": "qa",
+                "userName": "QA", "protocolVersion": 2, "capabilities": ["secretBatchV1"]
+            });
+            let mut responses = vec![
+                ("/v1/team", 200, team.to_string()),
+                ("/v1/events", 200, "[]".into()),
+                ("/v1/accounts", 200, format!("[{}]", account_json(&remote))),
+            ];
+            if auto_import {
+                responses.push((
+                    "/v1/accounts/secrets",
+                    200,
+                    serde_json::to_string(std::slice::from_ref(&remote)).unwrap(),
+                ));
+            }
+            let (addr, requests) = mock_server(responses);
+            {
+                let mut config = state.team.config.lock().unwrap();
+                config.server_url = format!("http://{addr}");
+                config.upload_secrets = Some(true);
+            }
+            {
+                let mut inner = state.guard().unwrap();
+                let generation = inner.generation;
+                let vault = inner.vault().unwrap();
+                state.team.save_config(saved_config(&state), vault).unwrap();
+                state.team.record_link(
+                    local.info.id,
+                    remote.remote_id.clone(),
+                    5,
+                    1,
+                    key.identity_key(&local),
+                    SecretBundle::from_account(&local).fingerprint().unwrap(),
+                );
+                let mut old = vault.book.clone();
+                old.accounts[0].password = Zeroizing::new("revision-three".into());
+                let backup = dir.path().join("old.vault");
+                vault.write(&backup, &old).unwrap();
+                let mut incoming = Vault::from_file(&backup, "test-password-123").unwrap();
+                incoming.prepare_restore(Some(vault)).unwrap();
+                state
+                    .team
+                    .guard_restore(vault, &incoming.book.accounts, generation)
+                    .unwrap();
+                vault
+                    .commit(&state.path, std::mem::take(&mut incoming.book))
+                    .unwrap();
+                inner.generation += 1;
+            }
+            let session = Session::start(&state).unwrap();
+            assert!(state.team.links()[&local.info.id.to_string()].restore_pending);
+            sync_once(&state, &session, true).await.unwrap();
+            let seen = requests.lock().unwrap();
+            assert_eq!(seen.len(), if auto_import { 4 } else { 3 });
+            assert!(seen
+                .iter()
+                .all(|r| r.starts_with("GET ") || r.starts_with("POST /v1/accounts/secrets ")));
+            let pending = state.team.conflict_remote(local.info.id).unwrap();
+            assert_eq!(pending.revision, 5);
+            if auto_import {
+                let current = decrypt_remote(&key, &session.config, &pending).unwrap();
+                assert_eq!(current.password.as_str(), "revision-five");
+            }
+            let mut inner = state.guard().unwrap();
+            let accounts = &inner.vault().unwrap().book.accounts;
+            assert_eq!(accounts[0].password.as_str(), "revision-three");
+            assert!(state.team.shares(accounts).is_empty());
+            state.team.force_local(local.info.id);
+            assert_eq!(
+                state.team.shares(accounts)[0]
+                    .secret
+                    .as_ref()
+                    .unwrap()
+                    .base_revision,
+                Some(5)
+            );
+        }
+    }
+
+    #[test]
+    fn stale_editor_rejects_same_second_credential_changes() {
+        let vault = Vault::new("same-second-edit").unwrap();
+        let mut row = sample_account("001", "alice@example.com", "before");
+        let original = vault.edit_version(&row).unwrap();
+        assert!(vault.check_edit_version(&row, Some(&original)).is_ok());
+        assert!(vault.check_edit_version(&row, None).is_err());
+        row.password = Zeroizing::new("after".into());
+        assert!(vault.check_edit_version(&row, Some(&original)).is_err());
     }
 
     #[tokio::test]

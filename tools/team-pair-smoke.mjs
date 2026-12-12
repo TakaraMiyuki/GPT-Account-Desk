@@ -125,6 +125,36 @@ try {
   await dialog.getByText(/该账号可能正在被使用/).waitFor();
   assert(await dialog.getByRole('button',{name:'退出并自动登录'}).isEnabled());
   await dialog.getByRole('button',{name:'取消'}).click();
+
+  // Keep Zhou's form open while Lin changes the same account on the server.
+  await b.page.getByRole('button',{name:'编辑账号',exact:true}).click();
+  const editor=b.page.getByRole('dialog',{name:'编辑账号'});
+  await editor.getByRole('textbox',{name:'备注',exact:true}).fill('stale edit');
+  const updateStatus=async availability=>{
+    const result=await invoke(a.page,'mark_accounts',{ids:[a.accounts[0].id],availability});
+    const source=result.accounts.find(row=>row.id===a.accounts[0].id);
+    const oldRevision=source.team.revision;
+    await refreshed(a,v=>v.accounts.some(r=>r.remoteId===first && r.revision>oldRevision));
+    await invoke(b.page,'sync_team_now');
+    const received=await until(async()=>{
+      const snap=await invoke(b.page,'snapshot');
+      const row=snap.accounts.find(item=>item.id===b.accounts[0].id);
+      return row?.availability===availability && row.team.revision>oldRevision ? row : null;
+    },'cross-client manual status '+availability);
+    assert.equal(received.unavailableSince,source.unavailableSince);
+    assert.equal(received.reviewConfirmed,source.reviewConfirmed);
+    return received;
+  };
+  const changed=await updateStatus('unavailable');
+  assert(changed.unavailableSince);
+  await editor.getByRole('button',{name:'保存账号'}).click();
+  await editor.getByText(/编辑期间账号已更新/).waitFor();
+  const afterSave=(await invoke(b.page,'snapshot')).accounts.find(row=>row.id===b.accounts[0].id);
+  assert.equal(afterSave.availability,'unavailable');
+  assert.equal(afterSave.notes,changed.notes);
+  await editor.getByRole('button',{name:'取消'}).click();
+  assert.equal((await updateStatus('available')).reviewConfirmed,true);
+  console.log('PASS: concurrent editor rejected stale save and preserved remote manual status');
   await mark(b,0);
   await refreshed(a,v=>v.usage.filter(m=>m.accountId===first).length===2);
   await mark(a,1);
