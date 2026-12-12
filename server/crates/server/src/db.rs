@@ -1,0 +1,880 @@
+use crate::{config::Config, error::ApiError};
+use account_desk_protocol::{
+    now_seconds, AccountView, CreateAccountRequest, EventView, ObservationUpload, ObservationView,
+    Quota, SecretEnvelope, TeamInfo, UpdateAccountRequest,
+};
+use serde_json::{json, Value};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    Row, Sqlite, SqlitePool, Transaction,
+};
+use std::time::Duration;
+
+pub struct TeamRow {
+    pub id: String,
+    pub name: String,
+}
+
+pub struct UserRow {
+    pub id: String,
+    pub team_id: String,
+    pub device_id: String,
+    pub role: String,
+    pub name: String,
+}
+
+pub async fn connect(config: &Config) -> Result<SqlitePool, String> {
+    let options = SqliteConnectOptions::new()
+        .filename(&config.database)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(5))
+        .foreign_keys(true);
+    SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .map_err(|error| format!("无法打开数据库: {error}"))
+}
+
+pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
+    const MIGRATIONS: &[&str] = &[
+        include_str!("../../../migrations/0001_init.sql"),
+        include_str!("../../../migrations/0002_account_secrets.sql"),
+        include_str!("../../../migrations/0003_team_usage.sql"),
+        include_str!("../../../migrations/0004_admin_log.sql"),
+    ];
+    let current = MIGRATIONS.len() as i64;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    if version == current {
+        return Ok(());
+    }
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !(0..=current).contains(&version) {
+        return Err(format!("数据库版本 {version} 与当前服务端不兼容"));
+    }
+    if version == 0 {
+        // Pre-versioned v2 databases already contain the five credential columns.
+        let columns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('accounts')
+             WHERE name IN ('revision','key_version','identity_key','secret_nonce','secret_ciphertext')"
+        ).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
+        match columns {
+            0 => {}
+            5 => version = 2,
+            _ => {
+                return Err(format!(
+                    "数据库迁移不完整：accounts 只有 {columns}/5 个凭据列。"
+                ))
+            }
+        }
+    }
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        sqlx::raw_sql(sql)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("数据库迁移 {} 失败: {e}", index + 1))?;
+    }
+    sqlx::query(&format!("PRAGMA user_version = {current}"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
+pub async fn create_team(pool: &SqlitePool, name: &str) -> Result<TeamRow, String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_seconds();
+    sqlx::query("INSERT INTO teams (id, name, created_at) VALUES (?1, ?2, ?3)")
+        .bind(&id)
+        .bind(name)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map_err(|error| format!("创建团队失败: {error}"))?;
+    Ok(TeamRow {
+        id,
+        name: name.to_owned(),
+    })
+}
+
+pub async fn team_exists(pool: &SqlitePool, team_id: &str) -> Result<bool, String> {
+    let value: Option<String> = sqlx::query_scalar("SELECT id FROM teams WHERE id = ?1")
+        .bind(team_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| format!("查询团队失败: {error}"))?;
+    Ok(value.is_some())
+}
+
+pub async fn create_user(
+    pool: &SqlitePool,
+    team_id: &str,
+    name: &str,
+    token_hash: &str,
+    token_prefix: &str,
+) -> Result<String, String> {
+    create_user_with_role(pool, team_id, name, token_hash, token_prefix, "member").await
+}
+
+pub async fn create_user_with_role(
+    pool: &SqlitePool,
+    team_id: &str,
+    name: &str,
+    token_hash: &str,
+    token_prefix: &str,
+    role: &str,
+) -> Result<String, String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_seconds();
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO users (id, team_id, name, token_hash, token_prefix, disabled, created_at, role)
+         VALUES (?1, ?2, ?3, 'migrated:' || ?1, '', 0, ?4, ?5)",
+    )
+    .bind(&id)
+    .bind(team_id)
+    .bind(name)
+    .bind(now)
+    .bind(role)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO devices (id,user_id,label,token_hash,token_prefix,created_at)
+        VALUES (?1,?1,'默认设备',?2,?3,?4)",
+    )
+    .bind(&id)
+    .bind(token_hash)
+    .bind(token_prefix)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+pub async fn find_user_by_hash(
+    pool: &SqlitePool,
+    token_hash: &str,
+) -> Result<Option<UserRow>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT u.id, u.team_id, u.name, u.role, d.id AS device_id FROM users u
+        JOIN devices d ON d.user_id = u.id
+        WHERE d.token_hash = ?1 AND d.revoked_at IS NULL AND u.disabled = 0",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| UserRow {
+        id: row.get("id"),
+        device_id: row.get("device_id"),
+        role: row.get("role"),
+        team_id: row.get("team_id"),
+        name: row.get("name"),
+    }))
+}
+
+pub async fn disable_user(pool: &SqlitePool, user_id: &str) -> Result<bool, String> {
+    let result = sqlx::query("UPDATE users SET disabled = 1 WHERE id = ?1")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .map_err(|error| format!("撤销令牌失败: {error}"))?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn update_user_name(
+    pool: &SqlitePool,
+    user_id: &str,
+    name: &str,
+) -> Result<(), ApiError> {
+    let result = sqlx::query("UPDATE users SET name = ?1 WHERE id = ?2 AND disabled = 0")
+        .bind(name)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::not_found("成员不存在或已被禁用。"));
+    }
+    Ok(())
+}
+
+pub async fn team_info(
+    pool: &SqlitePool,
+    team_id: &str,
+    user_id: &str,
+) -> Result<Option<TeamInfo>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT t.id AS team_id, t.name AS team_name, t.event_floor, u.role, u.id AS user_id, u.name AS user_name
+         FROM users u JOIN teams t ON t.id = u.team_id
+         WHERE u.id = ?1 AND u.team_id = ?2",
+    )
+    .bind(user_id)
+    .bind(team_id)
+    .fetch_optional(pool)
+    .await?;
+    let usage = sqlx::query(
+        "SELECT u.id,u.name,m.account_id,m.marked_at FROM member_usage m
+         JOIN users u ON u.id=m.user_id JOIN accounts a ON a.remote_id=m.account_id
+         WHERE u.team_id=?1 AND a.team_id=?1 AND u.disabled=0 AND a.deleted_at IS NULL
+         ORDER BY m.marked_at DESC, u.id",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|row| account_desk_protocol::UsageMark {
+        user_id: row.get("id"),
+        user_name: row.get("name"),
+        account_id: row.get("account_id"),
+        marked_at: row.get("marked_at"),
+    })
+    .collect();
+    Ok(row.map(|row| TeamInfo {
+        usage,
+        role: row.get("role"),
+        event_floor: row.get("event_floor"),
+        capabilities: vec!["memberUsageV1".into(), "secretBatchV1".into()],
+        team_id: row.get("team_id"),
+        team_name: row.get("team_name"),
+        user_id: row.get("user_id"),
+        user_name: row.get("user_name"),
+        protocol_version: account_desk_protocol::PROTOCOL_VERSION,
+    }))
+}
+
+pub async fn mark_usage(
+    pool: &SqlitePool,
+    member: &crate::auth::AuthUser,
+    account: Option<&str>,
+) -> Result<(), ApiError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users u JOIN devices d ON d.user_id=u.id
+        WHERE u.id=?1 AND u.team_id=?2 AND d.id=?3 AND d.revoked_at IS NULL AND u.disabled=0 AND u.role!='viewer')",
+    )
+    .bind(&member.id)
+    .bind(&member.team_id)
+    .bind(&member.device_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !valid {
+        return Err(ApiError::forbidden());
+    }
+    if let Some(id) = account {
+        let result = sqlx::query(
+            "INSERT INTO member_usage (user_id, account_id, marked_at)
+            SELECT ?1, remote_id, ?2 FROM accounts WHERE team_id=?3 AND remote_id=?4 AND deleted_at IS NULL
+            ON CONFLICT(user_id) DO UPDATE SET account_id=excluded.account_id,marked_at=excluded.marked_at",
+        )
+        .bind(&member.id)
+        .bind(now_seconds())
+        .bind(&member.team_id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(ApiError::not_found("团队账号不存在。"));
+        }
+    } else {
+        sqlx::query("DELETE FROM member_usage WHERE user_id=?1")
+            .bind(&member.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+const ACCOUNT_SELECT: &str = "\
+SELECT a.remote_id, a.label, a.plan, u.name AS owner, a.owner_user_id,
+       a.created_at, a.updated_at,
+       a.revision, a.key_version, a.identity_key,
+       (a.secret_nonce IS NOT NULL AND a.secret_ciphertext IS NOT NULL) AS has_secret,
+       CASE WHEN ?2 THEN a.secret_nonce END AS secret_nonce,
+       CASE WHEN ?2 THEN a.secret_ciphertext END AS secret_ciphertext,
+       o.observed_at, o.plan AS observation_plan, o.availability, o.state,
+       o.quota_json, o.online_verified_at, source.name AS source_user
+FROM accounts a
+JOIN users u ON u.id = a.owner_user_id
+LEFT JOIN observations o ON o.id = (
+    SELECT o2.id FROM observations o2
+    WHERE o2.account_id = a.remote_id
+    ORDER BY o2.observed_at DESC, o2.id DESC
+    LIMIT 1
+)
+LEFT JOIN users source ON source.id = o.user_id
+WHERE a.team_id = ?1 AND a.deleted_at IS NULL";
+
+pub async fn list_accounts(
+    pool: &SqlitePool,
+    team_id: &str,
+    include_secret: bool,
+    requester_id: Option<&str>,
+) -> Result<Vec<AccountView>, sqlx::Error> {
+    let rows = sqlx::query(&format!(
+        "{ACCOUNT_SELECT} ORDER BY a.created_at ASC, a.remote_id ASC"
+    ))
+    .bind(team_id)
+    .bind(include_secret)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|row| row_to_account(row, include_secret, requester_id))
+        .collect()
+}
+
+pub async fn selected_accounts(
+    pool: &SqlitePool,
+    team_id: &str,
+    user_id: &str,
+    ids: &[String],
+) -> Result<Vec<AccountView>, sqlx::Error> {
+    let rows = sqlx::query(&format!(
+        "{ACCOUNT_SELECT} AND a.remote_id IN (SELECT value FROM json_each(?3))"
+    ))
+    .bind(team_id)
+    .bind(true)
+    .bind(json!(ids).to_string())
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|row| row_to_account(row, true, Some(user_id)))
+        .collect()
+}
+
+fn row_to_account(
+    row: sqlx::sqlite::SqliteRow,
+    include_secret: bool,
+    requester_id: Option<&str>,
+) -> Result<AccountView, sqlx::Error> {
+    let owner_user_id: String = row.try_get("owner_user_id")?;
+    let observed_at: Option<i64> = row.try_get("observed_at")?;
+    let latest = if let Some(observed_at) = observed_at {
+        let quota_json: Option<String> = row.try_get("quota_json")?;
+        let quota = quota_json
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<Quota>(value).ok());
+        Some(ObservationView {
+            observed_at,
+            plan: row.try_get("observation_plan")?,
+            availability: row.try_get("availability")?,
+            state: row.try_get("state")?,
+            quota,
+            online_verified_at: row.try_get("online_verified_at")?,
+            source_user: row
+                .try_get::<Option<String>, _>("source_user")?
+                .unwrap_or_default(),
+        })
+    } else {
+        None
+    };
+    let nonce: Option<String> = row.try_get("secret_nonce")?;
+    let ciphertext: Option<String> = row.try_get("secret_ciphertext")?;
+    let has_secret = row.try_get("has_secret")?;
+    let secret = if include_secret {
+        nonce
+            .zip(ciphertext)
+            .map(|(nonce, ciphertext)| SecretEnvelope { nonce, ciphertext })
+    } else {
+        None
+    };
+    Ok(AccountView {
+        remote_id: row.try_get("remote_id")?,
+        label: row.try_get("label")?,
+        plan: row.try_get("plan")?,
+        owner: row.try_get("owner")?,
+        can_delete: requester_id.is_some_and(|id| id == owner_user_id),
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        revision: row.try_get::<i64, _>("revision")?.max(0) as u64,
+        key_version: row
+            .try_get::<Option<i64>, _>("key_version")?
+            .and_then(|value| u32::try_from(value).ok()),
+        identity_key: row.try_get("identity_key")?,
+        has_secret,
+        secret,
+        latest,
+    })
+}
+
+pub async fn create_account(
+    pool: &SqlitePool,
+    team_id: &str,
+    owner_id: &str,
+    owner_name: &str,
+    request: &CreateAccountRequest,
+    now: i64,
+) -> Result<(AccountView, EventView), ApiError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let existing: Option<(String, Option<i64>)> =
+        sqlx::query("SELECT team_id, deleted_at FROM accounts WHERE remote_id = ?1")
+            .bind(&request.remote_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|row| (row.get("team_id"), row.get("deleted_at")));
+    if existing.is_some() {
+        // Tombstones intentionally block deterministic remoteId re-creation
+        // until retention or an administrator removes the record. Auto-reviving
+        // here would let a stale team member undo a deletion.
+        return Err(ApiError::conflict("remoteId 已存在或已删除。"));
+    }
+    let revision = if request.secret.is_some() { 1 } else { 0 };
+    let key_version = request.secret.as_ref().and(request.key_version);
+    let secret_nonce = request.secret.as_ref().map(|secret| secret.nonce.as_str());
+    let secret_ciphertext = request
+        .secret
+        .as_ref()
+        .map(|secret| secret.ciphertext.as_str());
+    sqlx::query(
+        "INSERT INTO accounts
+         (remote_id, team_id, label, plan, owner_user_id, created_at, updated_at, deleted_at,
+          revision, key_version, identity_key, secret_nonce, secret_ciphertext)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, NULL, ?7, ?8, ?9, ?10, ?11)",
+    )
+    .bind(&request.remote_id)
+    .bind(team_id)
+    .bind(request.label.trim())
+    .bind(request.plan.trim())
+    .bind(owner_id)
+    .bind(now)
+    .bind(revision)
+    .bind(key_version.map(|value| value as i64))
+    .bind(request.identity_key.as_deref())
+    .bind(secret_nonce)
+    .bind(secret_ciphertext)
+    .execute(&mut *tx)
+    .await?;
+
+    let view = AccountView {
+        remote_id: request.remote_id.clone(),
+        label: request.label.trim().to_owned(),
+        plan: request.plan.trim().to_owned(),
+        owner: owner_name.to_owned(),
+        can_delete: true,
+        created_at: now,
+        updated_at: now,
+        revision: revision as u64,
+        key_version,
+        identity_key: request.identity_key.clone(),
+        has_secret: request.secret.is_some(),
+        secret: None,
+        latest: None,
+    };
+    let event = insert_event_tx(
+        &mut tx,
+        team_id,
+        "account.created",
+        Some(&request.remote_id),
+        serde_json::to_value(&view).map_err(ApiError::internal)?,
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((view, event))
+}
+
+pub async fn update_account(
+    pool: &SqlitePool,
+    team_id: &str,
+    requester_id: &str,
+    remote_id: &str,
+    request: &UpdateAccountRequest,
+    now: i64,
+) -> Result<(AccountView, EventView), ApiError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query(
+        "SELECT label, plan, revision, key_version, identity_key,
+                secret_nonce, secret_ciphertext
+         FROM accounts
+         WHERE remote_id = ?1 AND team_id = ?2 AND deleted_at IS NULL",
+    )
+    .bind(remote_id)
+    .bind(team_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::not_found("账号不存在。"))?;
+    let label: String = request
+        .label
+        .as_deref()
+        .map(account_desk_protocol::validate_label)
+        .transpose()
+        .map_err(ApiError::bad_request)?
+        .unwrap_or_else(|| row.get("label"));
+    let plan: String = request
+        .plan
+        .as_deref()
+        .map(account_desk_protocol::validate_plan)
+        .transpose()
+        .map_err(ApiError::bad_request)?
+        .unwrap_or_else(|| row.get("plan"));
+    let current_revision: i64 = row.get("revision");
+    let current_key_version: Option<i64> = row.get("key_version");
+    let (revision, key_version, secret_nonce, secret_ciphertext) = match &request.secret {
+        Some(secret) => {
+            if request.base_revision != Some(current_revision.max(0) as u64) {
+                return Err(ApiError::conflict("账号凭据已被其他成员更新，请先刷新。"));
+            }
+            let next_key_version = request
+                .key_version
+                .ok_or_else(|| ApiError::bad_request("缺少 keyVersion。"))?;
+            if current_key_version.is_some_and(|v| v > i64::from(next_key_version)) {
+                return Err(ApiError::conflict("密钥版本已更新，请先刷新团队设置。"));
+            }
+            (
+                current_revision + 1,
+                Some(next_key_version as i64),
+                Some(secret.nonce.clone()),
+                Some(secret.ciphertext.clone()),
+            )
+        }
+        None => {
+            if request
+                .key_version
+                .is_some_and(|value| Some(i64::from(value)) != current_key_version)
+            {
+                return Err(ApiError::bad_request(
+                    "keyVersion 变更必须同时提供新的加密凭据。",
+                ));
+            }
+            (
+                current_revision,
+                current_key_version,
+                row.get("secret_nonce"),
+                row.get("secret_ciphertext"),
+            )
+        }
+    };
+    let identity_key: Option<String> = request
+        .identity_key
+        .clone()
+        .or_else(|| row.get("identity_key"));
+    let updated = sqlx::query(
+        "UPDATE accounts
+         SET label = ?1, plan = ?2, updated_at = ?3, revision = ?4,
+             key_version = ?5, identity_key = ?6, secret_nonce = ?7, secret_ciphertext = ?8
+         WHERE remote_id = ?9 AND team_id = ?10 AND deleted_at IS NULL AND revision = ?11",
+    )
+    .bind(&label)
+    .bind(&plan)
+    .bind(now)
+    .bind(revision)
+    .bind(key_version)
+    .bind(identity_key.as_deref())
+    .bind(secret_nonce.as_deref())
+    .bind(secret_ciphertext.as_deref())
+    .bind(remote_id)
+    .bind(team_id)
+    .bind(current_revision)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::conflict("账号已被其他成员更新，请先刷新。"));
+    }
+    let payload = json!({
+        "remoteId": remote_id,
+        "label": label,
+        "plan": plan,
+        "revision": revision,
+        "updatedAt": now,
+    });
+    let event = insert_event_tx(
+        &mut tx,
+        team_id,
+        "account.updated",
+        Some(remote_id),
+        payload,
+        now,
+    )
+    .await?;
+    let view_row = sqlx::query(&format!("{ACCOUNT_SELECT} AND a.remote_id = ?3"))
+        .bind(team_id)
+        .bind(false)
+        .bind(remote_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let view = view_row
+        .map(|row| row_to_account(row, false, Some(requester_id)))
+        .transpose()?
+        .ok_or_else(|| ApiError::not_found("账号不存在。"))?;
+    tx.commit().await?;
+    Ok((view, event))
+}
+
+pub async fn admin_delete_account(
+    pool: &SqlitePool,
+    team_id: &str,
+    remote_id: &str,
+) -> Result<bool, String> {
+    match delete_account(pool, team_id, None, remote_id, now_seconds()).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => Ok(false),
+        Err(error) => Err(error.message),
+    }
+}
+
+pub async fn delete_account(
+    pool: &SqlitePool,
+    team_id: &str,
+    member: Option<&crate::auth::AuthUser>,
+    remote_id: &str,
+    now: i64,
+) -> Result<EventView, ApiError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query(
+        "SELECT owner_user_id FROM accounts
+         WHERE remote_id = ?1 AND team_id = ?2 AND deleted_at IS NULL",
+    )
+    .bind(remote_id)
+    .bind(team_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::not_found("账号不存在。"))?;
+    if let Some(user) = member {
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT u.role FROM users u JOIN devices d ON u.id=d.user_id
+             WHERE u.id=?1 AND u.team_id=?2 AND d.id=?3 AND u.disabled=0 AND d.revoked_at IS NULL",
+        )
+        .bind(&user.id)
+        .bind(team_id)
+        .bind(&user.device_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match role.as_deref() {
+            Some("admin" | "owner") => {}
+            Some("member") if row.get::<String, _>("owner_user_id") == user.id => {}
+            _ => return Err(ApiError::forbidden()),
+        }
+    }
+    sqlx::query("UPDATE accounts SET deleted_at = ?1 WHERE remote_id = ?2")
+        .bind(now)
+        .bind(remote_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO admin_log(team_id,action,actor,target,created_at)
+                 VALUES (?1,'account.deleted',?2,?3,?4)",
+    )
+    .bind(team_id)
+    .bind(member.map_or("cli", |user| user.id.as_str()))
+    .bind(remote_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    let event = insert_event_tx(
+        &mut tx,
+        team_id,
+        "account.deleted",
+        Some(remote_id),
+        json!({ "remoteId": remote_id }),
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(event)
+}
+
+pub async fn insert_observations(
+    pool: &SqlitePool,
+    team_id: &str,
+    user_id: &str,
+    user_name: &str,
+    uploads: &[ObservationUpload],
+    now: i64,
+) -> Result<Vec<EventView>, ApiError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut events = Vec::with_capacity(uploads.len());
+    for upload in uploads {
+        let exists: Option<String> = sqlx::query_scalar(
+            "SELECT remote_id FROM accounts
+             WHERE remote_id = ?1 AND team_id = ?2 AND deleted_at IS NULL",
+        )
+        .bind(&upload.account_id)
+        .bind(team_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if exists.is_none() {
+            return Err(ApiError::not_found(format!(
+                "共享账号 {} 不存在。",
+                upload.account_id
+            )));
+        }
+        let quota_json = upload
+            .quota
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(ApiError::internal)?;
+        let result = sqlx::query(
+            "INSERT INTO observations
+             (team_id, account_id, user_id, observed_at, plan, availability, state,
+              quota_json, online_verified_at, received_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             WHERE NOT EXISTS (SELECT 1 FROM observations WHERE account_id=?2 AND observed_at=?4
+               AND user_id=?3 AND team_id=?1 AND plan=?5 AND availability=?6 AND state=?7
+               AND quota_json IS ?8 AND online_verified_at IS ?9)",
+        )
+        .bind(team_id)
+        .bind(&upload.account_id)
+        .bind(user_id)
+        .bind(upload.observed_at)
+        .bind(upload.plan.trim())
+        .bind(&upload.availability)
+        .bind(&upload.state)
+        .bind(quota_json)
+        .bind(upload.online_verified_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            continue;
+        }
+        let view = ObservationView {
+            observed_at: upload.observed_at,
+            plan: upload.plan.trim().to_owned(),
+            availability: upload.availability.clone(),
+            state: upload.state.clone(),
+            quota: upload.quota.clone(),
+            online_verified_at: upload.online_verified_at,
+            source_user: user_name.to_owned(),
+        };
+        let event = insert_event_tx(
+            &mut tx,
+            team_id,
+            "observation.updated",
+            Some(&upload.account_id),
+            json!({ "accountId": upload.account_id, "observation": view }),
+            now,
+        )
+        .await?;
+        events.push(event);
+    }
+    tx.commit().await?;
+    Ok(events)
+}
+
+pub async fn list_events(
+    pool: &SqlitePool,
+    team_id: &str,
+    since: i64,
+    limit: i64,
+) -> Result<Vec<EventView>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, kind, account_id, payload_json, created_at
+         FROM events WHERE team_id = ?1 AND id > ?2
+         ORDER BY id ASC LIMIT ?3",
+    )
+    .bind(team_id)
+    .bind(since)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| EventView {
+            id: row.get("id"),
+            kind: row.get("kind"),
+            account_id: row.get("account_id"),
+            payload: serde_json::from_str(row.get::<&str, _>("payload_json"))
+                .unwrap_or(Value::Null),
+            created_at: row.get("created_at"),
+        })
+        .collect())
+}
+
+async fn insert_event_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    team_id: &str,
+    kind: &str,
+    account_id: Option<&str>,
+    payload: Value,
+    now: i64,
+) -> Result<EventView, sqlx::Error> {
+    let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "null".into());
+    let result = sqlx::query(
+        "INSERT INTO events (team_id, kind, account_id, payload_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(team_id)
+    .bind(kind)
+    .bind(account_id)
+    .bind(&payload_json)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(EventView {
+        id: result.last_insert_rowid(),
+        kind: kind.to_owned(),
+        account_id: account_id.map(str::to_owned),
+        payload,
+        created_at: now,
+    })
+}
+
+pub async fn retention(pool: &SqlitePool, retention_days: u32) -> Result<(), sqlx::Error> {
+    let now = now_seconds();
+    let observation_cutoff = now.saturating_sub(i64::from(retention_days) * 86_400);
+    let event_cutoff = now.saturating_sub(30 * 86_400);
+    let tombstone_cutoff = now.saturating_sub(30 * 86_400);
+    sqlx::query(
+        "DELETE FROM observations
+         WHERE observed_at < ?1
+           AND id != (SELECT recent.id FROM observations recent
+              WHERE recent.account_id = observations.account_id
+              ORDER BY recent.observed_at DESC, recent.id DESC LIMIT 1)",
+    )
+    .bind(observation_cutoff)
+    .execute(pool)
+    .await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "UPDATE teams SET event_floor=MAX(event_floor,COALESCE(
+        (SELECT MAX(id) FROM events WHERE events.team_id=teams.id AND created_at < ?1),0))",
+    )
+    .bind(event_cutoff)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM events WHERE created_at < ?1")
+        .bind(event_cutoff)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM admin_log WHERE created_at < ?1")
+        .bind(event_cutoff)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    sqlx::query(
+        "DELETE FROM observations WHERE account_id IN (
+            SELECT remote_id FROM accounts
+            WHERE deleted_at IS NOT NULL AND deleted_at < ?1
+         )",
+    )
+    .bind(tombstone_cutoff)
+    .execute(pool)
+    .await?;
+    sqlx::query("DELETE FROM accounts WHERE deleted_at IS NOT NULL AND deleted_at < ?1")
+        .bind(tombstone_cutoff)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn health(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1").execute(pool).await?;
+    Ok(())
+}

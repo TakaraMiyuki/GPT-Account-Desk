@@ -1,0 +1,69 @@
+# Account Desk Team Sync Server
+
+Team sync server for Account Desk: accounts, latest status/quota, events, SSE, and optional end-to-end encrypted credential bundles. The server never receives plaintext passwords, TOTP seeds, notes, or full email addresses; credential bundles are opaque ciphertext encrypted with a team key that never leaves clients.
+
+## Requirements
+
+- Rust 1.100+
+- SQLite (bundled through `sqlx`)
+- For production: HTTPS reverse proxy (Caddy) and a non-root systemd service
+
+## Quick start
+
+Run these commands in `server/`. For a local test, set `database` to a writable path such as `./team.sqlite`. Replace `TEAM_UUID` with the ID printed by `team-create`.
+
+```bash
+cp deploy/server.toml.example server.toml
+# edit server.toml, generate token_pepper with: openssl rand -hex 32
+
+cargo run -- --config server.toml admin team-create --name "My Team"
+cargo run -- --config server.toml admin token-create --team TEAM_UUID --name "Alice"
+cargo run -- --config server.toml admin account-list --team TEAM_UUID
+cargo run -- --config server.toml serve
+```
+
+The token is printed once. Store it in the Account Desk client; it is only stored as an HMAC on the server.
+
+Health check: `curl http://127.0.0.1:8787/healthz`
+
+## API (v1)
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/v1/team` | team and member identity, role, capabilities, current markers and event floor |
+| PUT | `/v1/me/usage` | replace the caller's last login selection without excluding other members |
+| POST | `/v1/accounts/secrets` | fetch selected encrypted revisions |
+| PATCH | `/v1/me` | update the caller's display name |
+| POST | `/v1/accounts` | create shared account metadata + optional encrypted bundle |
+| PATCH | `/v1/accounts/{id}` | update metadata/identity/encrypted bundle (revision-checked) |
+| GET | `/v1/accounts` | snapshot with latest observation; `?include=secret` adds ciphertext |
+| DELETE | `/v1/accounts/{id}` | owner/admin tombstone |
+| POST | `/v1/observations` | batch status/quota (latest wins) |
+| GET | `/v1/events?since=` | polling fallback |
+| GET | `/v1/stream` | SSE (`Last-Event-ID`, heartbeat) |
+| GET | `/healthz` | health |
+
+All authenticated requests use `Authorization: Bearer <token>`. Request bodies reject unknown fields; observations never contain credentials. See [docs/API.md](docs/API.md).
+
+## Security model (Phase 3)
+
+- The server sees masked labels, plan, connection state, quota, timestamps, and opaque credential ciphertext.
+- It never sees `password`, `totp`, `notes`, full email, `user_id`, or local Codex profile data in plaintext. The team key used for AES-256-GCM is held only by clients and is never sent to the server.
+- Members can maintain shared account metadata and credentials. Deletion requires the creator with member access or a team admin or owner. Observers and operators only see metadata and observations. See [role details](docs/API.md). Credential bundles use optimistic revision checks.
+- Tokens are stored as HMAC-SHA256 with a server-side pepper.
+- TLS is terminated by Caddy; the service binds `127.0.0.1:8787`.
+- SQLite backups contain metadata and encrypted bundles; still encrypt them at rest.
+
+## Operations
+
+See [docs/DEPLOY.md](docs/DEPLOY.md) for upgrades, systemd, HTTPS options, encrypted backups and restore drills.
+
+## Layout
+
+```text
+crates/protocol/   wire types shared contract (vendor a matching copy in the client)
+crates/server/     Axum app, SQLite, auth, SSE, CLI
+migrations/        schema
+deploy/            systemd, Caddy, backup/deploy scripts
+docs/              API and deployment notes
+```
