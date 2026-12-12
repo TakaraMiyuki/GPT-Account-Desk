@@ -6,7 +6,8 @@ mod sync;
 use crate::{model, vault::Vault, AppState};
 use crypto::{SecretBundle, TeamKey};
 use protocol::{
-    AccountView, EventView, ObservationUpload, Quota, SecretEnvelope, TeamInfo, PROTOCOL_VERSION,
+    AccountView, EventView, ObservationUpload, Quota, SecretEnvelope, TeamInfo,
+    UpdateProfileRequest, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1123,6 +1124,71 @@ pub fn sync_team_now(state: State<AppState>) -> Result<TeamView, String> {
     let mut inner = state.guard()?;
     inner.expire();
     inner.vault()?;
+    state.team.request_sync();
+    Ok(state.team.view())
+}
+
+#[tauri::command]
+pub async fn update_team_display_name(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<TeamView, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+        return Err("团队显示名需为 1-40 个字符且不能包含控制字符。".into());
+    }
+    let (config, token) = {
+        let mut inner = state.guard()?;
+        inner.expire();
+        let generation = inner.generation;
+        let vault = inner.vault()?;
+        state.team.load(vault, generation);
+        let config = state.team.config();
+        if !config.enabled {
+            return Err("团队同步未启用。".into());
+        }
+        let token = state
+            .team
+            .token()
+            .ok_or_else(|| "未配置团队访问令牌。".to_string())?;
+        (config, token)
+    };
+    let base = normalize_server_url(&config.server_url)?;
+    let request = UpdateProfileRequest {
+        name: name.to_owned(),
+    };
+    let response = http_client()?
+        .patch(format!("{base}/v1/me"))
+        .bearer_auth(token.as_str())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(&request).map_err(|_| "无法编码团队显示名请求。".to_string())?)
+        .send()
+        .await
+        .map_err(|error| format!("更新团队显示名失败: {error}"))?;
+    match response.status() {
+        reqwest::StatusCode::OK => {}
+        reqwest::StatusCode::UNAUTHORIZED => {
+            return Err("团队访问令牌已失效，请在设置中重新填写。".into())
+        }
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+            return Err("团队服务器不支持修改显示名，请先升级服务器。".into())
+        }
+        reqwest::StatusCode::BAD_REQUEST => {
+            return Err("显示名不符合服务器要求，请检查长度和字符。".into())
+        }
+        status => return Err(format!("更新团队显示名失败: HTTP {status}")),
+    }
+    let body = response
+        .text()
+        .await
+        .map_err(|_| "无法读取团队服务器响应。".to_string())?;
+    let info: TeamInfo = serde_json::from_str(&body)
+        .map_err(|_| "团队服务器返回了无法识别的成员信息。".to_string())?;
+    if info.team_id != config.team_id {
+        return Err("访问令牌与团队 ID 不匹配。".into());
+    }
+    state.team.set_team_info(&info);
+    state.team.mark_connected();
     state.team.request_sync();
     Ok(state.team.view())
 }

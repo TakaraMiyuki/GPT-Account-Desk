@@ -419,6 +419,19 @@ function App() {
     });
   }
 
+  async function updateTeamDisplayName(name: string) {
+    const started = epoch.current;
+    try {
+      const result = await perform('team-display-name', () => invoke<TeamView>('update_team_display_name', {name}));
+      if (!result || started !== epoch.current) return;
+      applyTeam(result);
+      setNotice({text: '团队显示名已更新。'});
+      return result;
+    } catch (reason) {
+      if (started === epoch.current) setNotice({text: errText(reason), error: true});
+    }
+  }
+
   function deleteTeamAccount(remoteId: string) {
     void run<TeamView>('team-delete-account', () => invoke('delete_team_account', {remoteId}), result => {
       applyTeam(result);
@@ -771,7 +784,8 @@ function App() {
           deleteAccount={deleteTeamAccount}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           teamCard={<TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
-            save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}/>}
+            save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}
+            updateDisplayName={updateTeamDisplayName}/>}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           theme={theme} setTheme={setTheme}
           onSave={settings => run<Unlocked>('settings', () => invoke('save_settings', {settings}),

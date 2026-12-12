@@ -57,6 +57,7 @@ AAD = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision 
 - 客户端用凭据包 SHA-256 指纹判断本地是否修改；远端更新时只覆盖“本地干净”的账号。
 - 冲突在团队页提供“采用团队版本 / 保留本地并上传”；后者以服务器当前 revision 为 base 上传。
 - 共享账号创建者可以在团队页删除服务器记录；`canDelete` 由服务端按请求者 owner 计算。
+- 团队显示名可自助修改；显示名只影响展示，权限/加密身份仍使用不可变用户 UUID。
 - keyVersion 升级自动重新加密；更换团队密钥字节会改变身份别名，旧记录用 admin `account-delete` 清理。
 
 ## API
@@ -64,6 +65,7 @@ AAD = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | GET | `/v1/team` | 连接测试，协议 v2 |
+| PATCH | `/v1/me` | 修改自己的团队显示名 |
 | POST | `/v1/accounts` | 创建账号（可带 identityKey/keyVersion/密文） |
 | PATCH | `/v1/accounts/{id}` | 更新元数据/身份/密文（CAS） |
 | GET | `/v1/accounts?include=secret` | 快照；include=secret 才返回密文 |

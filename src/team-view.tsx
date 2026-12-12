@@ -3,7 +3,7 @@ import {
   ShieldCheck, Trash2, UserRoundPlus, Users,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import {
   connectionLabels, formatDate, planName, plans, statusFilterLabels, type Account, type TeamAccount, type TeamEvent,
   type TeamObservation, type TeamQuota, type TeamView,
@@ -310,11 +310,12 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
   </div>;
 }
 
-export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion}: {
+export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion, updateDisplayName}: {
   view?: TeamView; accounts: Account[]; busy: string;
   save: (input: TeamConfigInput) => Promise<TeamView | undefined>;
   test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>;
   setExclusion: (id: string, excluded: boolean) => void;
+  updateDisplayName: (name: string) => Promise<TeamView | undefined>;
 }) {
   const team = view ?? emptyTeam;
   const [enabled, setEnabled] = useState(team.enabled);
@@ -329,6 +330,14 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   const [consent, setConsent] = useState(false);
   const [importConsent, setImportConsent] = useState(false);
   const [keyConfirm, setKeyConfirm] = useState(false);
+  const [displayName, setDisplayName] = useState(team.userName ?? '');
+  const [nameDirty, setNameDirty] = useState(false);
+  const [updatingName, setUpdatingName] = useState(false);
+  const [nameMessage, setNameMessage] = useState('');
+  const [nameError, setNameError] = useState('');
+  useEffect(() => {
+    if (!nameDirty) setDisplayName(team.userName ?? '');
+  }, [team.userName, nameDirty]);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<TeamTestResult>();
@@ -337,7 +346,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   const consentRequired = enabled && !team.enabled;
   const importConsentRequired = autoImport && !team.autoImport;
   const hasTeamKey = team.credentialsConfigured || !!teamKey.trim();
-  const working = !!busy || testing || saving;
+  const working = !!busy || testing || saving || updatingName;
 
   async function check() {
     if (!serverUrl.trim() || !teamId.trim()) { setError('请填写服务器地址和团队 ID。'); return; }
@@ -371,6 +380,20 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
     } catch {
       setError('无法自动复制，请手动选中密钥文本并复制。');
     }
+  }
+
+  async function updateName() {
+    if (!displayName.trim()) { setNameError('团队显示名不能为空。'); return; }
+    setUpdatingName(true); setNameError(''); setNameMessage('');
+    try {
+      const result = await updateDisplayName(displayName.trim());
+      if (!result) { setNameError('显示名未更新，请查看右下角提示。'); return; }
+      setDisplayName(result.userName ?? displayName.trim());
+      setNameDirty(false);
+      setNameMessage('团队显示名已更新。');
+    } catch (reason) {
+      setNameError(reason instanceof Error ? reason.message : String(reason));
+    } finally { setUpdatingName(false); }
   }
 
   async function submit() {
@@ -446,6 +469,17 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
       <label className="checkbox-text"><input type="checkbox" checked={keyConfirm} disabled={working}
         onChange={event => setKeyConfirm(event.target.checked)}/>我已复制并安全保存团队密钥，并已准备好分发给团队成员</label>
     </div>}
+
+    <div className="team-display-name">
+      <label className="field"><span>团队显示名</span><input value={displayName} maxLength={40}
+        placeholder="例如 小明" disabled={working || !team.configured}
+        onChange={event => { setDisplayName(event.target.value); setNameDirty(true); setNameError(''); setNameMessage(''); }}/></label>
+      <Button disabled={working || !team.configured || !displayName.trim()} onClick={() => void updateName()}>
+        {updatingName ? '更新中…' : '更新显示名'}</Button>
+    </div>
+    <p className="team-key-note">显示名只影响团队页、共享者和观测来源的展示，不改变成员 ID、token、权限或凭据加密。</p>
+    {nameMessage && <p className="team-form-note">{nameMessage}</p>}
+    {nameError && <p className="form-error" role="alert">{nameError}</p>}
 
     <label className="settings-row"><span className="path-info"><strong>共享全部账号</strong>
       <small>排除列表中的账号始终不会上传。关闭后本机账号不会上传，团队中已有的共享记录仍会保留。</small></span>

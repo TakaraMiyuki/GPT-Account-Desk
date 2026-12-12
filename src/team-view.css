@@ -130,3 +130,7 @@
 
 [data-page="team"] .team-account-meta .team-delete-button {margin-inline-start:auto;min-height:26px;font-size:11px;padding:2px 8px;}
 [data-page="team"] .team-account-meta .team-delete-button svg {flex:none;}
+
+.settings-team .team-display-name {display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;margin:2px 0 6px;}
+.settings-team .team-display-name .field {flex:1;min-width:180px;font-size:12px;}
+.settings-team .team-display-name .button {flex:none;min-height:32px;font-size:11px;}

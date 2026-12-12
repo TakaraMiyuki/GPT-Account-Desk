@@ -139,6 +139,7 @@ API（`/v1`，camelCase）：
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | GET | `/v1/team` | 测试连接，返回 team/user/protocol v2 |
+| PATCH | `/v1/me` | 成员自助修改团队显示名（仅展示） |
 | POST | `/v1/accounts` | 创建共享账号（可带 identityKey/keyVersion/密文） |
 | PATCH | `/v1/accounts/{id}` | 更新元数据/身份/密文；密文必须带 baseRevision |
 | GET | `/v1/accounts?include=secret` | 快照；include=secret 才返回密文 |
@@ -314,6 +315,7 @@ VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 
 **客户端**
 
 - 独立 sidecar，不改 vault schema；token/团队密钥 sealed。
+- 成员可自助修改团队显示名；权限仍按不可变用户 UUID，显示名不参与鉴权/加密。
 - 默认关闭；启用/自动导入分别同意；全局共享 + 排除。
 - 5 秒轮询；20 秒上传；锁定立即停止并清空敏感内存。
 - 团队页：状态、额度、来源、新账号动态、待解决冲突。
@@ -335,8 +337,9 @@ VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 
 | 客户端团队模块 | **16 个测试**：密文/AAD、上传无明文、自动导入、冲突不覆盖、删除不复活、key version rekey、强制本地上传 |
 | 客户端 `dev.ps1 -Task Build` | 成功（Windows x64 release） |
 | Team E2E 冒烟 | **PASS**：密文上传、自动导入、冲突“采用团队版本”、密码解密断言、请求无明文泄漏 |
-| TeamLive 冒烟 | **PASS**：真实 Windows 客户端 → Funnel → VPS → 解密自动导入 `live@example.com` |
-| 服务器 `cargo test` | **3 protocol + 8 API**：密文/identity/revision、tombstone 拒绝重建、SSE 跨团队隔离 |
+| TeamLive 冒烟 | **PASS**：真实 Windows 客户端 → Funnel → VPS → 解密自动导入 → 团队删除 |
+| 显示名 UI 验证 | **PASS**：客户端改名 → 团队页显示新名字 → 恢复原名 |
+| 服务器 `cargo test` | **3 protocol + 9 API**：密文/identity/revision、tombstone 拒绝重建、SSE 跨团队隔离、显示名权限 |
 | 服务器 fmt / clippy | `cargo fmt --check`、`cargo clippy -D warnings` 通过 |
 
 冒烟证据：`.qa/desktop-*` 下的 `team-sync.png` 和 `team-mock-requests.jsonl`（断言请求中不含 password/TOTP/完整邮箱/备注）。
