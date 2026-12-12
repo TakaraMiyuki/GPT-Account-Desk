@@ -333,15 +333,51 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     temp.write_all(bytes)
         .and_then(|_| temp.as_file().sync_all())
         .map_err(|_| "无法写入加密文件。")?;
-    temp.persist(path)
-        .map_err(|_| "无法替换目标文件，请确认文件未被占用。")?;
-    Ok(())
+    // A Windows reader may briefly hold the destination without FILE_SHARE_DELETE.
+    // Retry the same flushed file, preserving atomic replacement and the old data.
+    let mut delays = [10, 25, 50, 100].into_iter();
+    loop {
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                if cfg!(windows) && matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) {
+                    if let Some(ms) = delays.next() {
+                        temp = error.file;
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        continue;
+                    }
+                }
+                return Err("无法替换目标文件，请确认文件未被占用。".into());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{AccountInput, Availability, Plan, Rebind, TwoFactor};
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_save_tolerates_a_brief_windows_reader() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("team-state.cache");
+        write_atomic(&path, b"old").unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(reader);
+        });
+        write_atomic(&path, b"new").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    }
 
     #[test]
     fn idle_lock_can_be_disabled() {

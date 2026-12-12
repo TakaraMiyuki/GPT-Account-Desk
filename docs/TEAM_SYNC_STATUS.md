@@ -90,7 +90,8 @@ Account Desk 原本是本地优先的 Windows 账号管理工具：账号、密�
 | `protocol.rs` | v2 wire 类型：TeamInfo、AccountView、Observation、SecretEnvelope、Event 等 |
 | `crypto.rs` | TeamKey、HKDF 子密钥、身份 HMAC、UUIDv5 remoteId、AES-GCM 凭据包、指纹 |
 | `secrets.rs` | 加密 sidecar（token/team key/state links）、掩码邮箱、remoteId 辅助 |
-| `sync.rs` | 后台 supervisor：上传、轮询、自动导入、冲突检测、SSE 预留 |
+| `sync.rs` | 后台调度、上传、轮询、自动导入、冲突检测 |
+| `stream.rs` | SSE 订阅、合并通知、锁库时取消订阅 |
 | `mod.rs` | 配置/状态/命令：读取团队视图、保存配置、测试连接、排除、冲突处理 |
 
 持久化采用独立 sidecar，不改 vault schema：
@@ -104,7 +105,7 @@ Account Desk 原本是本地优先的 Windows 账号管理工具：账号、密�
 后台 supervisor 只在 vault 解锁时运行：
 
 1. 请求之间及写入结果前检查账号库和团队设置是否仍有效。锁定时清空缓存，旧请求的返回值不写入新会话。
-2. 每 5 秒轮询。每轮先核对团队 ID 和协议版本，每 20 秒或收到 `request_sync` 时先拉取完整账号列表再上传变化。
+2. 支持 `teamStreamV1` 时按 SSE 通知拉取，每 60 秒核对一次。旧服务端或断流时每 5 秒轮询，每 20 秒检查上传。普通编辑约 1–2 秒合并，网络恢复和手动刷新立即请求同步。每轮先核对团队 ID 和协议版本，再按需拉取，上传前核对完整账号列表。
 3. 上传完成后把 `AccountView` 写入内存缓存（剥离 secret）；轮询后同样剥离 secret 再进 `TeamView`。
 4. 锁定时保留磁盘 sidecar，解锁后按 generation 重新加载。旧格式可继续读取，重新保存团队设置后将凭据绑定到服务器地址和团队 ID。
 
@@ -219,12 +220,13 @@ vault accounts
   → 批量 POST observations（仅上传与本地账号邮箱匹配的实际观测）
 ```
 
-轮询与自动导入：
+接收通知或轮询后的自动导入流程
 
 ```text
 GET /v1/team → 校验团队与协议版本
-  → GET /v1/events?since → 有事件、缓存为空、开启自动导入或本轮需要上传
-  → GET /v1/accounts?include=secret（仅自动导入 + 团队密钥）
+  → 仅登录标记变化 → 刷新团队信息后结束
+  → GET /v1/events?since → 有事件、游标过期、缓存为空或需要核对快照时拉取账号列表
+  → 有权限且开启自动导入并配置团队密钥 → 按修订批量取密文，旧版回退到 include=secret
   → 缓存剥离 secret
   → auto_import:
       新身份 + 有密文 → 解密 → 新建本地账号（编号取下一个空闲值，link 为空）

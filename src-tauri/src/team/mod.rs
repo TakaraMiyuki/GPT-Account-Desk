@@ -1,6 +1,7 @@
 mod crypto;
 mod protocol;
 mod secrets;
+mod stream;
 mod sync;
 pub mod usage;
 
@@ -15,7 +16,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Mutex,
     },
     time::Duration,
@@ -78,6 +79,7 @@ pub struct TeamStatus {
     pub usage_supported: bool,
     pub retry_at: Option<u64>,
     pub sync_ms: Option<u64>,
+    pub streaming: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -134,6 +136,7 @@ pub struct TeamView {
     pub usage_links: HashMap<Uuid, String>,
     pub retry_at: Option<u64>,
     pub sync_ms: Option<u64>,
+    pub streaming: bool,
     pub accounts: Vec<AccountView>,
     pub events: Vec<EventView>,
     pub conflicts: Vec<TeamConflict>,
@@ -207,7 +210,8 @@ pub struct TeamSync {
     accounts: Mutex<Vec<AccountView>>,
     events: Mutex<VecDeque<EventView>>,
     conflicts: Mutex<HashMap<Uuid, ConflictState>>,
-    epoch: AtomicU64,
+    epoch: tokio::sync::watch::Sender<u64>,
+    dirty: AtomicBool,
     generation: Mutex<Option<u64>>,
     request: AtomicBool,
     storage_failed: AtomicBool,
@@ -231,7 +235,8 @@ impl TeamSync {
             accounts: Mutex::new(Vec::new()),
             events: Mutex::new(VecDeque::new()),
             conflicts: Mutex::new(HashMap::new()),
-            epoch: AtomicU64::new(0),
+            epoch: tokio::sync::watch::channel(0).0,
+            dirty: AtomicBool::new(false),
             generation: Mutex::new(None),
             request: AtomicBool::new(false),
             storage_failed: AtomicBool::new(false),
@@ -281,7 +286,14 @@ impl TeamSync {
 
     // Mutations under AppState::guard invalidate pending network responses.
     pub(crate) fn invalidate(&self) {
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.epoch.send_modify(|n| *n = n.wrapping_add(1));
+        if let Ok(mut status) = self.status.lock() {
+            status.streaming = false;
+        }
+    }
+
+    pub fn account_changed(&self) {
+        self.dirty.store(true, Ordering::Release);
     }
 
     pub fn request_sync(&self) {
@@ -330,6 +342,7 @@ impl TeamSync {
             role: status.role,
             retry_at: status.retry_at,
             sync_ms: status.sync_ms,
+            streaming: status.streaming,
             usage: status.usage,
             usage_supported: status.usage_supported,
             usage_links: self
@@ -399,6 +412,7 @@ impl TeamSync {
         }
         *current = Some(generation);
         drop(current);
+        self.invalidate();
 
         self.storage_failed.store(false, Ordering::Relaxed);
         self.sent_observations
@@ -455,6 +469,8 @@ impl TeamSync {
     }
 
     pub fn stop(&self) {
+        self.invalidate();
+        self.dirty.store(false, Ordering::Release);
         if let Ok(mut generation) = self.generation.lock() {
             *generation = None;
         }
@@ -1207,19 +1223,23 @@ fn convert_quota(quota: &crate::quota::Quota) -> Option<Quota> {
 }
 
 pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+    client_builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| "无法初始化团队同步网络。".to_string())
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
     #[allow(unused_mut)]
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
         .user_agent(format!("AccountDesk/{}", env!("CARGO_PKG_VERSION")));
     #[cfg(test)]
     {
         builder = builder.no_proxy();
     }
     builder
-        .build()
-        .map_err(|_| "无法初始化团队同步网络。".to_string())
 }
 
 fn normalize_server_url(value: &str) -> Result<String, String> {
