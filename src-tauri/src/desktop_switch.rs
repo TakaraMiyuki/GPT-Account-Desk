@@ -24,6 +24,7 @@ pub async fn switch_desktop_account(
     if window.label() != "main" {
         return Err("请在账号详情中发起换号。".into());
     }
+    let _desktop = state.reserve_desktop()?;
     let (email, browser, generation) = {
         let mut inner = state.guard()?;
         let vault = inner.vault()?;

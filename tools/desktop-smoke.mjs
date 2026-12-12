@@ -209,6 +209,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
 const fs = require('node:fs');
 if (process.argv.includes('-c') || process.env.CODEX_HOME !== process.cwd()) process.exit(1);
 fs.appendFileSync('local-launches.txt','x');
+if (fs.existsSync('hold-check') && !fs.existsSync('check-running')) {
+  fs.writeFileSync('check-running','1');
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (let i=0; i<300 && !fs.existsSync('release-check'); i++) Atomics.wait(wait,0,0,25);
+}
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const {id,method,params} = JSON.parse(line);
   if (method === 'initialized') return;
@@ -1952,5 +1957,33 @@ assert(!manualDesktop.linkProfile);
 assert.equal(manualDesktop.observed?.quota?.windows[0].usedPercent,17);
 assert.equal(await localStarts(),beforeIdle+'x');
 console.log('PASS: no idle desktop detection and manual quota without a linked profile');
+
+// Keep a local read open while replacing the vault session. A new UI session
+// must not open another CLI or switch the desktop login under the first one.
+const beforeLock = await localStarts();
+await writeFile(join(localHome,'hold-check'),'1');
+await localStatus.click();
+for (let i=0; i<60 && !(await readdir(localHome)).includes('check-running'); i++) await page.waitForTimeout(50);
+assert((await readdir(localHome)).includes('check-running'));
+await button('锁定账号库').click();
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await localStatus.getByText('检测中…',{exact:true}).waitFor();
+assert(await localStatus.isDisabled());
+const rejected = await page.evaluate(async () => {
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  return Promise.all([
+    invoke('local_codex_identity',{force:true}),
+    invoke('switch_desktop_account',{id:'00000000-0000-0000-0000-000000000000'}),
+  ].map(request => request.then(() => false, error => String(error).includes('本机 Codex 正在检测登录或切换账号'))));
+});
+assert.deepEqual(rejected,[true,true]);
+assert.equal(await localStarts(),beforeLock+'x');
+await writeFile(join(localHome,'release-check'),'1');
+await localStatus.getByText('点击检测',{exact:true}).waitFor();
+await localStatus.click();
+await localStatus.getByText('GPT-005',{exact:true}).waitFor();
+assert.equal(await localStarts(),beforeLock+'xx');
+console.log('PASS: local detection and desktop switching stay exclusive across lock and unlock');
 console.log('PASS: account receipts, plan-linked contour avatars, Codex status, review, filters, quick import, overdue days, quota, usage and prices');
 await browser.close();

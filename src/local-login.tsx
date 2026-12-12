@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { Account, Unlocked } from './domain';
 
 type Identity = {email: string; userId: string | null; quotaError?: string | null};
-type Login = Identity | 'idle' | 'signed-out' | 'unavailable' | 'checking';
+type Login = Identity | 'idle' | 'signed-out' | 'unavailable';
 export const LocalAccount = createContext<string | undefined>(undefined);
 
 function matchAccount(accounts: Account[], identity: Identity) {
@@ -22,23 +22,25 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const executable = book?.codexPath;
   const [login, setLogin] = useState<Login>('idle');
   const refresh = useRef(() => {});
+  const pending = useRef(false);
+  const [checking, setChecking] = useState(false);
 
   useEffect(() => {
     setLogin('idle');
     if (generation === undefined || !executable || switching) return;
     let active = true;
-    let pending = false;
     async function check() {
-      if (pending) return;
-      pending = true;
-      setLogin('checking');
+      if (pending.current) return;
+      pending.current = true;
+      setChecking(true);
       try {
         const identity = await invoke<Identity | null>('local_codex_identity', {force: true});
         if (active) setLogin(identity ?? 'signed-out');
       } catch {
         if (active) setLogin('unavailable');
       } finally {
-        pending = false;
+        pending.current = false;
+        setChecking(false);
       }
     }
     // Even account/read with refreshToken=false can cause a managed OAuth refresh.
@@ -50,13 +52,13 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
     };
   }, [generation, executable, switching]);
 
-  const identity = book && executable && !switching && typeof login === 'object' ? login : null;
+  const identity = book && executable && !switching && !checking && typeof login === 'object' ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
-  const label = switching ? '正在切换账号' : identity ? account?.number ?? identity.email
-    : login === 'idle' ? '点击检测' : login === 'signed-out' ? '未登录 ChatGPT' : login === 'unavailable' ? '读取失败' : '检测中…';
+  const label = switching ? '正在切换账号' : checking ? '检测中…' : identity ? account?.number ?? identity.email
+    : login === 'idle' ? '点击检测' : login === 'signed-out' ? '未登录 ChatGPT' : '读取失败';
   const title = identity ? identity.email + (account ? '' : ' · 未匹配台账账号') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
   const status = book && executable && <button type="button" className="local-login-status"
-    title={`本机 Codex · ${title}。点击检测登录账号及额度，Codex 可能会刷新授权。`} onClick={() => refresh.current()} disabled={switching || login === 'checking'}>
+    title={`本机 Codex · ${title}。点击检测登录账号及额度，Codex 可能会刷新授权。`} onClick={() => refresh.current()} disabled={switching || checking}>
     {identity?.quotaError ? <CircleAlert size={13} aria-label="本机额度读取失败"/> : <Monitor size={13}/>} 本机 Codex <span>{label}</span>
   </button>;
   return {accountId: account?.id, status};

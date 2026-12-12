@@ -75,6 +75,7 @@ struct AppState {
     device_token: PathBuf,
     inner: Mutex<Inner>,
     codex_jobs: tokio::sync::Mutex<()>,
+    desktop_job: tokio::sync::Mutex<()>,
     login_attempt: Mutex<Option<PendingLogin>>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
     usage_scan: Mutex<()>,
@@ -134,6 +135,7 @@ impl AppState {
                 codex_exe,
             }),
             codex_jobs: tokio::sync::Mutex::new(()),
+            desktop_job: tokio::sync::Mutex::new(()),
             login_attempt: Mutex::new(None),
             usage_cache: Mutex::new(None),
             usage_scan: Mutex::new(()),
@@ -220,6 +222,14 @@ impl AppState {
                 login.attempt.cancel();
             }
         }
+    }
+
+    // This guard outlives a vault lock/unlock or a remounted title bar. Managed
+    // profiles have their own directories and do not use the desktop login.
+    fn reserve_desktop(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, &'static str> {
+        self.desktop_job
+            .try_lock()
+            .map_err(|_| "本机 Codex 正在检测登录或切换账号，请稍后再试。")
     }
 
     fn profile(&self, id: Uuid) -> PathBuf {
@@ -310,6 +320,7 @@ async fn local_codex_identity(
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<Option<Value>, String> {
+    let _desktop = state.reserve_desktop()?;
     let (executable, generation) = {
         let mut inner = state.guard()?;
         inner.vault()?;
