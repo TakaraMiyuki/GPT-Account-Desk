@@ -147,6 +147,12 @@ pub struct Settings {
     pub lock_minutes: u16,
     pub review_days: u16,
     pub auto_refresh_minutes: u16,
+    #[serde(default = "default_browser_setting")]
+    pub browser: String,
+}
+
+fn default_browser_setting() -> String {
+    "system".into()
 }
 
 impl Default for Settings {
@@ -155,6 +161,7 @@ impl Default for Settings {
             lock_minutes: 5,
             review_days: 30,
             auto_refresh_minutes: 0,
+            browser: default_browser_setting(),
         }
     }
 }
@@ -486,6 +493,10 @@ impl Settings {
         if ![0, 1, 5, 15, 30].contains(&self.lock_minutes)
             || ![7, 14, 30, 60, 90].contains(&self.review_days)
             || ![0, 15, 30, 60].contains(&self.auto_refresh_minutes)
+            || !matches!(
+                self.browser.as_str(),
+                "system" | "firefox" | "edge" | "chrome" | "brave"
+            )
         {
             return Err("设置值超出范围。".into());
         }

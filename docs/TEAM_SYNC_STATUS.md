@@ -333,7 +333,7 @@ VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 
 
 | 检查 | 结果 |
 | --- | --- |
-| 客户端 `dev.ps1 -Task Check` | **41 passed / 1 ignored**（前端 build + fmt + Rust tests） |
+| 客户端 `dev.ps1 -Task Check` | **43 passed / 1 ignored**（前端 build + fmt + Rust tests） |
 | 客户端团队模块 | **16 个测试**：密文/AAD、上传无明文、自动导入、冲突不覆盖、删除不复活、key version rekey、强制本地上传 |
 | 客户端 `dev.ps1 -Task Build` | 成功（Windows x64 release） |
 | Team E2E 冒烟 | **PASS**：密文上传、自动导入、冲突“采用团队版本”、密码解密断言、请求无明文泄漏 |

@@ -182,6 +182,7 @@ export interface Settings {
   lockMinutes: number;
   reviewDays: number;
   autoRefreshMinutes: number;
+  browser: string;
 }
 
 export interface AccountFilters {

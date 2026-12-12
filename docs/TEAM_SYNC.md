@@ -84,7 +84,7 @@ AAD = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision 
 ## 验证
 
 - server：`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（3 protocol + 9 API）。
-- client：`./tools/dev.ps1 -Task Check`（41 passed / 1 ignored）、`-Task Build`、`desktop-smoke.ps1 -Scenario Team`。
+- client：`./tools/dev.ps1 -Task Check`（43 passed / 1 ignored）、`-Task Build`、`desktop-smoke.ps1 -Scenario Team`。
 - Team 冒烟断言：密文上传、自动导入、冲突解决、密码明文断言、请求不含密码/TOTP/完整邮箱/备注。
 - TeamLive 冒烟：真实 Windows 客户端 → Funnel → VPS → 解密自动导入，`live@example.com` 密码断言通过。
 

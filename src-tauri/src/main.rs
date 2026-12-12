@@ -264,6 +264,7 @@ fn snapshot(state: State<AppState>) -> Result<Value, String> {
     let generation = inner.generation;
     if let Some(vault) = inner.current.as_ref() {
         state.team.load(vault, generation);
+        crate::browser::set_preference(&vault.book.settings.browser);
     }
     Ok(state.view(&inner))
 }
@@ -283,6 +284,7 @@ async fn unlock(
             let generation = inner.generation;
             if let Some(vault) = inner.current.as_ref() {
                 state.team.load(vault, generation);
+                crate::browser::set_preference(&vault.book.settings.browser);
             }
             return Ok(json!({"snapshot": state.view(&inner), "warning": null}));
         }
@@ -306,6 +308,7 @@ async fn unlock(
         let generation = inner.generation;
         if let Some(vault) = inner.current.as_ref() {
             state.team.load(vault, generation);
+            crate::browser::set_preference(&vault.book.settings.browser);
         }
         Ok(json!({"snapshot": state.view(&inner), "warning": warning}))
     })
@@ -329,6 +332,7 @@ async fn unlock_device(app: AppHandle) -> Result<Value, String> {
             let generation = inner.generation;
             if let Some(vault) = inner.current.as_ref() {
                 state.team.load(vault, generation);
+                crate::browser::set_preference(&vault.book.settings.browser);
             }
         }
         Ok(state.view(&inner))
@@ -586,7 +590,9 @@ fn save_settings(state: State<AppState>, settings: Settings) -> Result<Value, St
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     book.settings = settings;
+    let browser = book.settings.browser.clone();
     vault.commit(&state.path, book)?;
+    crate::browser::set_preference(&browser);
     vault.activity();
     Ok(state.view(&inner))
 }

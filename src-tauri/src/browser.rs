@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr::{null, null_mut},
+    sync::{Mutex, OnceLock},
 };
 
 #[link(name = "shlwapi")]
@@ -33,6 +34,74 @@ extern "system" {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
+}
+
+static PREFERENCE: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn preference_slot() -> &'static Mutex<String> {
+    PREFERENCE.get_or_init(|| Mutex::new("system".into()))
+}
+
+pub fn set_preference(value: &str) {
+    let value = match value {
+        "firefox" | "edge" | "chrome" | "brave" => value,
+        _ => "system",
+    };
+    if let Ok(mut slot) = preference_slot().lock() {
+        *slot = value.into();
+    }
+}
+
+fn preference() -> String {
+    preference_slot()
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|_| "system".into())
+}
+
+fn known_browser(name: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    match name {
+        "firefox" => {
+            for root in [&program_files, &program_files_x86].into_iter().flatten() {
+                candidates.push(root.join(r"Mozilla Firefox/firefox.exe"));
+            }
+        }
+        "edge" => {
+            for root in [&program_files_x86, &program_files].into_iter().flatten() {
+                candidates.push(root.join(r"Microsoft/Edge/Application/msedge.exe"));
+            }
+        }
+        "chrome" => {
+            for root in [&program_files, &program_files_x86, &local_app_data]
+                .into_iter()
+                .flatten()
+            {
+                candidates.push(root.join(r"Google/Chrome/Application/chrome.exe"));
+            }
+        }
+        "brave" => {
+            for root in [&program_files, &program_files_x86, &local_app_data]
+                .into_iter()
+                .flatten()
+            {
+                candidates.push(root.join(r"BraveSoftware/Brave-Browser/Application/brave.exe"));
+            }
+        }
+        _ => return None,
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn selected_browser() -> Option<PathBuf> {
+    let preference = preference();
+    if preference == "system" {
+        return default_browser();
+    }
+    known_browser(&preference).or_else(default_browser)
 }
 
 fn default_browser() -> Option<PathBuf> {
@@ -133,7 +202,7 @@ fn registry_disables_private_mode(mode: &PrivateMode) -> bool {
 }
 
 fn private_command(url: &str, fresh_window: bool) -> Option<Command> {
-    let executable = default_browser()?;
+    let executable = selected_browser()?;
     let mode = private_mode(&executable)?;
     if registry_disables_private_mode(&mode) {
         return None;
@@ -172,11 +241,21 @@ fn private_command(url: &str, fresh_window: bool) -> Option<Command> {
 }
 
 pub fn open_authorization(url: &str, private_window: bool) -> bool {
-    if !private_window {
-        return open::that_detached(url).is_ok();
+    if private_window {
+        // A direct process call sends the URL as one argument and avoids the shell and ordinary-mode fallback.
+        return private_command(url, false).is_some_and(|mut command| command.spawn().is_ok());
     }
-    // A direct process call sends the URL as one argument and avoids the shell and ordinary-mode fallback.
-    private_command(url, false).is_some_and(|mut command| command.spawn().is_ok())
+    if let Some(executable) = selected_browser() {
+        let mut command = Command::new(executable);
+        command
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        return command.spawn().is_ok();
+    }
+    open::that_detached(url).is_ok()
 }
 
 pub fn open_fresh_private_window(url: &str) -> bool {
@@ -190,6 +269,30 @@ pub fn private_browser_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_browser_preferences() {
+        set_preference("firefox");
+        assert_eq!(preference(), "firefox");
+        set_preference("unknown");
+        assert_eq!(preference(), "system");
+    }
+
+    #[test]
+    fn detects_firefox_when_installed() {
+        if Path::new("C:/Program Files/Mozilla Firefox/firefox.exe").is_file()
+            || Path::new("C:/Program Files (x86)/Mozilla Firefox/firefox.exe").is_file()
+        {
+            set_preference("firefox");
+            let browser = selected_browser().expect("installed Firefox should resolve");
+            assert_eq!(
+                browser.file_name().and_then(|name| name.to_str()),
+                Some("firefox.exe")
+            );
+            assert!(private_browser_available());
+            set_preference("system");
+        }
+    }
 
     #[test]
     fn maps_only_browsers_with_known_private_flags() {
