@@ -10,6 +10,7 @@ import {
 } from './domain';
 import { Button, Modal, Pill } from './ui';
 import { usageSummary } from './team-usage';
+import { TeamAdvanced, sharingPreferences } from './team-advanced';
 import { TeamInvites } from './team-invites';
 import './team-view.css';
 
@@ -24,6 +25,7 @@ export interface TeamConfigInput {
   shareAll: boolean;
   shareUsage: boolean;
   uploadSecrets: boolean;
+  credentialConsent: boolean;
   autoImport: boolean;
   excluded: string[];
 }
@@ -37,9 +39,9 @@ export interface TeamTestInput {
 export type TeamTestResult = {teamName: string; userName: string; protocolVersion: number};
 
 const emptyTeam: TeamView = {
-  enabled: false, configured: false, serverUrl: '', teamId: '', deviceLabel: '', shareAll: false,
-  userId: null, role: '', usage: [], usageSupported: false, usageLinks: {}, shareUsage: true, uploadSecrets: false,
-  autoImport: false, excluded: [], credentialsConfigured: false, keyVersion: 1, connected: false,
+  enabled: false, configured: false, serverUrl: '', teamId: '', deviceLabel: '', shareAll: true,
+  userId: null, role: '', usage: [], usageSupported: false, usageLinks: {}, shareUsage: true, uploadSecrets: true,
+  autoImport: true, excluded: [], credentialsConfigured: false, keyVersion: 1, connected: false,
   lastSyncAt: null, lastError: null, teamName: null, userName: null, accounts: [], events: [], conflicts: [],
 };
 
@@ -350,11 +352,9 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   const [token, setToken] = useState('');
   const [teamKey, setTeamKey] = useState('');
   const [keyVersion, setKeyVersion] = useState(team.keyVersion || 1);
-  const [shareAll, setShareAll] = useState(team.shareAll);
-  const [shareUsage, setShareUsage] = useState(team.shareUsage);
-  const [uploadSecrets, setUploadSecrets] = useState(team.uploadSecrets);
+  const [preferences, setPreferences] = useState(() => sharingPreferences(team));
+  const {shareAll, shareUsage, autoImport, uploadSecrets} = preferences;
   const [mapLocal, setMapLocal] = useState('');
-  const [autoImport, setAutoImport] = useState(team.autoImport);
   const [consent, setConsent] = useState(false);
   const [importConsent, setImportConsent] = useState(false);
   const [keyConfirm, setKeyConfirm] = useState(false);
@@ -373,10 +373,13 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   const [error, setError] = useState('');
   const endpointChanged = serverUrl.trim().replace(/\/+$/, '') !== team.serverUrl || teamId.trim().toLowerCase() !== team.teamId;
   const switchingTeam = team.configured && endpointChanged;
-  const consentRequired = enabled && (!team.enabled || switchingTeam);
-  const importConsentRequired = (autoImport && (!team.autoImport || switchingTeam)) ||
-    (uploadSecrets && (!team.uploadSecrets || switchingTeam || (shareAll && !team.shareAll)));
+  const consentRequired = enabled && (!team.enabled || switchingTeam || (shareAll && !team.shareAll));
   const hasTeamKey = (!endpointChanged && team.credentialsConfigured) || !!teamKey.trim();
+  const receiving = enabled && autoImport && hasTeamKey;
+  const sending = enabled && uploadSecrets && shareAll && hasTeamKey;
+  const newScope = !team.enabled || !team.credentialsConfigured || endpointChanged || !!teamKey.trim();
+  const importConsentRequired = (receiving && (newScope || !team.autoImport)) ||
+    (sending && (newScope || !team.uploadSecrets || !team.shareAll));
   const canRename = enabled && team.enabled && team.configured && !endpointChanged && !token.trim();
   const working = !!busy || testing || saving || updatingName;
 
@@ -437,8 +440,6 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
     if (consentRequired && !consent) { setError('请先阅读并勾选同意共享范围。'); return; }
     if (enabled && (!serverUrl.trim() || !teamId.trim())) { setError('启用团队同步需要填写服务器地址和团队 ID。'); return; }
     if (enabled && (!team.configured || endpointChanged) && !token.trim()) { setError('启用团队同步需要填写访问令牌。'); return; }
-    if ((autoImport || uploadSecrets) && !enabled) { setError('自动导入完整账号需要先启用团队同步。'); return; }
-    if ((autoImport || uploadSecrets) && !hasTeamKey) { setError('自动导入完整账号需要填写或生成团队密钥。'); return; }
     if (importConsentRequired && !importConsent) { setError('请先阅读并勾选同意端到端凭据共享。'); return; }
     if (teamKey.trim() && !keyConfirm) { setError('请先复制并确认已安全保存团队密钥。'); return; }
     setSaving(true); setError(''); setMessage(''); setTestResult(undefined);
@@ -447,13 +448,12 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
         enabled, serverUrl: serverUrl.trim(), teamId: teamId.trim(), deviceLabel: deviceLabel.trim(),
         token: token.trim() ? token.trim() : null,
         teamKey: teamKey.trim() ? teamKey.trim() : null, keyVersion: Math.max(1, Math.trunc(keyVersion) || 1),
-        shareAll, shareUsage, uploadSecrets, autoImport, excluded: team.excluded,
+        ...preferences, credentialConsent: importConsent, excluded: team.excluded,
       });
       if (!result) { setError('保存未完成，请查看右下角提示。'); return; }
       setEnabled(result.enabled); setServerUrl(result.serverUrl); setTeamId(result.teamId);
-      setDeviceLabel(result.deviceLabel); setShareAll(result.shareAll);
-      setShareUsage(result.shareUsage); setUploadSecrets(result.uploadSecrets);
-      setAutoImport(result.autoImport); setKeyVersion(result.keyVersion);
+      setDeviceLabel(result.deviceLabel); setPreferences(sharingPreferences(result));
+      setKeyVersion(result.keyVersion);
       setToken(''); setTeamKey(''); setConsent(false); setImportConsent(false); setKeyConfirm(false);
       setMessage(result.enabled ? '团队同步设置已保存。' : '已关闭团队同步。');
     } catch (reason) {
@@ -470,14 +470,12 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
       <input type="checkbox" role="switch" checked={enabled} disabled={working}
         onChange={event => {
           setEnabled(event.target.checked);
-          if (!event.target.checked) {setAutoImport(false); setUploadSecrets(false);}
           resetConnectionCheck();
         }}/></label>
 
     {consentRequired && <div className="team-consent">
-      <p role="alert">{uploadSecrets && shareAll
-        ? '启用后，除排除列表外的账号会将掩码标签、套餐、状态和额度上传到团队服务器；完整账号凭据只会以团队密钥加密后的密文上传，服务器无法解密。'
-        : '启用后，除排除列表外的账号会将掩码标签、套餐、状态和额度上传到团队服务器；不会上传密码/TOTP/备注/完整邮箱。'}</p>
+      <p role="alert">{shareAll ? '将共享未排除账号的掩码标签、套餐、状态和额度。' : '本机账号不会上传。'}
+        {shareUsage && '确认登录时会同步登录标记。'}{sending ? '完整凭据将加密上传。' : '不会发送完整凭据。'}</p>
       <label className="checkbox-text"><input type="checkbox" checked={consent} disabled={working}
         onChange={event => setConsent(event.target.checked)}/>我已阅读并同意上述共享范围</label>
     </div>}
@@ -524,60 +522,44 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
     {nameMessage && <p className="team-form-note">{nameMessage}</p>}
     {nameError && <p className="form-error" role="alert">{nameError}</p>}
 
-    <label className="settings-row"><span className="path-info"><strong>共享全部账号</strong>
-      <small>排除列表中的账号始终不会上传。关闭后本机账号不会上传，团队中已有的共享记录仍会保留。</small></span>
-      <input type="checkbox" checked={shareAll} disabled={working}
-        onChange={event => setShareAll(event.target.checked)}/></label>
+    {enabled && !hasTeamKey && (autoImport || (uploadSecrets && shareAll)) &&
+      <p className="team-key-note">未配置团队密钥，暂不收发完整凭据。配置密钥并确认共享范围后生效。</p>}
 
-    <label className="settings-row"><span className="path-info"><strong>同步我的登录标记</strong>
-      <small>确认登录后标记团队账号，直到下次切换。切到已排除或未关联的账号只清除旧标记。关闭后停止上报，已发出的标记保留。</small></span>
-      <input type="checkbox" role="switch" checked={shareUsage} disabled={working || !enabled}
-        onChange={event => setShareUsage(event.target.checked)}/></label>
+    <TeamAdvanced value={preferences} hasKey={hasTeamKey} disabled={working}
+      change={next => {setPreferences(next); setConsent(false); setImportConsent(false); setMessage(''); setError('');}}>
+      <div className="team-exclusions">
+        <div className="team-exclusions-heading"><strong>排除账号</strong><span>{team.excluded.length} 个已排除</span></div>
+        {accounts.length ? <ul className="team-exclusion-list">{accounts.map(account => {
+          const excluded = team.excluded.includes(account.id);
+          return <li key={account.id}><label className="checkbox-text">
+            <input type="checkbox" checked={excluded} disabled={working}
+              onChange={event => setExclusion(account.id, event.target.checked)}/>
+            <span>{account.number} · {account.email}</span></label></li>;
+        })}</ul> : <p className="team-exclusions-empty">暂无本地账号。</p>}
+        <p className="team-exclusions-note">勾选即从共享中排除，取消勾选即恢复。排除状态会立即保存。</p>
+      </div>
+      {team.enabled && team.usageSupported && team.accounts.length > 0 && !endpointChanged &&
+        <div className="team-settings-fields team-setup-grid">
+          <label className="field"><span>本机账号</span>
+            <select value={mapLocal} disabled={working} onChange={event => setMapLocal(event.target.value)}>
+              <option value="">默认自动关联，按需选择账号</option>
+              {accounts.filter(a => !team.excluded.includes(a.id)).map(a => <option value={a.id} key={a.id}>{a.number} · {a.email}</option>)}
+            </select></label>
+          <label className="field"><span>登录标记对应的团队记录</span>
+            <select value={team.usageLinks[mapLocal] ?? ''} disabled={working || !mapLocal || team.excluded.includes(mapLocal)}
+              onChange={event => setUsageLink(mapLocal, event.target.value || null)}>
+              <option value="">自动关联</option>
+              {team.accounts.map(a => <option key={a.remoteId} value={a.remoteId}>{a.label} · {a.owner} · {a.remoteId.slice(0,8)}</option>)}
+            </select></label>
+          <p className="team-key-note span-two">默认自动匹配团队记录。手动关联立即保存，仅影响登录标记，不会更改账号或凭据。</p>
+        </div>}
+    </TeamAdvanced>
 
-    {team.enabled && team.usageSupported && team.accounts.length > 0 && !endpointChanged &&
-      <div className="team-settings-fields team-setup-grid">
-        <label className="field"><span>本机账号</span>
-          <select value={mapLocal} disabled={working} onChange={event => setMapLocal(event.target.value)}>
-            <option value="">选择需要手动关联的账号</option>
-            {accounts.filter(a => !team.excluded.includes(a.id)).map(a => <option value={a.id} key={a.id}>{a.number} · {a.email}</option>)}
-          </select></label>
-        <label className="field"><span>登录标记对应的团队记录</span>
-          <select value={team.usageLinks[mapLocal] ?? ''} disabled={working || !mapLocal || team.excluded.includes(mapLocal)}
-            onChange={event => setUsageLink(mapLocal, event.target.value || null)}>
-            <option value="">沿用自动关联</option>
-            {team.accounts.map(a => <option key={a.remoteId} value={a.remoteId}>{a.label} · {a.owner} · {a.remoteId.slice(0,8)}</option>)}
-          </select></label>
-        <p className="team-key-note span-two">关联立即保存，仅用于登录标记，不会更改账号或凭据。可在团队页核对记录编号。</p>
-      </div>}
-
-    <label className="settings-row"><span className="path-info"><strong>发送加密凭据</strong>
-      <small>仅对开启共享且未排除的账号发送完整凭据。接收设置独立生效。</small></span>
-      <input type="checkbox" role="switch" checked={uploadSecrets} disabled={working || !enabled || (!hasTeamKey && !uploadSecrets)}
-        onChange={event => {setUploadSecrets(event.target.checked); setImportConsent(false);}}/></label>
-
-    <label className="settings-row"><span className="path-info"><strong>自动导入完整账号</strong>
-      <small>用团队密钥解密并导入团队成员共享的账号。不会自动开启凭据发送。</small></span>
-      <input type="checkbox" role="switch" checked={autoImport} disabled={working || !enabled || (!hasTeamKey && !autoImport)}
-        aria-label="自动导入完整账号" onChange={event => { setAutoImport(event.target.checked); setImportConsent(false); setMessage(''); setError(''); }}/></label>
-
-    {autoImport && !hasTeamKey && <p className="form-error" role="alert">自动导入完整账号需要先填写或生成团队密钥。</p>}
     {importConsentRequired && <div className="team-consent">
-      <p role="alert">{uploadSecrets && '共享范围内的完整邮箱、密码、TOTP、备注、标签将加密上传。'}{autoImport && '团队账号凭据将解密保存到本机。'}请确认团队成员可信，并妥善保管团队密钥。</p>
+      <p role="alert">{sending && '未排除账号的完整邮箱、密码、TOTP、备注和标签等将加密上传。持有团队密钥且有权限的成员可导入。'}{receiving && '团队共享的完整账号将解密保存到本机。'}请确认团队成员可信，并妥善保管团队密钥。</p>
       <label className="checkbox-text"><input type="checkbox" checked={importConsent} disabled={working}
         onChange={event => setImportConsent(event.target.checked)}/>我理解并同意所选的凭据共享范围</label>
     </div>}
-
-    <div className="team-exclusions">
-      <div className="team-exclusions-heading"><strong>排除账号</strong><span>{team.excluded.length} 个已排除</span></div>
-      {accounts.length ? <ul className="team-exclusion-list">{accounts.map(account => {
-        const excluded = team.excluded.includes(account.id);
-        return <li key={account.id}><label className="checkbox-text">
-          <input type="checkbox" checked={excluded} disabled={working}
-            onChange={event => setExclusion(account.id, event.target.checked)}/>
-          <span>{account.number} · {account.email}</span></label></li>;
-      })}</ul> : <p className="team-exclusions-empty">暂无本地账号。</p>}
-      <p className="team-exclusions-note">勾选即从共享中排除，取消勾选即恢复。排除状态会立即保存。</p>
-    </div>
 
     <div className="settings-actions team-settings-actions">
       <Button disabled={working} onClick={() => void check()}><Link2 size={16}/>{testing ? '测试中…' : '测试连接'}</Button>

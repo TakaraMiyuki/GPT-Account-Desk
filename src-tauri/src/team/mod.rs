@@ -37,7 +37,10 @@ pub struct TeamConfig {
     pub team_id: String,
     pub device_label: String,
     pub share_all: bool,
+    // Missing fields in saved legacy files must keep their original defaults.
+    #[serde(default)]
     pub auto_import: bool,
+    #[serde(default)]
     pub upload_secrets: Option<bool>,
     pub share_usage: bool,
     pub excluded: Vec<Uuid>,
@@ -58,8 +61,8 @@ impl Default for TeamConfig {
             team_id: String::new(),
             device_label: "Windows".into(),
             share_all: true,
-            auto_import: false,
-            upload_secrets: None,
+            auto_import: true,
+            upload_secrets: Some(true),
             share_usage: true,
             excluded: Vec::new(),
         }
@@ -156,25 +159,27 @@ pub struct TeamConfigInput {
     pub team_id: String,
     #[serde(default)]
     pub device_label: String,
-    #[serde(default = "default_share_all")]
+    #[serde(default = "default_on")]
     pub share_all: bool,
-    #[serde(default)]
+    #[serde(default = "default_on")]
     pub auto_import: bool,
     #[serde(default)]
     pub upload_secrets: Option<bool>,
-    #[serde(default = "default_share_all")]
+    #[serde(default = "default_on")]
     pub share_usage: bool,
     #[serde(default)]
     pub excluded: Vec<Uuid>,
     #[serde(default)]
     pub token: Option<Zeroizing<String>>,
     #[serde(default)]
+    pub credential_consent: bool,
+    #[serde(default)]
     pub team_key: Option<Zeroizing<String>>,
     #[serde(default)]
     pub key_version: Option<u32>,
 }
 
-fn default_share_all() -> bool {
+fn default_on() -> bool {
     true
 }
 
@@ -909,9 +914,25 @@ impl TeamSync {
                 return Err("请填写团队访问令牌。".into());
             }
         }
-        let upload_secrets = input.upload_secrets.unwrap_or(input.auto_import);
-        if (input.auto_import || upload_secrets) && (!input.enabled || team_key.is_none()) {
-            return Err("发送或接收完整账号需要启用团队同步并填写团队密钥。".into());
+        // Preferences can be saved without a key. A newly active direction requires consent.
+        let upload_secrets = input.upload_secrets.unwrap_or(false);
+        let send = input.share_all && upload_secrets;
+        let new_scope = !current.enabled || endpoint_changed || key_bytes_changed;
+        if input.enabled
+            && team_key.is_some()
+            && !input.credential_consent
+            && ((send && (new_scope || !current.share_all || !current.sends_secrets()))
+                || (input.auto_import && (new_scope || !current.auto_import)))
+        {
+            return Err("请先确认本次凭据共享范围。".into());
+        }
+        if endpoint_changed
+            && input.enabled
+            && team_key.is_none()
+            && !existing_team_key.is_empty()
+            && (send || input.auto_import)
+        {
+            return Err("更换团队后请填写新团队密钥，或先关闭凭据发送和自动导入。".into());
         }
         let token_changed = self.token().as_deref() != token.as_deref();
         let next = TeamConfig {
@@ -1533,11 +1554,29 @@ mod tests {
     }
 
     #[test]
-    fn default_config_is_disabled_and_share_all() {
+    fn new_team_preferences_are_on_but_sync_stays_disabled() {
         let config = TeamConfig::default();
         assert!(!config.enabled);
-        assert!(config.share_all);
-        assert!(!config.auto_import);
+        assert!(config.share_all && config.share_usage && config.auto_import);
+        assert!(config.sends_secrets());
         assert!(config.excluded.is_empty());
+        let input: TeamConfigInput = serde_json::from_str("{}").unwrap();
+        assert!(input.share_all && input.share_usage && input.auto_import);
+        assert!(!input.credential_consent);
+    }
+
+    #[test]
+    fn saved_sharing_choices_survive_new_defaults() {
+        let empty: TeamConfig = serde_json::from_str("{}").unwrap();
+        assert!(!empty.auto_import && !empty.sends_secrets());
+        let legacy: TeamConfig = serde_json::from_str(r#"{"autoImport":true}"#).unwrap();
+        assert!(legacy.auto_import && legacy.sends_secrets());
+        let saved: TeamConfig = serde_json::from_str(
+            r#"{"shareAll":false,"shareUsage":false,"autoImport":false,"uploadSecrets":false}"#,
+        )
+        .unwrap();
+        assert!(
+            !saved.share_all && !saved.share_usage && !saved.auto_import && !saved.sends_secrets()
+        );
     }
 }

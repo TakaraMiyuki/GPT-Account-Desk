@@ -3,6 +3,7 @@ import { Check, Clipboard, RefreshCw, UserRoundPlus } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatDate, type TeamView } from './domain';
 import { Button, Modal, SelectField } from './ui';
+import { TeamAdvanced, sharingPreferences } from './team-advanced';
 
 const roles = {member:'普通成员', operator:'状态协作员', viewer:'观察者'};
 const details = {
@@ -97,10 +98,10 @@ function CreateInvite({team,close}:{team:TeamView;close:()=>void}) {
   </Modal>;
 }
 
-function JoinTeam({close,joined}:{close:()=>void;joined:()=>void}) {
+function JoinTeam({team,close,joined}:{team:TeamView;close:()=>void;joined:()=>void}) {
   const [code,setCode] = useState('');
   const [name,setName] = useState('');
-  const [usage,setUsage] = useState(true);
+  const [preferences,setPreferences] = useState(()=>sharingPreferences(team));
   const [dest,setDest] = useState<Destination>();
   const [requestId] = useState(()=>crypto.randomUUID());
   const [error,setError] = useState('');
@@ -114,7 +115,7 @@ function JoinTeam({close,joined}:{close:()=>void;joined:()=>void}) {
       if (!dest) {
         setDest(await invoke<Destination>('preview_team_invite',{value:code}));
       } else {
-        await invoke('join_team',{value:code, name, shareUsage:usage, requestId});
+        await invoke('join_team',{value:code, name, preferences, requestId});
         joined();
         close();
       }
@@ -132,8 +133,9 @@ function JoinTeam({close,joined}:{close:()=>void;joined:()=>void}) {
           <div className="invite-result"><strong>{dest.serverUrl}</strong><p>团队 ID · {dest.teamId}</p>
             <p>请先与邀请人核对服务器和团队 ID，确认后才会连接。</p></div>
           <label className="field"><span>团队显示名</span><input autoFocus required maxLength={40} placeholder="其他成员看到的名字" value={name} onChange={e=>setName(e.target.value)}/></label>
-          <label className="checkbox-text"><input type="checkbox" checked={usage} onChange={e=>setUsage(e.target.checked)}/>确认登录时同步我的登录标记</label>
-          <p>加入后只接收团队状态。本机账号上传、凭据发送和自动导入默认关闭，可在团队设置中单独启用。</p>
+          <p>{preferences.shareAll ? '确认加入后，将按权限共享未排除账号的掩码标签、套餐、状态和额度。' : '本机账号不会上传。'}
+            {preferences.shareUsage && '确认登录时会同步登录标记。'}邀请码不含团队密钥，加入时不会收发完整凭据。</p>
+          <TeamAdvanced value={preferences} change={setPreferences} hasKey={false} disabled={working}/>
         </>}
         {error && <div role="alert" className="form-error">{error}</div>}
       </div>
@@ -151,6 +153,6 @@ export function TeamInvites({team,joined}:{team:TeamView;joined:()=>void}) {
   const close=()=>setOpen(false);
   return <>
     <Button kind={join?'primary':'secondary'} onClick={()=>setOpen(true)}><UserRoundPlus size={16}/>{join?'加入团队':'邀请成员'}</Button>
-    {open && (join ? <JoinTeam close={close} joined={joined}/> : <CreateInvite team={team} close={close}/>)}
+    {open && (join ? <JoinTeam team={team} close={close} joined={joined}/> : <CreateInvite team={team} close={close}/>)}
   </>;
 }
