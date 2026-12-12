@@ -823,7 +823,7 @@ function App() {
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
         : page === 'team' ? <TeamPage view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
           test={testTeamConnection} openSettings={() => go('settings')} resolveConflict={resolveTeamConflict}
-          deleteAccount={deleteTeamAccount}/>
+          deleteAccount={deleteTeamAccount} joined={()=>{refreshSnapshot();setNotice({text:'已加入团队，正在同步团队状态。'});}}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           teamCard={<TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
             save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}

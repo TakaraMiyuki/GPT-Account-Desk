@@ -234,7 +234,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const secretFile = Buffer.concat([secretHeader, secretCipher.update(payload), secretCipher.final(), secretCipher.getAuthTag()]);
     await writeFile(join(data,'team-secrets.cache'), secretFile);
   }
-  if (mode === 'team-live-fixture') {
+  if (mode === 'team-live-fixture' && process.env.TEAM_JOIN_FIXTURE !== '1') {
     const serverUrl = process.env.TEAM_SERVER_URL;
     const teamId = process.env.TEAM_ID;
     const token = process.env.TEAM_TOKEN;

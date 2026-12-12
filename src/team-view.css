@@ -1,4 +1,13 @@
 /* Team sync page, settings card, and shared-account markers. */
+.modal.team-invitation {width:min(516px,calc(100% - 32px));}
+.invite-body {display:grid;gap:14px;font-size:13px;line-height:1.55;overflow-wrap:anywhere;}
+.invite-body p {color:var(--muted);font-size:12px;}
+.invite-options {display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:10px;}
+.invite-body textarea {font:12px/1.6 Consolas,monospace;word-break:break-all;}
+.invite-result {display:grid;gap:8px;padding:13px;border-radius:10px;background:var(--subtle,#f2f6f4);border:1px solid var(--edge);}
+.invite-list>div {display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid var(--edge);padding:8px 0;}
+.invite-list b {font-weight:600;}
+@media(max-width:490px){.invite-options {grid-template-columns:1fr;}}
 [data-page="team"] .team-view {display:grid;gap:18px;min-width:0;}
 [data-page="team"] .team-page-heading {flex-wrap:wrap;padding-top:17px;}
 [data-page="team"] .team-page-heading p {max-width:64ch;}

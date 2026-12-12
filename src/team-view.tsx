@@ -10,6 +10,7 @@ import {
 } from './domain';
 import { Button, Modal, Pill } from './ui';
 import { usageSummary } from './team-usage';
+import { TeamInvites } from './team-invites';
 import './team-view.css';
 
 export interface TeamConfigInput {
@@ -226,7 +227,8 @@ function SetupCard({view, busy, test, openSettings}: {
   </section>;
 }
 
-export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount}: {
+export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined}: {
+  joined: () => void;
   view?: TeamView; accounts?: Account[]; now: number; busy: string;
   refresh: () => void; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
   resolveConflict: (conflict: TeamConflict, choice: 'team' | 'local') => void;
@@ -249,6 +251,7 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
     <header className="page-heading team-page-heading"><div className="page-emblem"><Users size={22}/></div>
       <div><h1>团队</h1><p>查看团队共享的账号状态、额度与新增动态。启用自动导入后，账号凭据以端到端密文同步，服务器无法解密。</p></div>
       <div className="page-actions">
+        <TeamInvites key={team.teamId} team={team} joined={joined}/>
         <Button onClick={openSettings}><Settings2 size={16}/> 团队设置</Button>
         <Button kind="primary" disabled={!!busy || !ready} onClick={refresh}>
           <RefreshCw size={16} className={busy === 'team-sync' ? 'spin' : ''}/>
