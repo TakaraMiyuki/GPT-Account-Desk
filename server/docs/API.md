@@ -168,6 +168,7 @@ Add `?include=secret` to include the opaque `secret` envelope for every account 
 - `observedAt` must be positive and no more than 5 minutes in the future.
 - `availability`: `unchecked | available | unavailable`.
 - `state`: `connected | reauth | unreachable | identityMismatch`.
+- An `unreachable` report with neither quota nor verification time is kept only as an initial fallback. It cannot replace a check or generate repeated events. Older fallback rows are ignored when a check exists.
 - `quota.status`: `available | limitReached | workspaceLimited | unknown`.
 - Unknown fields are rejected (including any accidental credential field).
 - Returns `{ "accepted": n }` counting newly stored rows. For each member, account and observation timestamp, the service skips consecutive duplicates and exact replays of the most recent batch sequence. A status change from available to unavailable and back to available records both transitions, even at the same timestamp.

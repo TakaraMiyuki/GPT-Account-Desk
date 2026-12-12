@@ -330,11 +330,13 @@ SELECT a.remote_id, a.label, a.plan, u.name AS owner, a.owner_user_id,
        o.quota_json, o.online_verified_at, source.name AS source_user
 FROM accounts a
 JOIN users u ON u.id = a.owner_user_id
-LEFT JOIN observations o ON o.id = (
-    SELECT o2.id FROM observations o2
-    WHERE o2.account_id = a.remote_id
-    ORDER BY o2.observed_at DESC, o2.id DESC
-    LIMIT 1
+LEFT JOIN observations o ON o.id = COALESCE(
+    (SELECT o2.id FROM observations o2
+     WHERE o2.account_id = a.remote_id
+       AND (o2.state != 'unreachable' OR o2.quota_json IS NOT NULL OR o2.online_verified_at IS NOT NULL)
+     ORDER BY o2.observed_at DESC, o2.id DESC LIMIT 1),
+    (SELECT o2.id FROM observations o2 WHERE o2.account_id = a.remote_id
+     ORDER BY o2.observed_at DESC, o2.id DESC LIMIT 1)
 )
 LEFT JOIN users source ON source.id = o.user_id
 WHERE a.team_id = ?1 AND a.deleted_at IS NULL";
@@ -793,6 +795,20 @@ pub async fn insert_observations(
         let Some((plan, availability, state, quota_json, verified_at)) = change else {
             continue;
         };
+        // Older clients submit an empty failure on every sync for every unlinked
+        // account. Only keep it if the team has no observation at all.
+        if state == "unreachable"
+            && quota_json.is_none()
+            && verified_at.is_none()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM observations WHERE account_id=?1)",
+            )
+            .bind(&upload.account_id)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            continue;
+        }
         sqlx::query(
             "INSERT INTO observations
              (team_id, account_id, user_id, observed_at, plan, availability, state,
@@ -905,9 +921,15 @@ pub async fn retention(pool: &SqlitePool, retention_days: u32) -> Result<(), sql
     sqlx::query(
         "DELETE FROM observations
          WHERE observed_at < ?1
-           AND id != (SELECT recent.id FROM observations recent
-              WHERE recent.account_id = observations.account_id
-              ORDER BY recent.observed_at DESC, recent.id DESC LIMIT 1)",
+           AND id NOT IN (
+               SELECT id FROM (
+                   SELECT id, ROW_NUMBER() OVER (
+                       PARTITION BY account_id
+                       ORDER BY (state != 'unreachable' OR quota_json IS NOT NULL OR online_verified_at IS NOT NULL) DESC,
+                                observed_at DESC, id DESC
+                   ) AS position FROM observations
+               ) WHERE position = 1
+           )",
     )
     .bind(observation_cutoff)
     .execute(pool)

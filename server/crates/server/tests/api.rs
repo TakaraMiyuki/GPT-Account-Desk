@@ -312,6 +312,29 @@ async fn dedup_retains_newest_observation_even_if_received_first() {
             .unwrap();
         assert_eq!(rows.len(), expected);
     }
+    let placeholder = account_desk_protocol::ObservationUpload {
+        state: "unreachable".into(),
+        ..sample(400, "free")
+    };
+    let ignored = db::insert_observations(
+        &s.pool,
+        &s.team_id,
+        &s.user_id,
+        "Alice",
+        &[placeholder],
+        400,
+    )
+    .await
+    .unwrap();
+    assert!(ignored.is_empty());
+    // Simulate a placeholder already stored by an older version.
+    sqlx::query("INSERT INTO observations (team_id, account_id, user_id, observed_at, plan, availability, state, received_at)
+                 VALUES (?1, ?2, ?3, 500, 'free', 'unchecked', 'unreachable', 500)")
+        .bind(&s.team_id).bind(&id).bind(&s.user_id).execute(&s.pool).await.unwrap();
+    let before = db::list_accounts(&s.pool, &s.team_id, false, None)
+        .await
+        .unwrap();
+    assert_eq!(before[0].latest.as_ref().unwrap().plan, "pro");
     db::retention(&s.pool, 7).await.unwrap();
     let rows = db::list_accounts(&s.pool, &s.team_id, false, None)
         .await
