@@ -1,6 +1,7 @@
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { accountValue } from './account-value';
 import { formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
+import { UsageBadge } from './team-usage';
 import { QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { Button } from './ui';
 import { LocalLoginBadge } from './local-login';
@@ -42,6 +43,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
   </Button>;
   const identity = (account: Account) => <><strong>{account.number}</strong>
     <LocalLoginBadge account={account}/>
+    <UsageBadge usage={account.teamUsage}/>
     <QuotaUseBadge at={usedAt.get(account.id)} now={now}/>
     <small className="value-email" title={account.email}>{account.email}</small></>;
   const states = [
@@ -61,7 +63,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
       <p className="usage-note">同一套餐内按使用顺序排列。展开分数可查看预计能用掉的额度和用卡机会。同分时优先使用即将到期的账号。购买后 48 小时为观察期，额外加分最高 40 分，随时间指数衰减。额度偏低时会下调观察期加分。</p>
       <details className="usage-note"><summary>估算依据</summary>
         <p>试算按一个周窗约等于四个 5 小时窗、每小时可消耗一个满短窗、每天可消耗 35% 周额度估算。用卡收益按剩余周额度和自然周重置时间估算，越临近周重置收益越低，3 天内到期且预计来得及使用的卡额外加分。</p>
-        <p>「正在被使用」表示本次打开客户端后，过去 30 分钟内有一次核验观察到同一窗口的额度下降。旁边显示距最近一次检测的时间。</p>
+        <p>「最近有消耗」表示本次打开客户端后，过去 30 分钟内有一次核验观察到同一窗口的额度下降。旁边显示距最近一次检测的时间。</p>
       </details>
       {!groups.size && <p className="usage-empty">暂无已核验的推荐账号。</p>}
     </section>

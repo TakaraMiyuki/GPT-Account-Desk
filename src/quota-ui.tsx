@@ -6,7 +6,7 @@ export function QuotaUseBadge({at, now}: {at: number | undefined; now: number}) 
   if (!at || now >= at + recentUseSeconds) return null;
   const minutes = Math.max(0, Math.floor((now - at) / 60));
   return <span className="quota-use" title={`最近检测到额度下降 · ${formatDate(at, true)}`}>
-    <span className="quota-use-badge">正在被使用</span>
+    <span className="quota-use-badge">最近有消耗</span>
     <small>{minutes === 0 ? '刚刚消耗' : `${minutes} 分钟前消耗`}</small>
   </span>;
 }
@@ -51,7 +51,7 @@ export function QuotaMeter({account, now, compact = false}: {account: Account; n
       const label = duration(window.durationMinutes, index, false);
       const reset = until(window.resetsAt, now, compact);
       return <span className="quota-line" key={index}
-        title={`${label} · 剩余 ${remaining}%${window.resetsAt ? ` · 重置 ${formatDate(window.resetsAt, true)}` : ''}`}>
+        title={`${account.teamQuotaSource ? `团队额度 · ${account.teamQuotaSource} · ` : ''}${label} · 已用 ${Math.round(window.usedPercent * 10) / 10}% · 剩余 ${remaining}%${window.resetsAt ? ` · 重置 ${formatDate(window.resetsAt, true)}` : ''}`}>
         <span className="quota-duration">{duration(window.durationMinutes, index, compact)}</span>
         <progress className={remaining <= 10 ? 'quota-low' : remaining <= 25 ? 'quota-warm' : ''}
           aria-label={`${label}剩余 ${remaining}%`} max={100} value={remaining}/>

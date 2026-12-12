@@ -1,0 +1,49 @@
+name: Team sync server
+
+on:
+  pull_request:
+    paths:
+      - 'server/**'
+      - '.github/workflows/team-server.yml'
+  push:
+    branches: ['**']
+    tags: ['server-v*']
+    paths:
+      - 'server/**'
+      - '.github/workflows/team-server.yml'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: server
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/server-v')
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: account-desk-server-linux-x86_64
+          path: server/target/x86_64-unknown-linux-musl/release/account-desk-server
+          if-no-files-found: error

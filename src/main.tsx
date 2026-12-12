@@ -8,7 +8,7 @@ import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, DetailedFilters, effectiveStatus, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
-  manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
+  manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, type TeamConflict, type TeamView, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
@@ -27,6 +27,8 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
+import { UsageBadge, UsageWarning, withTeamUsage } from './team-usage';
+import { TeamPage, TeamSettingsCard, type TeamConfigInput, type TeamTestInput, type TeamTestResult } from './team-view';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
 import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
@@ -65,7 +67,7 @@ function restoredFilters(filters: AccountFilters) {
     review: restoreDetailed(filters.reviewDetailed),
   };
 }
-type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'settings';
+type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
 const strings: Record<Page, {title: string; subtitle: string}> = {
@@ -75,13 +77,14 @@ const strings: Record<Page, {title: string; subtitle: string}> = {
   review: {title: '待复核', subtitle: '处理待人工确认、未连接 Codex 或需要重新登录的账号。'},
   usage: {title: '用量统计', subtitle: '按时间、账号和模型查看 Codex 用量。'},
   prices: {title: '价格监控', subtitle: '追踪 PriceAI 的 ChatGPT Plus 报价和库存。'},
+  team: {title: '团队', subtitle: '查看团队共享的账号状态与额度。'},
   settings: {title: '设置', subtitle: ''},
 };
 const sections = [
   {page: 'pool', icon: LayoutDashboard}, {page: 'accounts', icon: BookOpen},
   {page: 'value', icon: ListOrdered}, {page: 'review', icon: ClipboardCheck},
   {page: 'usage', icon: ChartNoAxesCombined}, {page: 'prices', icon: ChartCandlestick},
-  {page: 'settings', icon: Settings2},
+  {page: 'team', icon: Users}, {page: 'settings', icon: Settings2},
 ] as const;
 
 const errText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
@@ -125,7 +128,7 @@ function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [receiptId, setReceiptId] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | null>(null);
+  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'connect-auto' | 'connect-manual' | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [refreshing, setRefreshing] = useState(false);
@@ -185,6 +188,17 @@ function App() {
     setBook(snapshot);
   }
 
+  function applyTeam(team: TeamView) {
+    setBook(latest => latest?.phase === 'unlocked' ? {...latest, team} : latest);
+  }
+
+  function refreshSnapshot() {
+    const started = epoch.current;
+    void invoke<Snapshot>('snapshot').then(snapshot => {
+      if (started === epoch.current) applySnapshot(snapshot);
+    }).catch(() => {});
+  }
+
   useEffect(() => {
     if (!desktop) { setGateError('请在 Windows 桌面应用中打开账号簿。'); return; }
     let alive = true;
@@ -194,7 +208,30 @@ function App() {
     const subscription = listen('vault-locked', () => {
       invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); }).catch(() => {});
     });
-    return () => { alive = false; void subscription.then(unlisten => unlisten()); };
+    let refreshingTeam = false;
+    let teamPending = false;
+    const receiveTeam = () => {
+      if (!alive || currentPhase.current !== 'unlocked') return;
+      if (refreshingTeam) {
+        teamPending = true;
+        return;
+      }
+      refreshingTeam = true;
+      teamPending = false;
+      const started = epoch.current;
+      void invoke<Snapshot>('snapshot').then(snapshot => {
+        if (alive && started === epoch.current && currentPhase.current === 'unlocked') applySnapshot(snapshot);
+      }).catch(() => {}).finally(() => {
+        refreshingTeam = false;
+        if (teamPending) receiveTeam();
+      });
+    };
+    const teamSubscription = listen('team-changed', receiveTeam);
+    return () => {
+      alive = false;
+      void subscription.then(unlisten => unlisten());
+      void teamSubscription.then(unlisten => unlisten());
+    };
   }, []);
 
   useEffect(() => {
@@ -285,16 +322,18 @@ function App() {
     try { applySnapshot(await invoke<Snapshot>('lock')); } catch (reason) { setNotice({text: errText(reason), error: true}); }
   }
 
-  const current = book?.phase === 'unlocked' ? book : null;
-  const localLogin = useLocalLogin(current, busy === 'switch-desktop');
-  const usageKey = usageScope(current);
+  const current = useMemo(() => book?.phase === 'unlocked'
+    ? {...book, accounts: withTeamUsage(book.accounts, book.team)} : null, [book]);
+  const localBook = book?.phase === 'unlocked' ? book : null;
+  const localLogin = useLocalLogin(localBook, busy === 'switch-desktop');
+  const usageKey = usageScope(localBook);
   const usageCache = useMemo(createUsageCache, [usageKey]);
   const accounts = current?.accounts ?? [];
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
   const active = accounts.find(account => account.id === activeId) ?? null;
   const editingAccount = accounts.find(account => account.id === editing) ?? null;
   const attention = useMemo(() => (current?.accounts ?? []).filter(needsAttention), [current]);
-  const totalLinked = accounts.filter(row => row.observed && !isManuallyUnavailable(row)).length;
+  const totalLinked = accounts.filter(row => (row.linkProfile || row.id === localLogin.accountId) && !isManuallyUnavailable(row)).length;
   const [quotaNow, setQuotaNow] = useState(seconds);
   const previousQuotaAccounts = useRef(new Map<string, Account>());
   const [usedAt, setUsedAt] = useState<ReadonlyMap<string, number>>(new Map());
@@ -325,7 +364,6 @@ function App() {
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
   async function refresh(ids?: string[], automatic = false) {
-    if (!automatic) localLogin.refresh();
     if (!installReady) {
       if (!automatic) setNotice({text: '请先在设置中选择 Codex CLI。', error: true});
       return;
@@ -335,7 +373,11 @@ function App() {
     setRefreshing(true);
     const started = epoch.current;
     try {
-      const result = await invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic});
+      const checkDesktop = !automatic && (!ids || ids.includes(localLogin.accountId ?? ''));
+      const [result, desktopError] = await Promise.all([
+        invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic}),
+        checkDesktop ? localLogin.refresh() : undefined,
+      ]);
       if (started !== epoch.current || result.phase !== 'unlocked') return;
       const observations = new Map(result.accounts.map(row => [row.id, row]));
       setBook(latest => latest?.phase !== 'unlocked' ? latest : {...latest, accounts: latest.accounts.map(row => {
@@ -345,7 +387,8 @@ function App() {
           ? {...row, observed: updated.observed, quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
       })});
       setQuotaNow(seconds());
-      if (!automatic) setNotice({text: 'Codex 刷新完成，可在详情查看结果。'});
+      if (!automatic) setNotice(desktopError ? {text: '本机额度未更新。' + desktopError, error: true}
+        : {text: 'Codex 刷新完成，可在详情查看结果。'});
     } catch (reason) {
       if (!automatic && started === epoch.current) setNotice({text: errText(reason), error: true});
     } finally {
@@ -354,11 +397,88 @@ function App() {
     }
   }
 
+  async function saveTeamConfig(input: TeamConfigInput) {
+    const started = epoch.current;
+    try {
+      const result = await perform('team-save', () => invoke<TeamView>('save_team_config', {input}));
+      if (!result || started !== epoch.current) return;
+      applyTeam(result);
+      refreshSnapshot();
+      setNotice({text: result.enabled ? '团队同步设置已保存。' : '已关闭团队同步。'});
+      return result;
+    } catch (reason) {
+      if (started === epoch.current) setNotice({text: errText(reason), error: true});
+    }
+  }
+
+  async function testTeamConnection(input: TeamTestInput) {
+    const started = epoch.current;
+    try {
+      return await perform('team-test', () => invoke<TeamTestResult>('test_team_connection', {input: {
+        serverUrl: input.serverUrl, teamId: input.teamId, token: input.token,
+      }}));
+    } catch (reason) {
+      if (started === epoch.current) setNotice({text: '连接测试失败：' + errText(reason), error: true});
+    }
+  }
+
+  function syncTeam() {
+    void run<TeamView>('team-sync', () => invoke('sync_team_now'), result => {
+      applyTeam(result);
+      setNotice({text: '已请求立即同步。'});
+    });
+  }
+
+  function resolveTeamConflict(conflict: TeamConflict, choice: 'team' | 'local') {
+    const {localId: id, remoteId, remoteRevision} = conflict;
+    void run<TeamView>('team-conflict', () => invoke('resolve_team_conflict', {id, remoteId, remoteRevision, choice}), result => {
+      applyTeam(result);
+      refreshSnapshot();
+      setNotice({text: choice === 'team' ? '已采用团队版本，并更新本地账号。' : '已排队上传本地版本。'});
+    });
+  }
+
+  async function updateTeamDisplayName(name: string) {
+    const started = epoch.current;
+    try {
+      const result = await perform('team-display-name', () => invoke<TeamView>('update_team_display_name', {name}));
+      if (!result || started !== epoch.current) return;
+      applyTeam(result);
+      setNotice({text: '团队显示名已更新。'});
+      return result;
+    } catch (reason) {
+      if (started === epoch.current) setNotice({text: errText(reason), error: true});
+    }
+  }
+
+  function deleteTeamAccount(remoteId: string) {
+    void run<TeamView>('team-delete-account', () => invoke('delete_team_account', {remoteId}), result => {
+      applyTeam(result);
+      refreshSnapshot();
+      setNotice({text: '已从团队删除共享记录。'});
+    });
+  }
+
+  function setTeamExclusion(id: string, excluded: boolean) {
+    void run<TeamView>('team-exclusion', () => invoke('set_team_exclusion', {id, excluded}), result => {
+      applyTeam(result);
+      refreshSnapshot();
+      setNotice({text: excluded ? '已从团队同步中排除此账号。' : '已恢复共享此账号。'});
+    });
+  }
+
+  useEffect(() => {
+    if (!current?.team.enabled) return;
+    const resume = () => { void invoke('sync_team_now').catch(() => {}); };
+    window.addEventListener('online', resume);
+    return () => window.removeEventListener('online', resume);
+  }, [current?.team.enabled]);
+
   const refreshDue = useRef(() => {});
   refreshDue.current = () => {
     const now = seconds();
-    const due = accounts.filter(row => {
-      if (isManuallyUnavailable(row)) return false;
+    const due = (localBook?.accounts ?? []).filter(row => {
+      if (!row.linkProfile || isManuallyUnavailable(row)) return false;
       const observation = row.observed;
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
       const age = now - observation.checkedAt;
@@ -483,7 +603,8 @@ function App() {
 
   async function save(input: AccountInput) {
     if (!current) return;
-    const result = await perform('save', () => invoke<Saved>('save_account', {account: input}));
+    const {editVersion, ...account} = input;
+    const result = await perform('save', () => invoke<Saved>('save_account', {account, editVersion}));
     if (!result) return;
     setBook(result.snapshot); setEditing(null); setActiveId(result.id); setNotice({text: '账号已保存。'});
   }
@@ -534,14 +655,28 @@ function App() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [loginId]);
 
-  function connect(account: Account, automatic: boolean) {
+  function reportSelection(account: Account) {
+    if (!current?.team.enabled || !current.team.shareUsage) return;
+    const started = epoch.current;
+    // Reporting is advisory. A timeout or an older server must never block local sign-in.
+    void invoke('mark_team_usage', {id: account.id}).catch(error => {
+      if (started === epoch.current) setNotice({text: '登录不受影响。' + errText(error), error: true});
+    });
+  }
+
+  function connect(account: Account, automatic: boolean, confirmed = false) {
     if (isManuallyUnavailable(account)) return;
     if (!installReady) { setNotice({text: '请先在设置中选择 Codex CLI。', error: true}); return; }
     if (busyRef.current) return;
+    if (!confirmed && account.teamUsage?.others) {
+      setConfirmation(automatic ? 'connect-auto' : 'connect-manual');
+      return;
+    }
+    reportSelection(account);
     const attempt = crypto.randomUUID();
     setLogin({attempt, account: account.id, automatic, stage: null});
     void run('connect', () => invoke<Changed & {cancelled: boolean}>('connect_codex', {
-      id: account.id, attempt, privateWindow, automatic,
+      id: account.id, attempt, privateWindow: automatic ? true : privateWindow, automatic,
     }), result => {
       setQuotaNow(seconds());
       updateChanged(result, result.cancelled ? '已取消 Codex 登录。' : '已绑定 Codex 账号，请查看额度与连接状态。');
@@ -603,7 +738,10 @@ function App() {
     if (action === 'switch-desktop') {
       setQuickSwitchId(null);
       setNotice(null);
-      void run('switch-desktop', () => invoke('switch_desktop_account', {id: account.id}),
+      void run('switch-desktop', () => {
+        reportSelection(account);
+        return invoke('switch_desktop_account', {id: account.id});
+      },
         () => setNotice({text: '已核对 Codex 桌面客户端的目标账号。'}));
     }
   }
@@ -649,7 +787,7 @@ function App() {
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
-        {Object.entries({监控:['pool'],账号管理:['accounts','review','value'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
+        {Object.entries({监控:['pool'],账号管理:['accounts','review','value'],数据分析:['usage','prices'],系统:['team','settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
           <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
           aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
           <Icon size={16}/><span>{strings[destination].title}</span>
@@ -687,7 +825,15 @@ function App() {
           })}
           assignSource={(id, account) => run<Snapshot>('assign-usage-source', () => invoke('assign_usage_source', {id, account}), applySnapshot)}
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
-        : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/> : page === 'settings' ? <SettingsView book={current} busy={busy}
+        : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
+        : page === 'team' ? <TeamPage view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
+          test={testTeamConnection} openSettings={() => go('settings')} resolveConflict={resolveTeamConflict}
+          deleteAccount={deleteTeamAccount} joined={()=>{refreshSnapshot();setNotice({text:'已加入团队，正在同步团队状态。'});}}/>
+        : page === 'settings' ? <SettingsView book={current} busy={busy}
+          teamCard={<TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
+            save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}
+            setUsageLink={(id, remoteId) => void run<TeamView>('team-link', () => invoke('set_team_usage_link', {id, remoteId}), applyTeam)}
+            updateDisplayName={updateTeamDisplayName}/>}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           theme={theme} setTheme={setTheme}
           onSave={settings => run<Unlocked>('settings', () => invoke('save_settings', {settings}),
@@ -762,7 +908,10 @@ function App() {
                 <span className="table-id"><strong>{row.email}</strong><small>{row.number}
                   <LocalLoginBadge account={row}/>
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
-                  {row.tags[0] ? ' · ' + row.tags[0] : ''}</small></span></button></div></td>
+                  <UsageBadge usage={row.teamUsage}/>
+                  {row.tags[0] ? ' · ' + row.tags[0] : ''}
+                  {row.team && <span className="team-link-badge" title={`团队共享 · ${row.team.label} · ${row.team.owner}`}>
+                    <Users size={9}/>团队</span>}</small></span></button></div></td>
               <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
               <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
               {page === 'review' ? <td><div className="review-action">
@@ -796,7 +945,9 @@ function App() {
       privateWindow={privateWindow} setPrivateWindow={setPrivateWindow}
       loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
-      refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}/>}
+      refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
+      teamExcluded={(current.team?.excluded ?? []).includes(active.id)}
+      setTeamExclusion={excluded => setTeamExclusion(active.id, excluded)}/>}
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
       inspect={input => quickImport(input, false)} commit={(input, options) => quickImport(input, true, options)}
       updateBatch={updateImportBatch}/>}
@@ -807,8 +958,16 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={confirmAction}>{confirmation === 'remove' ? '删除账号' : '断开连接'}</Button></div>
     </Modal>}
+    {(confirmation === 'connect-auto' || confirmation === 'connect-manual') && active &&
+      <Modal title="确认登录" close={() => setConfirmation(null)}>
+        <div className="modal-body small-modal-body"><UsageWarning account={active}/>
+          <strong className="confirm-email">{active.email}</strong></div>
+        <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
+          <Button kind="primary" onClick={() => {setConfirmation(null); connect(active, confirmation === 'connect-auto', true);}}>继续登录</Button></div>
+      </Modal>}
     {confirmation === 'switch-desktop' && switchTarget && <Modal title="自动切换 Codex 账号" close={dismissSwitch}>
       <div className="modal-body small-modal-body"><p>将退出当前 Windows Codex 客户端，随后用无痕窗口和已保存的凭据登录下方账号。请先结束 Codex 中正在运行的任务。</p>
+        <UsageWarning account={switchTarget}/>
         <strong className="confirm-email">{switchTarget.email}</strong></div>
       <div className="modal-footer"><Button onClick={dismissSwitch}>取消</Button>
         <Button kind="danger" onClick={confirmAction}>退出并自动登录</Button></div>

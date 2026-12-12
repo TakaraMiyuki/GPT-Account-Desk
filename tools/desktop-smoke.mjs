@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { argon2Sync, createCipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { argon2Sync, createCipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
@@ -10,6 +10,18 @@ const data = resolve(dataDir);
 const localHome = join(data, 'default-codex');
 const localLoginFile = join(localHome, 'login.json');
 const master = 'Synthetic quota regression vault!42';
+
+async function writeTeamSecrets(data, key, token, teamKey) {
+  const secretKey = Buffer.from(hkdfSync('sha256', key, Buffer.from('account-desk-team'),
+    Buffer.from('account-desk-team-secrets-v1'), 32));
+  const payload = Buffer.from(JSON.stringify({token, teamKey, keyVersion:1}));
+  const secretNonce = randomBytes(12);
+  const secretHeader = Buffer.concat([Buffer.from('ACCOUNT-DESK-TEAM-SECRETS'), secretNonce]);
+  const secretCipher = createCipheriv('aes-256-gcm', secretKey, secretNonce);
+  secretCipher.setAAD(secretHeader);
+  const secretFile = Buffer.concat([secretHeader, secretCipher.update(payload), secretCipher.final(), secretCipher.getAuthTag()]);
+  await writeFile(join(data,'team-secrets.cache'), secretFile);
+}
 
 async function fixture() {
   const now = Math.floor(Date.now() / 1000);
@@ -137,8 +149,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
       twoFactor:'none',notes:'用于验证的模拟账号',tags:mode === 'fixture' && index === 0 ? ['筛选测试'] : [],
       verifiedAt:settings.manualStatus==='unchecked'?null:now,updatedAt:now,
-      password:mode === 'fixture' && index === 0 ? 'mock-login-password' : '',
-      totp:mode === 'fixture' && index === 0 ? 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' : '',link});
+      password:(mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0 ? 'mock-login-password' : '',
+      totp:(mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0 ? 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' : '',link});
   }
   const linked = join(data, 'fixture-sessions-atlas');
   const mixed = join(data, 'fixture-sessions-mixed');
@@ -185,7 +197,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const encrypted = Buffer.concat([header,cipher.update(clear),cipher.final(),cipher.getAuthTag()]);
   await writeFile(join(data,'accounts.vault'),encrypted);
   await writeFile(join(data,'codex-path.txt'),process.execPath);
-  if (mode === 'fixture') {
+  if (mode === 'fixture' || mode === 'team-live-fixture') {
     await mkdir(localHome,{recursive:true});
     await writeFile(join(localHome,'package.json'), JSON.stringify({type:'commonjs'}));
     await writeFile(join(localHome,'app-server'), String.raw`
@@ -198,13 +210,56 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (method === 'account/read' && params.refreshToken === false) {
     const login = JSON.parse(fs.readFileSync('login.json','utf8'));
     result = login ? {account:{type:'chatgpt',email:login.email},userId:login.userId} : {account:null};
+  } else if (method === 'account/rateLimits/read') {
+    const login = JSON.parse(fs.readFileSync('login.json','utf8'));
+    if (!login?.limits) process.exit(1);
+    result = {rateLimits:login.limits};
+    if (login.switchTo) fs.writeFileSync('login.json',JSON.stringify(login.switchTo));
   } else if (method !== 'initialize') process.exit(1);
   console.log(JSON.stringify({id,result}));
 });
 `);
-    await writeFile(localLoginFile,JSON.stringify({email:'ATLAS@example.com',userId:'user_fixture_0'}));
+    const desktop = {email:'haven@example.com',userId:'user_haven',limits:{planType:'plus',
+      primary:{usedPercent:17,windowDurationMins:300,resetsAt:now+3600},
+      secondary:{usedPercent:38,windowDurationMins:10080,resetsAt:now+86400}}};
+    await writeFile(localLoginFile,JSON.stringify(mode === 'fixture' ? {email:'ATLAS@example.com',userId:'user_fixture_0'}
+      : process.env.TEAM_JOIN_FIXTURE === '1' ? null : desktop));
+    if (mode === 'team-live-fixture') {
+      const scoped = event('session_meta',{id:'desktop_scoped',account_scoped:true,creator_user_id:desktop.userId},0);
+      await writeFile(join(mixed,'rollout-desktop.jsonl'),[scoped,record('resp_desktop',701,0,111,0)]
+        .map(item=>JSON.stringify(item)).join('\n')+'\n');
+    }
   }
   await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
+  if (mode === 'team-fixture') {
+    const serverUrl = process.env.TEAM_SERVER_URL;
+    if (!serverUrl) throw new Error('TEAM_SERVER_URL is required for team-fixture');
+    const teamId = '11111111-1111-4111-8111-111111111111';
+    await writeFile(join(data,'team-config.json'), JSON.stringify({
+      enabled:true, serverUrl, teamId, deviceLabel:'QA PC', shareAll:true, autoImport:true, excluded:[]}));
+    const secretKey = Buffer.from(hkdfSync('sha256', key, Buffer.from('account-desk-team'),
+      Buffer.from('account-desk-team-secrets-v1'), 32));
+    const payload = Buffer.from(JSON.stringify({
+      token:'acb_team_fixture', teamKey:Buffer.alloc(32,0x42).toString('base64'), keyVersion:1}));
+    const secretNonce = randomBytes(12);
+    const secretHeader = Buffer.concat([Buffer.from('ACCOUNT-DESK-TEAM-SECRETS\x01'), secretNonce]);
+    const secretCipher = createCipheriv('aes-256-gcm', secretKey, secretNonce);
+    secretCipher.setAAD(secretHeader);
+    const secretFile = Buffer.concat([secretHeader, secretCipher.update(payload), secretCipher.final(), secretCipher.getAuthTag()]);
+    await writeFile(join(data,'team-secrets.cache'), secretFile);
+  }
+  if (mode === 'team-live-fixture' && process.env.TEAM_JOIN_FIXTURE !== '1') {
+    const serverUrl = process.env.TEAM_SERVER_URL;
+    const teamId = process.env.TEAM_ID;
+    const token = process.env.TEAM_TOKEN;
+    const teamKey = process.env.TEAM_KEY;
+    if (!serverUrl || !teamId || !token || !teamKey) {
+      throw new Error('TEAM_SERVER_URL, TEAM_ID, TEAM_TOKEN and TEAM_KEY are required for team-live-fixture');
+    }
+    await writeFile(join(data,'team-config.json'), JSON.stringify({
+      enabled:true, serverUrl, teamId, deviceLabel:'QA Live PC', shareAll:false, autoImport:true, excluded:[]}));
+    await writeTeamSecrets(data, key, token, teamKey);
+  }
   if (mode === 'pool-fixture') {
     const quote = {price:6.50,source:{id:'16688-demo',name:'模拟商家',url:'https://example.com/'},selfHosted:false};
     const sample = {time:now-60,lowest:quote.price,sources:{overall:quote,marketplace:quote}};
@@ -367,6 +422,148 @@ await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('ChatGPT 账号簿').waitFor();
+if (mode === 'team-live') {
+  const navigation = page.getByRole('navigation',{name:'主要导航'});
+  await navigation.getByRole('button',{name:'团队',exact:true}).click();
+  await heading('团队').waitFor();
+  const status = page.getByRole('region',{name:'团队同步状态'});
+  await status.getByText('Team',{exact:true}).waitFor({timeout:30000});
+  await status.getByText('成员 Alice',{exact:true}).waitFor();
+  const shared = page.getByRole('region',{name:'共享账号'});
+  const liveRow = shared.locator('li.team-account').filter({hasText:'l***@example.com'});
+  await liveRow.waitFor({timeout:30000});
+  await liveRow.getByText('加密凭据',{exact:true}).waitFor();
+  await liveRow.getByText('已在本机',{exact:true}).waitFor();
+  await navigation.getByRole('button',{name:'账号枢纽'}).click();
+  await heading('账号枢纽').waitFor();
+  await page.getByRole('region',{name:'账号列表',exact:true}).getByText('live@example.com',{exact:true}).waitFor({timeout:30000});
+  await button('查看 001 详情').click();
+  const detail = page.getByRole('dialog',{name:'账号详情'});
+  await detail.getByText('live@example.com',{exact:true}).first().waitFor();
+  await detail.getByRole('button',{name:'显示密码'}).click();
+  await detail.getByText('live-password',{exact:true}).waitFor();
+  await detail.getByRole('button',{name:'关闭',exact:true}).click();
+  await navigation.getByRole('button',{name:'团队',exact:true}).click();
+  await heading('团队').waitFor();
+  await liveRow.waitFor({timeout:30000});
+  await liveRow.getByRole('button',{name:'从团队删除',exact:true}).click();
+  const deleteDialog = page.getByRole('dialog',{name:'从团队删除账号'});
+  await deleteDialog.getByRole('button',{name:'从团队删除',exact:true}).click();
+  await liveRow.waitFor({state:'detached',timeout:30000});
+  await page.screenshot({path:join(output,'team-live.png')});
+  console.log('PASS: real Funnel server delivered, imported and deleted a shared account');
+  await browser.close();
+  process.exit(0);
+}
+if (mode === 'team') {
+  const navigation = page.getByRole('navigation',{name:'主要导航'});
+  await navigation.getByRole('button',{name:'团队',exact:true}).click();
+  await heading('团队').waitFor();
+  await page.getByText('QA Team',{exact:true}).waitFor({timeout:20000});
+  await page.getByRole('region',{name:'共享账号'}).getByText('a***@example.com',{exact:true}).first().waitFor({timeout:20000});
+  await page.getByRole('region',{name:'团队同步状态'}).getByText('定时轮询',{exact:true}).waitFor();
+  await page.getByRole('region',{name:'共享账号'}).getByText('共享者 Alice',{exact:true}).first().waitFor();
+  await page.getByRole('region',{name:'共享账号'}).getByText('Codex 可用',{exact:true}).first().waitFor();
+  await button('立即同步').click();
+  await page.getByRole('region',{name:'共享账号'}).getByText('i***@example.com',{exact:true}).waitFor({timeout:30000});
+  await page.getByRole('region',{name:'共享账号'}).getByText('加密凭据',{exact:true}).first().waitFor();
+  await page.getByRole('region',{name:'共享账号'}).getByText('已在本机',{exact:true}).first().waitFor();
+  const conflicts = page.getByRole('region',{name:'凭据冲突'});
+  await conflicts.getByText('atlas@example.com',{exact:true}).waitFor({timeout:30000});
+  await conflicts.getByRole('button',{name:'采用团队版本',exact:true}).click();
+  await conflicts.waitFor({state:'detached',timeout:20000});
+  await page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
+  await heading('账号枢纽').waitFor();
+  await page.getByRole('region',{name:'账号列表',exact:true}).getByText('imported@example.com',{exact:true}).waitFor({timeout:30000});
+  await button('查看 GPT-001 详情').click();
+  const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
+  await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
+  await atlasDetail.getByText(/小周使用中/).waitFor();
+  await atlasDetail.getByRole('button',{name:'自动切换 Codex 账号'}).click();
+  const warning = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
+  await warning.getByText(/该账号可能正在被使用，是否切换/).waitFor();
+  assert(await warning.getByRole('button',{name:'退出并自动登录'}).isEnabled());
+  await warning.getByRole('button',{name:'取消'}).click();
+  await atlasDetail.getByRole('button',{name:'显示密码'}).click();
+  await atlasDetail.getByText('team-conflict-password',{exact:true}).waitFor();
+  await atlasDetail.getByRole('button',{name:'关闭',exact:true}).click();
+  await button('查看 001 详情').click();
+  const importedDetail = page.getByRole('dialog',{name:'账号详情'});
+  await importedDetail.getByText('imported@example.com',{exact:true}).first().waitFor();
+  await importedDetail.getByRole('button',{name:'显示密码'}).click();
+  await importedDetail.getByText('imported-password',{exact:true}).waitFor();
+  await importedDetail.getByRole('button',{name:'关闭',exact:true}).click();
+  await navigation.getByRole('button',{name:'设置',exact:true}).click();
+  const settings = page.getByRole('region',{name:'团队同步',exact:true});
+  const advanced = settings.locator('details.team-advanced');
+  assert.equal(await advanced.getAttribute('open'),null);
+  assert.equal(await settings.getByRole('switch',{name:'发送加密凭据'}).count(),0);
+  await advanced.getByText('高级设置',{exact:true}).click();
+  for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','自动导入完整账号']) {
+    assert(await advanced.getByRole('switch',{name:label,exact:true}).isChecked());
+  }
+  await advanced.getByText('排除账号',{exact:true}).waitFor();
+  assert.equal(await advanced.getByRole('combobox',{name:'本机账号',exact:true}).inputValue(),'');
+  await advanced.getByRole('switch',{name:'发送加密凭据'}).uncheck();
+  await advanced.getByText('高级设置',{exact:true}).click();
+  await advanced.getByText('高级设置',{exact:true}).click();
+  assert(!await advanced.getByRole('switch',{name:'发送加密凭据'}).isChecked());
+  assert(await advanced.getByRole('switch',{name:'自动导入完整账号'}).isChecked());
+  const teamId = settings.getByLabel('团队 ID',{exact:true});
+  const originalId = await teamId.inputValue();
+  await teamId.fill('11111111-1111-4111-8111-111111111112');
+  assert(await settings.getByRole('button',{name:'更新显示名'}).isDisabled());
+  assert(await settings.getByRole('button',{name:'保存团队设置'}).isDisabled());
+  await settings.getByText(/更换服务器或团队后/).waitFor();
+  await teamId.fill(originalId);
+  await settings.getByLabel('团队显示名',{exact:true}).fill('QA Member');
+  await settings.getByRole('button',{name:'更新显示名'}).click();
+  await settings.getByText('团队显示名已更新。',{exact:true}).waitFor();
+  await navigation.getByRole('button',{name:'团队',exact:true}).click();
+  await page.getByText('成员 QA Member',{exact:true}).waitFor();
+  const owned = page.getByRole('region',{name:'共享账号'}).locator('li.team-account')
+    .filter({hasText:'l***@example.com'});
+  await owned.getByText('共享者 QA Member',{exact:true}).waitFor();
+  await owned.getByRole('button',{name:'从团队删除'}).click();
+  await page.getByRole('dialog',{name:'从团队删除账号'}).getByRole('button',{name:'从团队删除'}).click();
+  await owned.waitFor({state:'detached'});
+  await screenshot('team-sync.png');
+  await navigation.getByRole('button',{name:'设置',exact:true}).click();
+  await settings.getByRole('switch',{name:/启用团队同步/}).uncheck();
+  assert.equal(await advanced.getAttribute('open'),null);
+  await settings.getByRole('button',{name:'保存团队设置'}).click();
+  await settings.getByText(/默认关闭，首次启用/).waitFor();
+  const disabled = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('snapshot'));
+  assert.equal(disabled.team.enabled, false);
+  assert.equal(disabled.team.autoImport, true);
+  assert.equal(disabled.team.connected, false);
+  assert.equal(disabled.team.accounts.length, 0);
+  assert(disabled.accounts.some(account => account.email === 'lumen@example.com'));
+  assert(!disabled.accounts.some(account => account.team));
+  const mockLog = process.env.TEAM_MOCK_LOG;
+  if (!mockLog) throw new Error('TEAM_MOCK_LOG is required for the team scenario');
+  const requests = await readFile(mockLog,'utf8');
+  for (const secret of ['mock-login-password','GEZDGNBVGY3TQOJQ','atlas@example.com','用于验证的模拟账号',
+    'imported-password','imported@example.com','团队自动导入测试','team-conflict-password','团队冲突版本']) {
+    assert.equal(requests.includes(secret), false, `team request leaked ${secret}`);
+  }
+  assert.equal(requests.includes('/v1/accounts'), true);
+  assert.equal(requests.includes('/v1/observations'), true);
+  assert.equal(requests.includes('include=secret'), false);
+  assert(requests.includes('/v1/accounts/secrets'));
+  assert(!requests.includes('/v1/me/usage'), 'cancelling a confirmation must not publish a selection');
+  assert.equal(requests.includes('ciphertext'), true);
+  const records = requests.trim().split('\n').map(line => JSON.parse(line)).filter(row => row.path.startsWith('/v1/'));
+  assert.equal(records[0].path, '/v1/team');
+  assert(records.some(row => row.method === 'PATCH' && row.path === '/v1/me'));
+  assert(records.some(row => row.method === 'DELETE'));
+  const observations = records.filter(row => row.path === '/v1/observations').flatMap(row => JSON.parse(row.body).observations);
+  assert.equal(new Set(observations.map(row => JSON.stringify(row))).size, observations.length);
+  assert(observations.length > 0 && observations.every(item => item.state !== 'unreachable'));
+  console.log('PASS: encrypted sync, import, conflict resolution, team settings, rename, deletion and disable');
+  await browser.close();
+  process.exit(0);
+}
 const firstNavigation = page.getByRole('navigation',{name:'主要导航'}).getByRole('button').first();
 assert.equal((await firstNavigation.textContent()).trim(),'仪表盘');
 assert.equal(await firstNavigation.getAttribute('aria-current'),'page');
@@ -838,9 +1035,9 @@ if (mode === 'ranking') {
   }
   await new Promise(resolve => setTimeout(resolve,1100));
   await button('刷新 Codex').click();
-  await plus.filter({hasText:'GPT-001'}).getByText('正在被使用',{exact:true}).waitFor();
+  await plus.filter({hasText:'GPT-001'}).getByText('最近有消耗',{exact:true}).waitFor();
   await plus.filter({hasText:'GPT-001'}).getByText('刚刚消耗',{exact:true}).waitFor();
-  assert.equal(await plus.filter({hasText:'GPT-002'}).getByText('正在被使用',{exact:true}).count(),0);
+  assert.equal(await plus.filter({hasText:'GPT-002'}).getByText('最近有消耗',{exact:true}).count(),0);
   await screenshot('account-value-preview.png');
   await button('查看 GPT-001 详情').click();
   await dialog.waitFor();
@@ -848,13 +1045,13 @@ if (mode === 'ranking') {
   await button('账号枢纽').click();
   const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr[data-row]');
   const activeRow = accountRows.filter({hasText:'GPT-001'});
-  await activeRow.getByText('正在被使用',{exact:true}).waitFor();
+  await activeRow.getByText('最近有消耗',{exact:true}).waitFor();
   await activeRow.getByText('刚刚消耗',{exact:true}).waitFor();
   await page.clock.fastForward(20 * 60 * 1000);
   await activeRow.getByText(/^2[01] 分钟前消耗$/).waitFor();
   await page.clock.fastForward(11 * 60 * 1000);
-  await activeRow.getByText('正在被使用',{exact:true}).waitFor({state:'hidden'});
-  assert.equal(await accountRows.filter({hasText:'GPT-002'}).getByText('正在被使用',{exact:true}).count(),0);
+  await activeRow.getByText('最近有消耗',{exact:true}).waitFor({state:'hidden'});
+  assert.equal(await accountRows.filter({hasText:'GPT-002'}).getByText('最近有消耗',{exact:true}).count(),0);
   console.log('PASS: quota ranking, multiple card expiries, expiry priority, and recent consumption detection');
   await browser.close();
   process.exit(0);
@@ -1298,6 +1495,15 @@ await button('关闭').click();
 await button('关闭提示').click();
 await button('设置').click();
 await heading('设置').waitFor();
+const loginBrowser = page.getByRole('combobox',{name:'登录浏览器'});
+assert.equal(await loginBrowser.inputValue(), 'system');
+await loginBrowser.selectOption('brave');
+await button('保存所有设置').click();
+await button('保存所有设置').waitFor({state:'detached'});
+assert.equal(await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('snapshot')).settings.browser), 'brave');
+await loginBrowser.selectOption('system');
+await button('保存所有设置').click();
+await button('保存所有设置').waitFor({state:'detached'});
 const windowSettings = page.getByRole('region',{name:'外观与窗口'});
 await windowSettings.getByRole('combobox',{name:'关闭窗口时'}).waitFor();
 assert.equal(await windowSettings.getByRole('switch',{name:/开机自启动/}).count(),1);

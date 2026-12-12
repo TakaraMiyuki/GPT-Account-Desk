@@ -76,7 +76,6 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
   const [manage, setManage] = useState(false);
   const fromDay = range === 'all' ? null : localDay(offsets[range]);
   const from = fromDay ? new Date(fromDay + 'T00:00').getTime() : null;
-  const sources = [...book.usageSources, ...book.usageManaged];
   const hourly = range === 'today';
   const query = useMemo(() => ({from, account: account && account !== 'unassigned' ? account : null,
     unassigned: account === 'unassigned', model: model || null, hourly, page}), [from, account, model, hourly, page]);
@@ -127,7 +126,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
           (pending ? ' · 正在更新…' : error ? ' · ' + error : '') : loading ? '正在读取日志…' : error ??
         '接入 Codex 会话目录后可统计历史请求。多个账号混用的目录可保留为未归属。'}</p>
       {!!data?.unassigned.requests && <p className="usage-note">未归属的请求可在<button type="button" className="usage-link" onClick={() => setManage(true)}>日志设置</button>中为对应目录指定账号。</p>}
-      {!sources.length && !data?.files && <div className="usage-toolbar usage-setup">
+      {!book.usageSources.length && <div className="usage-toolbar usage-setup">
         <Button kind="primary" disabled={!!busy} onClick={() => void addSource(null, true)}><FolderPlus size={16}/> 接入默认 Codex 日志</Button>
         <Button disabled={!!busy} onClick={() => setManage(true)}>选择其他目录</Button>
       </div>}

@@ -38,7 +38,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
     <button className="compact-identity" type="button" onClick={expand} aria-label="返回完整工作台" title="返回完整工作台">
       <PassLight seed={account?.id ?? 'workspace'}/>
       <strong>{account?.number ?? (locked ? '账号库已锁定' : awaitingScore ? '正在评分…' : '暂无账号')}</strong>
-      <small>{account?.email ?? (locked ? '打开工作台解锁' : '打开完整工作台')}</small>
+      <small title={account?.teamUsage?.detail}>{account?.teamUsage?.label ?? account?.email ?? (locked ? '打开工作台解锁' : '打开完整工作台')}</small>
       <span className="compact-expand">{locked ? <LockKeyhole size={15}/> : <ArrowUpRight size={17}/>}</span>
     </button>
     <section className="compact-quota" aria-label="账号额度">

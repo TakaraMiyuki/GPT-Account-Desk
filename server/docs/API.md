@@ -1,0 +1,208 @@
+# API v1
+
+Base path: `/v1`. JSON fields are camelCase. Timestamps are Unix seconds.
+
+## Authentication
+
+```http
+Authorization: Bearer acb_...
+Accept: application/json
+```
+
+Missing/invalid/revoked token: `401`. Rate limit: 120 requests per token per minute (`429`).
+
+## GET /v1/team
+
+```json
+{
+  "teamId": "…",
+  "teamName": "My Team",
+  "userId": "…",
+  "userName": "Alice",
+  "protocolVersion": 2,
+  "role": "member",
+  "capabilities": ["memberUsageV1", "secretBatchV1", "teamStreamV1", "teamInvitesV1"],
+  "eventFloor": 0,
+  "usage": [{"userId":"member-uuid","userName":"Alice","accountId":"remote-uuid","markedAt":1700000100}]
+}
+```
+
+Older protocol v2 servers may omit these extensions. If `eventFloor` exceeds the saved cursor, refresh the account snapshot and advance the cursor past the pruned events. Event IDs are global. Gaps between IDs for one team are normal.
+
+| Role | Access |
+| --- | --- |
+| viewer | Team metadata, usage, events, quota and own display name |
+| operator | Viewer plus observations and own login marker |
+| member | Operator plus shared accounts, credentials and deletion of own records |
+| admin, owner | Member plus deletion of any record in the team |
+
+Manage devices and roles using the local admin CLI. The original user UUID also identifies the first device. Additional devices share that member's usage marker and account ownership.
+
+## Team invitations
+
+With `teamInvitesV1`, owners and administrators can invite new members. The client combines the configured server URL, team UUID and returned random code into a single invitation for private delivery. It never includes the team encryption key or the inviter's device token.
+
+- `POST /v1/invites` accepts `{"role":"member","hours":24,"maxUses":1}`. Allowed roles are viewer, operator and member. Lifetimes range from 1 to 168 hours, with 1 to 10 uses. The response includes id, code and expiresAt. Only the digest is stored. A team can hold 50 active invitations.
+- `GET /v1/invites` lists active invitations without codes. `DELETE /v1/invites/{id}` revokes unused places. Disabling or demoting an inviter below administrator invalidates their outstanding invitations. Existing memberships remain.
+- `POST /v1/join` is the public redemption endpoint. Send teamId, code, name and a fresh random UUIDv4 requestId in the JSON body. Treat the requestId as private. A successful response contains teamId and the new device token. The server atomically consumes one use and creates a member and a device. A retry with the same details within ten minutes can recover the same response while the invitation is unexpired and unrevoked and the device and member remain active. Use the device CLI for an existing member's second computer.
+
+## PUT /v1/me/usage
+
+Send `{"accountId":"remote-uuid"}` only after the user decides to sign in. The server resolves the member from the bearer token and replaces only their current selection. This operation returns 204 and also accepts `{"accountId":""}` to clear a previous selection without disclosing an excluded target. Multiple members may select the same account. A marker has no timeout and expresses intent, never authorization. Usage marks are retrieved with the team snapshot and do not change the account revision or write event history.
+
+## POST /v1/accounts/secrets
+
+With `secretBatchV1`, send a JSON array of 1–100 remote IDs. The response contains the requested live accounts in the authenticated team, including their available encrypted envelopes. Validate IDs and revisions against metadata before importing. The legacy bulk request remains available to authorized members.
+
+## PATCH /v1/me
+
+Updates the authenticated member's display name. The name is presentation-only and cannot be used for authorization or encryption identity.
+
+```json
+{ "name": "小明" }
+```
+
+- 1–40 characters after trimming; control characters are rejected.
+- Duplicate display names are allowed.
+- Returns the updated `TeamInfo`.
+- The immutable user UUID, bearer token, account ownership, `canDelete`, and credential AAD are unchanged.
+
+## POST /v1/accounts
+
+```json
+{
+  "remoteId": "uuid",
+  "label": "a***@example.com",
+  "plan": "plus",
+  "identityKey": "64-hex-hmac",
+  "keyVersion": 1,
+  "secret": {
+    "nonce": "base64-12-bytes",
+    "ciphertext": "base64-opaque-ciphertext"
+  }
+}
+```
+
+- `label` must be a masked label, 1–80 printable chars.
+- `plan` 1–60 printable chars.
+- `identityKey` is optional: 16–128 hex chars, unique per team among live accounts; the client emits 64 lowercase chars.
+- `secret` is optional. It must be sent together with `keyVersion`; the server only validates the envelope shape (base64 nonce of 12 bytes, ciphertext ≤ 32 KiB) and stores it opaquely. It cannot decrypt it.
+- An account created with a secret starts at `revision: 1`; otherwise `revision: 0`.
+- Duplicate live `remoteId` or duplicate live `identityKey` → `409`. A tombstoned `remoteId` also returns `409` until retention or an administrator removes the record; tombstones are never auto-revived.
+- `201` returns an `AccountView` without the secret.
+
+## PATCH /v1/accounts/{remoteId}
+
+```json
+{
+  "label": "b***@example.com",
+  "plan": "pro",
+  "baseRevision": 3,
+  "identityKey": "64-hex-hmac",
+  "keyVersion": 1,
+  "secret": { "nonce": "…", "ciphertext": "…" }
+}
+```
+
+At least one field. Members, admins and owners may update shared accounts. Concurrent secret writes require `baseRevision` and cannot decrease the key version. Deletion follows the role table above. `AccountView.canDelete` controls the delete action. `label`/`plan`/`identityKey` can be updated without credentials. A `secret` update requires `keyVersion` and `baseRevision`; if `baseRevision` does not equal the current revision the server returns `409` and leaves the stored value untouched. A successful secret update increments `revision`. `identityKey` cannot currently be cleared to null. Returns `AccountView` without the secret.
+
+## GET /v1/accounts
+
+```json
+[
+  {
+    "remoteId": "uuid",
+    "label": "a***@example.com",
+    "plan": "plus",
+    "owner": "Alice",
+    "canDelete": true,
+    "createdAt": 1700000000,
+    "updatedAt": 1700000000,
+    "revision": 3,
+    "keyVersion": 1,
+    "identityKey": "64-hex-hmac",
+    "hasSecret": true,
+    "secret": null,
+    "latest": {
+      "observedAt": 1700000100,
+      "plan": "plus",
+      "availability": "available",
+      "state": "connected",
+      "quota": {
+        "windows": [{ "usedPercent": 42.0, "durationMinutes": 300, "resetsAt": 1700003600 }],
+        "resetCards": 1,
+        "nextCardExpiry": 1700007200,
+        "cardExpiries": [1700007200],
+        "status": "available"
+      },
+      "onlineVerifiedAt": 1700000100,
+      "sourceUser": "Alice"
+    }
+  }
+]
+```
+
+Add `?include=secret` to include the opaque `secret` envelope for every account that has one. Clients that do not have the team key should use the default response.
+
+`latest` is `null` until an observation arrives. The latest row is chosen by `observedAt` (ties by insertion order).
+
+## POST /v1/observations
+
+```json
+{
+  "observations": [
+    {
+      "accountId": "uuid",
+      "observedAt": 1700000100,
+      "plan": "plus",
+      "availability": "available",
+      "state": "connected",
+      "quota": { "...": "same shape as above" },
+      "onlineVerifiedAt": 1700000100
+    }
+  ]
+}
+```
+
+- 1–500 observations per batch.
+- `observedAt` must be positive and no more than 5 minutes in the future.
+- `availability`: `unchecked | available | unavailable`.
+- `state`: `connected | reauth | unreachable | identityMismatch`.
+- An `unreachable` report with neither quota nor verification time is kept only as an initial fallback. It cannot replace a check or generate repeated events. Older fallback rows are ignored when a check exists.
+- `quota.status`: `available | limitReached | workspaceLimited | unknown`.
+- Unknown fields are rejected (including any accidental credential field).
+- Returns `{ "accepted": n }` counting newly stored rows. For each member, account and observation timestamp, the service skips consecutive duplicates and exact replays of the most recent batch sequence. A status change from available to unavailable and back to available records both transitions, even at the same timestamp.
+
+## GET /v1/events?since={id}&limit={n}
+
+Returns up to 500 events with `id > since`. Event kinds:
+
+- `account.created` — payload is an `AccountView`
+- `account.updated` — payload is `{ remoteId, label, plan, updatedAt }`
+- `account.deleted` — payload is `{ remoteId }`
+- `observation.updated` — payload is `{ accountId, observation }`
+
+## GET /v1/stream
+
+`text/event-stream`. Send `Last-Event-ID` or `?since=` to resume from the durable event log in pages of 200. Each page rechecks the device and membership. A `snapshot.required` event indicates an expired cursor. Broadcasts wake the reader, with a five-second fallback for CLI updates or missed notifications. Heartbeat every 15 seconds. Use polling as a fallback if a proxy buffers SSE.
+
+With `teamStreamV1`, changes to the current member selection and profile also send team-scoped `usage.changed` and `team.changed` hints. These carry an empty JSON object and no event ID. They never enter the event log or advance the replay cursor. Refresh `GET /v1/team` for a usage hint. Refresh the team and account snapshots on a profile hint and after connecting or reconnecting, as transient hints cannot be replayed.
+
+## GET /healthz
+
+Public, no auth, no database query. Intended for reverse proxies and uptime checks.
+
+```json
+{ "status": "ok", "version": "0.1.0", "protocolVersion": 2 }
+```
+
+## GET /readyz
+
+Public, checks SQLite with `SELECT 1`. Returns `200` with the same shape, or `503` if the database is unavailable.
+
+## Data retention
+
+- Observations: latest + 7 days of history.
+- Events: 30 days.
+- Deleted accounts: tombstone for 30 days.
+- A server-side cleanup runs on startup and every 6 hours.

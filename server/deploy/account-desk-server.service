@@ -1,0 +1,27 @@
+[Unit]
+Description=Account Desk team sync server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=accountdesk
+Group=accountdesk
+WorkingDirectory=/var/lib/account-desk-server
+ExecStart=/opt/account-desk-server/account-desk-server --config /etc/account-desk-server/server.toml serve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadWritePaths=/var/lib/account-desk-server /var/log/account-desk-server
+MemoryMax=256M
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

@@ -1,10 +1,10 @@
 import { ProductMark } from './product-mark';
-import { LocalLoginBadge } from './local-login';
+import { LocalAccount, LocalLoginBadge } from './local-login';
 import { presentDossier } from './dossier-motion';
 import {
   ArchiveRestore, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard,
   Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Monitor, Pin, Plus, RefreshCw, ShieldCheck,
-  Trash2, Unlink, X,
+  Trash2, Unlink, Users, X,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -50,6 +50,9 @@ export function RebindPill({account}: {account: Account}) {
 
 export function ConnectionPill({account}: {account: Account}) {
   const status = connectionState(account);
+  if (account.teamQuotaSource || (!account.linkProfile && status)) {
+    return <span className="plain-indicator"><i />{account.teamQuotaSource ? '团队额度' : '本机额度'}</span>;
+  }
   if (!status) return <span className="plain-indicator"><i />未连接</span>;
   const tone = status === 'connected' ? 'good' : status === 'unreachable' ? 'bad' : 'warm';
   return <span className={`plain-indicator text-${tone}`}><i />{connectionLabels[status]}</span>;
@@ -140,6 +143,8 @@ export function Gate({create, working, error, trusted, onUnlock, onDevice, onRes
 export function Editor({account, suggested, onSave, onClose, busy}: {
   account: Account | null; suggested: string; onSave: (input: AccountInput) => Promise<void>; onClose: () => void; busy: boolean;
 }) {
+  // Keep the version of the form, even if a team refresh replaces the prop.
+  const [editVersion] = useState(account?.editVersion);
   const [number, setNumber] = useState(account?.number ?? suggested);
   const [email, setEmail] = useState(account?.email ?? '');
   const [previousEmail, setPreviousEmail] = useState(account?.previousEmail ?? '');
@@ -163,7 +168,7 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
     setError('');
     try {
       await onSave({
-        id: account?.id ?? null, number, email, previousEmail, plan, availability, rebind, rebindDate,
+        id: account?.id ?? null, editVersion, number, email, previousEmail, plan, availability, rebind, rebindDate,
         subscriptionPurchaseDate, subscriptionPurchaseTime: subscriptionPurchaseDate ? subscriptionPurchaseTime : '',
         twoFactor: factor, notes, tags: tags.split(/[,，]/), verifiedAt: account?.availability === availability ? account.verifiedAt : null,
         password: removePassword ? '' : password || undefined, totp: removeTotp ? '' : totp || undefined,
@@ -233,12 +238,12 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
   </Modal>;
 }
 
-export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
+export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, teamExcluded, setTeamExclusion}:
   {account: Account; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
-    cancelLogin: () => void; copyLoginLink: () => void;}) {
+    cancelLogin: () => void; copyLoginLink: () => void; teamExcluded: boolean; setTeamExclusion: (excluded: boolean) => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
@@ -274,6 +279,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
     return () => { mounted = false; };
   }, [clock, otp, code]);
 
+  const desktopLogin = useContext(LocalAccount) === account.id;
   const observation = account.observed;
   const unavailable = isManuallyUnavailable(account);
   const reported = detectedPlan(account);
@@ -282,7 +288,9 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
 
       <div className={'detail-identity dossier-pass plan-'+planGroup(account)}>
         <span className="pass-mast"><Fingerprint size={18}/> Codex ID</span><AccountAvatar account={account}/>
-        <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><LocalLoginBadge account={account}/><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/></div></div>
+        <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><LocalLoginBadge account={account}/><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/>
+          {account.team && <Pill tone="blue" title={`团队共享：${account.team.label} · ${account.team.owner}${account.team.hasSecret ? ' · 凭据已加密' : ''}`}><Users size={11}/> 团队</Pill>}
+          {account.team?.hasSecret && <Pill tone="good" title="账号凭据已用团队密钥端到端加密"><ShieldCheck size={11}/> 加密凭据</Pill>}</div></div>
       </div>
       <div className="id-file-content">
       <section className="dossier-cover"><div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
@@ -303,6 +311,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
           }}>{otp ? <EyeOff size={16}/> : <Fingerprint size={16}/>}</Button>
           <Button aria-label="复制验证码" className="icon-button" onClick={() => copy('totp')}><Clipboard size={15}/></Button></div>}
         </div>
+        {account.teamUsage && <p className="login-progress">{account.teamUsage.label} · {account.teamUsage.detail}</p>}
         {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
         <div className="connection-actions">
           <Button kind="primary" disabled={busyAny || !account.hasPassword} onClick={switchDesktop}
@@ -327,7 +336,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
 
           </dl>}
           {!unavailable && observation?.detail && <p className="connection-note">{observation.detail}</p>}
-          {!unavailable && observation?.state === 'unreachable' && <p className="connection-note">账号库解锁期间会在约 1 分钟后自动重试。</p>}
+          {!unavailable && !account.teamQuotaSource && observation?.state === 'unreachable' && <p className="connection-note">账号库解锁期间会在约 1 分钟后自动重试。</p>}
           {!unavailable && observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
           {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
@@ -343,10 +352,10 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
               <Button disabled={!canCancel} onClick={cancelLogin}><X size={15}/> 取消登录</Button>
               {canCopyLink && <Button onClick={copyLoginLink}><Clipboard size={15}/> 复制授权链接</Button>}
             </> : <Button disabled={busyAny || (codexReady && unavailable)} onClick={codexReady ? () => connect(false) : jumpSettings}>
-              <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : observation ? '重新连接' : '连接 Codex'}
+              <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : account.linkProfile ? '重新连接' : '连接 Codex'}
             </Button>}
-            {observation && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
-            {observation && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
+            {(desktopLogin || account.linkProfile) && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
+            {account.linkProfile && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>
         </div>
@@ -364,6 +373,15 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
         </dl>
         {account.tags.length > 0 && <div className="row-chips wrap">{account.tags.map(tag => <Pill key={tag}>{tag}</Pill>)}</div>}
         <p className="note-text">{account.notes || '暂无备注'}</p>
+        {(account.team || teamExcluded) && <div className="team-share-panel">
+          <div className="team-share-copy"><span className="team-share-title"><Users size={15}/> 团队共享</span>
+            <small>{account.team
+              ? `${account.team.label} · 由 ${account.team.owner || '未知成员'} 共享${account.team.hasSecret ? ' · 凭据已加密' : ''}${teamExcluded ? '（当前已排除）' : ''}`
+              : '此账号当前已从团队同步中排除。'}</small></div>
+          <Button disabled={busyAny} onClick={() => setTeamExclusion(!teamExcluded)}>
+            {teamExcluded ? <Users size={15}/> : <Unlink size={15}/>}
+            {teamExcluded ? '恢复共享' : '从团队同步中排除'}</Button>
+        </div>}
         <div className="connection-actions">
           <Button onClick={() => mark('available')} disabled={busyAny}><Check size={16}/> 确认可用</Button>
           <Button onClick={() => mark('unavailable')} disabled={busyAny}><CircleAlert size={16}/> 标记不可用</Button>
@@ -444,8 +462,8 @@ function WindowSetting({busy}: {busy: boolean}) {
   </>;
 }
 
-export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard, theme, setTheme}:
-  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
+export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, teamCard, updateCard, theme, setTheme}:
+  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; teamCard: ReactNode; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
   const changed = Object.keys(settings).some(key => settings[key as keyof Settings] !== book.settings[key as keyof Settings]);
@@ -486,6 +504,19 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         {book.codexPath && <small>{book.codexPath}</small>}</span>
         <div className="row-chips wrap"><Button disabled={!!busy} onClick={discover}>{busy === 'discover' ? '查找中…' : '自动查找'}</Button>
         <Button disabled={!!busy} onClick={choose}>选择程序</Button></div></div>
+      <label className="settings-row"><span className="path-info"><strong>登录浏览器</strong>
+        <small>自动登录和切换账号始终使用无痕窗口。手动授权时，可在账号详情中选择是否使用无痕窗口。</small></span>
+        <span className="select-wrap"><select aria-label="登录浏览器" value={settings.browser} disabled={!!busy}
+          onChange={event => setSettings({...settings, browser: event.target.value})}>
+          <option value="system">系统默认</option>
+          <option value="firefox">Firefox</option>
+          <option value="edge">Microsoft Edge</option>
+          <option value="chrome">Google Chrome</option>
+          <option value="brave">Brave</option>
+        </select><ChevronDown size={14}/></span></label>
+      {settings.browser !== book.settings.browser && <div className="settings-actions">
+        <Button kind="primary" disabled={!!busy} onClick={() => void onSave(settings)}><Check size={16}/> 保存所有设置</Button>
+      </div>}
       <details className="settings-help"><summary>如何连接账号</summary><p>找到 Codex CLI 后，在账号详情中点「连接 Codex」，再使用该账号的邮箱完成浏览器授权。</p></details>
     </section>
     <section id="pref-3" className="settings-card" aria-label="加密备份"><div className="settings-heading"><div className="section-icon"><ArchiveRestore size={19}/></div><h3>加密备份</h3></div>
@@ -498,6 +529,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         <Button disabled={!!busy} onClick={restore}><ArchiveRestore size={16}/> 恢复备份</Button>
       </div></div>
     </section>
+    {teamCard}
     {updateCard}</div>
   </div>;
 }

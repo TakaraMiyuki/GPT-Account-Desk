@@ -88,6 +88,46 @@ impl Vault {
         UsageCacheKey(self.key.clone())
     }
 
+    /// Derive a purpose-specific subkey from the vault master key.
+    pub fn subkey(&self, info: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+        let hkdf =
+            hkdf::Hkdf::<sha2::Sha256>::new(Some(&b"account-desk-team"[..]), self.key.as_ref());
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(info, &mut key[..])
+            .map_err(|_| "无法派生团队子密钥。".to_string())?;
+        Ok(key)
+    }
+
+    // A keyed token detects same-second edits (including password-only edits)
+    // without exposing a reusable password hash or the Codex observation state.
+    pub fn edit_version(&self, account: &crate::model::Account) -> Result<String, String> {
+        use hmac::{Hmac, Mac};
+        let key = self.subkey(b"account-desk-editor-v1")?;
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_ref())
+            .map_err(|_| "无法生成编辑版本。")?;
+        let mut info = account.info.clone();
+        info.tracked_quota = None;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&(info, &account.password, &account.totp))
+                .map_err(|_| "无法读取账号版本。")?,
+        );
+        mac.update(&bytes);
+        Ok(data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes()))
+    }
+
+    pub fn check_edit_version(
+        &self,
+        account: &crate::model::Account,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        if Some(self.edit_version(account)?.as_str()) != expected {
+            return Err(
+                "编辑期间账号已更新。请保留需要的修改，关闭编辑器后重新打开并核对。".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn new(password: &str) -> Result<Self, String> {
         if password.chars().count() < 12 || password.len() > 1024 {
             return Err("主密码至少需要 12 个字符，且不能超过 1024 字节。".into());
@@ -189,6 +229,7 @@ impl Vault {
         let mut backup = self.book.clone();
         for row in &mut backup.accounts {
             row.link = None;
+            row.desktop = None;
         }
         let bytes = self.encrypt(&backup)?;
         drop(backup);
@@ -206,7 +247,11 @@ impl Vault {
                 info.updated_at,
             )
         };
-        if decoded.book.accounts.iter().any(|row| row.link.is_some())
+        if decoded
+            .book
+            .accounts
+            .iter()
+            .any(|row| row.link.is_some() || row.desktop.is_some())
             || self.book.accounts.iter().map(manual_state).ne(decoded
                 .book
                 .accounts
@@ -231,6 +276,7 @@ impl Vault {
             .collect();
         for row in &mut self.book.accounts {
             row.link = None;
+            row.desktop = None;
             if let Some((email, link)) = linked.get(&row.info.id) {
                 if email.eq_ignore_ascii_case(&row.info.email) {
                     row.link = Some((*link).clone());
@@ -293,15 +339,51 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     temp.write_all(bytes)
         .and_then(|_| temp.as_file().sync_all())
         .map_err(|_| "无法写入加密文件。")?;
-    temp.persist(path)
-        .map_err(|_| "无法替换目标文件，请确认文件未被占用。")?;
-    Ok(())
+    // A Windows reader may briefly hold the destination without FILE_SHARE_DELETE.
+    // Retry the same flushed file, preserving atomic replacement and the old data.
+    let mut delays = [10, 25, 50, 100].into_iter();
+    loop {
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                if cfg!(windows) && matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) {
+                    if let Some(ms) = delays.next() {
+                        temp = error.file;
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        continue;
+                    }
+                }
+                return Err("无法替换目标文件，请确认文件未被占用。".into());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{AccountInput, Availability, Plan, Rebind, TwoFactor};
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_save_tolerates_a_brief_windows_reader() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("team-state.cache");
+        write_atomic(&path, b"old").unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(reader);
+        });
+        write_atomic(&path, b"new").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    }
 
     #[test]
     fn idle_lock_can_be_disabled() {

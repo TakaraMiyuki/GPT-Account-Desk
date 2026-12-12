@@ -1,13 +1,17 @@
+﻿# Windows PowerShell 5.1 parses BOM-less scripts with the system ANSI code page.
+# This file is UTF-8 with BOM; the embedded script is always read as UTF-8.
 $ErrorActionPreference = 'Stop'
 $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src-tauri/src/desktop_switch.ps1'
 $tokens = $null
 $parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$parseErrors)
+$text = [IO.File]::ReadAllText($source, [Text.Encoding]::UTF8)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors.Message -join "`n") }
 
 # Load the actual selection logic without running the script or opening any apps.
 $functions = @('Find-Control', 'Get-SignInButton', 'Get-LoginAction', 'Get-CurrentLoginAction',
-    'Find-LoginSubmit', 'Get-LoginSubmission', 'Confirm-Target', 'Get-DesktopLoginResult')
+    'Find-LoginSubmit', 'Get-LoginSubmission', 'Confirm-Target', 'Get-DesktopLoginResult',
+    'Test-PrivateWindow', 'Test-NewLoginView')
 foreach ($definition in $ast.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $functions
@@ -29,7 +33,10 @@ $textType = 'text'
 $heading = 'header'
 $menuItem = 'menuItem'
 $menuType = 'menu'
+$document = 'document'
 $target = @{ email = 'target@example.test' }
+$privateExisting = [Collections.Generic.HashSet[string]]::new()
+$loginWindow = $null
 
 function New-Control($type, $name, [string]$id, [switch]$Disabled, [switch]$Hidden, [switch]$Focusable, [switch]$Password) {
     [pscustomobject]@{
@@ -105,4 +112,34 @@ $desktopControls += $menu
 Assert-Equal (Get-DesktopLoginResult) 'identity' 'Do not confirm a different account'
 $menu.Controls = @($rightAccount)
 Assert-Equal (Get-DesktopLoginResult) 'ok' 'Confirm the exact target account'
-Write-Output 'PASS: desktop login buttons, password submission, authenticator detection and email verification'
+$firefoxPrivate = [pscustomobject]@{
+    Current = [pscustomobject]@{ Name = 'Mozilla Firefox 隐私浏览'; NativeWindowHandle = 42 }
+    Controls = @()
+}
+Assert-Equal (Test-PrivateWindow $firefoxPrivate) $true 'Recognize a Firefox private window by its title'
+$firefoxPrivatePage = [pscustomobject]@{
+    Current = [pscustomobject]@{ Name = '登录或注册 - OpenAI — Mozilla Firefox Private Browsing'; NativeWindowHandle = 43 }
+    Controls = @()
+}
+Assert-Equal (Test-PrivateWindow $firefoxPrivatePage) $true 'Recognize a Firefox private window with a page title'
+$firefoxNormal = [pscustomobject]@{
+    Current = [pscustomobject]@{ Name = '登录或注册 - OpenAI — Mozilla Firefox'; NativeWindowHandle = 44 }
+    Controls = @()
+}
+Assert-Equal (Test-PrivateWindow $firefoxNormal) $false 'Do not treat a normal Firefox window as private'
+$firefoxSpoof = [pscustomobject]@{
+    Current = [pscustomobject]@{ Name = 'Mozilla Firefox 隐私浏览 - example'; NativeWindowHandle = 45 }
+    Controls = @()
+}
+Assert-Equal (Test-PrivateWindow $firefoxSpoof) $false 'Require the Firefox private marker at the end of the title'
+
+$privateExisting = [Collections.Generic.HashSet[string]]::new()
+[void]$privateExisting.Add('old-key')
+$loginWindow = $null
+Assert-Equal (Test-NewLoginView @{ Key = 'new-key'; Window = 'window-a' }) $true 'Accept a new document in a reused private window'
+Assert-Equal (Test-NewLoginView @{ Key = 'old-key'; Window = 'window-a' }) $false 'Reject a document that existed before the handoff'
+$loginWindow = 'window-a'
+Assert-Equal (Test-NewLoginView @{ Key = 'new-key'; Window = 'window-a' }) $true 'Keep using the first authorized window'
+Assert-Equal (Test-NewLoginView @{ Key = 'new-key'; Window = 'window-b' }) $false 'Do not switch to another browser window'
+
+Write-Output 'PASS: desktop login buttons, password submission, authenticator detection, Firefox private windows and reused-window filtering'

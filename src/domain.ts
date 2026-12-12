@@ -58,8 +58,114 @@ export interface UsageSource {
 
 export type QuotaSample = [at: number, shortUsed: number, shortReset: number | null, weekUsed: number, weekReset: number | null];
 
+export interface TeamQuotaWindow {
+  usedPercent: number;
+  durationMinutes: number | null;
+  resetsAt: number | null;
+}
+
+export interface TeamQuota {
+  windows: TeamQuotaWindow[];
+  resetCards: number | null;
+  nextCardExpiry: number | null;
+  cardExpiries: number[];
+  status: 'available' | 'limitReached' | 'workspaceLimited' | 'unknown';
+}
+
+export interface TeamObservation {
+  observedAt: number;
+  plan: string;
+  availability: 'unchecked' | 'available' | 'unavailable';
+  state: 'connected' | 'reauth' | 'unreachable' | 'identityMismatch';
+  quota: TeamQuota | null;
+  onlineVerifiedAt: number | null;
+  sourceUser: string;
+}
+
+export interface TeamAccount {
+  remoteId: string;
+  label: string;
+  plan: string;
+  owner: string;
+  canDelete: boolean;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  keyVersion: number | null;
+  identityKey: string | null;
+  hasSecret: boolean;
+  latest: TeamObservation | null;
+}
+
+export interface TeamEvent {
+  id: number;
+  kind: string;
+  accountId: string | null;
+  payload: unknown;
+  createdAt: number;
+}
+
+export interface TeamLink {
+  remoteId: string;
+  label: string;
+  plan: string;
+  owner: string;
+  revision: number;
+  hasSecret: boolean;
+}
+
+export interface TeamConflict {
+  localId: string;
+  remoteId: string;
+  label: string;
+  reason: 'local_changed' | 'different_credentials' | string;
+  remoteRevision: number;
+  remoteKeyVersion: number | null;
+  resolution: 'local' | null;
+}
+
+export interface UsageMark {
+  userId: string;
+  userName: string;
+  accountId: string;
+  markedAt: number;
+}
+
+export interface TeamView {
+  userId: string | null;
+  role: string;
+  usage: UsageMark[];
+  usageLinks: Record<string,string>;
+  usageSupported: boolean;
+  retryAt?: number | null;
+  syncMs?: number | null;
+  streaming?: boolean;
+  invitesSupported?: boolean;
+  shareUsage: boolean;
+  uploadSecrets: boolean;
+  enabled: boolean;
+  configured: boolean;
+  serverUrl: string;
+  teamId: string;
+  deviceLabel: string;
+  shareAll: boolean;
+  autoImport: boolean;
+  excluded: string[];
+  credentialsConfigured: boolean;
+  keyVersion: number;
+  connected: boolean;
+  lastSyncAt: number | null;
+  lastError: string | null;
+  teamName: string | null;
+  userName: string | null;
+  accounts: TeamAccount[];
+  events: TeamEvent[];
+  conflicts: TeamConflict[];
+}
+
 export interface Account {
   id: string;
+  editVersion?: string;
   number: string;
   email: string;
   previousEmail: string;
@@ -67,6 +173,10 @@ export interface Account {
   availability: Availability;
   unavailableSince?: number;
   reviewConfirmed?: boolean;
+  team?: TeamLink;
+  teamUsageId?: string;
+  teamQuotaSource?: string;
+  teamUsage?: {label: string; detail: string; others: string};
   rebind: Rebind;
   rebindDate: string;
   subscriptionPurchaseDate?: string;
@@ -85,7 +195,7 @@ export interface Account {
   linkProfile: string | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'team'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -95,6 +205,7 @@ export interface Settings {
   lockMinutes: number;
   reviewDays: number;
   autoRefreshMinutes: number;
+  browser: string;
 }
 
 export interface AccountFilters {
@@ -121,6 +232,7 @@ export interface Unlocked {
   accounts: Account[];
   settings: Settings;
   accountFilters: AccountFilters;
+  team: TeamView;
   codexPath: string | null;
   deviceTrusted: boolean;
   manualOrder: boolean;
