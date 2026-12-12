@@ -243,6 +243,28 @@ fn snapshot(state: State<AppState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn local_codex_identity(state: State<'_, AppState>) -> Result<Option<Value>, String> {
+    let (executable, generation) = {
+        let mut inner = state.guard()?;
+        inner.vault()?;
+        let exe = inner
+            .codex_exe
+            .clone()
+            .ok_or("请先在设置中选择 Codex CLI。")?;
+        (exe, inner.generation)
+    };
+    let identity = codex::local_identity(&executable)
+        .await
+        .map_err(|error| error.message())?;
+    let mut inner = state.guard()?;
+    inner.vault()?;
+    if inner.generation != generation || inner.codex_exe.as_ref() != Some(&executable) {
+        return Err("账号库或 Codex 配置已更改。".into());
+    }
+    Ok(identity.map(|id| json!({"email": id.email, "userId": id.user_id})))
+}
+
+#[tauri::command]
 async fn unlock(
     app: AppHandle,
     password: Zeroizing<String>,
@@ -710,11 +732,7 @@ async fn export_backup(app: AppHandle) -> Result<bool, String> {
         }
         let mut inner = state.guard()?;
         let vault = inner.vault()?;
-        let mut backup = vault.book.clone();
-        for row in &mut backup.accounts {
-            row.link = None;
-        }
-        vault.write(&path, &backup)?;
+        vault.export_backup(&path)?;
         vault.activity();
         Ok(true)
     })
@@ -750,28 +768,8 @@ async fn restore_backup(
         if generation != inner.generation {
             return Err(LOCKED.into());
         }
-        for row in &mut incoming.book.accounts {
-            row.link = None;
-        }
+        incoming.prepare_restore(inner.current.as_ref())?;
         if let Some(vault) = inner.current.as_mut() {
-            // Keep local authorizations only when the prior record and its identity both match.
-            for row in &mut incoming.book.accounts {
-                if let Ok(previous) = get_account(&vault.book.accounts, row.info.id) {
-                    if row.info.email.eq_ignore_ascii_case(&previous.info.email) {
-                        row.link = previous.link.clone();
-                    }
-                }
-            }
-            if vault.book.accounts.iter().any(|row| {
-                row.link.is_some()
-                    && !incoming
-                        .book
-                        .accounts
-                        .iter()
-                        .any(|target| target.info.id == row.info.id && target.link.is_some())
-            }) {
-                return Err("该备份会覆盖已连接的账号。请先断开这些账号的 Codex 连接。".into());
-            }
             vault.commit(&state.path, std::mem::take(&mut incoming.book))?;
             vault.activity();
         } else if !state.path.exists() {
@@ -1186,6 +1184,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            local_codex_identity,
             unlock,
             unlock_device,
             trust_device,

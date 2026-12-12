@@ -48,15 +48,17 @@ struct Connection {
 impl Connection {
     async fn start(executable: &Path, home: &Path) -> RpcResult<Self> {
         std::fs::create_dir_all(home).map_err(|_| Failure::Unsupported)?;
+        Self::launch(executable, home, true).await
+    }
+
+    async fn launch(executable: &Path, home: &Path, managed_profile: bool) -> RpcResult<Self> {
         let mut command = Command::new(executable);
+        command.args(["app-server", "--listen", "stdio://"]);
+        // Only isolated Account Desk profiles require a keyring override.
+        if managed_profile {
+            command.args(["-c", "cli_auth_credentials_store=\"keyring\""]);
+        }
         command
-            .args([
-                "app-server",
-                "--listen",
-                "stdio://",
-                "-c",
-                "cli_auth_credentials_store=\"keyring\"",
-            ])
             .env("CODEX_HOME", home)
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
@@ -272,6 +274,31 @@ pub fn executable_from_path() -> Option<PathBuf> {
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(executable))
         .find(|file| file.is_file())
+}
+
+pub fn local_home() -> Option<PathBuf> {
+    let path = match std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
+        Some(home) => PathBuf::from(home),
+        None => PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex"),
+    };
+    path.is_absolute().then_some(path)
+}
+
+pub async fn local_identity(executable: &Path) -> RpcResult<Option<Identity>> {
+    let home = local_home().ok_or(Failure::Unsupported)?;
+    if !home.try_exists().map_err(|_| Failure::Unsupported)? {
+        return Ok(None);
+    }
+    timeout(Duration::from_secs(10), async {
+        let mut server = Connection::launch(executable, &home, false).await?;
+        match server.identity().await {
+            Ok(identity) => Ok(Some(identity)),
+            Err(Failure::Auth) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+    .await
+    .unwrap_or(Err(Failure::Network))
 }
 
 pub async fn discover_executable() -> Option<PathBuf> {

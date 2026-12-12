@@ -14,9 +14,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot generate the pending-login test fixture
 $oldBrowserArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $oldBrowserDir = $env:WEBVIEW2_USER_DATA_FOLDER
 $oldNodeOptions = $env:NODE_OPTIONS
+$previousCodexHome = $env:CODEX_HOME
 $endpoint = "http://127.0.0.1:$Port"
 $app = $null
 try {
+    $env:CODEX_HOME = Join-Path $data 'default-codex'
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1"
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $run 'webview'
     $preload = (Join-Path $data 'qa-login-preload.cjs').Replace('\','/')
@@ -38,6 +40,7 @@ try {
     node tools/codex-login-smoke.mjs run $data $endpoint $Output
     if ($LASTEXITCODE -ne 0) { throw 'Desktop Codex login verification failed.' }
 } finally {
+    $env:CODEX_HOME = $previousCodexHome
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $oldBrowserArgs
     $env:WEBVIEW2_USER_DATA_FOLDER = $oldBrowserDir
     $env:NODE_OPTIONS = $oldNodeOptions

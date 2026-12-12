@@ -7,6 +7,8 @@ import { chromium } from 'playwright-core';
 
 const [mode, dataDir, endpoint, output, appPid] = process.argv.slice(2);
 const data = resolve(dataDir);
+const localHome = join(data, 'default-codex');
+const localLoginFile = join(localHome, 'login.json');
 const master = 'Synthetic quota regression vault!42';
 
 async function fixture() {
@@ -183,6 +185,25 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const encrypted = Buffer.concat([header,cipher.update(clear),cipher.final(),cipher.getAuthTag()]);
   await writeFile(join(data,'accounts.vault'),encrypted);
   await writeFile(join(data,'codex-path.txt'),process.execPath);
+  if (mode === 'fixture') {
+    await mkdir(localHome,{recursive:true});
+    await writeFile(join(localHome,'package.json'), JSON.stringify({type:'commonjs'}));
+    await writeFile(join(localHome,'app-server'), String.raw`
+const fs = require('node:fs');
+if (process.argv.includes('-c') || process.env.CODEX_HOME !== process.cwd()) process.exit(1);
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,method,params} = JSON.parse(line);
+  if (method === 'initialized') return;
+  let result = {};
+  if (method === 'account/read' && params.refreshToken === false) {
+    const login = JSON.parse(fs.readFileSync('login.json','utf8'));
+    result = login ? {account:{type:'chatgpt',email:login.email},userId:login.userId} : {account:null};
+  } else if (method !== 'initialize') process.exit(1);
+  console.log(JSON.stringify({id,result}));
+});
+`);
+    await writeFile(localLoginFile,JSON.stringify({email:'ATLAS@example.com',userId:'user_fixture_0'}));
+  }
   await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
   if (mode === 'pool-fixture') {
     const quote = {price:6.50,source:{id:'16688-demo',name:'模拟商家',url:'https://example.com/'},selfHosted:false};
@@ -320,6 +341,7 @@ if (mode === 'update') {
     });
     window.fetch = async (url, options) => {
       if (url === 'http://ipc.localhost/check_update') {
+        if (window.fixtureCheckFails) return result('GitHub 返回 HTTP 403','error');
         const available = window.offerFixtureUpdate ? {version:'9.9.9',notes:'模拟版本说明',canInstall:true} : null;
         return result({currentVersion,available});
       }
@@ -372,11 +394,13 @@ if (mode === 'compact') {
   const number = panel.locator('.compact-identity strong');
   for (let i=0; i<count && await number.textContent()!=='GPT-001'; i++) await button('下一张通行证').click();
   await panel.getByText('atlas@example.com',{exact:true}).waitFor();
+  await panel.getByText('本机登录',{exact:true}).waitFor();
   await panel.getByText('68%',{exact:true}).waitFor();
   checkTopmost(true);
   const first = await panel.locator('.compact-identity strong').textContent();
   await button('下一张通行证').click();
   assert.notEqual(await panel.locator('.compact-identity strong').textContent(),first);
+  assert.equal(await panel.locator('.local-login-badge').count(),0);
   await button('上一张通行证').click();
   assert.equal(await panel.locator('.compact-identity strong').textContent(),first);
   // Change only the synthetic provider response. The card must render a fresh backend reading.
@@ -428,6 +452,8 @@ if (mode === 'desktop') {
     await button('下一张通行证').click();
   }
   assert.equal(await serial.textContent(),'GPT-001');
+  await page.locator('.pass-mount .local-login-badge').waitFor();
+  await page.locator('.pass-stage').screenshot({path:join(output,'local-pass.png')});
   await pass.focus();
   await page.keyboard.press('Space');
   await button('快捷切换账号').click();
@@ -440,6 +466,15 @@ if (mode === 'update') {
   await button('设置').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
   await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
+  await page.evaluate(() => { window.fixtureCheckFails = true; });
+  await panel.getByRole('button',{name:'检查更新'}).click();
+  await panel.getByRole('status').filter({hasText:'未能确认最新版本'}).waitFor();
+  await panel.getByRole('alert').filter({hasText:'HTTP 403'}).waitFor();
+  assert.equal(await panel.getByText('已是最新版本',{exact:true}).count(),0);
+  await page.evaluate(() => { window.fixtureCheckFails = false; });
+  await panel.getByRole('button',{name:'检查更新'}).click();
+  await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
+  assert.equal(await panel.getByRole('alert').count(),0);
   const frame = page.getByRole('banner',{name:'账号簿窗口'});
   assert.equal(await frame.locator('[data-tauri-drag-region]').count(),1);
   assert.equal(await frame.locator('[data-tauri-drag-region]').textContent(),'');
@@ -901,6 +936,48 @@ await detailedPanel.waitFor({state:'hidden'});
 await page.getByText('Codex 可用',{exact:true}).first().waitFor();
 await page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('Codex 可用',{exact:true}).waitFor();
 const atlasRow = accountRow('atlas@example.com');
+const localStatus = page.locator('.local-login-status');
+const marked = accountRows.locator('.local-login-badge');
+await atlasRow.getByText('本机登录',{exact:true}).waitFor();
+assert.equal(await marked.count(),1);
+const cardFill = row => row.evaluate(el => getComputedStyle(el).backgroundImage);
+const lumenRow = accountRow('lumen@example.com');
+const normalFill = await cardFill(lumenRow);
+const loginFill = await cardFill(atlasRow);
+assert.notEqual(loginFill,normalFill);
+await atlasRow.hover();
+assert.notEqual(await cardFill(atlasRow),loginFill);
+await atlasRow.getByRole('checkbox').check();
+assert.equal(await atlasRow.evaluate(el => getComputedStyle(el).outlineStyle),'solid');
+await atlasRow.getByRole('checkbox').uncheck();
+await asTable.click();
+await atlasRow.getByText('本机登录',{exact:true}).waitFor();
+const rowColors = row => row.locator('td').evaluateAll(cells => cells.map(cell => getComputedStyle(cell).backgroundColor));
+const highlighted = await rowColors(atlasRow);
+assert.equal(new Set(highlighted).size,1);
+assert.notEqual(highlighted[0],(await rowColors(lumenRow))[0]);
+await screenshot('local-login-table.png');
+await asCards.click();
+async function changeLocalLogin(login, label) {
+  await writeFile(localLoginFile,JSON.stringify(login));
+  await localStatus.click();
+  await localStatus.getByText(label,{exact:true}).waitFor();
+}
+await changeLocalLogin({email:'lumen@example.com'},'GPT-002');
+await lumenRow.getByText('本机登录',{exact:true}).waitFor();
+assert.equal(await cardFill(lumenRow),loginFill);
+assert.equal(await cardFill(atlasRow),normalFill);
+assert.equal(await marked.count(),1);
+await changeLocalLogin({email:'atlas@example.com',userId:'different_user'},'atlas@example.com');
+assert.equal(await marked.count(),0);
+await changeLocalLogin({email:'outside@example.com'},'outside@example.com');
+assert.equal(await marked.count(),0);
+await changeLocalLogin(null,'未登录 ChatGPT');
+assert.equal(await marked.count(),0);
+await changeLocalLogin({email:'atlas@example.com',userId:'user_fixture_0'},'GPT-001');
+await atlasRow.getByText('本机登录',{exact:true}).waitFor();
+await screenshot('local-login.png');
+console.log('PASS: local login badge follows the default profile, rejects conflicting identities and clears on sign-out');
 await atlasRow.getByRole('button',{name:/atlas@example\.com/}).click();
 const receipt = page.getByRole('dialog',{name:'账号用量收据',exact:true});
 const receiptFront = receipt.locator('.receipt-front');
@@ -1224,7 +1301,10 @@ await heading('设置').waitFor();
 const windowSettings = page.getByRole('region',{name:'外观与窗口'});
 await windowSettings.getByRole('combobox',{name:'关闭窗口时'}).waitFor();
 assert.equal(await windowSettings.getByRole('switch',{name:/开机自启动/}).count(),1);
-await page.getByRole('region',{name:'加密备份'}).getByRole('button',{name:'导出备份'}).waitFor();
+const backupSettings = page.getByRole('region',{name:'加密备份'});
+await backupSettings.getByRole('button',{name:'导出备份'}).waitFor();
+await backupSettings.getByText('共 5 个账号',{exact:true}).waitFor();
+await backupSettings.getByText('可用 4 · 不可用 1 · 待核验 0',{exact:true}).waitFor();
 const startup = page.getByRole('switch',{name:/开机自启动/});
 const appearance = page.getByRole('combobox',{name:'界面主题',exact:true});
 assert.equal(await appearance.inputValue(),'fluent');

@@ -3,6 +3,7 @@ import { accountValue } from './account-value';
 import { formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
 import { QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { Button } from './ui';
+import { LocalLoginBadge } from './local-login';
 
 const labels = {usable: '当前可用额度', weekly: '周额度余量', expiry: '临近重置可消耗', cards: '用卡续航机会', cardExpiry: '卡临期价值', observation: '观察期加分'};
 type Ranked = Extract<ReturnType<typeof accountValue>, {kind: 'ranked'}>;
@@ -40,6 +41,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
     <ChevronRight size={16}/>
   </Button>;
   const identity = (account: Account) => <><strong>{account.number}</strong>
+    <LocalLoginBadge account={account}/>
     <QuotaUseBadge at={usedAt.get(account.id)} now={now}/>
     <small className="value-email" title={account.email}>{account.email}</small></>;
   const states = [

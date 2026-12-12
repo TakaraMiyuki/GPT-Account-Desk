@@ -1,4 +1,5 @@
 import { ProductMark } from './product-mark';
+import { LocalLoginBadge } from './local-login';
 import { ArrowUpRight, ChevronLeft, ChevronRight, GripHorizontal, LockKeyhole, RefreshCw } from 'lucide-react';
 import { PassLight, usePassDeck } from './access-pass';
 import { activeObservation, isManuallyUnavailable, planGroup, plans, quotaStale, type Account } from './domain';
@@ -32,7 +33,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
     <header className="compact-grip" data-tauri-drag-region title="拖动置顶通行证">
       <span><ProductMark size={15}/> ACCOUNT DESK</span>
       <GripHorizontal size={18}/>
-      <span className="compact-plan">{account ? plans[planGroup(account)] : 'Codex'}</span>
+      <span className="compact-plan">{account && <LocalLoginBadge account={account}/>}{account ? plans[planGroup(account)] : 'Codex'}</span>
     </header>
     <button className="compact-identity" type="button" onClick={expand} aria-label="返回完整工作台" title="返回完整工作台">
       <PassLight seed={account?.id ?? 'workspace'}/>

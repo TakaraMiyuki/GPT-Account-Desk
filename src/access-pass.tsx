@@ -1,4 +1,5 @@
 import { ProductMark } from './product-mark';
+import { LocalLoginBadge } from './local-login';
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { ArrowUpRight, ChevronLeft, ChevronRight, Fingerprint, PictureInPicture2, RotateCw } from 'lucide-react';
 import { accountValue } from './account-value';
@@ -175,6 +176,7 @@ export function AccessPass({accounts = [], now = 0, onOpen, onSwitch, switchBusy
       </div>}
       <svg className="pass-ribbon" aria-hidden="true"><path ref={strap}/></svg>
       <div className="pass-mount" ref={mount}><i className="pass-clip" aria-hidden="true"/>
+        {account && <LocalLoginBadge account={account}/>}
         <button type="button" className="physical-pass" aria-pressed={flipped} aria-label="翻转通行证" onPointerDown={start} onPointerMove={move}
           onPointerUp={e=>release(e)} onPointerCancel={e=>release(e,true)} onLostPointerCapture={e=>release(e,true)}
           onClick={e=>{ if (e.detail === 0) { if (account) select(account.id); flip(value=>!value); } }}>
