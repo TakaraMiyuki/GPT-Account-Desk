@@ -333,7 +333,7 @@ function App() {
   const active = accounts.find(account => account.id === activeId) ?? null;
   const editingAccount = accounts.find(account => account.id === editing) ?? null;
   const attention = useMemo(() => (current?.accounts ?? []).filter(needsAttention), [current]);
-  const totalLinked = accounts.filter(row => (row.linkProfile || row.id === localLogin.accountId) && !isManuallyUnavailable(row)).length;
+  const totalLinked = accounts.filter(row => row.linkProfile && row.observed && row.observed.state !== 'reauth' && !isManuallyUnavailable(row)).length;
   const [quotaNow, setQuotaNow] = useState(seconds);
   const previousQuotaAccounts = useRef(new Map<string, Account>());
   const [usedAt, setUsedAt] = useState<ReadonlyMap<string, number>>(new Map());
@@ -373,11 +373,7 @@ function App() {
     setRefreshing(true);
     const started = epoch.current;
     try {
-      const checkDesktop = !automatic && (!ids || ids.includes(localLogin.accountId ?? ''));
-      const [result, desktopError] = await Promise.all([
-        invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic}),
-        checkDesktop ? localLogin.refresh() : undefined,
-      ]);
+      const result = await invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic});
       if (started !== epoch.current || result.phase !== 'unlocked') return;
       const observations = new Map(result.accounts.map(row => [row.id, row]));
       setBook(latest => latest?.phase !== 'unlocked' ? latest : {...latest, accounts: latest.accounts.map(row => {
@@ -387,8 +383,11 @@ function App() {
           ? {...row, observed: updated.observed, quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
       })});
       setQuotaNow(seconds());
-      if (!automatic) setNotice(desktopError ? {text: '本机额度未更新。' + desktopError, error: true}
-        : {text: 'Codex 刷新完成，可在详情查看结果。'});
+      if (!automatic) {
+        const paused = result.accounts.filter(row => (!ids || ids.includes(row.id)) &&
+          !isManuallyUnavailable(row) && row.observed?.state === 'reauth').length;
+        setNotice({text: paused ? `有 ${paused} 个账号需重新登录，已暂停刷新。请在详情中重新连接。` : 'Codex 刷新完成，可在详情查看结果。'});
+      }
     } catch (reason) {
       if (!automatic && started === epoch.current) setNotice({text: errText(reason), error: true});
     } finally {
@@ -483,7 +482,8 @@ function App() {
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
       const age = now - observation.checkedAt;
       if (age < 60) return false;
-      return observation.state === 'unreachable' || !observation.quota || age >= refreshMinutes * 60 ||
+      if (observation.state === 'unreachable') return age >= Math.max(15, refreshMinutes) * 60;
+      return !observation.quota || age >= refreshMinutes * 60 ||
         observation.quota.windows.some(window => window.resetsAt &&
           window.resetsAt > (observation.onlineVerifiedAt ?? 0) && window.resetsAt <= now);
     }).map(row => row.id);

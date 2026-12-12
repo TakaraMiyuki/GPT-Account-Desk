@@ -354,7 +354,8 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
             </> : <Button disabled={busyAny || (codexReady && unavailable)} onClick={codexReady ? () => connect(false) : jumpSettings}>
               <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : account.linkProfile ? '重新连接' : '连接 Codex'}
             </Button>}
-            {(desktopLogin || account.linkProfile) && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
+            {account.linkProfile && observation && observation.state !== 'reauth' && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
+            {desktopLogin && !account.linkProfile && !signingIn && <small>点击标题栏「本机 Codex」更新额度</small>}
             {account.linkProfile && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>

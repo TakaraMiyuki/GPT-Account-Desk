@@ -282,7 +282,10 @@ fn desktop_account<'a>(accounts: &'a [Account], id: &codex::Identity) -> Option<
         || row.is_manually_unavailable()
         || row.link.as_ref().is_some_and(|link| {
             !link.email.eq_ignore_ascii_case(&id.email)
-                || matches!(link.observation.state, ConnectionState::IdentityMismatch)
+                || matches!(
+                    link.observation.state,
+                    ConnectionState::IdentityMismatch | ConnectionState::Reauth
+                )
         })
     {
         return None;
@@ -1174,12 +1177,12 @@ async fn refresh_accounts(
                 {
                     return None;
                 }
-                if automatic.unwrap_or(false)
-                    && (matches!(
-                        link.observation.state,
-                        ConnectionState::Reauth | ConnectionState::IdentityMismatch
-                    ) || time.saturating_sub(link.observation.checked_at) < 60)
-                {
+                if !codex::refresh_allowed(
+                    &link.observation,
+                    automatic.unwrap_or(false),
+                    time,
+                    vault.book.settings.auto_refresh_minutes,
+                ) {
                     return None;
                 }
                 Some((row.info.id, row.info.email.clone(), link.clone()))

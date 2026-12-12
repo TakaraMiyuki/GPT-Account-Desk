@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { Account, Unlocked } from './domain';
 
 type Identity = {email: string; userId: string | null; quotaError?: string | null};
-type Login = Identity | 'signed-out' | 'unavailable' | 'checking';
+type Login = Identity | 'idle' | 'signed-out' | 'unavailable' | 'checking';
 export const LocalAccount = createContext<string | undefined>(undefined);
 
 function matchAccount(accounts: Account[], identity: Identity) {
@@ -20,60 +20,50 @@ function matchAccount(accounts: Account[], identity: Identity) {
 export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const generation = book?.vaultGeneration;
   const executable = book?.codexPath;
-  const [login, setLogin] = useState<Login>('checking');
-  const refresh = useRef<() => Promise<string | undefined>>(async () => undefined);
+  const [login, setLogin] = useState<Login>('idle');
+  const refresh = useRef(() => {});
 
   useEffect(() => {
-    setLogin('checking');
+    setLogin('idle');
     if (generation === undefined || !executable || switching) return;
     let active = true;
-    let pending: Promise<string | undefined> | undefined;
-    let lastCheck = 0;
-    async function read(force: boolean) {
-      lastCheck = Date.now();
+    let pending = false;
+    async function check() {
+      if (pending) return;
+      pending = true;
+      setLogin('checking');
       try {
-        const identity = await invoke<Identity | null>('local_codex_identity', {force});
+        const identity = await invoke<Identity | null>('local_codex_identity', {force: true});
         if (active) setLogin(identity ?? 'signed-out');
-        return identity?.quotaError ?? undefined;
-      } catch (error) {
+      } catch {
         if (active) setLogin('unavailable');
-        return String(error);
+      } finally {
+        pending = false;
       }
     }
-    function check(force = false) {
-      return pending ??= read(force).finally(() => { pending = undefined; });
-    }
-    function onVisible() {
-      if (!document.hidden && Date.now() - lastCheck >= 2000) void check();
-    }
-    refresh.current = () => check(true);
-    void check();
-    const timer = window.setInterval(() => { void check(); }, 60_000);
-    window.addEventListener('focus', onVisible);
-    document.addEventListener('visibilitychange', onVisible);
+    // Even account/read with refreshToken=false can cause a managed OAuth refresh.
+    // Only the title-bar button may launch an app-server in the desktop profile.
+    refresh.current = check;
     return () => {
       active = false;
-      refresh.current = async () => undefined;
-      window.clearInterval(timer);
-      window.removeEventListener('focus', onVisible);
-      document.removeEventListener('visibilitychange', onVisible);
+      refresh.current = () => {};
     };
   }, [generation, executable, switching]);
 
   const identity = book && executable && !switching && typeof login === 'object' ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
   const label = switching ? '正在切换账号' : identity ? account?.number ?? identity.email
-    : login === 'signed-out' ? '未登录 ChatGPT' : login === 'unavailable' ? '读取失败' : '检测中…';
+    : login === 'idle' ? '点击检测' : login === 'signed-out' ? '未登录 ChatGPT' : login === 'unavailable' ? '读取失败' : '检测中…';
   const title = identity ? identity.email + (account ? '' : ' · 未匹配台账账号') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
   const status = book && executable && <button type="button" className="local-login-status"
-    title={`本机 Codex · ${title}。点击重新检测`} onClick={() => refresh.current()} disabled={switching}>
+    title={`本机 Codex · ${title}。点击检测登录账号及额度，Codex 可能会刷新授权。`} onClick={() => refresh.current()} disabled={switching || login === 'checking'}>
     {identity?.quotaError ? <CircleAlert size={13} aria-label="本机额度读取失败"/> : <Monitor size={13}/>} 本机 Codex <span>{label}</span>
   </button>;
-  return {accountId: account?.id, status, refresh: () => refresh.current()};
+  return {accountId: account?.id, status};
 }
 
 export function LocalLoginBadge({account}: {account: Account}) {
   return useContext(LocalAccount) === account.id
-    ? <span className="local-login-badge" title="本机 Codex 当前登录的账号">本机登录</span>
+    ? <span className="local-login-badge" title="上次手动检测到的本机 Codex 账号">本机登录</span>
     : null;
 }

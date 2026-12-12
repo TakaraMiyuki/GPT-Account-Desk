@@ -239,8 +239,10 @@ impl Account {
         });
         match (managed, desktop) {
             (Some(link), Some(local))
-                if !matches!(link.state, ConnectionState::IdentityMismatch)
-                    && local.online_verified_at > link.online_verified_at =>
+                if !matches!(
+                    link.state,
+                    ConnectionState::IdentityMismatch | ConnectionState::Reauth
+                ) && local.online_verified_at > link.online_verified_at =>
             {
                 Some(local)
             }

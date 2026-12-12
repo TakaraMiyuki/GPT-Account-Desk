@@ -73,7 +73,7 @@ async function fixture() {
     {email: 'poppy@example.com', manualPlan:'unknown', manualStatus:'unchecked', plan:'go',
       short:90, week:96, cards:null, purchase:-34},
     {email: 'mira@example.com', manualPlan:'free', manualStatus:'available', plan:'free',
-      short:0, cards:0, network:'401 Unauthorized'},
+      short:0, cards:0, revoked:true},
     {email: 'haven@example.com', manualPlan:'free', manualStatus:'available', purchase:-34},
   ];
   const day = (offset) => {
@@ -98,6 +98,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const {id, method} = JSON.parse(line);
   if (!id) return;
   let result = {};
+  if (method === 'account/read' && scenario.revoked) {
+    fs.appendFileSync('rejected-checks.txt','x');
+    console.error('ERROR codex_login::auth::manager: Failed to refresh token status=401 Unauthorized');
+    return;
+  }
   if (method === 'account/read') result = {account: {type:'chatgpt',email:scenario.email,planType:scenario.manualPlan},userId:'user_fixture_'+scenario.index};
   if (method === 'account/usage/read') {
     if (scenario.index === 3 || fs.existsSync('simulate-offline')) {
@@ -131,7 +136,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         quota:{status:'unknown',windows:[],resetCards:null,nextCardExpiry:null}}};
       if (mode === 'fixture' && index === 0) {
         link.observation.state = 'unreachable';
-        link.observation.checkedAt = now - 75;
+        link.observation.checkedAt = now - 901;
         link.observation.detail = '模拟上一次额度检查超时。';
         link.quotaHistory = [[now - 3600,12,now + 8100,33,now + 3 * 86400],
           [now - 1800,22,now + 8100,43,now + 3 * 86400]];
@@ -203,6 +208,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     await writeFile(join(localHome,'app-server'), String.raw`
 const fs = require('node:fs');
 if (process.argv.includes('-c') || process.env.CODEX_HOME !== process.cwd()) process.exit(1);
+fs.appendFileSync('local-launches.txt','x');
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const {id,method,params} = JSON.parse(line);
   if (method === 'initialized') return;
@@ -567,6 +573,15 @@ if (mode === 'team') {
 const firstNavigation = page.getByRole('navigation',{name:'主要导航'}).getByRole('button').first();
 assert.equal((await firstNavigation.textContent()).trim(),'仪表盘');
 assert.equal(await firstNavigation.getAttribute('aria-current'),'page');
+const localStatus = page.locator('.local-login-status');
+if (mode === 'compact' || mode === 'desktop') {
+  await localStatus.getByText('点击检测',{exact:true}).waitFor();
+  await page.evaluate(()=>{window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));});
+  assert(!(await readdir(localHome)).includes('local-launches.txt'));
+  assert.equal(await page.locator('.local-login-badge').count(),0);
+  await localStatus.click();
+  await localStatus.getByText('GPT-001',{exact:true}).waitFor();
+}
 if (mode === 'compact') {
   const workspace = () => page.evaluate(()=>({x:screenX,y:screenY,w:innerWidth,h:innerHeight}));
   const enter = button('进入紧凑模式');
@@ -1133,9 +1148,17 @@ await detailedPanel.waitFor({state:'hidden'});
 await page.getByText('Codex 可用',{exact:true}).first().waitFor();
 await page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('Codex 可用',{exact:true}).waitFor();
 const atlasRow = accountRow('atlas@example.com');
-const localStatus = page.locator('.local-login-status');
 const marked = accountRows.locator('.local-login-badge');
+await accountRow('mira@example.com').getByText('需重新登录',{exact:true}).first().waitFor();
+const rejectedProfile = await page.evaluate(async () =>
+  (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.email==='mira@example.com').linkProfile);
+await page.evaluate(()=>{window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));});
+await button('刷新 Codex').click();
+await page.getByText(/有 1 个账号需重新登录/).waitFor();
+assert.equal(await readFile(join(data,'codex',rejectedProfile,'rejected-checks.txt'),'utf8'),'x');
 await atlasRow.getByText('本机登录',{exact:true}).waitFor();
+assert.equal(await readFile(join(localHome,'local-launches.txt'),'utf8'),'x');
+console.log('PASS: rejected identity stops before quota, bulk refresh skips it, only click starts local Codex');
 assert.equal(await marked.count(),1);
 const cardFill = row => row.evaluate(el => getComputedStyle(el).backgroundImage);
 const lumenRow = accountRow('lumen@example.com');
@@ -1915,5 +1938,19 @@ await page.waitForFunction(old => {
 const upgradedTexture = await avatarTexture(dialog);
 assert.equal(upgradedTexture.shape,freeTexture.shape);
 assert.notEqual(upgradedTexture.image,freeTexture.image);
+await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+await localStatus.getByText('点击检测',{exact:true}).waitFor();
+const localStarts = () => readFile(join(localHome,'local-launches.txt'),'utf8');
+const beforeIdle = await localStarts();
+await page.clock.fastForward(65_000);
+await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+await changeLocalLogin({email:'haven@example.com',userId:'user_haven',limits:{planType:'plus',
+  primary:{usedPercent:17,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3600}}},'GPT-005');
+const manualDesktop = await page.evaluate(async () =>
+  (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.email==='haven@example.com'));
+assert(!manualDesktop.linkProfile);
+assert.equal(manualDesktop.observed?.quota?.windows[0].usedPercent,17);
+assert.equal(await localStarts(),beforeIdle+'x');
+console.log('PASS: no idle desktop detection and manual quota without a linked profile');
 console.log('PASS: account receipts, plan-linked contour avatars, Codex status, review, filters, quick import, overdue days, quota, usage and prices');
 await browser.close();
