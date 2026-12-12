@@ -1194,7 +1194,8 @@ async fn refresh_accounts(
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = std::collections::HashMap::new();
     loop {
-        while tasks.len() < 5 {
+        // Each CLI also opens several connections for workspace and model discovery.
+        while tasks.len() < 3 {
             let Some((id, email, link)) = connections.next() else {
                 break;
             };

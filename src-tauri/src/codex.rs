@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 pub enum Failure {
     Auth,
     Network,
+    WorkspaceTimeout,
+    Request(&'static str),
     Unsupported,
 }
 
@@ -24,6 +26,8 @@ impl Failure {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Auth => "Codex 授权不可用，已暂停刷新。请重新连接此账号。",
+            Self::WorkspaceTimeout => "Codex 工作区查询超时，请检查网络和系统代理后重试。",
+            Self::Request(reason) => reason,
             Self::Network => "暂时无法完成 Codex 检查，请稍后重试。",
             Self::Unsupported => "无法通过该 Codex CLI 读取账号，请检查版本或重新选择程序。",
         }
@@ -133,7 +137,15 @@ impl Connection {
         if !params.is_null() {
             call["params"] = params;
         }
-        timeout(Duration::from_secs(25), async {
+        // account/read can wait for workspace discovery. Give each RPC its own
+        // deadline, so a slow identity check cannot consume the quota budget.
+        let (seconds, timeout_message) = match method {
+            "initialize" => (10, "Codex CLI 启动超时，请检查设置中的程序路径。"),
+            "account/read" => (35, "读取 Codex 身份超时，请检查网络和系统代理。"),
+            "account/rateLimits/read" => (25, "身份已确认，读取 Codex 额度超时，请稍后重试。"),
+            _ => (25, "Codex 请求超时，请稍后重试。"),
+        };
+        timeout(Duration::from_secs(seconds), async {
             self.send(call).await?;
             loop {
                 let response = self.next().await?;
@@ -141,13 +153,26 @@ impl Connection {
                     continue;
                 }
                 if let Some(error) = response.get("error") {
-                    return Err(map_error(error));
+                    return Err(match (map_error(error), method) {
+                        (Failure::Network, "account/read")
+                            if error["message"] == "workspace routing discovery timed out" =>
+                        {
+                            Failure::WorkspaceTimeout
+                        }
+                        (Failure::Network, "account/read") => Failure::Request(
+                            "Codex 未能读取账号身份，请检查网络、系统代理和工作区状态。",
+                        ),
+                        (Failure::Network, "account/rateLimits/read") => {
+                            Failure::Request("身份已确认，Codex 暂时无法读取额度，请稍后重试。")
+                        }
+                        (reason, _) => reason,
+                    });
                 }
                 return response.get("result").cloned().ok_or(Failure::Unsupported);
             }
         })
         .await
-        .map_err(|_| Failure::Network)?
+        .map_err(|_| Failure::Request(timeout_message))?
     }
 
     async fn identity(&mut self) -> RpcResult<Identity> {
@@ -359,34 +384,24 @@ pub async fn local_session(executable: &Path) -> RpcResult<Option<(Connection, I
     if !home.try_exists().map_err(|_| Failure::Unsupported)? {
         return Ok(None);
     }
-    timeout(Duration::from_secs(10), async {
-        let mut server = Connection::start(executable, &home, Purpose::CheckLocal).await?;
-        match server.identity().await {
-            Ok(identity) => Ok(Some((server, identity))),
-            Err(Failure::Auth) => Ok(None),
-            Err(error) => Err(error),
-        }
-    })
-    .await
-    .unwrap_or(Err(Failure::Network))
+    let mut server = Connection::start(executable, &home, Purpose::CheckLocal).await?;
+    match server.identity().await {
+        Ok(identity) => Ok(Some((server, identity))),
+        Err(Failure::Auth) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcResult<Observation> {
-    timeout(Duration::from_secs(15), async {
-        let mut observation = initial_observation(expected);
-        refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
-        // The user can switch the desktop login while the request is in flight.
-        let current = server.identity().await?;
-        if !expected.email.eq_ignore_ascii_case(&current.email)
-            || expected.user_id != current.user_id
-        {
-            return Err(Failure::Auth);
-        }
-        observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
-        Ok(observation)
-    })
-    .await
-    .unwrap_or(Err(Failure::Network))
+    let mut observation = initial_observation(expected);
+    refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
+    // The user can switch the desktop login while the request is in flight.
+    let current = server.identity().await?;
+    if !expected.email.eq_ignore_ascii_case(&current.email) || expected.user_id != current.user_id {
+        return Err(Failure::Auth);
+    }
+    observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
+    Ok(observation)
 }
 
 pub async fn discover_executable() -> Option<PathBuf> {
@@ -535,9 +550,17 @@ pub async fn check(
     let mut outcome = previous.clone();
     outcome.checked_at = now();
     outcome.detail = None;
-    let result = timeout(Duration::from_secs(15), async {
+    let result: RpcResult<()> = async {
         let mut server = Connection::start(executable, home, Purpose::CheckProfile).await?;
-        let identity = server.identity().await?;
+        // Only the isolated profile may retry an explicit routing timeout.
+        // Never restart the CLI or repeat a rejected authorization.
+        let identity = match server.identity().await {
+            Err(Failure::WorkspaceTimeout) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                server.identity().await?
+            }
+            other => other?,
+        };
         let matches = identity.email.eq_ignore_ascii_case(linked_email)
             && published_identity.is_none_or(|email| email.eq_ignore_ascii_case(&identity.email));
         outcome.email = Some(identity.email);
@@ -560,9 +583,8 @@ pub async fn check(
             outcome.plan = identity.plan.clone();
         }
         refresh_quota(&mut server, &mut outcome, identity.plan).await
-    })
-    .await
-    .unwrap_or(Err(Failure::Network));
+    }
+    .await;
     if let Err(error) = result {
         record_failure(&mut outcome, error);
     }
@@ -645,6 +667,90 @@ mod tests {
         }
         prior.state = ConnectionState::Connected;
         assert!(refresh_allowed(&prior, true, 160, 0));
+    }
+
+    #[tokio::test]
+    async fn retries_workspace_timeout_once_and_never_retries_auth() {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node.exe"))
+            .find(|file| file.is_file())
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("app-server"), r#"
+            const fs = require('node:fs');
+            const mode = fs.readFileSync('mode','utf8');
+            let reads = 0;
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id,method,params}=JSON.parse(line);
+                if (!id) return;
+                if (method==='account/read') {
+                    if (params.refreshToken !== false) process.exit(1);
+                    fs.appendFileSync('reads','x');
+                    if (++reads===1 || mode!=='recover') {
+                        const error = {code:-32603, message:'workspace routing discovery timed out'};
+                        if (mode==='auth') error.data={status:401};
+                        console.log(JSON.stringify({id,error})); return;
+                    }
+                }
+                const result = method==='account/read' ? {account:{type:'chatgpt',email:'test@example.com'}} :
+                    {rateLimits:{planType:'plus',primary:{usedPercent:21}}};
+                console.log(JSON.stringify({id,result}));
+            });
+        "#).unwrap();
+        let prior: Observation = serde_json::from_value(json!({
+            "state":"unreachable","checkedAt":1,"onlineVerifiedAt":1
+        }))
+        .unwrap();
+        for mode in ["recover", "offline", "auth"] {
+            std::fs::write(home.path().join("mode"), mode).unwrap();
+            std::fs::write(home.path().join("reads"), "").unwrap();
+            let result = check(&node, home.path(), "test@example.com", &prior, None).await;
+            let count = std::fs::read(home.path().join("reads")).unwrap().len();
+            match mode {
+                "recover" => {
+                    assert!(count == 2 && matches!(result.state, ConnectionState::Connected))
+                }
+                "offline" => {
+                    assert!(count == 2 && matches!(result.state, ConnectionState::Unreachable));
+                    assert_eq!(
+                        result.detail.as_deref(),
+                        Some(Failure::WorkspaceTimeout.message())
+                    );
+                    assert_eq!(result.online_verified_at, Some(1));
+                }
+                _ => assert!(count == 1 && matches!(result.state, ConnectionState::Reauth)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_identity_still_gets_a_separate_quota_deadline() {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node.exe"))
+            .find(|file| file.is_file())
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("app-server"),
+            r#"
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id,method}=JSON.parse(line);
+                if (!id) return;
+                const identity = method === 'account/read';
+                const result = identity ? {account:{type:'chatgpt',email:'slow@example.com'}} :
+                    {rateLimits:{planType:'plus',primary:{usedPercent:21}}};
+                setTimeout(()=>console.log(JSON.stringify({id,result})), identity ? 16000 : 0);
+            });
+        "#,
+        )
+        .unwrap();
+        let prior: Observation = serde_json::from_value(json!({
+            "state":"unreachable","checkedAt":1
+        }))
+        .unwrap();
+        let result = check(&node, home.path(), "slow@example.com", &prior, None).await;
+        assert!(matches!(result.state, ConnectionState::Connected));
+        assert!(result.online_verified_at.is_some() && result.quota.is_some());
     }
 
     #[tokio::test]

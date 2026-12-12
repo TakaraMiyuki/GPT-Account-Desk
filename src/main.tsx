@@ -386,7 +386,13 @@ function App() {
       if (!automatic) {
         const paused = result.accounts.filter(row => (!ids || ids.includes(row.id)) &&
           !isManuallyUnavailable(row) && row.observed?.state === 'reauth').length;
-        setNotice({text: paused ? `有 ${paused} 个账号需重新登录，已暂停刷新。请在详情中重新连接。` : 'Codex 刷新完成，可在详情查看结果。'});
+        const failed = result.accounts.filter(row => (!ids || ids.includes(row.id)) && row.linkProfile &&
+          !isManuallyUnavailable(row) && row.observed?.state === 'unreachable').length;
+        const message = [
+          failed ? `${failed} 个账号检查失败，请在详情查看原因。` : '',
+          paused ? `有 ${paused} 个账号需重新登录，已暂停刷新。请在详情中重新连接。` : '',
+        ].join('');
+        setNotice({text: message || 'Codex 刷新完成，可在详情查看结果。', error: failed > 0});
       }
     } catch (reason) {
       if (!automatic && started === epoch.current) setNotice({text: errText(reason), error: true});
