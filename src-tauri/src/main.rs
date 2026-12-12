@@ -261,6 +261,10 @@ fn get_account_mut(accounts: &mut [Account], id: Uuid) -> Result<&mut Account, S
 fn snapshot(state: State<AppState>) -> Result<Value, String> {
     let mut inner = state.guard()?;
     inner.expire();
+    let generation = inner.generation;
+    if let Some(vault) = inner.current.as_ref() {
+        state.team.load(vault, generation);
+    }
     Ok(state.view(&inner))
 }
 
@@ -276,6 +280,10 @@ async fn unlock(
         let mut inner = state.guard()?;
         inner.expire();
         if inner.current.is_some() {
+            let generation = inner.generation;
+            if let Some(vault) = inner.current.as_ref() {
+                state.team.load(vault, generation);
+            }
             return Ok(json!({"snapshot": state.view(&inner), "warning": null}));
         }
         let vault = if create && !state.path.exists() {
@@ -295,6 +303,10 @@ async fn unlock(
         inner.current = Some(vault);
         inner.notify_lock = false;
         inner.generation += 1;
+        let generation = inner.generation;
+        if let Some(vault) = inner.current.as_ref() {
+            state.team.load(vault, generation);
+        }
         Ok(json!({"snapshot": state.view(&inner), "warning": warning}))
     })
     .await
@@ -314,6 +326,10 @@ async fn unlock_device(app: AppHandle) -> Result<Value, String> {
             );
             inner.notify_lock = false;
             inner.generation += 1;
+            let generation = inner.generation;
+            if let Some(vault) = inner.current.as_ref() {
+                state.team.load(vault, generation);
+            }
         }
         Ok(state.view(&inner))
     })
@@ -546,6 +562,9 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         }
         vault.commit(&state.path, book)?;
         vault.activity();
+        if let Some(remote) = state.team.conflict_remote(id) {
+            state.team.mark_deleted(&remote.remote_id);
+        }
         state.team.clear_conflict(id);
         state.team.unforce_local(id);
         (profile, exe)
@@ -1274,7 +1293,8 @@ fn main() {
             team::test_team_connection,
             team::sync_team_now,
             team::set_team_exclusion,
-            team::resolve_team_conflict
+            team::resolve_team_conflict,
+            team::copy_team_key
         ])
         .build(tauri::generate_context!());
     match app {

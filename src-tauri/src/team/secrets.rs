@@ -61,6 +61,8 @@ pub struct TeamState {
     pub last_sync_at: Option<u64>,
     #[serde(default)]
     pub links: std::collections::HashMap<String, RemoteLinkState>,
+    #[serde(default)]
+    pub deleted: std::collections::HashSet<String>,
 }
 
 pub fn read_secrets(path: &Path, key: &[u8; 32]) -> Option<TeamSecrets> {
@@ -208,6 +210,7 @@ mod tests {
             last_event_id: 42,
             last_sync_at: Some(100),
             links: std::collections::HashMap::new(),
+            deleted: std::collections::HashSet::new(),
         };
         write_state(&state_path, &key, &state).unwrap();
         let loaded = read_state(&state_path, &key).unwrap();

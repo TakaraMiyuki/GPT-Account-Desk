@@ -38,7 +38,7 @@ Caddy/TLS → account-desk-server (Axum + SQLite + SSE)
 - 服务器表：`teams`、`users`、`accounts`、`observations`、`events`。
 - `accounts` 保存掩码 label、plan、owner、identityKey(HMAC)、revision、keyVersion、secret nonce/ciphertext；`(team_id, identity_key)` 对 live 行唯一。
 - 身份：`HMAC(alias_key, "email\0" + normalized email)`；`remoteId = UUIDv5(team_id + identity)`。previousEmail/userId 作为匹配候选。
-- 观测保留最新 + 7 天历史；事件 30 天；删除用 30 天 tombstone；创建命中 tombstone 会复活并清空旧观测。
+- 观测保留最新 + 7 天历史；事件 30 天；删除用 30 天 tombstone；创建命中 tombstone 返回 409，不会自动复活。
 - 同一团队任意成员可更新共享账号；只有创建者可删除。
 
 ## 凭据加密
@@ -80,8 +80,8 @@ AAD = "account-desk-secret-v1\0" + team_id + "\0" + remote_id + "\0" + revision 
 
 ## 验证
 
-- server：`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（3 protocol + 7 API）。
-- client：`./tools/dev.ps1 -Task Check`（40 passed / 1 ignored）、`-Task Build`、`desktop-smoke.ps1 -Scenario Team`。
+- server：`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`（3 protocol + 8 API）。
+- client：`./tools/dev.ps1 -Task Check`（41 passed / 1 ignored）、`-Task Build`、`desktop-smoke.ps1 -Scenario Team`。
 - Team 冒烟断言：密文上传、自动导入、冲突解决、密码明文断言、请求不含密码/TOTP/完整邮箱/备注。
 - TeamLive 冒烟：真实 Windows 客户端 → Funnel → VPS → 解密自动导入，`live@example.com` 密码断言通过。
 

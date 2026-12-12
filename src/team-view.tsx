@@ -2,6 +2,7 @@ import {
   Check, CircleAlert, Clipboard, KeyRound, Link2, RefreshCw, Server, Settings2,
   ShieldCheck, UserRoundPlus, Users,
 } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { FormEvent, useState } from 'react';
 import {
   connectionLabels, formatDate, planName, plans, statusFilterLabels, type Account, type TeamAccount, type TeamEvent,
@@ -349,8 +350,8 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
 
   async function copyKey() {
     try {
-      await navigator.clipboard.writeText(teamKey.trim());
-      setMessage('团队密钥已复制到剪贴板，请粘贴到安全的位置。');
+      await invoke('copy_team_key', {value: teamKey.trim()});
+      setMessage('团队密钥已复制，25 秒后自动清除；请粘贴到安全的位置。');
       setError('');
     } catch {
       setError('无法自动复制，请手动选中密钥文本并复制。');

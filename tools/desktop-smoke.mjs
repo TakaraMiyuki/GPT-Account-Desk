@@ -147,8 +147,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
       twoFactor:'none',notes:'用于验证的模拟账号',tags:mode === 'fixture' && index === 0 ? ['筛选测试'] : [],
       verifiedAt:settings.manualStatus==='unchecked'?null:now,updatedAt:now,
-      password:mode === 'fixture' && index === 0 ? 'mock-login-password' : '',
-      totp:mode === 'fixture' && index === 0 ? 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' : '',link});
+      password:(mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0 ? 'mock-login-password' : '',
+      totp:(mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0 ? 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' : '',link});
   }
   const linked = join(data, 'fixture-sessions-atlas');
   const mixed = join(data, 'fixture-sessions-mixed');
@@ -443,7 +443,7 @@ if (mode === 'team') {
   const mockLog = process.env.TEAM_MOCK_LOG;
   if (!mockLog) throw new Error('TEAM_MOCK_LOG is required for the team scenario');
   const requests = await readFile(mockLog,'utf8');
-  for (const secret of ['mock-login-password','GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ','atlas@example.com','用于验证的模拟账号',
+  for (const secret of ['mock-login-password','GEZDGNBVGY3TQOJQ','atlas@example.com','用于验证的模拟账号',
     'imported-password','imported@example.com','团队自动导入测试','team-conflict-password','团队冲突版本']) {
     assert.equal(requests.includes(secret), false, `team request leaked ${secret}`);
   }

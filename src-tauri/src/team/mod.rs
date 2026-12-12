@@ -439,6 +439,7 @@ impl TeamSync {
         fingerprint: String,
     ) {
         if let Ok(mut state) = self.state.lock() {
+            state.deleted.remove(&remote_id);
             state.links.insert(
                 local_id.to_string(),
                 secrets::RemoteLinkState {
@@ -450,6 +451,20 @@ impl TeamSync {
                     synced_at: model::now(),
                 },
             );
+        }
+        self.persist_state();
+    }
+
+    pub(crate) fn deleted_remotes(&self) -> HashSet<String> {
+        self.state
+            .lock()
+            .map(|state| state.deleted.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn mark_deleted(&self, remote_id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.deleted.insert(remote_id.to_owned());
         }
         self.persist_state();
     }
@@ -567,6 +582,15 @@ impl TeamSync {
                 ring.pop_front();
             }
         }
+        let live: HashSet<String> = accounts
+            .iter()
+            .map(|account| account.remote_id.clone())
+            .collect();
+        let deleted_events: Vec<String> = events
+            .iter()
+            .filter(|event| event.kind == "account.deleted")
+            .filter_map(|event| event.account_id.clone())
+            .collect();
         if let Ok(mut cache) = self.accounts.lock() {
             *cache = accounts
                 .into_iter()
@@ -582,6 +606,14 @@ impl TeamSync {
             if let Some(id) = last_event_id {
                 state.last_event_id = state.last_event_id.max(id);
             }
+            state.deleted.extend(deleted_events);
+            let missing: Vec<String> = state
+                .links
+                .values()
+                .filter(|link| !live.contains(&link.remote_id))
+                .map(|link| link.remote_id.clone())
+                .collect();
+            state.deleted.extend(missing);
             state.last_sync_at = Some(now);
         }
         if let Ok(mut status) = self.status.lock() {
@@ -825,6 +857,7 @@ impl TeamSync {
             .map(|account| (account.remote_id.clone(), account))
             .collect();
         let links = self.links();
+        let deleted = self.deleted_remotes();
         let forced = self.forced_snapshot();
         let mut seen = HashSet::new();
         let mut shares = Vec::new();
@@ -846,7 +879,7 @@ impl TeamSync {
                         .map(|identity| secrets::remote_id_for_identity(&config.team_id, identity))
                 })
                 .unwrap_or_else(|| secrets::remote_id(&config.team_id, account.info.id));
-            if !seen.insert(remote_id.clone()) {
+            if deleted.contains(&remote_id) || !seen.insert(remote_id.clone()) {
                 continue;
             }
             let label = secrets::mask_email(&account.info.email);
@@ -1082,6 +1115,13 @@ pub fn sync_team_now(state: State<AppState>) -> Result<TeamView, String> {
 }
 
 #[tauri::command]
+pub fn copy_team_key(app: tauri::AppHandle, value: String) -> Result<(), String> {
+    let key = value.trim();
+    TeamKey::parse(key, 1)?;
+    crate::copy_and_clear(app, key)
+}
+
+#[tauri::command]
 pub fn resolve_team_conflict(
     state: State<AppState>,
     id: Uuid,
@@ -1173,7 +1213,9 @@ pub fn set_team_exclusion(
 ) -> Result<TeamView, String> {
     let mut inner = state.guard()?;
     inner.expire();
+    let generation = inner.generation;
     let vault = inner.vault()?;
+    state.team.load(vault, generation);
     let view = state.team.set_exclusion(id, excluded)?;
     vault.activity();
     Ok(view)

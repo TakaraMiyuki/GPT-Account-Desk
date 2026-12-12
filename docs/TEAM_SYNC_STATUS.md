@@ -153,7 +153,7 @@ API（`/v1`，camelCase）：
 - Bearer token；HMAC-SHA256(pepper) 存储；每 token 120 req/min。
 - 同一团队任意成员可更新共享账号（凭据更新受 revision CAS 保护）；只有创建者可删除。
 - 写事务使用 `BEGIN IMMEDIATE`；密文更新带 `baseRevision`，不符返回 409，不静默覆盖。
-- 创建时如果 remoteId 命中同团队 tombstone，会复活该行、清空旧观测、revision 重置。
+- 创建时如果 remoteId 命中同团队 tombstone，返回 409；不会自动复活，避免成员侧重新上传承已删除账号。
 - 迁移在 `BEGIN IMMEDIATE` 中执行，并校验 5 个 Phase 3 列；不完整时拒绝启动而不是带病运行。
 
 ### 2.4 身份与凭据加密
@@ -307,7 +307,7 @@ VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 
 
 - 团队/成员/token 管理 CLI：`team-create`、`token-create`、`token-revoke`、`account-list`、`account-delete`、`db-backup`。
 - 账号元数据、最新观测/额度、事件、SSE、`include=secret`。
-- identity 唯一约束、revision CAS、tombstone 复活、按团队隔离 SSE。
+- identity 唯一约束、revision CAS、tombstone 拒绝重建、客户端 deleted 集合、按团队隔离 SSE。
 - 请求体/字段校验、密文大小限制、每 token 限流、观测/事件保留策略。
 - 部署资产：systemd、Caddyfile、deploy/backup 脚本、CI。
 
@@ -330,12 +330,12 @@ VPS 现状（2026-12-12 只读审计）：Debian 13、2 vCPU、1.9GB RAM、37GB 
 
 | 检查 | 结果 |
 | --- | --- |
-| 客户端 `dev.ps1 -Task Check` | **40 passed / 1 ignored**（前端 build + fmt + Rust tests） |
-| 客户端团队模块 | **15 个测试**：密文/AAD、上传无明文、自动导入、冲突不覆盖、删除不复活、key version rekey、强制本地上传 |
+| 客户端 `dev.ps1 -Task Check` | **41 passed / 1 ignored**（前端 build + fmt + Rust tests） |
+| 客户端团队模块 | **16 个测试**：密文/AAD、上传无明文、自动导入、冲突不覆盖、删除不复活、key version rekey、强制本地上传 |
 | 客户端 `dev.ps1 -Task Build` | 成功（Windows x64 release） |
 | Team E2E 冒烟 | **PASS**：密文上传、自动导入、冲突“采用团队版本”、密码解密断言、请求无明文泄漏 |
 | TeamLive 冒烟 | **PASS**：真实 Windows 客户端 → Funnel → VPS → 解密自动导入 `live@example.com` |
-| 服务器 `cargo test` | **3 protocol + 7 API**：密文/identity/revision、tombstone 复活、SSE 跨团队隔离 |
+| 服务器 `cargo test` | **3 protocol + 8 API**：密文/identity/revision、tombstone 拒绝重建、SSE 跨团队隔离 |
 | 服务器 fmt / clippy | `cargo fmt --check`、`cargo clippy -D warnings` 通过 |
 
 冒烟证据：`.qa/desktop-*` 下的 `team-sync.png` 和 `team-mock-requests.jsonl`（断言请求中不含 password/TOTP/完整邮箱/备注）。

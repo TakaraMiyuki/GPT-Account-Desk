@@ -1,6 +1,6 @@
 use super::{
     crypto::{SecretBundle, TeamKey},
-    http_client,
+    http_client, normalize_server_url,
     protocol::PROTOCOL_VERSION,
     protocol::{
         AccountView, CreateAccountRequest, EventView, ObservationBatch, TeamInfo,
@@ -21,8 +21,9 @@ const UPLOAD_INTERVAL: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 pub async fn run(app: AppHandle) {
-    let mut last_upload = Instant::now() - UPLOAD_INTERVAL;
-    let mut last_poll = Instant::now() - POLL_INTERVAL;
+    let started = Instant::now();
+    let mut last_upload = started.checked_sub(UPLOAD_INTERVAL).unwrap_or(started);
+    let mut last_poll = started.checked_sub(POLL_INTERVAL).unwrap_or(started);
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let state = app.state::<AppState>();
@@ -51,6 +52,14 @@ pub async fn run(app: AppHandle) {
             continue;
         }
         let config = state.team.config();
+        if normalize_server_url(&config.server_url).ok().as_deref()
+            != Some(config.server_url.as_str())
+        {
+            state
+                .team
+                .set_error("团队服务器地址不安全，请重新保存设置。");
+            continue;
+        }
         let Some(token) = state.team.token() else {
             state.team.set_error("未配置团队访问令牌。");
             continue;
@@ -178,8 +187,8 @@ async fn upload(
                 // Another member created this identity first; the next poll
                 // fetches it and links/imports it without overwriting anything.
                 state.team.unforce_local(share.local_id);
-                notices.push("共享账号已存在，等待下一次同步。".to_string());
-                ready = true;
+                notices.push("共享账号已存在或已删除，等待下一次同步。".to_string());
+                ready = false;
             } else {
                 return Err(format!("创建共享账号失败: HTTP {status}"));
             }
@@ -210,9 +219,13 @@ async fn upload(
                     .map_err(|error| format!("更新共享账号失败: {error}"))?;
                 let status = response.status();
                 if status == reqwest::StatusCode::CONFLICT {
+                    if share.secret.is_some() {
+                        state.team.unforce_local(share.local_id);
+                    }
                     notices.push("账号凭据已被其他成员更新，本地版本未覆盖团队版本。".to_string());
                 } else if status == reqwest::StatusCode::NOT_FOUND {
-                    notices.push("共享账号已被删除，等待重新创建。".to_string());
+                    state.team.unforce_local(share.local_id);
+                    notices.push("共享账号已被删除，等待下一次同步。".to_string());
                     ready = false;
                 } else if !status.is_success() {
                     return Err(format!("更新共享账号失败: HTTP {status}"));
@@ -327,6 +340,9 @@ async fn poll(
             info.protocol_version, PROTOCOL_VERSION
         ));
     }
+    if info.team_id != config.team_id {
+        return Err("访问令牌与团队 ID 不匹配。".into());
+    }
 
     let need_accounts =
         config.auto_import || !events.is_empty() || state.team.accounts_snapshot().is_empty();
@@ -419,6 +435,7 @@ fn auto_import(
         return (false, None);
     }
     let links = state.team.links();
+    let deleted = state.team.deleted_remotes();
     let mut local_by_identity: HashMap<String, Uuid> = HashMap::new();
     for account in &local {
         for identity in key.identity_candidates(account) {
@@ -445,6 +462,13 @@ fn auto_import(
         if let Some(excluded) = local_id.filter(|id| config.excluded.contains(id)) {
             state.team.clear_conflict(excluded);
             state.team.unforce_local(excluded);
+            continue;
+        }
+        if deleted.contains(&account.remote_id) {
+            if let Some(local_id) = local_id {
+                state.team.clear_conflict(local_id);
+                state.team.unforce_local(local_id);
+            }
             continue;
         }
         let local_account = local_id.and_then(|id| local.iter().find(|row| row.info.id == id));
@@ -1223,6 +1247,22 @@ mod tests {
         let shares = state.team.shares(std::slice::from_ref(&source));
         assert_eq!(shares.len(), 1);
         assert!(shares[0].secret.is_none());
+    }
+
+    #[test]
+    fn deleted_remote_ids_are_not_shared_or_imported_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), Vec::new());
+        let key = enable_team(&state, true);
+        let source = sample_account("001", "alice@example.com", "secret-password");
+        let identity = key.identity_key(&source);
+        let remote_id = crate::team::secrets::remote_id_for_identity(TEAM, &identity);
+        state.team.mark_deleted(&remote_id);
+        let shares = state.team.shares(std::slice::from_ref(&source));
+        assert!(shares.is_empty());
+        let remote = remote_account(&key, &source, "secret-password", 1);
+        let (changed, _) = auto_import(&state, &state.team.config(), &[remote], 0);
+        assert!(!changed);
     }
 
     #[test]

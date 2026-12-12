@@ -225,8 +225,10 @@ impl SecretBundle {
     }
 
     pub fn fingerprint(&self) -> Result<String, String> {
-        let bytes = serde_json::to_vec(self).map_err(|_| "无法计算团队凭据指纹。".to_string())?;
-        Ok(HEXLOWER.encode(&Sha256::digest(bytes)))
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(self).map_err(|_| "无法计算团队凭据指纹。".to_string())?,
+        );
+        Ok(HEXLOWER.encode(&Sha256::digest(bytes.as_slice())))
     }
 
     pub fn to_input(&self) -> AccountInput {

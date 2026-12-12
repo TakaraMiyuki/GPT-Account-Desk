@@ -761,7 +761,7 @@ function App() {
         : page === 'team' ? <TeamPage view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
           test={testTeamConnection} openSettings={() => go('settings')} resolveConflict={resolveTeamConflict}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
-          teamCard={<TeamSettingsCard view={current.team} accounts={accounts} busy={busy}
+          teamCard={<TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
             save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}/>}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           theme={theme} setTheme={setTheme}
