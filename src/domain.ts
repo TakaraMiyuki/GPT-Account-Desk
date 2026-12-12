@@ -89,6 +89,10 @@ export interface TeamAccount {
   owner: string;
   createdAt: number;
   updatedAt: number;
+  revision: number;
+  keyVersion: number | null;
+  identityKey: string | null;
+  hasSecret: boolean;
   latest: TeamObservation | null;
 }
 
@@ -105,6 +109,8 @@ export interface TeamLink {
   label: string;
   plan: string;
   owner: string;
+  revision: number;
+  hasSecret: boolean;
 }
 
 export interface TeamView {
@@ -116,6 +122,8 @@ export interface TeamView {
   shareAll: boolean;
   autoImport: boolean;
   excluded: string[];
+  credentialsConfigured: boolean;
+  keyVersion: number;
   connected: boolean;
   lastSyncAt: number | null;
   lastError: string | null;

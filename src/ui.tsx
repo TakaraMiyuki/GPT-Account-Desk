@@ -282,7 +282,8 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
       <div className={'detail-identity dossier-pass plan-'+planGroup(account)}>
         <span className="pass-mast"><Fingerprint size={18}/> Codex ID</span><AccountAvatar account={account}/>
         <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/>
-          {account.team && <Pill tone="blue" title={`团队共享：${account.team.label} · ${account.team.owner}`}><Users size={11}/> 团队</Pill>}</div></div>
+          {account.team && <Pill tone="blue" title={`团队共享：${account.team.label} · ${account.team.owner}${account.team.hasSecret ? ' · 凭据已加密' : ''}`}><Users size={11}/> 团队</Pill>}
+          {account.team?.hasSecret && <Pill tone="good" title="账号凭据已用团队密钥端到端加密"><ShieldCheck size={11}/> 加密凭据</Pill>}</div></div>
       </div>
       <div className="id-file-content">
       <section className="dossier-cover"><div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
@@ -367,7 +368,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
         {(account.team || teamExcluded) && <div className="team-share-panel">
           <div className="team-share-copy"><span className="team-share-title"><Users size={15}/> 团队共享</span>
             <small>{account.team
-              ? `${account.team.label} · 由 ${account.team.owner || '未知成员'} 共享${teamExcluded ? '（当前已排除）' : ''}`
+              ? `${account.team.label} · 由 ${account.team.owner || '未知成员'} 共享${account.team.hasSecret ? ' · 凭据已加密' : ''}${teamExcluded ? '（当前已排除）' : ''}`
               : '此账号当前已从团队同步中排除。'}</small></div>
           <Button disabled={busyAny} onClick={() => setTeamExclusion(!teamExcluded)}>
             {teamExcluded ? <Users size={15}/> : <Unlink size={15}/>}

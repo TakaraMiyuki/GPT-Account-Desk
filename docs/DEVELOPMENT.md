@@ -50,7 +50,7 @@ cd F:\GPT-Account-Desk-example
 
 `DefaultLogs` 验证从模拟的默认 Codex 目录导入。 `LivePrice` 访问 PriceAI 官方数据源，需要联网。登录取消脚本使用模拟 Codex App Server。旧版升级回归脚本 `windows-smoke.ps1` 和 `quota-smoke.ps1` 需额外提供相应的历史可执行文件。
 
-`Team` 用 `tools/team-mock.mjs` 启动本地 HTTP 模拟团队服务器（端口为 `-Port + 1`），用合成 vault 验证团队页的状态/额度、账号共享排除，以及上传请求不包含密码/TOTP/完整邮箱/备注。该场景不需要真实团队服务器或账号。团队同步仍默认关闭；启用、服务器地址、令牌和排除列表在「设置 → 团队同步」中配置。
+`Team` 用 `tools/team-mock.mjs` 启动本地 HTTP 模拟团队服务器（端口为 `-Port + 1`），用合成 vault 验证团队页的状态/额度、加密凭据上传、团队成员新账号自动导入，以及上传请求不包含密码/TOTP/完整邮箱/备注。该场景不需要真实团队服务器或账号。团队同步仍默认关闭；启用、服务器地址、令牌、团队密钥、自动导入和排除列表在「设置 → 团队同步」中配置。
 
 `Update` 场景检查 GitHub 正式版接口和界面反馈，需要联网。`update-smoke.ps1` 用独立模拟库检查 Windows 文件替换和保留 `--data-dir` 参数的重启，加 `-SimulateFailure` 可验证部分替换失败后的回退。发布时在同一 GitHub Release 上传 `Account-Desk-v<版本>-windows-x64.zip`，ZIP 根目录需包含 `Account Desk.exe` 和 `WebView2Loader.dll`。客户端用 GitHub API 返回的附件 SHA-256 校验下载。
 

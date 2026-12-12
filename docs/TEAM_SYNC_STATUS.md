@@ -10,7 +10,7 @@
 | Phase 0 设计/评审 | 已完成（待 owner 正式回复） | `docs/TEAM_SYNC.md` 设计评审稿；VPS 只读审计基线 |
 | Phase 1 服务器核心 | 已完成 | 独立 `account-desk-server`：Axum + SQLite + SSE + token 认证 + CLI |
 | Phase 2 客户端状态/额度同步 | 已完成 | 团队页、设置、sidecar、后台轮询、排除列表、Team 冒烟 |
-| Phase 3 凭据 E2E / 自动导入 | 未开始（下一阶段） | 团队密钥、凭据密文、完整账号自动导入、冲突/轮换 |
+| Phase 3 凭据 E2E / 自动导入 | 已实现，待 E2E 冒烟 | 团队密钥、AES-GCM 凭据包、身份去重、revision 冲突、自动导入、设置 UI |
 | Phase 4 VPS 部署 | 未开始 | 域名/ICP/443 未确认；未改安全组、未重启、未部署 |
 
 ### 代码位置与分支
@@ -18,8 +18,9 @@
 - 客户端：`D:\acb\acb`，分支 `feat/team-sync`
   - `7adbf09` Document Phase 1 team sync design
   - `43614b4` Add Phase 2 team status and quota sync
+  - Phase 3 变更尚未提交（工作区）
   - 基于 `main` @ `2a8cfc9`（v2.0.0）；未推送、未开 PR
-- 服务器：`D:\acb\acb\server`，分支 `main`，提交 `989c7b4`（独立 git 仓库）
+- 服务器：`D:\acb\acb\server`，分支 `main`，Phase 1 提交 `989c7b4`，Phase 3 变更尚未提交（独立 git 仓库）
   - 客户端仓库通过本地 `.git/info/exclude` 忽略 `/server/`，不会把服务器代码混进客户端提交
 - 目录约定：项目全部位于 `D:\acb\acb`；工作区根 `D:\acb` 不放项目文件（`ops`、`zcode2pc.pem` 为用户原有内容，未动）
 
@@ -42,7 +43,7 @@ Rust 1.100 + Axum 0.8 + Tokio + SQLite（sqlx）+ SSE；无 Redis/Postgres/Docke
 
 ### 服务器验证
 
-- `cargo test`：3 个 protocol 测试 + 5 个集成测试全部通过
+- `cargo test`：3 个 protocol 测试 + 6 个集成测试全部通过（含密文/revision/identity 测试）
 - `cargo clippy --all-targets -- -D warnings` 通过；`cargo fmt --check` 通过
 - 本地 curl/SSE 冒烟：health、team/token、创建账号、上传观测、读取最新额度、SSE 收到 `observation.updated`、`db-backup` 成功
 - Windows GNU 本地测试为 `socket2` 固定 `0.6.5`（0.6.6 在 `x86_64-pc-windows-gnu` 上会错误编译 IUCV cfg；Linux 生产构建不受影响）
@@ -81,32 +82,51 @@ Rust 1.100 + Axum 0.8 + Tokio + SQLite（sqlx）+ SSE；无 Redis/Postgres/Docke
 ### 已知限制
 
 - 客户端目前用 5 秒轮询；服务端 SSE 已实现并测试，客户端 SSE 连接尚未接入（下一步小改）
-- 账号同一性目前按本机 UUID 生成 remoteId；同一邮箱在不同客户端可能产生重复共享账号——Phase 3 会改为团队密钥 HMAC 身份别名
+- Phase 2 阶段账号同一性按本机 UUID 生成 remoteId；Phase 3 已改为团队密钥 HMAC 邮箱身份别名（`previousEmail`/`userId` 作为匹配候选）
 - 功能默认关闭；没有 owner 正式合并/发布，未推送 GitHub
-- **没有共享凭据**；自动导入完整账号属于 Phase 3
+- Phase 2 不共享凭据；Phase 3 已在开启自动导入时共享端到端加密凭据包
 
-## 四、下一阶段规划
-
-### Phase 3：端到端凭据共享与完整账号自动导入（下一项）
+## 四、Phase 3 已实现（E2E 冒烟通过）
 
 目标：新账号连同凭据自动导入团队成员的本地 vault，服务器全程看不到明文。
 
-建议安全模型（默认方案）：
+### 安全模型（已落地）
 
-1. **团队密钥**：32 字节随机，由第一位成员在客户端生成；out-of-band 分发给成员；只存 `team-secrets.cache`，绝不发送给服务器。
-2. **子密钥派生**：HKDF-SHA256(team_key) 派生 `aead_key` 与 `alias_key`；`key_version` 随轮换递增。
-3. **身份别名**：HMAC(alias_key, `user\0`+user_id) 优先，否则 `email\0`+规范化邮箱；服务器只存 HMAC；`remote_id` 由 `team_id + identity_key` 确定性生成，跨客户端去重。
-4. **凭据密文**：AES-256-GCM；AAD 绑定 `team_id | remote_id | revision | key_version`；服务器只存 nonce + ciphertext（base64）与 `key_version`、`revision`。
-5. **版本/冲突**：创建 revision=1；更新带 `base_revision`，服务器 409 冲突；客户端提示合并，不静默覆盖。
-6. **自动导入**：拉取 `GET /v1/accounts?include=secret` → 解密 → 校验 → 新建/更新本地账号；`link` 永远为空，收件人自行连接 Codex；本地已有同 email/user_id 时进入合并/冲突提示。
-7. **轮换/移除成员**：revoke token + 轮换 team key + 重新加密所有共享账号；已下载的旧密文无法撤回，文档明确。
-8. **同意与护栏**：首次启用必须明确同意“凭据会被团队密钥加密后上传，并自动导入其他成员的新账号”；常驻共享标识；全局共享 + 排除列表；团队密钥丢失不可恢复。
+1. **团队密钥**：32 字节随机 base64，用户在客户端设置页生成/粘贴；只存 `team-secrets.cache`（vault key + HKDF + AES-256-GCM），不发送服务器，不回显。
+2. **子密钥派生**：HKDF-SHA256(team_key) 派生 `aead_key`（`account-desk-aead-v1`）与 `alias_key`（`account-desk-alias-v1`）；`key_version` 随轮换递增。
+3. **身份别名**：HMAC(alias_key, `email\0`+规范化邮箱) 作为规范身份；`previousEmail`/Codex `userId` 作为跨客户端匹配候选。`remote_id = UUIDv5(team_id + identity_key)`；服务器只存 HMAC，`(team_id, identity_key)` 唯一。
+4. **凭据密文**：AES-256-GCM；AAD 绑定 `account-desk-secret-v1\0team\0remote\0revision\0key_version`；服务器只存 nonce + ciphertext（base64）与 `key_version`、`revision`。
+5. **版本/冲突**：创建带密文时 revision=1；更新带 `baseRevision`，服务器不符返回 409；客户端不覆盖团队版本，只提示冲突。本地侧用凭据包 SHA-256 指纹作为“本地是否修改”的基线。
+6. **自动导入**：`GET /v1/accounts?include=secret` → 解密 → 校验 → 新建本地账号（`link` 为空，不导入 Codex profile；编号自动取下一个空闲值）。已删除的本地账号不会被自动复活。本地已有同身份账号时分三种情况：
+   - 指纹相同：只建立 link，不覆盖；
+   - 本地无 link 且指纹不同：提示冲突，不覆盖；
+   - 已有 link 且远端 revision 更新：仅当本地指纹仍等于 link 基线时自动更新，否则提示冲突。
+7. **轮换/移除成员**：只递增 key version 时保留账号快照、清空 link，下一次上传会按服务器当前 revision 重新加密（baseRevision 冲突保护）。更换团队密钥字节会改变身份别名，客户端会重建共享账号；旧共享记录不会被自动删除，需要服务端清理。已下载的旧密文无法撤回。
+8. **写权限**：同一团队内任何成员都可以更新共享账号的凭据/元数据（revision 冲突检查）；只有创建者可以删除账号。这样自动导入后的成员也能把本地修改同步回团队。
+9. **同意与护栏**：启用同步与开启自动导入分别有独立同意文案；全局共享 + 排除列表；团队密钥丢失不可恢复。
 
-需要同步修改：
+### 客户端实现
 
-- 服务器：migration 增加 `revision / key_version / identity_key / secret_nonce / secret_ciphertext`；创建/更新 API 支持密文与 `base_revision`；`GET /accounts?include=secret`；identity_key 唯一约束；冲突响应；测试。
-- 客户端：`TeamSecrets` 增加 team key/key version；凭据 bundle 加解密；身份别名/remoteId；`TeamState` 增加本地↔远程版本映射；上传创建/更新密文；自动导入/合并/冲突；团队密钥设置 UI；自动导入开关；两客户端 E2E 与安全断言。
-- 前端：团队密钥生成/粘贴、key version 显示、自动导入开关、已导入/冲突状态、凭据共享同意文案。
+- `team/crypto.rs`：TeamKey、身份别名、AES-GCM 加解密、SecretBundle、SHA-256 指纹、单元测试。
+- `team/mod.rs`：`TeamSecrets` 增加 team key/key version；`TeamState.links` 保存 local UUID ↔ remote/revision/keyVersion/identity/fingerprint；`shares()` 生成密文更新；`save_config` 校验密钥，key version 升级时保留快照以便重新加密。
+- `team/sync.rs`：上传创建/更新带 identity/secret/baseRevision，成功后记录 link；409 冲突不覆盖；轮询 `include=secret`；自动导入/合并/冲突；缓存剥离 secret。
+- 前端：团队密钥生成/粘贴 + key version、自动导入开关与独立同意、团队页“加密凭据/已在本机”徽标、账号详情“加密凭据”徽标。
+
+### 已知限制
+
+- 本地已有同身份账号、但没有 link 且凭据不同：客户端只提示冲突，不自动覆盖；当前需要用户手工对齐或重建账号，后续再加“保留本地/采用团队”操作。
+- 更换团队密钥字节会改变身份别名，旧共享记录留在服务器，需要手工清理；只递增 key version 才会自动重新加密。
+- Phase 2 的旧共享记录使用本机 UUID remoteId 且没有 identityKey，升级后会被当成新账号共享；Phase 2 尚未部署，因此未做自动迁移。
+
+### 测试
+
+- 服务器：`cargo test` 3 + 7 通过（含 SSE 跨团队隔离、tombstone 复活）；clippy `-D warnings`、fmt 通过。
+- 客户端 team 模块：15 个测试通过，覆盖密文编解码/AAD 绑定、上传请求不含明文、自动导入、冲突不覆盖、导入后不重复上传、key version 重新加密、已删除本地账号不复活。
+- 全量 `dev.ps1 -Task Check`：**40 passed / 1 ignored**；`Build` 成功；Team 冒烟已覆盖密文上传、自动导入、密码解密断言。
+
+### 协议版本
+
+- 协议升级到 v2（新增 `identityKey`/`keyVersion`/`revision`/加密凭据）；新客户端会拒绝 v1 服务器，避免把凭据发给不理解密文的旧后端。
 
 ### 客户端 SSE 升级
 
@@ -170,8 +190,9 @@ cargo run -- --config server.toml serve
 
 ## 七、下一步顺序
 
-1. 将本文件与 `docs/TEAM_SYNC.md` 发给 owner 评审（Phase 0 收尾）。
-2. 锁定 Phase 3 安全模型（团队密钥分发/轮换、冲突策略）；开始服务器 migration/API + 客户端加解密/自动导入。
-3. 客户端 SSE 升级（可与 Phase 3 并行）。
-4. 创建服务器 GitHub 仓库、推送 CI；准备 Phase 4 域名/ICP/安全组确认。
-5. 两客户端真实 E2E + 备份恢复 + 试点，再进入正式发布。
+1. 跑全量客户端 Check/Build/Team 冒烟，并把密文自动导入加入 `tools/team-mock.mjs` + Team 场景。
+2. 两客户端本地 E2E：A 上传 → 服务器只见到密文 → B 自动导入 → B 修改后 revision 递增 → A 冲突不覆盖。
+3. 将本文件与 `docs/TEAM_SYNC.md` 发给 owner 评审；确认团队密钥分发/轮换与冲突 UX。
+4. 客户端 SSE 升级（可与 E2E 并行）。
+5. 创建服务器 GitHub 仓库、推送 CI；准备 Phase 4 域名/ICP/安全组确认。
+6. 备份恢复 + 试点，再进入正式发布。

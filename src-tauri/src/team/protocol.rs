@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +46,13 @@ pub struct ObservationView {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SecretEnvelope {
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountView {
     pub remote_id: String,
     pub label: String,
@@ -53,6 +60,16 @@ pub struct AccountView {
     pub owner: String,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub key_version: Option<u32>,
+    #[serde(default)]
+    pub identity_key: Option<String>,
+    #[serde(default)]
+    pub has_secret: bool,
+    #[serde(default)]
+    pub secret: Option<SecretEnvelope>,
     pub latest: Option<ObservationView>,
 }
 
@@ -62,6 +79,27 @@ pub struct CreateAccountRequest {
     pub remote_id: String,
     pub label: String,
     pub plan: String,
+    #[serde(default)]
+    pub identity_key: Option<String>,
+    #[serde(default)]
+    pub key_version: Option<u32>,
+    #[serde(default)]
+    pub secret: Option<SecretEnvelope>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAccountRequest {
+    pub label: Option<String>,
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub base_revision: Option<u64>,
+    #[serde(default)]
+    pub identity_key: Option<String>,
+    #[serde(default)]
+    pub key_version: Option<u32>,
+    #[serde(default)]
+    pub secret: Option<SecretEnvelope>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

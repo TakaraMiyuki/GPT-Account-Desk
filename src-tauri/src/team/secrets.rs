@@ -12,10 +12,44 @@ const SECRETS_MAGIC: &[u8] = b"ACCOUNT-DESK-TEAM-SECRETS\x01";
 const STATE_MAGIC: &[u8] = b"ACCOUNT-DESK-TEAM-STATE\x01";
 const MAX_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamSecrets {
     pub token: Zeroizing<String>,
+    #[serde(default)]
+    pub team_key: Zeroizing<String>,
+    #[serde(default = "default_key_version")]
+    pub key_version: u32,
+}
+
+impl Default for TeamSecrets {
+    fn default() -> Self {
+        Self {
+            token: Zeroizing::new(String::new()),
+            team_key: Zeroizing::new(String::new()),
+            key_version: 1,
+        }
+    }
+}
+
+fn default_key_version() -> u32 {
+    1
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteLinkState {
+    pub remote_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default = "default_key_version")]
+    pub key_version: u32,
+    #[serde(default)]
+    pub identity_key: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub synced_at: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -25,6 +59,8 @@ pub struct TeamState {
     pub last_event_id: i64,
     #[serde(default)]
     pub last_sync_at: Option<u64>,
+    #[serde(default)]
+    pub links: std::collections::HashMap<String, RemoteLinkState>,
 }
 
 pub fn read_secrets(path: &Path, key: &[u8; 32]) -> Option<TeamSecrets> {
@@ -120,6 +156,14 @@ pub fn remote_id(team_id: &str, local_id: Uuid) -> String {
     .to_string()
 }
 
+pub fn remote_id_for_identity(team_id: &str, identity_key: &str) -> String {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("account-desk:{team_id}:{identity_key}").as_bytes(),
+    )
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +195,7 @@ mod tests {
         let other = [8u8; 32];
         let secrets = TeamSecrets {
             token: Zeroizing::new("acb_test".into()),
+            ..TeamSecrets::default()
         };
         write_secrets(&path, &key, &secrets).unwrap();
         let loaded = read_secrets(&path, &key).unwrap();
@@ -162,6 +207,7 @@ mod tests {
         let state = TeamState {
             last_event_id: 42,
             last_sync_at: Some(100),
+            links: std::collections::HashMap::new(),
         };
         write_state(&state_path, &key, &state).unwrap();
         let loaded = read_state(&state_path, &key).unwrap();

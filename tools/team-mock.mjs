@@ -1,18 +1,68 @@
 import http from 'node:http';
 import { appendFileSync } from 'node:fs';
+import { createCipheriv, createHash, createHmac, hkdfSync, randomBytes } from 'node:crypto';
 
 const port = Number(process.argv[2] ?? 19762);
 const logPath = process.env.TEAM_MOCK_LOG;
 const teamId = '11111111-1111-4111-8111-111111111111';
 const remoteId = '22222222-2222-4222-8222-222222222222';
+const teamKey = Buffer.alloc(32, 0x42);
 const now = Math.floor(Date.now() / 1000);
-const account = {
+
+function uuidv5(name) {
+  const namespace = Buffer.from('6ba7b8119dad11d180b400c04fd430c8', 'hex');
+  const hash = createHash('sha1').update(Buffer.concat([namespace, Buffer.from(name)])).digest().subarray(0, 16);
+  hash[6] = (hash[6] & 0x0f) | 0x50;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  const hex = hash.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+const aliasKey = Buffer.from(hkdfSync('sha256', teamKey, Buffer.from('account-desk-team'),
+  Buffer.from('account-desk-alias-v1'), 32));
+const identity = createHmac('sha256', aliasKey).update(Buffer.from('email\0imported@example.com')).digest('hex');
+const importedId = uuidv5(`account-desk:${teamId}:${identity}`);
+const bundle = {
+  schema: 1,
+  number: '777',
+  email: 'imported@example.com',
+  previousEmail: '',
+  plan: 'plus',
+  availability: 'available',
+  rebind: 'unchanged',
+  rebindDate: '',
+  subscriptionPurchaseDate: '',
+  subscriptionPurchaseTime: '',
+  twoFactor: 'authenticator',
+  notes: '团队自动导入测试',
+  tags: ['team'],
+  verifiedAt: null,
+  updatedAt: now - 5,
+  password: 'imported-password',
+  totp: 'GEZDGNBVGY3TQOJQ',
+};
+const secretNonce = randomBytes(12);
+const cipher = createCipheriv('aes-256-gcm',
+  Buffer.from(hkdfSync('sha256', teamKey, Buffer.from('account-desk-team'),
+    Buffer.from('account-desk-aead-v1'), 32)), secretNonce);
+cipher.setAAD(Buffer.from(`account-desk-secret-v1\0${teamId}\0${importedId}\0${1}\0${1}`));
+const secretEnvelope = {
+  nonce: secretNonce.toString('base64'),
+  ciphertext: Buffer.concat([cipher.update(Buffer.from(JSON.stringify(bundle))), cipher.final(), cipher.getAuthTag()])
+    .toString('base64'),
+};
+
+const shared = {
   remoteId,
   label: 'a***@example.com',
   plan: 'plus',
   owner: 'Alice',
   createdAt: now - 120,
   updatedAt: now - 10,
+  revision: 0,
+  keyVersion: null,
+  identityKey: null,
+  hasSecret: false,
   latest: {
     observedAt: now - 10,
     plan: 'plus',
@@ -29,19 +79,46 @@ const account = {
     sourceUser: 'Alice',
   },
 };
-const event = {
-  id: 1,
-  kind: 'account.created',
-  accountId: remoteId,
-  payload: {remoteId, label: account.label, plan: account.plan, owner: account.owner},
-  createdAt: now - 120,
+const imported = {
+  remoteId: importedId,
+  label: 'i***@example.com',
+  plan: 'plus',
+  owner: 'Alice',
+  createdAt: now - 60,
+  updatedAt: now - 5,
+  revision: 1,
+  keyVersion: 1,
+  identityKey: identity,
+  hasSecret: true,
+  secret: secretEnvelope,
+  latest: {
+    observedAt: now - 5,
+    plan: 'plus',
+    availability: 'available',
+    state: 'connected',
+    quota: {
+      windows: [{usedPercent: 20, durationMinutes: 300, resetsAt: now + 3600}],
+      resetCards: 0,
+      nextCardExpiry: null,
+      cardExpiries: [],
+      status: 'available',
+    },
+    onlineVerifiedAt: now - 5,
+    sourceUser: 'Alice',
+  },
 };
+const accounts = new Map([[shared.remoteId, shared], [imported.remoteId, imported]]);
+const events = [
+  {id: 1, kind: 'account.created', accountId: shared.remoteId, payload: {remoteId: shared.remoteId, label: shared.label, plan: shared.plan, owner: shared.owner}, createdAt: shared.createdAt},
+  {id: 2, kind: 'account.created', accountId: imported.remoteId, payload: {remoteId: imported.remoteId, label: imported.label, plan: imported.plan, owner: imported.owner}, createdAt: imported.createdAt},
+];
+let nextEvent = 3;
 const team = {
   teamId,
   teamName: 'QA Team',
   userId: '33333333-3333-4333-8333-333333333333',
   userName: 'Alice',
-  protocolVersion: 1,
+  protocolVersion: 2,
 };
 
 function record(method, path, body) {
@@ -51,13 +128,30 @@ function record(method, path, body) {
   } catch {}
 }
 
+function publicAccount(account, includeSecret) {
+  const copy = {...account};
+  delete copy.secret;
+  if (includeSecret && account.secret) copy.secret = account.secret;
+  return copy;
+}
+
+function pushEvent(kind, account) {
+  events.push({
+    id: nextEvent++,
+    kind,
+    accountId: account.remoteId,
+    payload: {remoteId: account.remoteId, label: account.label, plan: account.plan, owner: account.owner},
+    createdAt: now,
+  });
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
   const chunks = [];
   req.on('data', chunk => chunks.push(chunk));
   req.on('end', () => {
     const body = Buffer.concat(chunks).toString('utf8');
-    record(req.method ?? 'GET', url.pathname, body);
+    record(req.method ?? 'GET', url.pathname + (url.search || ''), body);
     res.setHeader('content-type', 'application/json');
     if (url.pathname === '/health') {
       res.end(JSON.stringify({status: 'ok'}));
@@ -69,20 +163,66 @@ const server = http.createServer((req, res) => {
     }
     if (url.pathname === '/v1/events') {
       const since = Number(url.searchParams.get('since') ?? '0');
-      res.end(JSON.stringify(since < 1 ? [event] : []));
+      res.end(JSON.stringify(events.filter(event => event.id > since)));
       return;
     }
     if (url.pathname === '/v1/accounts' && req.method === 'GET') {
-      res.end(JSON.stringify([account]));
+      const includeSecret = url.searchParams.get('include') === 'secret';
+      res.end(JSON.stringify([...accounts.values()].map(account => publicAccount(account, includeSecret))));
       return;
     }
     if (url.pathname === '/v1/accounts' && req.method === 'POST') {
+      const request = JSON.parse(body || '{}');
+      if (accounts.has(request.remoteId)) {
+        res.statusCode = 409;
+        res.end(JSON.stringify({error: {code: 'conflict', message: 'remoteId exists'}}));
+        return;
+      }
+      const account = {
+        remoteId: request.remoteId,
+        label: request.label,
+        plan: request.plan,
+        owner: 'QA PC',
+        createdAt: now,
+        updatedAt: now,
+        revision: request.secret ? 1 : 0,
+        keyVersion: request.secret ? request.keyVersion ?? null : null,
+        identityKey: request.identityKey ?? null,
+        hasSecret: !!request.secret,
+        secret: request.secret,
+        latest: null,
+      };
+      accounts.set(account.remoteId, account);
+      pushEvent('account.created', account);
       res.statusCode = 201;
-      res.end('{}');
+      res.end(JSON.stringify(publicAccount(account, false)));
       return;
     }
     if (url.pathname.startsWith('/v1/accounts/') && req.method === 'PATCH') {
-      res.end('{}');
+      const account = accounts.get(url.pathname.split('/').pop());
+      if (!account) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({error: {code: 'not_found', message: 'not found'}}));
+        return;
+      }
+      const request = JSON.parse(body || '{}');
+      if (request.secret && request.baseRevision !== account.revision) {
+        res.statusCode = 409;
+        res.end(JSON.stringify({error: {code: 'conflict', message: 'revision conflict'}}));
+        return;
+      }
+      if (request.label !== undefined) account.label = request.label;
+      if (request.plan !== undefined) account.plan = request.plan;
+      if (request.identityKey !== undefined) account.identityKey = request.identityKey;
+      if (request.secret) {
+        account.secret = request.secret;
+        account.keyVersion = request.keyVersion;
+        account.revision += 1;
+        account.hasSecret = true;
+      }
+      account.updatedAt = now;
+      pushEvent('account.updated', account);
+      res.end(JSON.stringify(publicAccount(account, false)));
       return;
     }
     if (url.pathname === '/v1/observations' && req.method === 'POST') {

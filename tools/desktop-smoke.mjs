@@ -189,10 +189,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     if (!serverUrl) throw new Error('TEAM_SERVER_URL is required for team-fixture');
     const teamId = '11111111-1111-4111-8111-111111111111';
     await writeFile(join(data,'team-config.json'), JSON.stringify({
-      enabled:true, serverUrl, teamId, deviceLabel:'QA PC', shareAll:true, autoImport:false, excluded:[]}));
+      enabled:true, serverUrl, teamId, deviceLabel:'QA PC', shareAll:true, autoImport:true, excluded:[]}));
     const secretKey = Buffer.from(hkdfSync('sha256', key, Buffer.from('account-desk-team'),
       Buffer.from('account-desk-team-secrets-v1'), 32));
-    const payload = Buffer.from(JSON.stringify({token:'acb_team_fixture'}));
+    const payload = Buffer.from(JSON.stringify({
+      token:'acb_team_fixture', teamKey:Buffer.alloc(32,0x42).toString('base64'), keyVersion:1}));
     const secretNonce = randomBytes(12);
     const secretHeader = Buffer.concat([Buffer.from('ACCOUNT-DESK-TEAM-SECRETS\x01'), secretNonce]);
     const secretCipher = createCipheriv('aes-256-gcm', secretKey, secretNonce);
@@ -366,21 +367,35 @@ if (mode === 'team') {
   await navigation.getByRole('button',{name:'团队',exact:true}).click();
   await heading('团队').waitFor();
   await page.getByText('QA Team',{exact:true}).waitFor({timeout:20000});
-  await page.getByRole('region',{name:'共享账号'}).getByText('a***@example.com',{exact:true}).waitFor({timeout:20000});
-  await page.getByRole('region',{name:'共享账号'}).getByText('共享者 Alice',{exact:true}).waitFor();
-  await page.getByRole('region',{name:'共享账号'}).getByText('Codex 可用',{exact:true}).waitFor();
+  await page.getByRole('region',{name:'共享账号'}).getByText('a***@example.com',{exact:true}).first().waitFor({timeout:20000});
+  await page.getByRole('region',{name:'共享账号'}).getByText('共享者 Alice',{exact:true}).first().waitFor();
+  await page.getByRole('region',{name:'共享账号'}).getByText('Codex 可用',{exact:true}).first().waitFor();
   await button('立即同步').click();
-  await page.waitForTimeout(3000);
+  await page.getByRole('region',{name:'共享账号'}).getByText('i***@example.com',{exact:true}).waitFor({timeout:30000});
+  await page.getByRole('region',{name:'共享账号'}).getByText('加密凭据',{exact:true}).first().waitFor();
+  await page.getByRole('region',{name:'共享账号'}).getByText('已在本机',{exact:true}).first().waitFor();
+  await page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
+  await heading('账号枢纽').waitFor();
+  await page.getByRole('region',{name:'账号列表',exact:true}).getByText('imported@example.com',{exact:true}).waitFor({timeout:30000});
+  await button('查看 001 详情').click();
+  const importedDetail = page.getByRole('dialog',{name:'账号详情'});
+  await importedDetail.getByText('imported@example.com',{exact:true}).first().waitFor();
+  await importedDetail.getByRole('button',{name:'显示密码'}).click();
+  await importedDetail.getByText('imported-password',{exact:true}).waitFor();
+  await page.waitForTimeout(1500);
   const mockLog = process.env.TEAM_MOCK_LOG;
   if (!mockLog) throw new Error('TEAM_MOCK_LOG is required for the team scenario');
   const requests = await readFile(mockLog,'utf8');
-  for (const secret of ['mock-login-password','GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ','atlas@example.com','用于验证的模拟账号']) {
+  for (const secret of ['mock-login-password','GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ','atlas@example.com','用于验证的模拟账号',
+    'imported-password','imported@example.com','团队自动导入测试']) {
     assert.equal(requests.includes(secret), false, `team request leaked ${secret}`);
   }
   assert.equal(requests.includes('/v1/accounts'), true);
   assert.equal(requests.includes('/v1/observations'), true);
+  assert.equal(requests.includes('include=secret'), true);
+  assert.equal(requests.includes('ciphertext'), true);
   await screenshot('team-sync.png');
-  console.log('PASS: team sync shows shared account status and quota without uploading credentials');
+  console.log('PASS: team sync encrypts credentials end-to-end and auto-imports a new account');
   await browser.close();
   process.exit(0);
 }

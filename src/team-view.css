@@ -110,3 +110,10 @@
   [data-page="team"] .team-account-owner {margin-left:0;}
   [data-page="team"] .team-setup {padding:13px;}
 }
+
+.settings-team .team-key-input {display:flex;gap:8px;align-items:center;}
+.settings-team .team-key-input input {flex:1;min-width:0;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;}
+.settings-team .team-key-input .button {flex:none;min-height:32px;font-size:11px;}
+.settings-team .team-secret-note {margin-inline-start:6px;color:var(--muted);font-size:10px;font-style:normal;font-weight:400;}
+.settings-team .team-key-note {display:flex;align-items:flex-start;gap:6px;margin:2px 0 10px;color:var(--muted);font-size:11px;line-height:1.6;}
+.settings-team .team-key-note svg {flex:none;margin-top:2px;}

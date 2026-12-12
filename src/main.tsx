@@ -750,7 +750,7 @@ function App() {
           assignSource={(id, account) => run<Snapshot>('assign-usage-source', () => invoke('assign_usage_source', {id, account}), applySnapshot)}
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
-        : page === 'team' ? <TeamPage view={current.team} now={quotaNow} busy={busy} refresh={syncTeam}
+        : page === 'team' ? <TeamPage view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
           test={testTeamConnection} openSettings={() => go('settings')}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           teamCard={<TeamSettingsCard view={current.team} accounts={accounts} busy={busy}

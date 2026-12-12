@@ -1,9 +1,13 @@
+mod crypto;
 mod protocol;
 mod secrets;
 mod sync;
 
 use crate::{model, vault::Vault, AppState};
-use protocol::{AccountView, EventView, ObservationUpload, Quota, TeamInfo, PROTOCOL_VERSION};
+use crypto::{SecretBundle, TeamKey};
+use protocol::{
+    AccountView, EventView, ObservationUpload, Quota, SecretEnvelope, TeamInfo, PROTOCOL_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashSet, VecDeque},
@@ -64,6 +68,8 @@ pub struct TeamLinkView {
     pub label: String,
     pub plan: String,
     pub owner: String,
+    pub revision: u64,
+    pub has_secret: bool,
 }
 
 #[derive(Serialize)]
@@ -77,6 +83,8 @@ pub struct TeamView {
     pub share_all: bool,
     pub auto_import: bool,
     pub excluded: Vec<Uuid>,
+    pub credentials_configured: bool,
+    pub key_version: u32,
     pub connected: bool,
     pub last_sync_at: Option<u64>,
     pub last_error: Option<String>,
@@ -105,6 +113,10 @@ pub struct TeamConfigInput {
     pub excluded: Vec<Uuid>,
     #[serde(default)]
     pub token: Option<Zeroizing<String>>,
+    #[serde(default)]
+    pub team_key: Option<Zeroizing<String>>,
+    #[serde(default)]
+    pub key_version: Option<u32>,
 }
 
 fn default_share_all() -> bool {
@@ -120,10 +132,20 @@ pub struct TeamTestInput {
 }
 
 pub(crate) struct Share {
+    pub local_id: Uuid,
     pub remote_id: String,
     pub label: String,
     pub plan: String,
+    pub identity_key: Option<String>,
+    pub secret: Option<ShareSecret>,
     pub observation: ObservationUpload,
+}
+
+pub(crate) struct ShareSecret {
+    pub envelope: SecretEnvelope,
+    pub base_revision: Option<u64>,
+    pub key_version: u32,
+    pub fingerprint: String,
 }
 
 pub struct TeamSync {
@@ -198,6 +220,13 @@ impl TeamSync {
             .map(|status| status.clone())
             .unwrap_or_default();
         let configured = self.configured(&config);
+        let credentials_configured = self.team_key().is_some();
+        let key_version = self
+            .secrets
+            .lock()
+            .ok()
+            .and_then(|secrets| secrets.as_ref().map(|secrets| secrets.key_version))
+            .unwrap_or(1);
         let accounts = self
             .accounts
             .lock()
@@ -217,6 +246,8 @@ impl TeamSync {
             share_all: config.share_all,
             auto_import: config.auto_import,
             excluded: config.excluded,
+            credentials_configured,
+            key_version,
             connected: status.connected,
             last_sync_at: status.last_sync_at,
             last_error: status.last_error,
@@ -243,7 +274,10 @@ impl TeamSync {
         if !config.enabled || config.excluded.contains(&local_id) || config.team_id.is_empty() {
             return None;
         }
-        let remote_id = secrets::remote_id(&config.team_id, local_id);
+        let remote_id = {
+            let state = self.state.lock().ok()?;
+            state.links.get(&local_id.to_string())?.remote_id.clone()
+        };
         let accounts = self.accounts.lock().ok()?;
         let account = accounts.iter().find(|row| row.remote_id == remote_id)?;
         Some(TeamLinkView {
@@ -251,6 +285,8 @@ impl TeamSync {
             label: account.label.clone(),
             plan: account.plan.clone(),
             owner: account.owner.clone(),
+            revision: account.revision,
+            has_secret: account.has_secret,
         })
     }
 
@@ -302,6 +338,9 @@ impl TeamSync {
         if let Ok(mut key) = self.state_key.lock() {
             *key = None;
         }
+        if let Ok(mut state) = self.state.lock() {
+            *state = secrets::TeamState::default();
+        }
         if let Ok(mut status) = self.status.lock() {
             *status = TeamStatus::default();
         }
@@ -322,6 +361,47 @@ impl TeamSync {
             .filter(|token| !token.is_empty())
     }
 
+    pub(crate) fn team_key(&self) -> Option<TeamKey> {
+        let secrets = self.secrets.lock().ok()?;
+        let secrets = secrets.as_ref()?;
+        if secrets.team_key.is_empty() {
+            return None;
+        }
+        TeamKey::parse(&secrets.team_key, secrets.key_version).ok()
+    }
+
+    pub(crate) fn links(&self) -> std::collections::HashMap<String, secrets::RemoteLinkState> {
+        self.state
+            .lock()
+            .map(|state| state.links.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record_link(
+        &self,
+        local_id: Uuid,
+        remote_id: String,
+        revision: u64,
+        key_version: u32,
+        identity_key: String,
+        fingerprint: String,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            state.links.insert(
+                local_id.to_string(),
+                secrets::RemoteLinkState {
+                    remote_id,
+                    revision,
+                    key_version,
+                    identity_key,
+                    fingerprint,
+                    synced_at: model::now(),
+                },
+            );
+        }
+        self.persist_state();
+    }
+
     pub(crate) fn state_key(&self) -> Option<Zeroizing<[u8; 32]>> {
         self.state_key.lock().ok().and_then(|key| key.clone())
     }
@@ -340,6 +420,20 @@ impl TeamSync {
             .unwrap_or_default()
     }
 
+    pub(crate) fn cache_account(&self, mut account: AccountView) {
+        account.secret = None;
+        if let Ok(mut cache) = self.accounts.lock() {
+            if let Some(existing) = cache
+                .iter_mut()
+                .find(|row| row.remote_id == account.remote_id)
+            {
+                *existing = account;
+            } else {
+                cache.push(account);
+            }
+        }
+    }
+
     pub(crate) fn apply_poll(
         &self,
         events: Vec<EventView>,
@@ -355,7 +449,13 @@ impl TeamSync {
             }
         }
         if let Ok(mut cache) = self.accounts.lock() {
-            *cache = accounts;
+            *cache = accounts
+                .into_iter()
+                .map(|mut account| {
+                    account.secret = None;
+                    account
+                })
+                .collect();
         }
         let last_event_id = events.iter().map(|event| event.id).max();
         let now = model::now();
@@ -381,6 +481,12 @@ impl TeamSync {
         if let Ok(mut status) = self.status.lock() {
             status.connected = false;
             status.last_error = Some(error.into());
+        }
+    }
+
+    pub(crate) fn set_notice(&self, notice: impl Into<String>) {
+        if let Ok(mut status) = self.status.lock() {
+            status.last_error = Some(notice.into());
         }
     }
 
@@ -439,12 +545,41 @@ impl TeamSync {
             .into_iter()
             .collect();
         let current = self.config();
+        let current_secrets = self.secrets.lock().ok().and_then(|secrets| secrets.clone());
         let existing_token = self.token();
         let token = match input.token {
             Some(value) if value.is_empty() => None,
             Some(value) => Some(Zeroizing::new(value.trim().to_owned())),
             None => existing_token,
         };
+        let existing_team_key = current_secrets
+            .as_ref()
+            .map(|secrets| secrets.team_key.clone())
+            .unwrap_or_default();
+        let team_key = match input.team_key {
+            Some(value) if value.trim().is_empty() => None,
+            Some(value) => Some(Zeroizing::new(value.trim().to_owned())),
+            None if !existing_team_key.is_empty() => Some(existing_team_key.clone()),
+            None => None,
+        };
+        let key_version = input.key_version.unwrap_or_else(|| {
+            current_secrets
+                .as_ref()
+                .map(|secrets| secrets.key_version)
+                .unwrap_or(1)
+        });
+        if !(1..=1_000_000).contains(&key_version) {
+            return Err("团队密钥版本必须在 1 到 1000000 之间。".into());
+        }
+        if let Some(encoded) = &team_key {
+            TeamKey::parse(encoded, key_version)?;
+        }
+        let next_key = team_key.as_ref().map(|value| value.as_str()).unwrap_or("");
+        let key_bytes_changed = existing_team_key.as_str() != next_key;
+        let key_version_changed = current_secrets
+            .as_ref()
+            .map_or(1, |secrets| secrets.key_version)
+            != key_version;
         if input.enabled {
             if server_url.is_empty() {
                 return Err("请填写团队服务器地址。".into());
@@ -455,6 +590,12 @@ impl TeamSync {
             if token.as_ref().is_none_or(|value| value.is_empty()) {
                 return Err("请填写团队访问令牌。".into());
             }
+        }
+        if input.auto_import && !input.enabled {
+            return Err("自动导入完整账号需要先启用团队同步。".into());
+        }
+        if input.auto_import && team_key.is_none() {
+            return Err("启用自动导入完整账号需要团队密钥。".into());
         }
         let endpoint_changed = current.server_url != server_url || current.team_id != team_id;
         let next = TeamConfig {
@@ -471,25 +612,26 @@ impl TeamSync {
         crate::vault::write_atomic(&self.config_path(), &bytes)?;
 
         let secrets_key = vault.subkey(b"account-desk-team-secrets-v1")?;
-        match token {
-            Some(token) => {
-                let secrets = secrets::TeamSecrets { token };
-                secrets::write_secrets(&self.secrets_path(), &secrets_key, &secrets)?;
-                if let Ok(mut slot) = self.secrets.lock() {
-                    *slot = Some(secrets);
-                }
+        let secrets = secrets::TeamSecrets {
+            token: token.unwrap_or_default(),
+            team_key: team_key.unwrap_or_default(),
+            key_version,
+        };
+        if secrets.token.is_empty() && secrets.team_key.is_empty() {
+            let _ = std::fs::remove_file(self.secrets_path());
+            if let Ok(mut slot) = self.secrets.lock() {
+                *slot = None;
             }
-            None => {
-                let _ = std::fs::remove_file(self.secrets_path());
-                if let Ok(mut slot) = self.secrets.lock() {
-                    *slot = None;
-                }
+        } else {
+            secrets::write_secrets(&self.secrets_path(), &secrets_key, &secrets)?;
+            if let Ok(mut slot) = self.secrets.lock() {
+                *slot = Some(secrets);
             }
         }
         if let Ok(mut config) = self.config.lock() {
             *config = next;
         }
-        if endpoint_changed {
+        if endpoint_changed || key_bytes_changed {
             let state = secrets::TeamState::default();
             let state_key = vault.subkey(b"account-desk-team-state-v1")?;
             secrets::write_state(&self.state_path(), &state_key, &state)?;
@@ -505,9 +647,18 @@ impl TeamSync {
             if let Ok(mut status) = self.status.lock() {
                 *status = TeamStatus::default();
             }
+        } else if key_version_changed {
+            // Keep the account snapshot so the next upload can re-encrypt at
+            // the server's current revision; old links used the old version.
+            if let Ok(mut slot) = self.state.lock() {
+                slot.links.clear();
+            }
+            self.persist_state();
         }
-        if let Ok(mut generation) = self.generation.lock() {
-            *generation = None;
+        if endpoint_changed || key_bytes_changed {
+            if let Ok(mut generation) = self.generation.lock() {
+                *generation = None;
+            }
         }
         self.request_sync();
         Ok(self.view())
@@ -537,16 +688,39 @@ impl TeamSync {
         if !config.enabled || !config.share_all || config.team_id.is_empty() {
             return Vec::new();
         }
+        let team_key = self.team_key();
+        let existing: std::collections::HashMap<String, AccountView> = self
+            .accounts_snapshot()
+            .into_iter()
+            .map(|account| (account.remote_id.clone(), account))
+            .collect();
+        let links = self.links();
+        let mut seen = HashSet::new();
         let mut shares = Vec::new();
         for account in accounts {
             if config.excluded.contains(&account.info.id) {
                 continue;
             }
-            let remote_id = secrets::remote_id(&config.team_id, account.info.id);
+            let link = links.get(&account.info.id.to_string());
+            let identity_key = link
+                .map(|link| link.identity_key.clone())
+                .filter(|identity| !identity.is_empty())
+                .or_else(|| team_key.as_ref().map(|key| key.identity_key(account)));
+            let remote_id = link
+                .map(|link| link.remote_id.clone())
+                .filter(|remote_id| !remote_id.is_empty())
+                .or_else(|| {
+                    identity_key
+                        .as_ref()
+                        .map(|identity| secrets::remote_id_for_identity(&config.team_id, identity))
+                })
+                .unwrap_or_else(|| secrets::remote_id(&config.team_id, account.info.id));
+            if !seen.insert(remote_id.clone()) {
+                continue;
+            }
             let label = secrets::mask_email(&account.info.email);
-            let plan = enum_key(&account.info.plan);
             let availability = enum_key(&account.info.availability);
-            let account_plan = plan.clone();
+            let account_plan = enum_key(&account.info.plan);
             let (state, observed_at, quota, online_verified_at) = match &account.link {
                 Some(link) => {
                     let observation = &link.observation;
@@ -564,10 +738,57 @@ impl TeamSync {
             } else {
                 model::now() as i64
             };
+            let secret = if config.auto_import {
+                match &team_key {
+                    Some(key) => {
+                        let bundle = SecretBundle::from_account(account);
+                        let fingerprint = bundle.fingerprint().ok();
+                        let server = existing.get(&remote_id);
+                        let action = match (server, link) {
+                            (Some(server), _) if !server.has_secret => {
+                                Some((server.revision + 1, Some(server.revision)))
+                            }
+                            (Some(server), _) if server.key_version.unwrap_or(0) < key.version => {
+                                Some((server.revision + 1, Some(server.revision)))
+                            }
+                            (None, _) => Some((1u64, None)),
+                            (Some(server), Some(link)) if server.revision == link.revision => {
+                                if fingerprint
+                                    .as_deref()
+                                    .is_some_and(|fingerprint| fingerprint != link.fingerprint)
+                                {
+                                    Some((link.revision + 1, Some(link.revision)))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        match (action, fingerprint) {
+                            (Some((next_revision, base_revision)), Some(fingerprint)) => key
+                                .encrypt(&config.team_id, &remote_id, next_revision, &bundle)
+                                .ok()
+                                .map(|envelope| ShareSecret {
+                                    envelope,
+                                    base_revision,
+                                    key_version: key.version,
+                                    fingerprint,
+                                }),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             shares.push(Share {
+                local_id: account.info.id,
                 remote_id: remote_id.clone(),
                 label,
                 plan: account_plan,
+                identity_key,
+                secret,
                 observation: ObservationUpload {
                     account_id: remote_id,
                     observed_at,
@@ -584,7 +805,9 @@ impl TeamSync {
 
     pub async fn test_connection(input: TeamTestInput) -> Result<TeamInfo, String> {
         let server_url = normalize_server_url(&input.server_url)?;
-        Uuid::parse_str(input.team_id.trim()).map_err(|_| "团队 ID 必须是 UUID。".to_string())?;
+        let team_id = Uuid::parse_str(input.team_id.trim())
+            .map_err(|_| "团队 ID 必须是 UUID。".to_string())?
+            .to_string();
         if input.token.is_empty() {
             return Err("请填写团队访问令牌。".into());
         }
@@ -609,6 +832,9 @@ impl TeamSync {
                 "协议版本不匹配：服务器 {}，客户端 {}。",
                 info.protocol_version, PROTOCOL_VERSION
             ));
+        }
+        if info.team_id != team_id {
+            return Err("访问令牌与团队 ID 不匹配。".into());
         }
         Ok(info)
     }
