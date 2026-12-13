@@ -192,7 +192,25 @@ try {
      assert.equal(new Set(client.accounts.map(x=>x.team.remoteId)).size,21);
    }
    await a.page.getByRole('button',{name:'共享账号',exact:true}).click();
-   await a.page.screenshot({path:join(dir,'directory.png')});
+   await a.page.screenshot({path:join(dir,'directory.png'),scale:'css'});
+   const status=a.page.getByRole('region',{name:'团队同步状态'});
+   const toggle=status.getByRole('button',{name:'连接详情'});
+   const facts=status.locator('dl');
+   assert.equal(await facts.isVisible(),false);
+   await status.screenshot({path:join(dir,'summary.png'),scale:'css'});
+   await toggle.click();
+   await facts.getByText('服务器',{exact:true}).waitFor();
+   assert.equal(await toggle.getAttribute('aria-expanded'),'true');
+   await status.screenshot({path:join(dir,'connection.png'),scale:'css'});
+   // Exercise the container breakpoint without resizing the user's desktop.
+   await status.evaluate(node=>{node.style.inlineSize='480px';});
+   await status.screenshot({path:join(dir,'connection-narrow.png'),scale:'css'});
+   assert(await status.evaluate(node=>node.scrollWidth<=node.clientWidth
+      && node.querySelector('.team-status-sync').getBoundingClientRect().top>=
+        node.querySelector('.team-status-lead').getBoundingClientRect().bottom));
+   await status.evaluate(node=>{node.style.removeProperty('inline-size');});
+   await toggle.click();
+   assert.equal(await facts.isVisible(),false);
    await a.page.getByRole('button',{name:'成员与设备'}).click();
    await a.page.screenshot({path:join(dir,'members.png')});
    await a.page.evaluate(async()=>{

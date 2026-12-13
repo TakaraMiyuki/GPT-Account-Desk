@@ -1,5 +1,5 @@
 import {
-  Check, CircleAlert, Clipboard, KeyRound, Link2, RefreshCw, Server, Settings2,
+  Check, ChevronDown, CircleAlert, Clipboard, Clock3, KeyRound, Link2, Monitor, Radio, RefreshCw, Server, Settings2, Timer,
   ShieldCheck, Trash2, UserRoundPlus, Users,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
@@ -234,9 +234,14 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
     const remote = team.usageLinks[row.id] ?? row.team?.remoteId ?? row.teamUsageId;
     if (remote && !team.excluded.includes(row.id)) usageNumbers.set(remote,[...(usageNumbers.get(remote) ?? []),row.number]);
   }
-  const roles:Record<string,string> = {viewer:'观察者',operator:'状态协作员',member:'成员',admin:'管理员',owner:'所有者'};
+  const roles:Record<string,string> = {viewer:'观察者',operator:'状态协作员',member:'普通成员',admin:'管理员',owner:'所有者'};
   const linkedRemotes = new Set(accounts.map(account => account.team?.remoteId).filter(Boolean));
   const [deleting, setDeleting] = useState<TeamAccount | null>(null);
+  const [showConnection, setShowConnection] = useState(false);
+  const syncStamp = formatDate(team.lastSyncAt, true);
+  const lastSync = !team.lastSyncAt ? '尚未同步' : formatDate(team.lastSyncAt) === formatDate(now)
+    ? new Date(team.lastSyncAt * 1000).toLocaleTimeString('zh-CN', {hour12:false})
+    : syncStamp;
   const [clearAccess,setClearAccess]=useState(false);
   const [clearError,setClearError]=useState('');
   const ready = team.enabled && team.configured;
@@ -256,18 +261,35 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
     </header>
 
     <section className="team-status" aria-label="团队同步状态">
-      <div className="team-status-lead"><Pill dot tone={status.tone}>{status.label}</Pill>
-        <div><strong>{team.teamName || '团队未命名'}</strong>
-          <span>{team.userName ? `成员 ${team.userName}` : '尚未获取成员身份'}</span></div>
+      <div className="team-status-bar">
+        <div className="team-status-lead">
+          <div>
+            <strong title={team.teamName || undefined}>{team.teamName || '团队未命名'}</strong>
+            <Pill dot tone={status.tone}>{status.label}</Pill>
+          </div>
+          <div className="team-status-member">
+            <span title={team.userName || undefined}>{team.userName ? `成员 ${team.userName}` : '尚未获取成员身份'}</span>
+            {team.userName && roles[team.role] && <span className="team-status-role">
+              <ShieldCheck size={13} aria-hidden="true"/>{roles[team.role]}
+            </span>}
+          </div>
+        </div>
+        <div className="team-status-sync">
+          {team.connected && <span><Radio size={15} aria-hidden="true"/>{team.streaming ? '实时通知' : '定时轮询'}</span>}
+          <span title={team.lastSyncAt ? syncStamp : undefined}><Clock3 size={14} aria-hidden="true"/>
+            {team.lastSyncAt && '最近同步'}<b>{lastSync}</b>
+          </span>
+        </div>
+        <button type="button" className="team-connection-toggle" aria-expanded={showConnection}
+          aria-controls="team-connection-info" onClick={()=>setShowConnection(open=>!open)}>
+          连接详情 <ChevronDown size={15} aria-hidden="true"/>
+        </button>
       </div>
-      <dl className="team-status-facts">
-        <div><dt>接收方式</dt><dd>{!team.connected ? '—' : team.streaming ? '实时通知' : '定时轮询'}</dd></div>
-        <div><dt>最近同步</dt><dd>{team.lastSyncAt ? formatDate(team.lastSyncAt, true) : '尚未同步'}</dd></div>
-        <div><dt>服务器</dt><dd title={team.serverUrl || undefined}>{team.serverUrl || '—'}</dd></div>
-        <div><dt>凭据共享</dt><dd>{team.credentialsConfigured ? `已配置 · 密钥 v${team.keyVersion}` : '未配置团队密钥'}</dd></div>
-        <div><dt>本机标识</dt><dd>{team.deviceLabel || '—'}</dd></div>
-        <div><dt>成员权限</dt><dd>{roles[team.role] ?? '—'}</dd></div>
-        <div><dt>本轮耗时</dt><dd>{team.syncMs != null ? team.syncMs + ' ms' : '—'}</dd></div>
+      <dl className="team-status-facts" id="team-connection-info" hidden={!showConnection}>
+        <div><dt><Server size={14}/>服务器</dt><dd>{team.serverUrl || '—'}</dd></div>
+        <div><dt><KeyRound size={14}/>凭据共享</dt><dd>{team.credentialsConfigured ? `已配置 · 密钥 v${team.keyVersion}` : '未配置团队密钥'}</dd></div>
+        <div><dt><Monitor size={14}/>本机标识</dt><dd>{team.deviceLabel || '—'}</dd></div>
+        <div><dt><Timer size={14}/>本轮耗时</dt><dd>{team.syncMs != null ? team.syncMs + ' ms' : '—'}</dd></div>
       </dl>
       {team.connected && !team.usageSupported && <p>服务器暂不支持登录标记，本机登录不受影响。</p>}
       {team.lastError && <p className="team-status-error" role="alert"><CircleAlert size={15}/><span>{team.lastError}{team.retryAt ? ` · 预计 ${formatDate(team.retryAt,true)} 重试` : ''}</span></p>}
