@@ -138,7 +138,10 @@ const atlas = {
   latest: null,
 };
 const deleted = new Set();
-const accounts = new Map([[shared.remoteId, shared], [imported.remoteId, imported], [atlas.remoteId, atlas]]);
+// The remote quota must already exist. Team mode never bulk-publishes the fixture.
+const miraIdentity = identityFor('mira@example.com');
+const mira = {...shared, label:'m***@example.com', remoteId:remoteIdFor(miraIdentity),identityKey:miraIdentity};
+const accounts = new Map([[shared.remoteId, shared],[mira.remoteId,mira], [imported.remoteId, imported], [atlas.remoteId, atlas]]);
 const events = [
   {id: 1, kind: 'account.created', accountId: shared.remoteId, payload: {remoteId: shared.remoteId, label: shared.label, plan: shared.plan, owner: shared.owner}, createdAt: shared.createdAt},
   {id: 2, kind: 'account.created', accountId: imported.remoteId, payload: {remoteId: imported.remoteId, label: imported.label, plan: imported.plan, owner: imported.owner}, createdAt: imported.createdAt},

@@ -1,17 +1,18 @@
 import {
-  Check, CircleAlert, Clipboard, KeyRound, Link2, RefreshCw, Server, Settings2,
+  Check, ChevronDown, CircleAlert, Clipboard, Clock3, KeyRound, Link2, Monitor, Radio, RefreshCw, Server, Settings2, Timer,
   ShieldCheck, Trash2, UserRoundPlus, Users,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { FormEvent, useEffect, useState } from 'react';
 import {
-  connectionLabels, formatDate, planName, plans, statusFilterLabels, type Account, type TeamAccount, type TeamConflict, type TeamEvent,
+  formatDate, planName, plans, type Account, type TeamAccount, type TeamConflict, type TeamEvent,
   type TeamObservation, type TeamQuota, type TeamView,
 } from './domain';
 import { Button, Modal, Pill } from './ui';
-import { usageSummary } from './team-usage';
+import { observationStatus, usageSummary } from './team-usage';
 import { TeamAdvanced, sharingPreferences } from './team-advanced';
 import { TeamInvites } from './team-invites';
+import { WorkspacePanel, type TeamSwitch } from './team-workspace';
 import './team-view.css';
 
 export interface TeamConfigInput {
@@ -53,17 +54,6 @@ function planTone(plan: string) {
 
 function planLabel(plan: string) {
   return plan ? planName(plan) : '未知套餐';
-}
-
-function observationStatus(observation: TeamObservation | null): {label: string; tone: string} {
-  if (!observation) return {label: '等待观测', tone: 'neutral'};
-  if (observation.availability === 'unavailable') return {label: '已标记不可用', tone: 'bad'};
-  if (observation.state === 'reauth') return {label: statusFilterLabels.reauth, tone: 'warm'};
-  if (observation.state === 'unreachable') return {label: '检查失败', tone: 'bad'};
-  if (observation.state === 'identityMismatch') return {label: connectionLabels.identityMismatch, tone: 'warm'};
-  if (observation.quota?.status === 'limitReached') return {label: statusFilterLabels.limitReached, tone: 'bad'};
-  if (observation.quota?.status === 'workspaceLimited') return {label: statusFilterLabels.workspaceLimited, tone: 'bad'};
-  return observation.quota ? {label: 'Codex 可用', tone: 'good'} : {label: '已连接', tone: 'good'};
 }
 
 function observationStale(observation: TeamObservation | null, now: number) {
@@ -140,6 +130,7 @@ function TeamAccountRow({account, team, linked, numbers, now, onDelete}: {accoun
       {numbers.length > 0 && <small>{numbers.join("、")}</small>}
       <strong>{account.label || '未命名账号'}</strong>
       <span className={`pill plan-${planTone(account.plan)}`}>{planLabel(account.plan)}</span>
+      {!account.hasSecret && <Pill tone="neutral" title="共享状态与额度，不含登录凭据">仅状态</Pill>}
       {account.hasSecret && <Pill tone="blue" title="账号凭据在离开本机前已使用团队密钥加密">
         <ShieldCheck size={11}/> 加密凭据</Pill>}
       {linked && <Pill tone="good" title="该团队账号已与本地账号关联">
@@ -229,7 +220,9 @@ function SetupCard({view, busy, test, openSettings}: {
   </section>;
 }
 
-export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined}: {
+export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined, changed}: {
+  switchAccount:(selection:TeamSwitch)=>void;
+  changed:()=>void;
   joined: () => void;
   view?: TeamView; accounts?: Account[]; now: number; busy: string;
   refresh: () => void; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
@@ -242,16 +235,23 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
     const remote = team.usageLinks[row.id] ?? row.team?.remoteId ?? row.teamUsageId;
     if (remote && !team.excluded.includes(row.id)) usageNumbers.set(remote,[...(usageNumbers.get(remote) ?? []),row.number]);
   }
-  const roles:Record<string,string> = {viewer:'观察者',operator:'状态协作员',member:'成员',admin:'管理员',owner:'所有者'};
+  const roles:Record<string,string> = {viewer:'观察者',operator:'状态协作员',member:'普通成员',admin:'管理员',owner:'所有者'};
   const linkedRemotes = new Set(accounts.map(account => account.team?.remoteId).filter(Boolean));
   const [deleting, setDeleting] = useState<TeamAccount | null>(null);
+  const [showConnection, setShowConnection] = useState(false);
+  const syncStamp = formatDate(team.lastSyncAt, true);
+  const lastSync = !team.lastSyncAt ? '尚未同步' : formatDate(team.lastSyncAt) === formatDate(now)
+    ? new Date(team.lastSyncAt * 1000).toLocaleTimeString('zh-CN', {hour12:false})
+    : syncStamp;
+  const [clearAccess,setClearAccess]=useState(false);
+  const [clearError,setClearError]=useState('');
   const ready = team.enabled && team.configured;
   const status = !team.enabled ? {label: '未启用', tone: 'neutral'}
     : !team.configured ? {label: '待配置', tone: 'warm'}
     : team.connected ? {label: '已连接', tone: 'good'} : {label: '未连接', tone: 'bad'};
   return <div className="team-view">
     <header className="page-heading team-page-heading"><div className="page-emblem"><Users size={22}/></div>
-      <div><h1>团队</h1><p>查看团队共享的账号状态、额度与新增动态。启用自动导入后，账号凭据以端到端密文同步，服务器无法解密。</p></div>
+      <div><h1>团队</h1><p>管理成员、认领和共享范围。团队目录与个人账号库分开保存。</p></div>
       <div className="page-actions">
         <TeamInvites key={team.teamId} team={team} joined={joined}/>
         <Button onClick={openSettings}><Settings2 size={16}/> 团队设置</Button>
@@ -262,23 +262,51 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
     </header>
 
     <section className="team-status" aria-label="团队同步状态">
-      <div className="team-status-lead"><Pill dot tone={status.tone}>{status.label}</Pill>
-        <div><strong>{team.teamName || '团队未命名'}</strong>
-          <span>{team.userName ? `成员 ${team.userName}` : '尚未获取成员身份'}</span></div>
+      <div className="team-status-bar">
+        <div className="team-status-lead">
+          <div>
+            <strong title={team.teamName || undefined}>{team.teamName || '团队未命名'}</strong>
+            <Pill dot tone={status.tone}>{status.label}</Pill>
+          </div>
+          <div className="team-status-member">
+            <span title={team.userName || undefined}>{team.userName ? `成员 ${team.userName}` : '尚未获取成员身份'}</span>
+            {team.userName && roles[team.role] && <span className="team-status-role">
+              <ShieldCheck size={13} aria-hidden="true"/>{roles[team.role]}
+            </span>}
+          </div>
+        </div>
+        <div className="team-status-sync">
+          {team.connected && <span><Radio size={15} aria-hidden="true"/>{team.streaming ? '实时通知' : '定时轮询'}</span>}
+          <span title={team.lastSyncAt ? syncStamp : undefined}><Clock3 size={14} aria-hidden="true"/>
+            {team.lastSyncAt && '最近同步'}<b>{lastSync}</b>
+          </span>
+        </div>
+        <button type="button" className="team-connection-toggle" aria-expanded={showConnection}
+          aria-controls="team-connection-info" onClick={()=>setShowConnection(open=>!open)}>
+          连接详情 <ChevronDown size={15} aria-hidden="true"/>
+        </button>
       </div>
-      <dl className="team-status-facts">
-        <div><dt>接收方式</dt><dd>{!team.connected ? '—' : team.streaming ? '实时通知' : '定时轮询'}</dd></div>
-        <div><dt>最近同步</dt><dd>{team.lastSyncAt ? formatDate(team.lastSyncAt, true) : '尚未同步'}</dd></div>
-        <div><dt>服务器</dt><dd title={team.serverUrl || undefined}>{team.serverUrl || '—'}</dd></div>
-        <div><dt>凭据共享</dt><dd>{team.credentialsConfigured ? `已配置 · 密钥 v${team.keyVersion}` : '未配置团队密钥'}</dd></div>
-        <div><dt>本机标识</dt><dd>{team.deviceLabel || '—'}</dd></div>
-        <div><dt>成员权限</dt><dd>{roles[team.role] ?? '—'}</dd></div>
-        <div><dt>本轮耗时</dt><dd>{team.syncMs != null ? team.syncMs + ' ms' : '—'}</dd></div>
+      <dl className="team-status-facts" id="team-connection-info" hidden={!showConnection}>
+        <div><dt><Server size={14}/>服务器</dt><dd>{team.serverUrl || '—'}</dd></div>
+        <div><dt><KeyRound size={14}/>凭据共享</dt><dd>{team.credentialsConfigured ? `已配置 · 密钥 v${team.keyVersion}` : '未配置团队密钥'}</dd></div>
+        <div><dt><Monitor size={14}/>本机标识</dt><dd>{team.deviceLabel || '—'}</dd></div>
+        <div><dt><Timer size={14}/>本轮耗时</dt><dd>{team.syncMs != null ? team.syncMs + ' ms' : '—'}</dd></div>
       </dl>
       {team.connected && !team.usageSupported && <p>服务器暂不支持登录标记，本机登录不受影响。</p>}
       {team.lastError && <p className="team-status-error" role="alert"><CircleAlert size={15}/><span>{team.lastError}{team.retryAt ? ` · 预计 ${formatDate(team.retryAt,true)} 重试` : ''}</span></p>}
     </section>
 
+    {team.configured && !team.workspace && <div className="ws-actions">
+      <Button onClick={()=>setClearAccess(true)}>仅清除本机访问</Button>
+      {clearAccess && <Modal title="清除本机访问" close={()=>setClearAccess(false)}>
+        <div className="modal-body">
+          <p>清除本机团队密钥、令牌和关联，保留个人账号。服务器成员身份仍有效。如需正式退组，请恢复连接或联系管理员。</p>
+          {clearError&&<p role="alert">{clearError}</p>}
+          <Button kind="danger" onClick={()=>void invoke('workspace_action',{action:{kind:'detach'}})
+            .then(()=>{setClearAccess(false);changed();}).catch(e=>setClearError(String(e)))}>确认清除本机访问</Button>
+        </div>
+      </Modal>}
+    </div>}
     {!ready && <SetupCard view={team} busy={busy} test={test} openSettings={openSettings}/>}
 
     {ready && team.conflicts.length > 0 && <section className="team-panel team-conflicts" aria-label="凭据冲突">
@@ -298,7 +326,7 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
             <small>{local ? `${local.number} · ` : ''}团队版本修订 {conflict.remoteRevision}</small>
             {updateKey && <span role="alert">团队密钥已更新至 v{conflict.remoteKeyVersion}，本机为 v{team.keyVersion}。请在设置中更新团队密钥和版本后重试。</span>}</div>
           <div className="team-conflict-actions">
-            <Button disabled={!!busy || pending || updateKey || !team.autoImport} title={team.autoImport ? undefined : '请先启用自动导入完整账号'} onClick={() => resolveConflict(conflict, 'team')}>
+            <Button disabled={!!busy || pending || updateKey || !team.autoImport} title={team.autoImport ? undefined : '请先启用按需访问团队凭据'} onClick={() => resolveConflict(conflict, 'team')}>
               采用团队版本</Button>
             <Button kind="primary" disabled={!!busy || pending || updateKey || !team.shareAll || !team.uploadSecrets}
               title={team.shareAll && team.uploadSecrets ? undefined : '请先启用共享全部账号和发送加密凭据'}
@@ -309,10 +337,14 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
       })}</ul>
     </section>}
 
-    {ready && <div className="team-board">
+    {ready && team.workspace && <WorkspacePanel switchAccount={switchAccount} switchBusy={!!busy} key={team.teamId} team={team} accounts={accounts} now={now} changed={changed}
+      detail={account=><ul className="team-account-list"><TeamAccountRow account={account} team={team}
+        numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}
+        onDelete={()=>setDeleting(account)}/></ul>}/>}
+    {ready && !team.workspace && <div className="team-board">
       <section className="team-panel team-shared" aria-label="共享账号">
         <div className="team-panel-heading"><div><h2>共享账号 <span>{team.accounts.length}</span></h2>
-          <p>{team.usageSupported ? '登录标记保留到成员下次切换，实际使用情况可能已变化。' : '查看套餐、连接状态和额度。'}</p></div></div>
+          <p>按团队记录计数，含 {team.accounts.filter(row => row.hasSecret).length} 条加密凭据和 {team.accounts.filter(row => !row.hasSecret).length} 条仅状态记录。{team.usageSupported && '登录标记保留到成员下次切换。'}</p></div></div>
         {team.accounts.length
           ? <ul className="team-account-list">{team.accounts.map(account =>
             <TeamAccountRow key={account.remoteId} team={team} account={account} numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}
@@ -558,7 +590,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
     </TeamAdvanced>
 
     {importConsentRequired && <div className="team-consent">
-      <p role="alert">{sending && '未排除账号的完整邮箱、密码、TOTP、备注和标签等将加密上传。持有团队密钥且有权限的成员可导入。'}{receiving && '团队共享的完整账号将解密保存到本机。'}请确认团队成员可信，并妥善保管团队密钥。</p>
+      <p role="alert">{sending && '在团队页确认发布后，所选账号的邮箱、密码、TOTP、备注和标签会加密上传。'}{receiving && '凭据仅在授权后按需读取，目录不会自动写入个人库。'}请确认团队成员可信，并妥善保管团队密钥。</p>
       <label className="checkbox-text"><input type="checkbox" checked={importConsent} disabled={working}
         onChange={event => setImportConsent(event.target.checked)}/>我理解并同意所选的凭据共享范围</label>
     </div>}

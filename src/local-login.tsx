@@ -21,7 +21,9 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const generation = book?.vaultGeneration;
   const executable = book?.codexPath;
   const [login, setLogin] = useState<Login>('idle');
-  const refresh = useRef(() => {});
+  const refresh = useRef<() => Promise<string|undefined>>(async()=>undefined);
+  const teamDevice = book?.team.enabled && (book.team.shareUsage || book.team.shareAll)
+    && book.team.role !== 'viewer' && book.team.accounts.length ? book.team.workspace?.device : undefined;
   const pending = useRef(false);
   const [checking, setChecking] = useState(false);
 
@@ -29,28 +31,39 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
     setLogin('idle');
     if (generation === undefined || !executable || switching) return;
     let active = true;
-    async function check() {
-      if (pending.current) return;
+    // The standalone title bar is manual. A connected team observes only this
+    // desktop. Stop automatic retries on a failed authorization until a user
+    // checks again or switches accounts.
+    let paused = false;
+    async function check(force = true): Promise<string|undefined> {
+      if (pending.current || (!force && paused)) return;
       pending.current = true;
       setChecking(true);
       try {
-        const result = await invoke<Identity | {identityChanged: true} | null>('local_codex_identity', {force: true});
-        if (active) setLogin(result && 'identityChanged' in result ? 'changed' : result ?? 'signed-out');
-      } catch {
+        const result = await invoke<Identity | {identityChanged:true;quotaError:string} | null>('local_codex_identity', {force});
+        if (!active) return;
+        const changed = result && 'identityChanged' in result;
+        setLogin(changed ? 'changed' : result ?? 'signed-out');
+        paused = !!result?.quotaError;
+        return result?.quotaError ?? undefined;
+      } catch (error) {
         if (active) setLogin('unavailable');
+        paused = true;
+        return String(error);
       } finally {
         pending.current = false;
         setChecking(false);
       }
     }
-    // Even account/read with refreshToken=false can cause a managed OAuth refresh.
-    // Only the title-bar button may launch an app-server in the desktop profile.
     refresh.current = check;
+    const timer = teamDevice ? window.setInterval(()=>void check(false),60_000) : undefined;
+    if (teamDevice) void check(false);
     return () => {
       active = false;
-      refresh.current = () => {};
+      window.clearInterval(timer);
+      refresh.current = async()=>undefined;
     };
-  }, [generation, executable, switching]);
+  }, [generation, executable, switching, teamDevice]);
 
   const identity = book && executable && !switching && !checking && typeof login === 'object' ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
@@ -64,11 +77,11 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
       ? <CircleAlert size={15} aria-label="本机额度读取失败"/> : <Monitor size={15}/>}
     本机 Codex <span>{label}</span>
   </button>;
-  return {accountId: account?.id, status};
+  return {accountId: account?.id, status, refresh:()=>refresh.current()};
 }
 
 export function LocalLoginBadge({account}: {account: Account}) {
   return useContext(LocalAccount) === account.id
-    ? <span className="local-login-badge" title="上次手动检测到的本机 Codex 账号">本机登录</span>
+    ? <span className="local-login-badge" title="上次检测到的本机 Codex 账号">本机登录</span>
     : null;
 }

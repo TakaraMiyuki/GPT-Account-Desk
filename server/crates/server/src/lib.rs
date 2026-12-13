@@ -6,3 +6,4 @@ pub mod error;
 mod invites;
 pub mod routes;
 pub mod state;
+mod workspace;

@@ -76,6 +76,12 @@ async function fixture() {
       short:0, cards:0, revoked:true},
     {email: 'haven@example.com', manualPlan:'free', manualStatus:'available', purchase:-34},
   ];
+  // Same export on independent synthetic machines, with isolated CLI homes.
+  const cohort = mode==='team-live-fixture' && process.env.QA_TEAM_ACCOUNT_IDS ? JSON.parse(process.env.QA_TEAM_ACCOUNT_IDS) : null;
+  if(cohort){
+    scenarios[4].plan='plus';
+    while(scenarios.length<cohort.length)scenarios.push({...scenarios[0],email:'cohort'+scenarios.length+'@example.com'});
+  }
   const day = (offset) => {
     const date = new Date();
     date.setDate(date.getDate() + offset);
@@ -139,6 +145,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       link = {profile,email:settings.email,online:false,observation:{state:'connected',checkedAt:old,
         lastSuccessAt:old,onlineVerifiedAt:old,email:settings.email,plan:'unknown',detail:null,
         quota:{status:'unknown',windows:[],resetCards:null,nextCardExpiry:null}}};
+      // Simulate an earlier authorization rejection without a background profile scan.
+      if (mode === 'team-fixture' && settings.revoked) link.observation.state = 'reauth';
       if (mode === 'fixture' && index === 0) {
         link.observation.state = 'unreachable';
         link.observation.checkedAt = now - 901;
@@ -153,7 +161,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
           [now - 2 * 3600 + 60, 0, shortReset, 95, weekReset]];
       }
     }
-    accounts.push({id:randomUUID(),number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
+    accounts.push({id:cohort?.[index]??randomUUID(),number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
       previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
       rebindDate:'',renewalDate:settings.renewal === undefined ? '' : day(settings.renewal),
       ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
@@ -190,10 +198,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     c,counter(usage(80,0,20),usage(3080,1000,340),-15)];
   await writeFile(join(linked,'rollout-synthetic-a.jsonl'),rows.map(x=>JSON.stringify(x)).join('\n')+'\n');
   await writeFile(join(mixed,'rollout-synthetic-b.jsonl'),[b].map(x=>JSON.stringify(x)).join('\n')+'\n');
-  const usageSources = mode === 'empty-fixture' ? [] : [
+  const usageSources = mode === 'empty-fixture' || mode === 'store-fixture' ? [] : [
     {id:randomUUID(),accountId:accounts[0].id,folder:linked},
     {id:randomUUID(),accountId:null,folder:mixed}
   ];
+  if (mode === 'store-fixture') for (const account of accounts) account.link = null;
   const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
       detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
@@ -206,7 +215,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   cipher.setAAD(header);
   const encrypted = Buffer.concat([header,cipher.update(clear),cipher.final(),cipher.getAuthTag()]);
   await writeFile(join(data,'accounts.vault'),encrypted);
-  await writeFile(join(data,'codex-path.txt'),process.execPath);
+  await writeFile(join(data,'codex-path.txt'),mode === 'store-fixture' ? join(data,'expired','codex.exe') : process.execPath);
   if (mode === 'fixture' || mode === 'team-live-fixture') {
     await mkdir(localHome,{recursive:true});
     await writeFile(join(localHome,'package.json'), JSON.stringify({type:'commonjs'}));
@@ -241,12 +250,20 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     await writeFile(localLoginFile,JSON.stringify(mode === 'fixture' ? {email:'ATLAS@example.com',userId:'user_fixture_0'}
       : process.env.TEAM_JOIN_FIXTURE === '1' ? null : desktop));
     if (mode === 'team-live-fixture') {
-      const scoped = event('session_meta',{id:'desktop_scoped',account_scoped:true,creator_user_id:desktop.userId},0);
-      await writeFile(join(mixed,'rollout-desktop.jsonl'),[scoped,record('resp_desktop',701,0,111,0)]
+      const sessions = join(localHome,'sessions');
+      await mkdir(sessions,{recursive:true});
+      const scoped = event('session_meta',{id:'desktop_scoped',account_scoped:true,creator_user_id:'user_fixture_0'},0);
+      const counted = (short,week,tokens,total) => event('event_msg',{type:'token_count',
+        info:{last_token_usage:tokens,total_token_usage:total},rate_limits:{limit_id:'codex',
+          primary:{window_minutes:300,resets_at:short},secondary:{window_minutes:10080,resets_at:week}}},0);
+      const first = usage(701,0,111);
+      await writeFile(join(sessions,'rollout-desktop.jsonl'),[scoped,record('resp_desktop',701,0,111,0),
+        counted(now+3600,now+86400,first,first),record('resp_other',23,0,17,0),
+        counted(now+3600,now+90000,usage(23,0,17),usage(724,0,128))]
         .map(item=>JSON.stringify(item)).join('\n')+'\n');
     }
   }
-  await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
+  if (accounts[0].link) await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
   if (mode === 'team-fixture') {
     const serverUrl = process.env.TEAM_SERVER_URL;
     if (!serverUrl) throw new Error('TEAM_SERVER_URL is required for team-fixture');
@@ -445,29 +462,11 @@ if (mode === 'team-live') {
   const status = page.getByRole('region',{name:'团队同步状态'});
   await status.getByText('Team',{exact:true}).waitFor({timeout:30000});
   await status.getByText('成员 Alice',{exact:true}).waitFor();
-  const shared = page.getByRole('region',{name:'共享账号'});
-  const liveRow = shared.locator('li.team-account').filter({hasText:'l***@example.com'});
-  await liveRow.waitFor({timeout:30000});
-  await liveRow.getByText('加密凭据',{exact:true}).waitFor();
-  await liveRow.getByText('已在本机',{exact:true}).waitFor();
-  await navigation.getByRole('button',{name:'账号枢纽'}).click();
-  await heading('账号枢纽').waitFor();
-  await page.getByRole('region',{name:'账号列表',exact:true}).getByText('live@example.com',{exact:true}).waitFor({timeout:30000});
-  await button('查看 001 详情').click();
-  const detail = page.getByRole('dialog',{name:'账号详情'});
-  await detail.getByText('live@example.com',{exact:true}).first().waitFor();
-  await detail.getByRole('button',{name:'显示密码'}).click();
-  await detail.getByText('live-password',{exact:true}).waitFor();
-  await detail.getByRole('button',{name:'关闭',exact:true}).click();
-  await navigation.getByRole('button',{name:'团队',exact:true}).click();
-  await heading('团队').waitFor();
-  await liveRow.waitFor({timeout:30000});
-  await liveRow.getByRole('button',{name:'从团队删除',exact:true}).click();
-  const deleteDialog = page.getByRole('dialog',{name:'从团队删除账号'});
-  await deleteDialog.getByRole('button',{name:'从团队删除',exact:true}).click();
-  await liveRow.waitFor({state:'detached',timeout:30000});
-  await page.screenshot({path:join(output,'team-live.png')});
-  console.log('PASS: real Funnel server delivered, imported and deleted a shared account');
+  await page.locator('.ws-cards button').first().waitFor({timeout:30000});
+  const snap=await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+  assert(snap.team.accounts.some(a=>a.hasSecret));
+  assert(!snap.accounts.some(a=>a.email==='live@example.com'));
+  console.log('PASS: live directory remains separate from personal accounts');
   await browser.close();
   process.exit(0);
 }
@@ -490,7 +489,7 @@ if (mode === 'team') {
   await conflicts.waitFor({state:'detached',timeout:20000});
   await page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
   await heading('账号枢纽').waitFor();
-  await page.getByRole('region',{name:'账号列表',exact:true}).getByText('imported@example.com',{exact:true}).waitFor({timeout:30000});
+  assert(!(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'))).accounts.some(row=>row.email==='imported@example.com'));
   await button('查看 GPT-004 详情').click();
   const connection = dialog.locator('.connection-panel');
   await connection.getByText('需重新登录',{exact:true}).waitFor();
@@ -511,19 +510,13 @@ if (mode === 'team') {
   await atlasDetail.getByRole('button',{name:'显示密码'}).click();
   await atlasDetail.getByText('team-conflict-password',{exact:true}).waitFor();
   await atlasDetail.getByRole('button',{name:'关闭',exact:true}).click();
-  await button('查看 001 详情').click();
-  const importedDetail = page.getByRole('dialog',{name:'账号详情'});
-  await importedDetail.getByText('imported@example.com',{exact:true}).first().waitFor();
-  await importedDetail.getByRole('button',{name:'显示密码'}).click();
-  await importedDetail.getByText('imported-password',{exact:true}).waitFor();
-  await importedDetail.getByRole('button',{name:'关闭',exact:true}).click();
   await navigation.getByRole('button',{name:'设置',exact:true}).click();
   const settings = page.getByRole('region',{name:'团队同步',exact:true});
   const advanced = settings.locator('details.team-advanced');
   assert.equal(await advanced.getAttribute('open'),null);
   assert.equal(await settings.getByRole('switch',{name:'发送加密凭据'}).count(),0);
   await advanced.getByText('高级设置',{exact:true}).click();
-  for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','自动导入完整账号']) {
+  for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','按需访问团队凭据']) {
     assert(await advanced.getByRole('switch',{name:label,exact:true}).isChecked());
   }
   await advanced.getByText('排除账号',{exact:true}).waitFor();
@@ -532,7 +525,7 @@ if (mode === 'team') {
   await advanced.getByText('高级设置',{exact:true}).click();
   await advanced.getByText('高级设置',{exact:true}).click();
   assert(!await advanced.getByRole('switch',{name:'发送加密凭据'}).isChecked());
-  assert(await advanced.getByRole('switch',{name:'自动导入完整账号'}).isChecked());
+  assert(await advanced.getByRole('switch',{name:'按需访问团队凭据'}).isChecked());
   const teamId = settings.getByLabel('团队 ID',{exact:true});
   const originalId = await teamId.inputValue();
   await teamId.fill('11111111-1111-4111-8111-111111111112');
@@ -545,12 +538,7 @@ if (mode === 'team') {
   await settings.getByText('团队显示名已更新。',{exact:true}).waitFor();
   await navigation.getByRole('button',{name:'团队',exact:true}).click();
   await page.getByText('成员 QA Member',{exact:true}).waitFor();
-  const owned = page.getByRole('region',{name:'共享账号'}).locator('li.team-account')
-    .filter({hasText:'l***@example.com'});
-  await owned.getByText('共享者 QA Member',{exact:true}).waitFor();
-  await owned.getByRole('button',{name:'从团队删除'}).click();
-  await page.getByRole('dialog',{name:'从团队删除账号'}).getByRole('button',{name:'从团队删除'}).click();
-  await owned.waitFor({state:'detached'});
+  assert(!(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'))).accounts.some(row=>row.email==='imported@example.com'));
   await screenshot('team-sync.png');
   await navigation.getByRole('button',{name:'设置',exact:true}).click();
   await settings.getByRole('switch',{name:/启用团队同步/}).uncheck();
@@ -572,19 +560,19 @@ if (mode === 'team') {
     assert.equal(requests.includes(secret), false, `team request leaked ${secret}`);
   }
   assert.equal(requests.includes('/v1/accounts'), true);
-  assert.equal(requests.includes('/v1/observations'), true);
+  assert.equal(requests.includes('/v1/observations'), false);
   assert.equal(requests.includes('include=secret'), false);
   assert(requests.includes('/v1/accounts/secrets'));
   assert(!requests.includes('/v1/me/usage'), 'cancelling a confirmation must not publish a selection');
-  assert.equal(requests.includes('ciphertext'), true);
+  assert.equal(requests.includes('ciphertext'), false);
   const records = requests.trim().split('\n').map(line => JSON.parse(line)).filter(row => row.path.startsWith('/v1/'));
   assert.equal(records[0].path, '/v1/team');
   assert(records.some(row => row.method === 'PATCH' && row.path === '/v1/me'));
-  assert(records.some(row => row.method === 'DELETE'));
+  assert(!records.some(row => row.method === 'DELETE'));
   const observations = records.filter(row => row.path === '/v1/observations').flatMap(row => JSON.parse(row.body).observations);
   assert.equal(new Set(observations.map(row => JSON.stringify(row))).size, observations.length);
-  assert(observations.length > 0 && observations.every(item => item.state !== 'unreachable'));
-  console.log('PASS: encrypted sync, import, conflict resolution, team settings, rename, deletion and disable');
+  assert.equal(observations.length,0);
+  console.log('PASS: legacy metadata, no automatic imports or uploads, conflict, settings, rename and disable');
   await browser.close();
   process.exit(0);
 }
@@ -1168,14 +1156,25 @@ if (mode === 'live') {
   await browser.close();
   process.exit(0);
 }
-if (mode === 'empty') {
+if (mode === 'empty' || mode === 'store') {
+  if (mode === 'store') {
+    await localStatus.click();
+    await page.locator('.local-login-status').getByText('未登录 ChatGPT',{exact:true}).waitFor({timeout:25000});
+    assert.match(await readFile(join(data,'codex-path.txt'),'utf8'),/WindowsApps.*OpenAI\.Codex.*codex\.exe$/i);
+    console.log('PASS: rediscovered the packaged CLI without PATH or a valid saved executable, using isolated CODEX_HOME');
+  }
   await button('用量统计').click();
-  await button('接入默认 Codex 日志').click();
   await page.getByText(/已扫描 1 个会话日志/).waitFor();
+  assert.equal(await button('接入默认 Codex 日志').count(),0);
   assert.equal(await card('Token 消耗').textContent(),'3,320');
   assert.equal(await logs.count(),2);
   assert.equal(await logs.filter({hasText:'未归属'}).count(),2);
-  console.log('PASS: default CODEX_HOME sessions imported from an old vault without any log source');
+  await button('日志设置').first().click();
+  await page.getByRole('button',{name:/移除日志来源/}).click();
+  await button('完成').click();
+  await button('接入默认 Codex 日志').click();
+  await page.getByText(/已扫描 1 个会话日志/).waitFor();
+  console.log('PASS: automatic default sessions, explicit opt-out and reconnect on an old vault');
   await browser.close();
   process.exit(0);
 }

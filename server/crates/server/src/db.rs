@@ -44,6 +44,8 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
         include_str!("../../../migrations/0003_team_usage.sql"),
         include_str!("../../../migrations/0004_admin_log.sql"),
         include_str!("../../../migrations/0005_invites.sql"),
+        include_str!("../../../migrations/0006_account_aliases.sql"),
+        include_str!("../../../migrations/0007_workspace.sql"),
     ];
     let current = MIGRATIONS.len() as i64;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
@@ -259,11 +261,13 @@ pub async fn team_info(
     })
     .collect();
     Ok(row.map(|row| TeamInfo {
+        workspace: Value::Null,
         usage,
         role: row.get("role"),
         event_floor: row.get("event_floor"),
         capabilities: vec![
             "memberUsageV1".into(),
+            "workspaceV1".into(),
             "secretBatchV1".into(),
             "teamStreamV1".into(),
             "teamInvitesV1".into(),
@@ -274,6 +278,31 @@ pub async fn team_info(
         user_name: row.get("user_name"),
         protocol_version: account_desk_protocol::PROTOCOL_VERSION,
     }))
+}
+
+// Pre-alias clients need their own original status IDs in both endpoints.
+pub async fn legacy_status_ids(
+    pool: &SqlitePool,
+    team: &str,
+    member: &str,
+) -> Result<std::collections::HashMap<String, (String, String, String)>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT merged_into, remote_id, label, plan FROM accounts
+        WHERE team_id=?1 AND owner_user_id=?2 AND merged_into IS NOT NULL",
+    )
+    .bind(team)
+    .bind(member)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get("merged_into"),
+                (r.get("remote_id"), r.get("label"), r.get("plan")),
+            )
+        })
+        .collect())
 }
 
 pub async fn mark_usage(
@@ -297,8 +326,10 @@ pub async fn mark_usage(
     if let Some(id) = account {
         let result = sqlx::query(
             "INSERT INTO member_usage (user_id, account_id, marked_at)
-            SELECT ?1, remote_id, ?2 FROM accounts WHERE team_id=?3 AND remote_id=?4 AND deleted_at IS NULL
-            ON CONFLICT(user_id) DO UPDATE SET account_id=excluded.account_id,marked_at=excluded.marked_at",
+            SELECT ?1, remote_id, ?2 FROM accounts WHERE team_id=?3 AND deleted_at IS NULL
+              AND remote_id=COALESCE((SELECT merged_into FROM accounts WHERE team_id=?3 AND remote_id=?4),?4)
+              AND remote_id IN (SELECT remote_id FROM effective_access WHERE user_id=?1 AND level>=2)
+            ON CONFLICT(user_id) DO UPDATE SET account_id=excluded.account_id,marked_at=excluded.marked_at,device_id=NULL,attempt=NULL",
         )
         .bind(&member.id)
         .bind(now_seconds())
@@ -321,6 +352,8 @@ pub async fn mark_usage(
 
 const ACCOUNT_SELECT: &str = "\
 SELECT a.remote_id, a.label, a.plan, u.name AS owner, a.owner_user_id,
+       (SELECT json_group_array(old.remote_id) FROM accounts old
+          WHERE old.team_id=a.team_id AND old.merged_into=a.remote_id) AS previous_ids,
        a.created_at, a.updated_at,
        a.revision, a.key_version, a.identity_key,
        (a.secret_nonce IS NOT NULL AND a.secret_ciphertext IS NOT NULL) AS has_secret,
@@ -331,6 +364,9 @@ SELECT a.remote_id, a.label, a.plan, u.name AS owner, a.owner_user_id,
 FROM accounts a
 JOIN users u ON u.id = a.owner_user_id
 LEFT JOIN observations o ON o.id = COALESCE(
+    (SELECT o2.id FROM observations o2 WHERE o2.account_id=a.remote_id AND o2.quota_json IS NOT NULL
+      AND o2.online_verified_at IS NOT NULL AND o2.state='connected'
+      ORDER BY o2.online_verified_at DESC, o2.id DESC LIMIT 1),
     (SELECT o2.id FROM observations o2
      WHERE o2.account_id = a.remote_id
        AND (o2.state != 'unreachable' OR o2.quota_json IS NOT NULL OR o2.online_verified_at IS NOT NULL)
@@ -416,6 +452,8 @@ fn row_to_account(
     };
     Ok(AccountView {
         remote_id: row.try_get("remote_id")?,
+        previous_ids: serde_json::from_str(row.try_get("previous_ids")?)
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
         label: row.try_get("label")?,
         plan: row.try_get("plan")?,
         owner: row.try_get("owner")?,
@@ -433,15 +471,31 @@ fn row_to_account(
     })
 }
 
+async fn check_writer(
+    tx: &mut Transaction<'_, Sqlite>,
+    user: &crate::auth::AuthUser,
+) -> Result<(), ApiError> {
+    let active=sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT 1 FROM users u JOIN devices d ON d.user_id=u.id
+         WHERE u.id=? AND u.team_id=? AND d.id=? AND d.revoked_at IS NULL AND u.disabled=0 AND u.role=?)")
+        .bind(&user.id).bind(&user.team_id).bind(&user.device_id).bind(&user.role)
+        .fetch_one(&mut **tx).await?;
+    if !active {
+        return Err(ApiError::forbidden());
+    }
+    Ok(())
+}
+
 pub async fn create_account(
     pool: &SqlitePool,
-    team_id: &str,
-    owner_id: &str,
-    owner_name: &str,
+    user: &crate::auth::AuthUser,
     request: &CreateAccountRequest,
     now: i64,
 ) -> Result<(AccountView, EventView), ApiError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    check_writer(&mut tx, user).await?;
+    let (team_id, owner_id, owner_name) =
+        (user.team_id.as_str(), user.id.as_str(), user.name.as_str());
     let existing: Option<(String, Option<i64>)> =
         sqlx::query("SELECT team_id, deleted_at FROM accounts WHERE remote_id = ?1")
             .bind(&request.remote_id)
@@ -483,6 +537,7 @@ pub async fn create_account(
 
     let view = AccountView {
         remote_id: request.remote_id.clone(),
+        previous_ids: Vec::new(),
         label: request.label.trim().to_owned(),
         plan: request.plan.trim().to_owned(),
         owner: owner_name.to_owned(),
@@ -511,13 +566,14 @@ pub async fn create_account(
 
 pub async fn update_account(
     pool: &SqlitePool,
-    team_id: &str,
-    requester_id: &str,
+    user: &crate::auth::AuthUser,
     remote_id: &str,
     request: &UpdateAccountRequest,
     now: i64,
 ) -> Result<(AccountView, EventView), ApiError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    check_writer(&mut tx, user).await?;
+    let (team_id, requester_id) = (user.team_id.as_str(), user.id.as_str());
     let row = sqlx::query(
         "SELECT label, plan, revision, key_version, identity_key,
                 secret_nonce, secret_ciphertext
@@ -529,6 +585,8 @@ pub async fn update_account(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::not_found("账号不存在。"))?;
+    if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM effective_access WHERE user_id=? AND remote_id=? AND level>=4)")
+        .bind(requester_id).bind(remote_id).fetch_one(&mut *tx).await? {return Err(ApiError::forbidden());}
     let label: String = request
         .label
         .as_deref()
@@ -656,7 +714,7 @@ pub async fn delete_account(
     now: i64,
 ) -> Result<EventView, ApiError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let row = sqlx::query(
+    sqlx::query(
         "SELECT owner_user_id FROM accounts
          WHERE remote_id = ?1 AND team_id = ?2 AND deleted_at IS NULL",
     )
@@ -677,7 +735,7 @@ pub async fn delete_account(
         .await?;
         match role.as_deref() {
             Some("admin" | "owner") => {}
-            Some("member") if row.get::<String, _>("owner_user_id") == user.id => {}
+            Some("member") if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM effective_access WHERE user_id=? AND remote_id=? AND level>=5)").bind(&user.id).bind(remote_id).fetch_one(&mut *tx).await? => {}
             _ => return Err(ApiError::forbidden()),
         }
     }
@@ -768,15 +826,36 @@ async fn observation_changes(
 
 pub async fn insert_observations(
     pool: &SqlitePool,
-    team_id: &str,
-    user_id: &str,
-    user_name: &str,
+    user: &crate::auth::AuthUser,
     uploads: &[ObservationUpload],
     now: i64,
 ) -> Result<Vec<EventView>, ApiError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    check_writer(&mut tx, user).await?;
+    let (team_id, user_id, user_name) =
+        (user.team_id.as_str(), user.id.as_str(), user.name.as_str());
     let mut events = Vec::with_capacity(uploads.len());
-    let changes = observation_changes(&mut tx, team_id, user_id, uploads).await?;
+    // Resolve inside the same write transaction and before replay detection.
+    let aliases: std::collections::HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT remote_id,merged_into FROM accounts WHERE team_id=?1 AND merged_into IS NOT NULL",
+    )
+    .bind(team_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    let mut uploads = std::borrow::Cow::Borrowed(uploads);
+    if uploads
+        .iter()
+        .any(|row| aliases.contains_key(&row.account_id))
+    {
+        for row in uploads.to_mut() {
+            if let Some(target) = aliases.get(&row.account_id) {
+                row.account_id.clone_from(target);
+            }
+        }
+    }
+    let changes = observation_changes(&mut tx, team_id, user_id, &uploads).await?;
     for (upload, change) in uploads.iter().zip(changes) {
         let exists: Option<String> = sqlx::query_scalar(
             "SELECT remote_id FROM accounts
@@ -792,6 +871,7 @@ pub async fn insert_observations(
                 upload.account_id
             )));
         }
+        if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM effective_access WHERE user_id=? AND remote_id=? AND level>=2)").bind(user_id).bind(&upload.account_id).fetch_one(&mut *tx).await? {return Err(ApiError::forbidden());}
         let Some((plan, availability, state, quota_json, verified_at)) = change else {
             continue;
         };
@@ -808,6 +888,15 @@ pub async fn insert_observations(
             .await?
         {
             continue;
+        }
+        if state == "connected" && quota_json.is_some() && verified_at.is_some() {
+            let refreshed=sqlx::query("UPDATE observations SET observed_at=?,online_verified_at=?,received_at=?
+                WHERE id=(SELECT id FROM observations WHERE account_id=? ORDER BY online_verified_at DESC,id DESC LIMIT 1)
+                AND user_id=? AND plan=? AND availability=? AND state='connected' AND quota_json=? AND online_verified_at<?")
+                .bind(upload.observed_at).bind(verified_at).bind(now).bind(&upload.account_id).bind(user_id).bind(&plan).bind(&availability).bind(&quota_json).bind(verified_at).execute(&mut *tx).await?;
+            if refreshed.rows_affected() > 0 {
+                continue;
+            }
         }
         sqlx::query(
             "INSERT INTO observations
@@ -925,7 +1014,9 @@ pub async fn retention(pool: &SqlitePool, retention_days: u32) -> Result<(), sql
                SELECT id FROM (
                    SELECT id, ROW_NUMBER() OVER (
                        PARTITION BY account_id
-                       ORDER BY (state != 'unreachable' OR quota_json IS NOT NULL OR online_verified_at IS NOT NULL) DESC,
+                       ORDER BY (quota_json IS NOT NULL AND online_verified_at IS NOT NULL AND state='connected') DESC,
+                                CASE WHEN quota_json IS NOT NULL AND state='connected' THEN online_verified_at END DESC,
+                                (state != 'unreachable' OR quota_json IS NOT NULL OR online_verified_at IS NOT NULL) DESC,
                                 observed_at DESC, id DESC
                    ) AS position FROM observations
                ) WHERE position = 1
@@ -960,7 +1051,7 @@ pub async fn retention(pool: &SqlitePool, retention_days: u32) -> Result<(), sql
     .bind(tombstone_cutoff)
     .execute(pool)
     .await?;
-    sqlx::query("DELETE FROM accounts WHERE deleted_at IS NOT NULL AND deleted_at < ?1")
+    sqlx::query("DELETE FROM accounts WHERE deleted_at IS NOT NULL AND deleted_at < ?1 AND merged_into IS NULL")
         .bind(tombstone_cutoff)
         .execute(pool)
         .await?;

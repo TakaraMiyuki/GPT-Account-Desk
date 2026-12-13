@@ -15,6 +15,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 pub enum Failure {
+    SignedOut,
     Auth,
     IdentityChanged,
     Network,
@@ -26,6 +27,7 @@ pub enum Failure {
 impl Failure {
     pub fn message(&self) -> &'static str {
         match self {
+            Self::SignedOut => "Codex 没有可用的登录授权，请重新登录。",
             Self::Auth => "Codex 授权不可用，已暂停刷新。请重新连接此账号。",
             Self::IdentityChanged => "检测期间本机 Codex 登录已变化，请重新检测。",
             Self::WorkspaceTimeout => "Codex 工作区查询超时，请检查网络和系统代理后重试。",
@@ -183,7 +185,11 @@ impl Connection {
             .await?;
         let account = &result["account"];
         if account["type"].as_str() != Some("chatgpt") {
-            return Err(Failure::Auth);
+            return Err(if result.get("account").is_some_and(Value::is_null) {
+                Failure::SignedOut
+            } else {
+                Failure::Unsupported
+            });
         }
         let email = account["email"]
             .as_str()
@@ -407,7 +413,7 @@ pub async fn local_session(executable: &Path) -> RpcResult<Option<(Connection, I
     let mut server = Connection::start(executable, &home, Purpose::CheckLocal).await?;
     match server.identity().await {
         Ok(identity) => Ok(Some((server, identity))),
-        Err(Failure::Auth) => Ok(None),
+        Err(Failure::SignedOut) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -417,7 +423,7 @@ pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcRe
     refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
     // The user can switch the desktop login while the request is in flight.
     let current = server.identity().await.map_err(|error| match error {
-        Failure::Auth => Failure::IdentityChanged,
+        Failure::SignedOut => Failure::IdentityChanged,
         other => other,
     })?;
     if !expected.email.eq_ignore_ascii_case(&current.email) || expected.user_id != current.user_id {
@@ -534,7 +540,7 @@ async fn refresh_quota(
 }
 
 fn record_failure(outcome: &mut Observation, error: Failure) {
-    outcome.state = if matches!(error, Failure::Auth) {
+    outcome.state = if matches!(error, Failure::Auth | Failure::SignedOut) {
         ConnectionState::Reauth
     } else {
         ConnectionState::Unreachable

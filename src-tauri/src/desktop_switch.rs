@@ -36,12 +36,25 @@ pub async fn switch_desktop_account(
         vault.activity();
         (email, vault.book.settings.browser.clone(), inner.generation)
     };
-    fill_browser_login(&state, id, &email, generation, &browser, None).await
+    fill_browser_login(
+        &state,
+        LoginSource::Local(id),
+        &email,
+        generation,
+        &browser,
+        None,
+    )
+    .await
+}
+
+pub(crate) enum LoginSource<'a> {
+    Local(Uuid),
+    Team(&'a crate::team::desktop::Login),
 }
 
 pub async fn fill_browser_login(
     state: &AppState,
-    id: Uuid,
+    source: LoginSource<'_>,
     email: &str,
     generation: u64,
     browser: &str,
@@ -71,6 +84,9 @@ pub async fn fill_browser_login(
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
+    if let LoginSource::Team(login) = &source {
+        login.check(state)?;
+    }
     let mut child = Command::new(powershell)
         .args([
             "-NoLogo",
@@ -122,6 +138,9 @@ pub async fn fill_browser_login(
             let line = tokio::select! {
                 line = output.next_line() => line.map_err(|_| "无法读取换号状态。")?,
                 _ = timer.tick() => {
+                    if let LoginSource::Team(login) = &source {
+                        login.check(state)?;
+                    }
                     let mut inner = state.guard()?;
                     if inner.generation != generation || inner.vault().is_err() {
                         return Err("账号库已锁定，自动登录已停止。".into());
@@ -179,27 +198,30 @@ pub async fn fill_browser_login(
                             tokio::time::sleep(Duration::from_secs(remaining)).await;
                         }
                     }
-                    let mut value = {
-                        let mut inner = state.guard()?;
-                        if inner.generation != generation {
-                            return Err("账号库已锁定，自动登录已停止。".into());
-                        }
-                        let account = get_account(&inner.vault()?.book.accounts, id)?;
-                        if !account.info.email.eq_ignore_ascii_case(email) {
-                            return Err("账号邮箱已更改，自动登录已停止。".into());
-                        }
-                        if is_password {
-                            if account.password.is_empty() {
-                                return Err("请先保存目标账号的登录密码。".into());
+                    let mut value = match &source {
+                        LoginSource::Team(login) => login.field(state, email, is_password).await?,
+                        LoginSource::Local(id) => {
+                            let mut inner = state.guard()?;
+                            if inner.generation != generation {
+                                return Err("账号库已锁定，自动登录已停止。".into());
                             }
-                            account.password.clone()
-                        } else {
-                            if account.totp.is_empty() {
-                                return Err(
-                                    "目标账号未保存验证器密钥，请在登录页完成二次验证。".into()
-                                );
+                            let account = get_account(&inner.vault()?.book.accounts, *id)?;
+                            if !account.info.email.eq_ignore_ascii_case(email) {
+                                return Err("账号邮箱已更改，自动登录已停止。".into());
                             }
-                            Zeroizing::new(model::totp_code(&account.totp, model::now())?)
+                            if is_password {
+                                if account.password.is_empty() {
+                                    return Err("请先保存目标账号的登录密码。".into());
+                                }
+                                account.password.clone()
+                            } else {
+                                if account.totp.is_empty() {
+                                    return Err(
+                                        "目标账号未保存验证器密钥，请在登录页完成二次验证。".into()
+                                    );
+                                }
+                                Zeroizing::new(model::totp_code(&account.totp, model::now())?)
+                            }
                         }
                     };
                     // A JSON string keeps whitespace and newlines in passwords on one IPC line.

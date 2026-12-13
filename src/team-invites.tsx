@@ -7,7 +7,7 @@ import { TeamAdvanced, sharingPreferences } from './team-advanced';
 
 const roles = {member:'普通成员', operator:'状态协作员', viewer:'观察者'};
 const details = {
-  member:'可以维护团队账号。导入完整账号还需要单独取得团队密钥。',
+  member:'可发布本人的账号。读取其他成员的凭据需要单独授权和团队密钥。',
   operator:'可以查看团队状态、上报额度和登录标记，不能读取完整凭据。',
   viewer:'仅查看账号状态和额度，不能上报登录标记或读取完整凭据。'
 };
@@ -133,7 +133,7 @@ function JoinTeam({team,close,joined}:{team:TeamView;close:()=>void;joined:()=>v
           <div className="invite-result"><strong>{dest.serverUrl}</strong><p>团队 ID · {dest.teamId}</p>
             <p>请先与邀请人核对服务器和团队 ID，确认后才会连接。</p></div>
           <label className="field"><span>团队显示名</span><input autoFocus required maxLength={40} placeholder="其他成员看到的名字" value={name} onChange={e=>setName(e.target.value)}/></label>
-          <p>{preferences.shareAll ? '确认加入后，将按权限共享未排除账号的掩码标签、套餐、状态和额度。' : '本机账号不会上传。'}
+          <p>{preferences.shareAll ? '先匹配团队目录。已关联账号按权限同步状态和额度，新增账号需预览确认。' : '本机账号不会上传。'}
             {preferences.shareUsage && '确认登录时会同步登录标记。'}邀请码不含团队密钥，加入时不会收发完整凭据。</p>
           <TeamAdvanced value={preferences} change={setPreferences} hasKey={false} disabled={working}/>
         </>}

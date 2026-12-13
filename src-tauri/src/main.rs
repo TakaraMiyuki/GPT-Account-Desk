@@ -168,8 +168,16 @@ impl AppState {
                     .iter()
                     .map(|account| {
                         let mut value = serde_json::to_value(account.view()).unwrap_or(Value::Null);
+                        if team_config.enabled {
+                            value["teamReviewed"] = json!(self.team.reviewed(account));
+                        }
                         value["editVersion"] = json!(vault.edit_version(account).ok());
-                        if let Some(link) = self.team.link_for(account.info.id) {
+                        if team_config.enabled
+                            && !team_config.excluded.contains(&account.info.id)
+                            && self.team.identity_conflict(account)
+                        {
+                            value["teamConflict"] = json!(true);
+                        } else if let Some(link) = self.team.link_for(account.info.id) {
                             if let (Value::Object(map), Ok(link)) =
                                 (&mut value, serde_json::to_value(link))
                             {
@@ -188,7 +196,7 @@ impl AppState {
                 json!({
                     "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": accounts,
                     "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
-                    "usageSources": vault.book.usage_sources, "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
+                    "usageSources": usage_commands::selected_sources(&vault.book), "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
                     "team": self.team.view()
                 })
             }
@@ -331,9 +339,16 @@ async fn local_codex_identity(
             .ok_or("请先在设置中选择 Codex CLI。")?;
         (exe, inner.generation)
     };
-    let session = codex::local_session(&executable)
-        .await
-        .map_err(|error| error.message())?;
+    let session = match codex::local_session(&executable).await {
+        Ok(value) => value,
+        Err(error) => {
+            if state.guard()?.generation == generation {
+                team::workspace::schedule(&app, &state, "uncertain", None);
+            }
+            state.team.metrics.failure(&error, false);
+            return Err(error.message().into());
+        }
+    };
     let validate = |inner: &mut Inner| -> Result<(), String> {
         inner.vault()?;
         if inner.generation != generation || inner.codex_exe.as_ref() != Some(&executable) {
@@ -343,29 +358,69 @@ async fn local_codex_identity(
     };
     let Some((server, identity)) = session else {
         validate(&mut *state.guard()?)?;
+        team::workspace::schedule(&app, &state, "logout", None);
         return Ok(None);
     };
-    let target = {
+    let (matched, target, remote) = {
         let mut inner = state.guard()?;
         validate(&mut inner)?;
-        desktop_account(&inner.vault()?.book.accounts, &identity)
-            .filter(|row| {
-                force.unwrap_or(false)
-                    || row
-                        .desktop
-                        .as_ref()
-                        .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
-            })
-            .map(|row| row.info.id)
+        let accounts = &inner.vault()?.book.accounts;
+        let account = desktop_account(accounts, &identity);
+        // Conflicting, excluded or disabled personal profiles must never fall
+        // through to a remote-only match.
+        let remote = if accounts
+            .iter()
+            .any(|a| a.info.email.eq_ignore_ascii_case(&identity.email))
+        {
+            None
+        } else {
+            state.team.desktop_remote(&identity.email)
+        };
+        let matched = account.map(|a| a.info.id);
+        let changed = state.team.desktop_id.lock().is_ok_and(|id| *id != matched);
+        (
+            matched,
+            account
+                .filter(|row| {
+                    if changed {
+                        return true;
+                    }
+                    force.unwrap_or(false)
+                        || row
+                            .desktop
+                            .as_ref()
+                            .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
+                })
+                .map(|row| row.info.id),
+            remote,
+        )
     };
     let mut error = None;
-    if let Some(id) = target {
+    if target.is_some() || remote.is_some() {
+        state
+            .team
+            .metrics
+            .desktop
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = codex::desktop_quota(server, &identity).await;
         let mut inner = state.guard()?;
         validate(&mut inner)?;
         let vault = inner.vault()?;
         match result {
+            Ok(observation) if remote.is_some() => {
+                if let Some(remote_id) = remote.as_ref().filter(|id| {
+                    state.team.desktop_remote(&identity.email).as_ref() == Some(*id)
+                        && !vault
+                            .book
+                            .accounts
+                            .iter()
+                            .any(|a| a.info.email.eq_ignore_ascii_case(&identity.email))
+                }) {
+                    team::desktop::report_desktop(&app, &state, remote_id.clone(), &observation);
+                }
+            }
             Ok(mut observation) => {
+                let id = target.ok_or("本机账号已更改。")?;
                 if let Some(current) =
                     desktop_account(&vault.book.accounts, &identity).filter(|row| {
                         row.info.id == id
@@ -380,21 +435,42 @@ async fn local_codex_identity(
                     }
                     let mut book = vault.book.clone();
                     let row = get_account_mut(&mut book.accounts, id)?;
-                    row.track_observation(&observation);
-                    row.desktop = Some(observation);
+                    row.record_desktop(observation);
                     vault.commit(&state.path, book)?;
                     state.team.account_changed();
                     let _ = app.emit("team-changed", ());
                 }
             }
-            Err(codex::Failure::IdentityChanged | codex::Failure::Auth) => {
+            Err(reason @ (codex::Failure::IdentityChanged | codex::Failure::Auth)) => {
+                state.team.metrics.failure(&reason, true);
+                team::workspace::schedule(&app, &state, "uncertain", None);
                 // Do not return the initial identity as a verified desktop login.
                 return Ok(Some(json!({
                     "identityChanged": true,
                     "quotaError": codex::Failure::IdentityChanged.message()
                 })));
             }
-            Err(reason) => error = Some(reason.message()),
+            Err(reason) => {
+                state.team.metrics.failure(&reason, true);
+                error = Some(reason.message());
+            }
+        }
+    }
+    {
+        let mut inner = state.guard()?;
+        validate(&mut inner)?;
+        if error.is_some() {
+            team::workspace::schedule(&app, &state, "uncertain", None);
+        } else if remote.is_none()
+            && desktop_account(&inner.vault()?.book.accounts, &identity).map(|a| a.info.id)
+                == matched
+        {
+            team::workspace::schedule(
+                &app,
+                &state,
+                if matched.is_some() { "login" } else { "logout" },
+                matched,
+            );
         }
     }
     Ok(Some(
@@ -828,6 +904,35 @@ fn selected_path(selection: Option<FilePath>) -> Result<Option<PathBuf>, String>
         .transpose()
 }
 
+// Store updates replace the versioned WindowsApps directory. Explorer's PATH
+// normally does not include the embedded CLI, even if a developer shell does.
+async fn recover_codex(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        let missing = |inner: &Inner| inner.codex_exe.as_ref().is_none_or(|path| !path.is_file());
+        if !state.guard().is_ok_and(|inner| missing(&inner)) {
+            continue;
+        }
+        let Some(executable) = codex::discover_executable().await else {
+            continue;
+        };
+        let Ok(mut inner) = state.guard() else { return };
+        if !missing(&inner) {
+            continue;
+        }
+        let _ = vault::write_atomic(
+            &state.executable_config,
+            executable.to_string_lossy().as_bytes(),
+        );
+        inner.codex_exe = Some(executable);
+        drop(inner);
+        let _ = app.emit("team-changed", ());
+    }
+}
+
 #[tauri::command]
 async fn discover_codex(state: State<'_, AppState>) -> Result<Value, String> {
     {
@@ -1059,7 +1164,7 @@ async fn connect_codex(
             // If autofill stops, the same OAuth attempt stays available for manual completion.
             let _ = desktop_switch::fill_browser_login(
                 app_state,
-                id,
+                desktop_switch::LoginSource::Local(id),
                 email,
                 generation,
                 browser,
@@ -1176,6 +1281,7 @@ async fn disconnect_codex(state: State<'_, AppState>, id: Uuid) -> Result<Value,
     row.info.tracked_quota = row.tracked_quota();
     row.link = None;
     row.desktop = None;
+    row.desktop_windows.clear();
     row.info.review_confirmed = false;
     vault.commit(&state.path, book)?;
     state.team.account_changed();
@@ -1193,6 +1299,12 @@ async fn refresh_accounts(
         .codex_jobs
         .try_lock()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
+    if state.team.config().enabled
+        && (automatic.unwrap_or(false) || ids.as_ref().is_none_or(|ids| ids.len() != 1))
+    {
+        let inner = state.guard()?;
+        return Ok(state.view(&inner));
+    }
     let (exe, connections, generation) = {
         let mut inner = state.guard()?;
         inner.expire();
@@ -1231,6 +1343,10 @@ async fn refresh_accounts(
             .collect::<Vec<_>>();
         (exe, connections, generation)
     };
+    state.team.metrics.profiles.fetch_add(
+        connections.len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut connections = connections.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = HashMap::new();
@@ -1342,6 +1458,7 @@ fn main() {
             };
             let state = AppState::new(&directory)?;
             app.manage(state);
+            tauri::async_runtime::spawn(recover_codex(app.handle().clone()));
             app.manage(window_behavior::ClosePreference::load(&directory));
             app.manage(compact_window::CompactWindow::default());
             let price_handle = app.handle().clone();
@@ -1450,6 +1567,10 @@ fn main() {
             disconnect_codex,
             refresh_accounts,
             team::usage::mark_team_usage,
+            team::workspace::team_attempt,
+            team::workspace::workspace_action,
+            team::workspace::workspace_copy,
+            team::desktop::switch_team_desktop_account,
             team::invites::create_team_invite,
             team::invites::list_team_invites,
             team::invites::revoke_team_invite,

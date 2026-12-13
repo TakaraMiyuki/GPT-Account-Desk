@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
+    [switch]$CheckStoreDiscovery,
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
     [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','Pool','Compact','Team','TeamLive')]
@@ -16,6 +17,7 @@ $endpoint = "http://127.0.0.1:$Port"
 $previousBrowserArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $previousBrowserDir = $env:WEBVIEW2_USER_DATA_FOLDER
 $previousCodexHome = $env:CODEX_HOME
+$previousPath = $env:PATH
 $previousTeamUrl = $env:TEAM_SERVER_URL
 $previousNoProxy = $env:NO_PROXY
 $previousMockLog = $env:TEAM_MOCK_LOG
@@ -65,6 +67,10 @@ try {
         }
         if (!$mockReady) { throw 'Timed out waiting for the team mock server.' }
     }
+    if ($CheckStoreDiscovery) {
+        if ($Scenario -ne 'DefaultLogs') { throw 'Use CheckStoreDiscovery with DefaultLogs.' }
+        $fixture = 'store-fixture'
+    }
     node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $fixture $data
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the synthetic test vault.' }
 
@@ -73,11 +79,17 @@ try {
         $sessions = Join-Path $env:CODEX_HOME 'sessions'
         [void][IO.Directory]::CreateDirectory($sessions)
         Copy-Item -LiteralPath (Join-Path $data 'fixture-sessions-atlas/rollout-synthetic-a.jsonl') -Destination $sessions
+        if ($CheckStoreDiscovery) {
+            $env:PATH = (($previousPath -split ';') | Where-Object {
+                $_ -and !(Test-Path -LiteralPath (Join-Path $_ 'codex.exe'))
+            }) -join ';'
+        }
     }
 
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $run 'webview'
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1"
     $app = Start-Process -FilePath $program -ArgumentList '--data-dir', ('"' + $data + '"') -WindowStyle Hidden -PassThru
+    $env:PATH = $previousPath
     $connected = $false
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         if ($app.HasExited) { throw "App exited with code $($app.ExitCode)." }
@@ -105,6 +117,7 @@ try {
         'Market' { 'market' }
         'Update' { 'update' }
     }
+    if ($CheckStoreDiscovery) { $mode = 'store' }
     node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $mode $data $endpoint $run $app.Id
     if ($LASTEXITCODE -ne 0) { throw "Desktop verification failed in scenario $Scenario." }
     Write-Output $run
@@ -120,4 +133,5 @@ try {
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $previousBrowserArgs
     $env:WEBVIEW2_USER_DATA_FOLDER = $previousBrowserDir
     $env:CODEX_HOME = $previousCodexHome
+    $env:PATH = $previousPath
 }
