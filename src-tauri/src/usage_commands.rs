@@ -353,7 +353,12 @@ async fn read_usage<T: Send + 'static>(
             }) {
                 Arc::clone(previous)
             } else {
-                let index = usage::Index::scan(&sources.selected, &managed, &sources.identities);
+                let index = usage::Index::scan_with_cache(
+                    previous.as_deref().map(|stored| &stored.index),
+                    &sources.selected,
+                    &managed,
+                    &sources.identities,
+                );
                 if previous.as_ref().is_some_and(|prior| {
                     index.inaccessible > prior.index.inaccessible
                         || prior.managed.iter().any(|source| !managed.contains(source))
