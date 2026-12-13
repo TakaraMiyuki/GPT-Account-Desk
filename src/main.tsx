@@ -28,6 +28,7 @@ import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
 import { HubTeamInfo, UsageWarning, withTeamUsage } from './team-usage';
+import { WorkspacePanel } from './team-workspace';
 import { TeamPage, TeamSettingsCard, type TeamConfigInput, type TeamTestInput, type TeamTestResult } from './team-view';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
@@ -375,7 +376,8 @@ function App() {
     try {
       const checkDesktop = !automatic && (!ids || ids.includes(localLogin.accountId ?? ''));
       const [result, desktopError] = await Promise.all([
-        invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic}),
+        current?.team.enabled && checkDesktop ? invoke<Snapshot>('snapshot') :
+          invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic}),
         checkDesktop ? localLogin.refresh() : undefined,
       ]);
       if (started !== epoch.current || result.phase !== 'unlocked') return;
@@ -387,6 +389,7 @@ function App() {
           ? {...row, observed: updated.observed, quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
       })});
       setQuotaNow(seconds());
+      if (current?.team.enabled && !ids) void invoke('sync_team_now').catch(()=>{});
       if (!automatic) setNotice(desktopError ? {text: '本机额度未更新。' + desktopError, error: true}
         : {text: 'Codex 刷新完成，可在详情查看结果。'});
     } catch (reason) {
@@ -476,6 +479,7 @@ function App() {
 
   const refreshDue = useRef(() => {});
   refreshDue.current = () => {
+    if (localBook?.team.enabled) return;
     const now = seconds();
     const due = (localBook?.accounts ?? []).filter(row => {
       if (!row.linkProfile || isManuallyUnavailable(row)) return false;
@@ -520,7 +524,7 @@ function App() {
       if (detailed.tags && !(row.tags.length ? row.tags.some(tag => detailed.tags?.includes(tag)) : detailed.tags.includes(''))) return false;
       if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
       return !needle || [row.number, row.email, row.previousEmail, row.notes, ...row.tags,
-        row.team?.owner ?? '', row.teamUsage?.label ?? '', row.teamUsage?.detail ?? '', row.teamReport?.sourceUser ?? '']
+        row.teamMeta ? 'GPT-'+String(row.teamMeta.number).padStart(3,'0') : '', row.team?.owner ?? '', row.teamUsage?.label ?? '', row.teamUsage?.detail ?? '', row.teamReport?.sourceUser ?? '']
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
     if (current.manualOrder) return rows;
@@ -657,12 +661,13 @@ function App() {
   }, [loginId]);
 
   function reportSelection(account: Account) {
-    if (!current?.team.enabled || !current.team.shareUsage) return;
-    const started = epoch.current;
-    // Reporting is advisory. A timeout or an older server must never block local sign-in.
-    void invoke('mark_team_usage', {id: account.id}).catch(error => {
-      if (started === epoch.current) setNotice({text: '登录不受影响。' + errText(error), error: true});
+    if (!current?.team.enabled || !current.team.shareUsage) return () => {};
+    const started=epoch.current, attempt=crypto.randomUUID();
+    const report=(finished:boolean)=>invoke('team_attempt',{id:account.id,attempt,finished}).catch(error=>{
+      if(started===epoch.current)setNotice({text:'登录不受影响。'+errText(error),error:true});
     });
+    const pending=report(false);
+    return () => {if(current.team.workspace)void pending.then(()=>report(true));};
   }
 
   function connect(account: Account, automatic: boolean, confirmed = false) {
@@ -673,7 +678,7 @@ function App() {
       setConfirmation(automatic ? 'connect-auto' : 'connect-manual');
       return;
     }
-    reportSelection(account);
+    const finish=reportSelection(account);
     const attempt = crypto.randomUUID();
     setLogin({attempt, account: account.id, automatic, stage: null});
     void run('connect', () => invoke<Changed & {cancelled: boolean}>('connect_codex', {
@@ -681,7 +686,7 @@ function App() {
     }), result => {
       setQuotaNow(seconds());
       updateChanged(result, result.cancelled ? '已取消 Codex 登录。' : '已绑定 Codex 账号，请查看额度与连接状态。');
-    }).finally(() => setLogin(current => current?.attempt === attempt ? null : current));
+    }).finally(() => {finish();setLogin(current => current?.attempt === attempt ? null : current);});
   }
 
   async function cancelLogin() {
@@ -740,8 +745,8 @@ function App() {
       setQuickSwitchId(null);
       setNotice(null);
       void run('switch-desktop', () => {
-        reportSelection(account);
-        return invoke('switch_desktop_account', {id: account.id});
+        const finish=reportSelection(account);
+        return invoke('switch_desktop_account', {id: account.id}).finally(finish);
       },
         () => setNotice({text: '已核对 Codex 桌面客户端的目标账号。'}));
     }
@@ -817,9 +822,9 @@ function App() {
         {page === 'review' && <ReviewDesk rows={displayRows} candidates={matchingRows} lane={lane}
           change={next => {setLane(next); setSelected(new Set());}} open={setActiveId}/>}
         {page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={refreshing}
-          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} onOpen={setActiveId}/>
+          refreshDisabled={(!totalLinked && !current.team.enabled) || !!busy || refreshing} onRefresh={() => void refresh()} onOpen={setActiveId}/>
         : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={refreshing} feed={priceFeed}
-          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
+          refreshDisabled={(!totalLinked && !current.team.enabled) || !!busy || refreshing} onRefresh={() => void refresh()} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
         : page === 'usage' ? <UsageView book={current} busy={busy} cache={usageCache.reports} connected={!!usageKey}
           addSource={(account, useDefault) => run<Snapshot | null>('add-usage-source', () => invoke('add_usage_source', {account, useDefault}), result => {
             if (result) applySnapshot(result);
@@ -829,7 +834,7 @@ function App() {
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
         : page === 'team' ? <TeamPage view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
           test={testTeamConnection} openSettings={() => go('settings')} resolveConflict={resolveTeamConflict}
-          deleteAccount={deleteTeamAccount} joined={()=>{refreshSnapshot();setNotice({text:'已加入团队，正在同步团队状态。'});}}/>
+          deleteAccount={deleteTeamAccount} changed={refreshSnapshot} joined={()=>{refreshSnapshot();setNotice({text:'已加入团队，正在同步团队状态。'});}}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           teamCard={<TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
             save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}
@@ -847,11 +852,11 @@ function App() {
           exportBackup={() => void run('export', () => invoke<boolean>('export_backup'), result => {
             if (result) setNotice({text: `已导出加密备份。手动状态已校验 · ${manualStatusSummary(current.accounts)}`});
           })}
-          restore={() => setConfirmation('restore')}/> : <section className="table-card" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
+          restore={() => setConfirmation('restore')}/> : <section className="table-card account-hub" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
           <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{displayRows.length}</span></h2>
             {page === 'accounts' && <p>{hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可在同一套餐内排序。'}</p>}</div>
-            <Button onClick={() => refresh()} disabled={!totalLinked || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
-              {refreshing ? '检查中…' : '刷新 Codex'}</Button></header>
+            <Button onClick={() => refresh()} disabled={(!totalLinked && !current.team.enabled) || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
+              {refreshing ? '检查中…' : current.team.enabled ? '刷新当前账号与团队' : '刷新 Codex'}</Button></header>
           <div className="toolbar account-toolbar">
             {page === 'accounts' && <div className="view-switch" role="group" aria-label="账号布局">
               <button type="button" aria-label="卡片视图" title="卡片视图" aria-pressed={cardView} onClick={() => setCardView(true)}><PanelsTopLeft size={16}/></button>
@@ -870,6 +875,8 @@ function App() {
                 <option value="number">按账号编号</option><option value="manual" disabled={!current.hasCustomOrder}>自定义顺序</option>
               </select><ChevronDown size={13}/></label>}
           </div>
+          {page==='accounts' && current.team.enabled && current.team.workspace &&
+            <WorkspacePanel key={current.team.teamId} team={current.team} accounts={accounts} now={quotaNow} changed={refreshSnapshot} hub query={query}/>}
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>

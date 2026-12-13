@@ -58,7 +58,7 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
       window.removeEventListener('focus', onVisible);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [generation, executable, switching]);
+  }, [generation, executable, switching, book?.team.workspace?.device, !!book?.team.accounts.length]);
 
   const identity = book && executable && !switching && typeof login === 'object' ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;

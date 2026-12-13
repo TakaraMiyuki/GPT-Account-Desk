@@ -15,6 +15,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 pub enum Failure {
+    SignedOut,
     Auth,
     Network,
     Unsupported,
@@ -23,7 +24,7 @@ pub enum Failure {
 impl Failure {
     pub fn message(&self) -> &'static str {
         match self {
-            Self::Auth => "Codex 没有可用的登录授权，请重新登录。",
+            Self::SignedOut | Self::Auth => "Codex 没有可用的登录授权，请重新登录。",
             Self::Network => "暂时无法完成 Codex 检查，请稍后重试。",
             Self::Unsupported => "无法通过该 Codex CLI 读取账号，请检查版本或重新选择程序。",
         }
@@ -141,7 +142,11 @@ impl Connection {
             .await?;
         let account = &result["account"];
         if account["type"].as_str() != Some("chatgpt") {
-            return Err(Failure::Auth);
+            return Err(if result.get("account").is_some_and(Value::is_null) {
+                Failure::SignedOut
+            } else {
+                Failure::Unsupported
+            });
         }
         let email = account["email"]
             .as_str()
@@ -295,7 +300,7 @@ pub async fn local_session(executable: &Path) -> RpcResult<Option<(Connection, I
         let mut server = Connection::launch(executable, &home, false).await?;
         match server.identity().await {
             Ok(identity) => Ok(Some((server, identity))),
-            Err(Failure::Auth) => Ok(None),
+            Err(Failure::SignedOut) => Ok(None),
             Err(error) => Err(error),
         }
     })
@@ -428,7 +433,7 @@ async fn refresh_quota(
 }
 
 fn record_failure(outcome: &mut Observation, error: Failure) {
-    outcome.state = if matches!(error, Failure::Auth) {
+    outcome.state = if matches!(error, Failure::Auth | Failure::SignedOut) {
         ConnectionState::Reauth
     } else {
         ConnectionState::Unreachable

@@ -6,6 +6,8 @@ pub const PROTOCOL_VERSION: u32 = 2;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamInfo {
+    #[serde(default)]
+    pub workspace: Value,
     pub team_id: String,
     pub team_name: String,
     pub user_id: String,

@@ -11,8 +11,31 @@ export function observationStatus(observation: TeamObservation | null): {label: 
   return observation.quota ? {label: 'Codex 可用', tone: 'good'} : {label: '已连接', tone: 'good'};
 }
 
-export function usageSummary(team: TeamView, remoteId?: string): Account['teamUsage'] {
+export function usageSummary(team: TeamView, remoteId?: string, hideLocal=false): Account['teamUsage'] {
   if (!remoteId || !team.enabled || !team.usageSupported) return;
+  const ws = team.workspace;
+  if (ws) {
+    const people = new Map<string, {name:string; status:string; at:number; rank:number}>();
+    function add(userId:string,status:string,at:number,rank:number) {
+      const member = ws?.members.find(m=>m.id===userId);
+      const repeated = ws?.members.some(m=>m.id!==userId && m.name===member?.name);
+      const name = userId===team.userId ? '我' : (member?.name || '成员')+(repeated?' · '+userId.slice(0,6):'');
+      const prev=people.get(userId);
+      if (!prev || prev.rank<rank || (prev.rank===rank && prev.at<at)) people.set(userId,{name,status,at,rank});
+    }
+    for(const row of ws.activity) {
+      if(row.accountId!==remoteId || (hideLocal && row.mine))continue;
+      const stale=!team.connected || !row.seen || Math.floor(Date.now()/1000)-row.seen>150 || ws.time-row.at>180;
+      add(row.userId,stale?'上次登录':row.uncertain?'待确认':row.userId===team.userId && !row.mine?'在其他设备登录':'已登录',row.at,stale?0:2);
+    }
+    for (const mark of team.usage) if(mark.accountId===remoteId) add(mark.userId,team.connected?'准备登录':'上次准备登录',mark.markedAt,1);
+    const all=[...people.values()].sort((a,b)=>b.rank-a.rank);
+    if(!all.length)return;
+    const first=all[0];
+    return {count:all.length,label:first.name+first.status+(all.length>1?' · 另 '+(all.length-1)+' 人':''),
+      detail:all.map(p=>p.name+' · '+p.status+' · '+formatDate(p.at,true)).join('，'),
+      others:[...people].filter(([id])=>id!==team.userId).map(([,p])=>p.name).join('、')};
+  }
   const rows = team.usage.filter(mark => mark.accountId === remoteId);
   if (!rows.length) return;
   const names = rows.map(row => row.userId === team.userId ? '我' :
@@ -34,13 +57,14 @@ export function withTeamUsage(accounts: Account[], team: TeamView): Account[] {
     if (team.excluded.includes(account.id)) return account;
     const remote = team.usageLinks[account.id] ?? account.team?.remoteId ?? account.teamUsageId
       ?? team.conflicts.find(conflict => conflict.localId === account.id)?.remoteId;
-    const teamUsage = usageSummary(team, remote);
+    const teamUsage = usageSummary(team, remote, true);
     // Manual usage links coordinate switches only. Never derive a quota from one.
     const id = account.team?.remoteId ?? account.teamUsageId;
     const record = id ? shared.get(id) : undefined;
     const report = record?.latest;
-    const conflict = team.conflicts.some(item => item.localId === account.id);
+    const conflict = !!account.teamConflict || team.conflicts.some(item => item.localId === account.id);
     const row: Account = {...account, teamUsage, team: record, teamOffline: !team.connected,
+      teamMeta: id ? team.workspace?.directory[id] : undefined,
       teamConflict: conflict, teamReport: report ?? undefined};
     if (!report || !report.quota || !report.onlineVerifiedAt ||
         report.state === 'identityMismatch' || account.observed?.state === 'identityMismatch' ||
@@ -74,8 +98,9 @@ export function HubTeamInfo({account}: {account: Account}) {
   if (!team && !teamUsage && !account.teamConflict) return null;
   return <span className="hub-team" title={teamDetail(account)}>
     <UsageBadge usage={teamUsage}/>
+    {account.teamMeta?.maintenance && <span className="team-link-badge team-usage">维护中</span>}
     {account.teamConflict ? <span className="team-link-badge">凭据待处理</span> :
-      team && <span className="team-link-badge">{account.teamOffline ? '离线缓存' : team.hasSecret ? '团队 · 加密' : '团队 · 仅状态'}</span>}
+      team && <span className="team-link-badge">{account.teamOffline ? '离线缓存' : account.teamMeta ? '团队 '+String(account.teamMeta.number).padStart(3,'0') : team.hasSecret ? '团队 · 加密' : '团队 · 仅状态'}</span>}
     {team && <span className="hub-source">{teamReport ? observationStatus(teamReport).label + ' · ' + teamReport.sourceUser : team.owner}</span>}
   </span>;
 }

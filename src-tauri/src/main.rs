@@ -165,8 +165,16 @@ impl AppState {
                     .iter()
                     .map(|account| {
                         let mut value = serde_json::to_value(account.view()).unwrap_or(Value::Null);
+                        if team_config.enabled {
+                            value["teamReviewed"] = json!(self.team.reviewed(account));
+                        }
                         value["editVersion"] = json!(vault.edit_version(account).ok());
-                        if let Some(link) = self.team.link_for(account.info.id) {
+                        if team_config.enabled
+                            && !team_config.excluded.contains(&account.info.id)
+                            && self.team.identity_conflict(account)
+                        {
+                            value["teamConflict"] = json!(true);
+                        } else if let Some(link) = self.team.link_for(account.info.id) {
                             if let (Value::Object(map), Ok(link)) =
                                 (&mut value, serde_json::to_value(link))
                             {
@@ -307,6 +315,7 @@ async fn local_codex_identity(
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<Option<Value>, String> {
+    let _desktop = state.team.desktop_lock.lock().await;
     let (executable, generation) = {
         let mut inner = state.guard()?;
         inner.vault()?;
@@ -316,9 +325,16 @@ async fn local_codex_identity(
             .ok_or("请先在设置中选择 Codex CLI。")?;
         (exe, inner.generation)
     };
-    let session = codex::local_session(&executable)
-        .await
-        .map_err(|error| error.message())?;
+    let session = match codex::local_session(&executable).await {
+        Ok(value) => value,
+        Err(error) => {
+            if state.guard()?.generation == generation {
+                team::workspace::schedule(&app, &state, "uncertain", None);
+            }
+            state.team.metrics.failure(&error, false);
+            return Err(error.message().into());
+        }
+    };
     let validate = |inner: &mut Inner| -> Result<(), String> {
         inner.vault()?;
         if inner.generation != generation || inner.codex_exe.as_ref() != Some(&executable) {
@@ -328,23 +344,38 @@ async fn local_codex_identity(
     };
     let Some((server, identity)) = session else {
         validate(&mut *state.guard()?)?;
+        team::workspace::schedule(&app, &state, "logout", None);
         return Ok(None);
     };
-    let target = {
+    let (matched, target) = {
         let mut inner = state.guard()?;
         validate(&mut inner)?;
-        desktop_account(&inner.vault()?.book.accounts, &identity)
-            .filter(|row| {
-                force.unwrap_or(false)
-                    || row
-                        .desktop
-                        .as_ref()
-                        .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
-            })
-            .map(|row| row.info.id)
+        let account = desktop_account(&inner.vault()?.book.accounts, &identity);
+        let matched = account.map(|a| a.info.id);
+        let changed = state.team.desktop_id.lock().is_ok_and(|id| *id != matched);
+        (
+            matched,
+            account
+                .filter(|row| {
+                    if changed {
+                        return true;
+                    }
+                    force.unwrap_or(false)
+                        || row
+                            .desktop
+                            .as_ref()
+                            .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
+                })
+                .map(|row| row.info.id),
+        )
     };
     let mut error = None;
     if let Some(id) = target {
+        state
+            .team
+            .metrics
+            .desktop
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = codex::desktop_quota(server, &identity).await;
         let mut inner = state.guard()?;
         validate(&mut inner)?;
@@ -371,7 +402,26 @@ async fn local_codex_identity(
                     let _ = app.emit("team-changed", ());
                 }
             }
-            Err(reason) => error = Some(reason.message()),
+            Err(reason) => {
+                state.team.metrics.failure(&reason, true);
+                error = Some(reason.message());
+            }
+        }
+    }
+    {
+        let mut inner = state.guard()?;
+        validate(&mut inner)?;
+        if error.is_some() {
+            team::workspace::schedule(&app, &state, "uncertain", None);
+        } else if desktop_account(&inner.vault()?.book.accounts, &identity).map(|a| a.info.id)
+            == matched
+        {
+            team::workspace::schedule(
+                &app,
+                &state,
+                if matched.is_some() { "login" } else { "logout" },
+                matched,
+            );
         }
     }
     Ok(Some(
@@ -1178,6 +1228,12 @@ async fn refresh_accounts(
         .codex_jobs
         .try_lock()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
+    if state.team.config().enabled
+        && (automatic.unwrap_or(false) || ids.as_ref().is_none_or(|ids| ids.len() != 1))
+    {
+        let inner = state.guard()?;
+        return Ok(state.view(&inner));
+    }
     let (exe, connections, generation) = {
         let mut inner = state.guard()?;
         inner.expire();
@@ -1216,6 +1272,10 @@ async fn refresh_accounts(
             .collect::<Vec<_>>();
         (exe, connections, generation)
     };
+    state.team.metrics.profiles.fetch_add(
+        connections.len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut connections = connections.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = std::collections::HashMap::new();
@@ -1422,6 +1482,9 @@ fn main() {
             disconnect_codex,
             refresh_accounts,
             team::usage::mark_team_usage,
+            team::workspace::team_attempt,
+            team::workspace::workspace_action,
+            team::workspace::workspace_copy,
             team::invites::create_team_invite,
             team::invites::list_team_invites,
             team::invites::revoke_team_invite,

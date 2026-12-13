@@ -5,6 +5,7 @@ mod secrets;
 mod stream;
 mod sync;
 pub mod usage;
+pub mod workspace;
 
 use crate::{model, vault::Vault, AppState};
 use crypto::{SecretBundle, TeamKey};
@@ -72,6 +73,7 @@ impl Default for TeamConfig {
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamStatus {
+    pub workspace: serde_json::Value,
     pub connected: bool,
     pub last_sync_at: Option<u64>,
     pub last_error: Option<String>,
@@ -118,6 +120,8 @@ struct ConflictState {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamView {
+    pub workspace: serde_json::Value,
+    pub diagnostics: serde_json::Value,
     pub enabled: bool,
     pub configured: bool,
     pub server_url: String,
@@ -210,6 +214,9 @@ pub(crate) struct ShareSecret {
 }
 
 pub struct TeamSync {
+    pub metrics: workspace::Metrics,
+    pub desktop_lock: tokio::sync::Mutex<()>,
+    pub desktop_id: Mutex<Option<Uuid>>,
     data_dir: PathBuf,
     config: Mutex<TeamConfig>,
     status: Mutex<TeamStatus>,
@@ -235,6 +242,9 @@ impl TeamSync {
             .and_then(|text| serde_json::from_str::<TeamConfig>(&text).ok())
             .unwrap_or_default();
         Self {
+            metrics: Default::default(),
+            desktop_lock: Default::default(),
+            desktop_id: Default::default(),
             data_dir: directory.to_owned(),
             config: Mutex::new(config),
             status: Mutex::new(TeamStatus::default()),
@@ -345,6 +355,8 @@ impl TeamSync {
             .unwrap_or_default();
         conflicts.sort_by(|left, right| left.label.cmp(&right.label));
         TeamView {
+            workspace: status.workspace,
+            diagnostics: self.metrics.snapshot(),
             upload_secrets: config.sends_secrets(),
             share_usage: config.share_usage,
             user_id: status.user_id,
@@ -479,6 +491,9 @@ impl TeamSync {
     }
 
     pub fn stop(&self) {
+        if let Ok(mut id) = self.desktop_id.lock() {
+            *id = None;
+        }
         self.invalidate();
         self.dirty.store(false, Ordering::Release);
         if let Ok(mut generation) = self.generation.lock() {
@@ -548,7 +563,8 @@ impl TeamSync {
         self.check_storage()?;
         let mut state = self.state.lock().map_err(|_| "同步状态不可用。")?;
         let mut next = state.clone();
-        let mut changed = false;
+        let mut changed = !next.approved.is_empty();
+        next.approved.clear();
         for account in incoming {
             let Some(link) = next.links.get_mut(&account.info.id.to_string()) else {
                 continue;
@@ -742,6 +758,7 @@ impl TeamSync {
         info: Option<TeamInfo>,
     ) {
         let floor = info.as_ref().map_or(0, |i| i.event_floor);
+        let modern = info.as_ref().is_some_and(|i| i.workspace.is_object());
         if let Some(info) = info {
             self.set_team_info(&info);
         }
@@ -757,6 +774,11 @@ impl TeamSync {
             .iter()
             .map(|account| account.remote_id.clone())
             .collect();
+        if modern {
+            if let Ok(mut ring) = self.events.lock() {
+                ring.retain(|event| event.account_id.as_ref().is_none_or(|id| live.contains(id)));
+            }
+        }
         let redirects: HashMap<String, String> = accounts
             .iter()
             .flat_map(|row| {
@@ -786,7 +808,14 @@ impl TeamSync {
             if let Some(id) = last_event_id {
                 state.last_event_id = state.last_event_id.max(id);
             }
-            state.deleted.extend(deleted_events);
+            // An ACL can temporarily hide a row. Restore the association
+            // when a later authorized snapshot contains the same remote ID.
+            state.deleted.retain(|remote| !live.contains(remote));
+            state.deleted.extend(
+                deleted_events
+                    .into_iter()
+                    .filter(|remote| !live.contains(remote)),
+            );
             for remote in state.usage_links.values_mut() {
                 if let Some(target) = redirects.get(remote) {
                     remote.clone_from(target);
@@ -836,6 +865,7 @@ impl TeamSync {
             self.clear_conflicts();
         }
         if let Ok(mut status) = self.status.lock() {
+            status.workspace = info.workspace.clone();
             status.team_name = Some(info.team_name.clone());
             status.user_name = Some(info.user_name.clone());
             status.user_id = Some(info.user_id.clone());
@@ -984,9 +1014,10 @@ impl TeamSync {
         };
         let reset_state = endpoint_changed || key_bytes_changed;
         let mut baseline = self.state.lock().map_err(|_| "同步状态不可用。")?.clone();
-        if endpoint_changed {
+        if endpoint_changed || token_changed {
             baseline = secrets::TeamState::default();
         } else if key_bytes_changed {
+            baseline.approved.clear();
             // Preserve stable resource IDs, revision baselines and tombstones.
             // New aliases are published only after the normal CAS checks.
             if !existing_team_key.is_empty()
@@ -1003,6 +1034,9 @@ impl TeamSync {
                     link.identity_key.clear();
                 }
             }
+        }
+        if token_changed || current.sends_secrets() != upload_secrets {
+            baseline.approved.clear();
         }
         let batch = secrets::SaveBatch {
             config: next.clone(),
@@ -1023,7 +1057,7 @@ impl TeamSync {
         if let Ok(mut config) = self.config.lock() {
             *config = next;
         }
-        if reset_state {
+        if reset_state || token_changed || current.sends_secrets() != upload_secrets {
             if let Ok(mut slot) = self.state.lock() {
                 *slot = batch.state;
             }
@@ -1072,6 +1106,10 @@ impl TeamSync {
         }
         self.invalidate();
         if excluded {
+            if let Ok(mut saved) = self.state.lock() {
+                saved.approved.remove(&id);
+            }
+            self.persist_state();
             self.clear_conflict(id);
         }
         self.request_sync();
@@ -1318,6 +1356,10 @@ pub(crate) fn http_client() -> Result<reqwest::Client, String> {
 
 fn client_builder() -> reqwest::ClientBuilder {
     let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-account-desk-workspace",
+        reqwest::header::HeaderValue::from_static("1"),
+    );
     headers.insert(
         "x-account-desk-aliases",
         reqwest::header::HeaderValue::from_static("1"),

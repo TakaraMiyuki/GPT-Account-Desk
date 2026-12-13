@@ -16,6 +16,8 @@ await mkdir(dir, {recursive:true});
 const config = join(dir,'local.toml');
 const teamKey = randomBytes(32).toString('base64');
 const children = [], browsers = [];
+const cohort=process.argv.includes('--cohort');
+const ids=cohort?Array.from({length:21},()=>randomUUID()):null;
 async function port() {
   const socket = createServer().listen(0,'127.0.0.1');
   await once(socket,'listening');
@@ -83,7 +85,7 @@ async function start(name,teamId,publisher,code) {
     WEBVIEW2_USER_DATA_FOLDER:join(data,'webview'),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-address=127.0.0.1 --remote-debugging-port='+debugPort};
   execFileSync(process.execPath,['tools/desktop-smoke.mjs','team-live-fixture',data],{windowsHide:true,
-    env:{...env,TEAM_SERVER_URL:url,TEAM_ID:teamId,TEAM_TOKEN:token,TEAM_KEY:publisher?teamKey:'',TEAM_JOIN_FIXTURE:publisher?'0':'1'}});
+    env:{...env,QA_TEAM_ACCOUNT_IDS:ids?JSON.stringify(ids):'',TEAM_SERVER_URL:url,TEAM_ID:teamId,TEAM_TOKEN:token,TEAM_KEY:publisher?teamKey:'',TEAM_JOIN_FIXTURE:publisher?'0':'1'}});
   const configPath=join(data,'team-config.json');
   if (publisher) {
     const settings=JSON.parse(await readFile(configPath,'utf8'));
@@ -100,7 +102,15 @@ async function start(name,teamId,publisher,code) {
   await page.getByLabel('主密码',{exact:true}).fill('Synthetic quota regression vault!42');
   await page.getByRole('button',{name:'解锁',exact:true}).click();
   await page.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
-  if (!publisher) {
+  if (publisher) {
+    await teamPage(page);
+    await page.getByRole('button',{name:/发布预览/}).click();
+    assert.equal((await invoke(page,'read_team')).accounts.length,0);
+    await click(page,'选择全部拟新增');
+    await page.getByRole('button',{name:cohort?/确认发布 21/:/确认发布 5/}).click();
+    await click(page,'确认执行');
+  }
+  if (!publisher && !cohort) {
     await teamPage(page);
     await click(page,'加入团队');
     const modal=page.getByRole('dialog',{name:'加入团队'});
@@ -111,7 +121,7 @@ async function start(name,teamId,publisher,code) {
     const advanced=modal.locator('details.team-advanced');
     assert.equal(await advanced.getAttribute('open'),null);
     await advanced.getByText('高级设置',{exact:true}).click();
-    for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','自动导入完整账号']) {
+    for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','按需访问团队凭据']) {
       assert(await advanced.getByRole('switch',{name:label,exact:true}).isChecked());
     }
     // Keep this client receive-only for the remainder of the pair test.
@@ -134,12 +144,17 @@ async function start(name,teamId,publisher,code) {
     await invoke(page,'save_team_config',{input:{...input,credentialConsent:true}});
     console.log('PASS: issue, revoke, join, customize defaults and confirm receipt of encrypted records');
   }
+  if(cohort&&!publisher) {
+    const dest=await invoke(page,'preview_team_invite',{value:code});
+    await invoke(page,'join_team',{value:code,name,requestId:randomUUID(),preferences:{shareAll:true,shareUsage:true,uploadSecrets:false,autoImport:false}});
+    assert(dest.teamId===teamId);
+  }
   let last;
   const snap=await until(async()=>{
     const result=await invoke(page,'snapshot');
     last=result.team;
     return result.team?.usageSupported && result.team.streaming &&
-      result.accounts.length>=2 && result.accounts.slice(0,2).every(a=>a.team) ? result : null;
+      result.accounts.length>=2 && result.accounts.slice(0,cohort?21:2).every(a=>a.team || a.teamUsageId) ? {...result,accounts:result.accounts.map(a=>({...a,team:a.team??result.team.accounts.find(r=>r.remoteId===a.teamUsageId)}))} : null;
   },name+' linked accounts').catch(error=>{
     console.error({error:last?.lastError,conflicts:last?.conflicts.length,linked:last?.accounts.length});
     throw error;
@@ -167,10 +182,52 @@ try {
   const service=await serve();
   const a=await start('Lin',teamId,true);
   const b=await start('Zhou',teamId,false,await invite(a.page));
+  if(cohort){
+   const c=await start('Third',teamId,false,await invite(a.page));
+   for(const client of [a,b,c]){
+     assert.equal(client.accounts.length,21);
+     assert(client.accounts.every(row=>row.linkProfile));
+     const view=await refreshed(client,v=>v.workspace?.members.length===3&&v.accounts.length===21);
+     assert.equal(view.diagnostics.profiles,0);
+     assert.equal(new Set(client.accounts.map(x=>x.team.remoteId)).size,21);
+   }
+   await a.page.getByRole('button',{name:'共享账号',exact:true}).click();
+   await a.page.screenshot({path:join(dir,'directory.png')});
+   await a.page.getByRole('button',{name:'成员与设备'}).click();
+   await a.page.screenshot({path:join(dir,'members.png')});
+   await a.page.evaluate(async()=>{
+     const call=window.__TAURI_INTERNALS__.invoke;
+     const ids=(await call('snapshot')).accounts.map(a=>a.id);
+     // Force every profile due on 240 scheduler ticks (one hour of decisions).
+     for(let i=0;i<240;i++)await call('refresh_accounts',{automatic:true,ids});
+   });
+   const done=await invoke(a.page,'read_team');
+   assert.equal(done.diagnostics.profiles,0);
+   assert.equal(done.accounts.length,21);
+   console.log('PASS: 3 members, 21 shared profiles, keyless legacy association, 240 forced automatic ticks, zero profile checks');
+   console.log(dir);
+  }else{
   assert.notEqual(a.user,b.user);
   assert.notEqual(a.accounts[0].id,b.accounts[0].id);
   const first=a.accounts[0].team.remoteId, second=a.accounts[1].team.remoteId;
   assert.equal(first,b.accounts[0].team.remoteId);
+  assert.equal((await invoke(b.page,'read_team')).accounts.length,5);
+  const workspace=async c=>(await invoke(c.page,'read_team')).workspace;
+  assert.equal((await workspace(b)).members.length,2);
+  assert.equal((await workspace(b)).directory[first].level,2);
+  const command=async(c,kind,props={})=>invoke(c.page,'workspace_action',{action:{kind,...props}});
+  const request=async(c,kind,value='',target=b.user)=>command(c,kind,{accountId:first,version:(await workspace(c)).directory[first].version,value,target});
+  await request(b,'claim');
+  await until(async()=> (await workspace(a)).directory[first].claims.includes(b.user),'claim notification');
+  await request(a,'assign');
+  await until(async()=> (await workspace(b)).directory[first].assignee===b.user,'claim resolved');
+  await assert.rejects(invoke(b.page,'workspace_copy',{id:first,field:'email'}),/未授权/);
+  await until(async()=> (await workspace(a)).directory[first].assignee===b.user,'owner updated');
+  await request(a,'access','3');
+  await until(async()=> (await workspace(b)).directory[first].level===3,'read permission');
+  await invoke(a.page,'local_codex_identity',{force:true});
+  await until(async()=> (await workspace(b)).activity.some(row=>row.userId===a.user),'verified desktop sign-in');
+  console.log('PASS: directory, approval, claim, separate access and verified desktop presence');
   assert(a.user && b.user && first && second);
   // Allow startup quota observations and the subscription snapshot to settle.
   await sleep(3500);
@@ -223,7 +280,7 @@ try {
   await b.page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
   for (const layout of ['表格视图','卡片视图']) {
     await b.page.getByRole('button',{name:layout}).click();
-    await b.page.locator('.hub-team .team-usage').filter({hasText:'Lin使用中'}).first().waitFor();
+    await b.page.locator('.hub-team .team-usage').filter({hasText:'Lin准备登录'}).first().waitFor();
     await b.page.locator('.hub-team .hub-source').filter({hasText:'Lin'}).first().waitFor();
   }
   await b.page.getByRole('button',{name:'查看 GPT-005 详情'}).click();
@@ -244,36 +301,17 @@ try {
   assert(await dialog.getByRole('button',{name:'退出并自动登录'}).isEnabled());
   await dialog.getByRole('button',{name:'取消'}).click();
 
-  // Keep Zhou's form open while Lin changes the same account on the server.
-  await b.page.getByRole('button',{name:'编辑账号',exact:true}).click();
-  const editor=b.page.getByRole('dialog',{name:'编辑账号'});
-  await editor.getByRole('textbox',{name:'备注',exact:true}).fill('stale edit');
-  const updateStatus=async availability=>{
-    const changedAt=Date.now();
-    const result=await invoke(a.page,'mark_accounts',{ids:[a.accounts[0].id],availability});
-    const source=result.accounts.find(row=>row.id===a.accounts[0].id);
-    const oldRevision=source.team.revision;
-    // No explicit sync on either side. Exercise both the edit timer and SSE.
-    const received=await until(async()=>{
-      const snap=await invoke(b.page,'snapshot');
-      const row=snap.accounts.find(item=>item.id===b.accounts[0].id);
-      return row?.availability===availability && row.team.revision>oldRevision ? row : null;
-    },'cross-client manual status '+availability);
-    console.log('Automatic '+availability+' change visible after '+(Date.now()-changedAt)+' ms');
-    assert.equal(received.unavailableSince,source.unavailableSince);
-    assert.equal(received.reviewConfirmed,source.reviewConfirmed);
-    return received;
-  };
-  const changed=await updateStatus('unavailable');
-  assert(changed.unavailableSince);
-  await editor.getByRole('button',{name:'保存账号'}).click();
-  await editor.getByText(/编辑期间账号已更新/).waitFor();
-  const afterSave=(await invoke(b.page,'snapshot')).accounts.find(row=>row.id===b.accounts[0].id);
-  assert.equal(afterSave.availability,'unavailable');
-  assert.equal(afterSave.notes,changed.notes);
-  await editor.getByRole('button',{name:'取消'}).click();
-  assert.equal((await updateStatus('available')).reviewConfirmed,true);
-  console.log('PASS: concurrent editor rejected stale save and preserved remote manual status');
+  await b.page.keyboard.press('Escape');
+  const added='new-personal@example.com';
+  const extra=await invoke(a.page,'import_accounts',{input:added+'----fixture-password----',commit:true,options:null});
+  const personal=extra.snapshot.accounts.find(row=>row.email===added);
+  await command(a,'approve',{ids:[personal.id],versions:{[personal.id]:personal.editVersion}});
+  await until(async()=> (await invoke(b.page,'read_team')).accounts.length===6,'directory-only addition');
+  assert(!(await invoke(b.page,'snapshot')).accounts.some(row=>row.email===added));
+  await b.page.locator('.ws-hub summary').click();
+  await b.page.locator('.ws-hub .ws-tile button').first().click();
+  await b.page.getByRole('dialog',{name:/团队详情/}).waitFor();
+  await b.page.keyboard.press('Escape');
   await mark(b,0);
   await refreshed(a,v=>v.usage.filter(m=>m.accountId===first).length===2);
   await mark(a,1);
@@ -285,7 +323,7 @@ try {
   await mark(b,0);
   await refreshed(a,v=>v.usage.filter(m=>m.accountId===second).length===2);
   const remapped=await invoke(b.page,'snapshot');
-  assert.equal(remapped.accounts[0].team.remoteId,first);
+  assert.equal(remapped.accounts[0].team?.remoteId??remapped.accounts[0].teamUsageId,first);
   await invoke(b.page,'set_team_usage_link',{...manual,remoteId:null});
   await mark(b,0);
   await refreshed(b,split);
@@ -343,7 +381,14 @@ try {
   const audit=restoredAdmin('audit','--team',teamId);
   assert(audit.includes('role.member.viewer') && audit.includes('device.revoked'));
   assert(!audit.includes(token) && !audit.includes('usage'));
+  await command(b,'leave');
+  const afterLeave=await invoke(b.page,'snapshot');
+  assert(!afterLeave.team.configured&&!afterLeave.team.accounts.length);
+  assert.equal(afterLeave.accounts.length,5);
+  assert(!afterLeave.accounts.some(row=>row.email===added));
+  console.log('PASS: no personal import and clean departure');
   console.log('PASS: two vaults, selective sync, shared marker, soft warning, switching, lock, restart, restored backup, role change, independent device revocation');
+  }
 } finally {
   for (const browser of browsers) await browser.close().catch(()=>{});
   for (const child of children.reverse()) await stop(child);

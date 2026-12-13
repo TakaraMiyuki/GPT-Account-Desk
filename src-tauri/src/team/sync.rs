@@ -223,6 +223,7 @@ pub async fn run(app: AppHandle) {
         let result = sync_once(&state, &session, cycle).await;
         {
             let Ok(_guard) = session.guard(&state) else {
+                let _ = app.emit("team-changed", ());
                 continue;
             };
             let retry_at = match result {
@@ -263,28 +264,103 @@ pub async fn run(app: AppHandle) {
 async fn sync_once(state: &AppState, session: &Session, cycle: Cycle) -> Result<bool, String> {
     // Verify the destination and reconcile remote revisions before preparing writes.
     session.check(state)?;
-    let info = session.verify().await?;
+    let info = match session.verify().await {
+        Err(e) if e.contains("401") => {
+            let mut guard = session.guard(state)?;
+            state.team.detach(guard.vault()?)?;
+            state.team.set_error("设备授权已失效，已清除本机团队访问。");
+            return Err(e);
+        }
+        other => other?,
+    };
     let supported = info.capabilities.iter().any(|c| c == "teamStreamV1");
+    state.team.metrics.syncs.fetch_add(1, Ordering::Relaxed);
     let role = info.role.clone();
-    {
+    let modern = info.workspace.is_object();
+    let unchanged = modern
+        && state.team.status.lock().is_ok_and(|s| {
+            s.connected
+                && s.workspace["device"] == info.workspace["device"]
+                && s.workspace["directory"] == info.workspace["directory"]
+                && s.workspace["members"].as_array().map(|m| {
+                    m.iter()
+                        .map(|v| (&v["id"], &v["name"], &v["role"]))
+                        .collect::<Vec<_>>()
+                }) == info.workspace["members"].as_array().map(|m| {
+                    m.iter()
+                        .map(|v| (&v["id"], &v["name"], &v["role"]))
+                        .collect::<Vec<_>>()
+                })
+                && s.workspace["cursor"] == info.workspace["cursor"]
+        });
+    let workspace = info.workspace.clone();
+    let current = unchanged
+        && state.team.last_event_id() >= workspace["cursor"].as_i64().unwrap_or(i64::MAX)
+        && state.team.accounts.lock().is_ok_and(|rows| {
+            workspace["directory"].as_object().is_some_and(|d| {
+                rows.len() == d.len() && rows.iter().all(|a| d.contains_key(&a.remote_id))
+            })
+        });
+    if current || (cycle == Cycle::Usage && supported && !modern) {
         let _guard = session.guard(state)?;
         state.team.set_team_info(&info);
-        if cycle == Cycle::Usage && supported {
-            state.team.mark_connected();
-            return Ok(true);
+        if current {
+            // Repeated observations refresh the timestamp without a new event.
+            if let Ok(mut rows) = state.team.accounts.lock() {
+                for row in rows.iter_mut() {
+                    let Some(v) = workspace["verified"][&row.remote_id].as_i64() else {
+                        continue;
+                    };
+                    if let Some(latest) = row.latest.as_mut().filter(|o| {
+                        o.quota.is_some()
+                            && o.state == "connected"
+                            && Some(v) > o.online_verified_at
+                    }) {
+                        latest.online_verified_at = Some(v);
+                        latest.observed_at = latest.observed_at.max(v);
+                    }
+                }
+            }
         }
+        state.team.mark_connected();
+        if cycle != Cycle::Upload {
+            return Ok(supported);
+        }
+    } else {
+        poll(
+            state,
+            session,
+            info,
+            modern || matches!(cycle, Cycle::Upload | Cycle::Snapshot),
+        )
+        .await?;
     }
-    poll(
-        state,
-        session,
-        info,
-        matches!(cycle, Cycle::Upload | Cycle::Snapshot),
-    )
-    .await?;
     if cycle == Cycle::Upload && role != "viewer" {
         let shares = {
             let mut inner = session.guard(state)?;
             let mut shares = state.team.shares(&inner.vault()?.book.accounts);
+            if modern {
+                state.team.review_shares(
+                    &mut shares,
+                    &inner.vault()?.book.accounts,
+                    &workspace,
+                    &role,
+                );
+            } else {
+                let known = state.team.accounts_snapshot();
+                // Older servers have no account-level ACL or directory preview.
+                shares.retain_mut(|s| {
+                    let Some(row) = known.iter().find(|r| r.remote_id == s.remote_id) else {
+                        return false;
+                    };
+                    s.secret = None;
+                    s.identity_key = None;
+                    s.label.clone_from(&row.label);
+                    s.plan.clone_from(&row.plan);
+                    s.observation = None;
+                    true
+                });
+            }
             if role == "operator" {
                 let known = state.team.accounts_snapshot();
                 shares.retain_mut(|share| {
@@ -489,6 +565,11 @@ async fn upload(
     }
     // The server accepts at most 500 observations and 256 KiB per request.
     for chunk in observations.chunks(100) {
+        state
+            .team
+            .metrics
+            .reports
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
         session.check(state)?;
         let batch = ObservationBatch {
             observations: chunk.to_vec(),
@@ -588,7 +669,8 @@ async fn poll(
             state.team.mark_connected();
             return Ok(());
         }
-        config.auto_import
+        !info.workspace.is_object()
+            && config.auto_import
             && !matches!(info.role.as_str(), "viewer" | "operator")
             && state.team.team_key().is_some()
     };
@@ -597,6 +679,7 @@ async fn poll(
     } else {
         format!("{base}/v1/accounts")
     };
+    state.team.metrics.snapshots.fetch_add(1, Ordering::Relaxed);
     let accounts_response = client
         .get(accounts_url)
         .bearer_auth(token)
@@ -771,25 +854,8 @@ async fn poll(
     Ok(())
 }
 
-struct PendingUpdate {
-    local_id: Uuid,
-    remote_id: String,
-    identity_key: String,
-    account: model::Account,
-    revision: u64,
-    key_version: u32,
-    fingerprint: String,
-}
-
-struct PendingCreate {
-    remote_id: String,
-    identity_key: String,
-    account: model::Account,
-    revision: u64,
-    key_version: u32,
-    fingerprint: String,
-}
-
+// Only compare existing personal accounts. A team record never becomes
+// a personal account or silently changes one during reconciliation.
 fn auto_import(
     state: &AppState,
     config: &TeamConfig,
@@ -814,8 +880,6 @@ fn auto_import(
             Some((link.remote_id.clone(), local_id.parse::<Uuid>().ok()?))
         })
         .collect();
-    let mut updates = Vec::new();
-    let mut creates: Vec<PendingCreate> = Vec::new();
     let mut notices: Vec<String> = Vec::new();
     for account in remote {
         let Some(identity_key) = account.identity_key.clone() else {
@@ -900,24 +964,9 @@ fn auto_import(
                     );
                     continue;
                 }
-                match bundle.to_account(local_account.info.number.clone(), Some(local_account)) {
-                    Ok(updated) => {
-                        let fingerprint = SecretBundle::from_account(&updated)
-                            .fingerprint()
-                            .unwrap_or_default();
-                        state.team.clear_conflict(local_account.info.id);
-                        updates.push(PendingUpdate {
-                            local_id: local_account.info.id,
-                            remote_id: account.remote_id.clone(),
-                            identity_key: link.identity_key.clone(),
-                            account: updated,
-                            revision: account.revision,
-                            key_version: account.key_version.unwrap_or(key.version),
-                            fingerprint,
-                        });
-                    }
-                    Err(error) => notices.push(error),
-                }
+                state
+                    .team
+                    .record_conflict(local_account.info.id, account.clone(), "team_changed");
             }
             (Some(local_account), None) => {
                 if account.has_secret {
@@ -979,94 +1028,13 @@ fn auto_import(
                     state.team.clear_conflict(local_account.info.id);
                 }
             }
-            (None, _) => {
-                // A link without a local account means the user deleted it;
-                // do not resurrect deleted accounts from the team snapshot.
-                if let Some(deleted) = local_id {
-                    state.team.clear_conflict(deleted);
-                }
-                if local_id.is_some() || !account.has_secret {
-                    continue;
-                }
-                let bundle = match decrypt_remote(&key, config, account) {
-                    Ok(bundle) => bundle,
-                    Err(error) => {
-                        notices.push(error);
-                        continue;
-                    }
-                };
-                match bundle.to_account(next_number(local, &creates), None) {
-                    Ok(created) => {
-                        let fingerprint = SecretBundle::from_account(&created)
-                            .fingerprint()
-                            .unwrap_or_default();
-                        creates.push(PendingCreate {
-                            remote_id: account.remote_id.clone(),
-                            identity_key,
-                            account: created,
-                            revision: account.revision,
-                            key_version: account.key_version.unwrap_or(key.version),
-                            fingerprint,
-                        });
-                    }
-                    Err(error) => notices.push(error),
-                }
-            }
+            (None, _) => {}
         }
     }
-    if updates.is_empty() && creates.is_empty() {
-        let notice = if notices.is_empty() {
-            None
-        } else {
-            Some(notices.join(" "))
-        };
-        return (false, notice);
-    }
-    let mut book = vault.book.clone();
-    for update in &updates {
-        if let Some(row) = book
-            .accounts
-            .iter_mut()
-            .find(|row| row.info.id == update.local_id)
-        {
-            *row = update.account.clone();
-        }
-    }
-    book.accounts
-        .extend(creates.iter().map(|create| create.account.clone()));
-    if let Err(error) = vault.commit(&state.path, book) {
-        return (false, Some(error));
-    }
-    // Background imports must not extend the user's idle lock timer.
-    for update in updates {
-        state.team.record_link(
-            update.local_id,
-            update.remote_id,
-            update.revision,
-            update.key_version,
-            update.identity_key,
-            update.fingerprint,
-        );
-    }
-    for create in creates {
-        state.team.record_link(
-            create.account.info.id,
-            create.remote_id,
-            create.revision,
-            create.key_version,
-            create.identity_key,
-            create.fingerprint,
-        );
-    }
-    let notice = if notices.is_empty() {
-        None
-    } else {
-        Some(notices.join(" "))
-    };
-    (true, notice)
+    (false, (!notices.is_empty()).then(|| notices.join(" ")))
 }
 
-fn decrypt_remote(
+pub(super) fn decrypt_remote(
     key: &TeamKey,
     config: &TeamConfig,
     account: &AccountView,
@@ -1085,34 +1053,6 @@ fn decrypt_remote(
         version,
         envelope,
     )
-}
-
-fn next_number(accounts: &[model::Account], pending: &[PendingCreate]) -> String {
-    let mut used: HashSet<String> = accounts
-        .iter()
-        .map(|account| account.info.number.to_ascii_lowercase())
-        .collect();
-    used.extend(
-        pending
-            .iter()
-            .map(|create| create.account.info.number.to_ascii_lowercase()),
-    );
-    let max = accounts
-        .iter()
-        .map(|account| &account.info.number)
-        .chain(pending.iter().map(|create| &create.account.info.number))
-        .filter_map(|number| number.parse::<u64>().ok())
-        .max()
-        .unwrap_or(0);
-    let mut next = max.saturating_add(1).max(1);
-    for _ in 0..10_000 {
-        let candidate = format!("{next:03}");
-        if !used.contains(&candidate.to_ascii_lowercase()) {
-            return candidate;
-        }
-        next = next.saturating_add(1);
-    }
-    format!("T{}", model::now())
 }
 
 async fn read_account(response: reqwest::Response) -> Result<AccountView, String> {
@@ -1736,7 +1676,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_import_creates_a_linked_account_from_the_encrypted_bundle() {
+    fn directory_entries_never_enter_personal_storage() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path(), Vec::new());
         let key = enable_team(&state, true);
@@ -1745,34 +1685,19 @@ mod tests {
         let (changed, notice) = auto_import(
             &state,
             &state.team.config(),
-            &[remote.clone()],
+            &[remote],
             state.guard().unwrap().vault().unwrap(),
         );
-        assert!(changed);
-        assert!(notice.is_none());
-        let book = {
-            let inner = state.guard().unwrap();
-            inner.current.as_ref().unwrap().book.clone()
-        };
-        assert_eq!(book.accounts.len(), 1);
-        let imported = &book.accounts[0];
-        assert_eq!(imported.info.email, "alice@example.com");
-        assert_eq!(imported.password.as_str(), "secret-password");
-        assert_eq!(imported.totp.as_str(), "GEZDGNBVGY3TQOJQ");
-        assert_eq!(imported.info.notes, "团队备注");
-        assert!(imported.link.is_none());
-        let link = state.team.links();
-        let saved = link.get(&imported.info.id.to_string()).unwrap();
-        assert_eq!(saved.remote_id, remote.remote_id);
-        assert_eq!(saved.revision, 1);
-        assert!(!saved.fingerprint.is_empty());
-        let mut metadata = remote.clone();
-        metadata.secret = None;
-        state.team.cache_account(metadata);
-        let shares = state.team.shares(&book.accounts);
-        assert_eq!(shares.len(), 1);
-        assert!(shares[0].secret.is_none());
-        assert!(shares[0].observation.is_none());
+        assert!(!changed && notice.is_none());
+        assert!(state
+            .guard()
+            .unwrap()
+            .vault()
+            .unwrap()
+            .book
+            .accounts
+            .is_empty());
+        assert!(state.team.links().is_empty());
     }
 
     fn saved_config(state: &AppState) -> crate::team::TeamConfigInput {

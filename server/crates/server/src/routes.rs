@@ -28,6 +28,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .route("/v1/team", get(team))
+        .route("/v1/workspace", post(crate::workspace::act))
         .merge(crate::invites::routes())
         .route("/v1/me", patch(update_profile))
         .route("/v1/me/usage", axum::routing::put(update_usage))
@@ -100,6 +101,9 @@ async fn member_info(
     let mut info = db::team_info(&state.pool, &user.team_id, &user.id)
         .await?
         .ok_or_else(|| ApiError::not_found("团队不存在。"))?;
+    info.workspace = crate::workspace::snapshot(&state.pool, user).await?;
+    info.usage
+        .retain(|mark| info.workspace["directory"].get(&mark.account_id).is_some());
     if needs_legacy_ids(headers) && !info.usage.is_empty() {
         let aliases = db::legacy_status_ids(&state.pool, &user.team_id, &user.id).await?;
         for mark in &mut info.usage {
@@ -152,21 +156,36 @@ async fn update_usage(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn allow_credential_client(headers: &HeaderMap) -> Result<(), ApiError> {
+    // The old desktop client persists everything it receives. The database
+    // access policy applies independently of this compatibility safeguard.
+    if headers
+        .get("user-agent")
+        .is_some_and(|v| v.as_bytes().starts_with(b"AccountDesk/"))
+        && !headers.contains_key("x-account-desk-workspace")
+    {
+        return Err(ApiError::bad_request("请升级客户端后按需访问团队凭据。"));
+    }
+    Ok(())
+}
+
 async fn account_secrets(
     user: AuthUser,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Json(ids): Json<Vec<String>>,
 ) -> Result<Json<Vec<AccountView>>, ApiError> {
     user.require_member()?;
+    allow_credential_client(&headers)?;
     if ids.is_empty() || ids.len() > 100 {
         return Err(ApiError::bad_request("请指定 1 至 100 个账号。"));
     }
     for id in &ids {
         validate_remote_id(id).map_err(ApiError::bad_request)?;
     }
-    Ok(Json(
-        db::selected_accounts(&state.pool, &user.team_id, &user.id, &ids).await?,
-    ))
+    let mut rows = db::selected_accounts(&state.pool, &user.team_id, &user.id, &ids).await?;
+    crate::workspace::filter_accounts(&state.pool, &user, &mut rows).await?;
+    Ok(Json(rows))
 }
 
 #[derive(Deserialize)]
@@ -183,12 +202,11 @@ async fn list_accounts(
     let include_secret = query.include.as_deref() == Some("secret");
     if include_secret {
         user.require_member()?;
+        allow_credential_client(&headers)?;
     }
     let mut accounts =
         db::list_accounts(&state.pool, &user.team_id, include_secret, Some(&user.id)).await?;
-    for account in &mut accounts {
-        account.can_delete = user.can_manage() || (account.can_delete && user.role == "member");
-    }
+    crate::workspace::filter_accounts(&state.pool, &user, &mut accounts).await?;
     if !include_secret && needs_legacy_ids(&headers) {
         let aliases = db::legacy_status_ids(&state.pool, &user.team_id, &user.id).await?;
         for row in &mut accounts {
@@ -239,15 +257,7 @@ async fn create_account(
         key_version: request.key_version,
         secret: request.secret,
     };
-    let (view, _) = db::create_account(
-        &state.pool,
-        &user.team_id,
-        &user.id,
-        &user.name,
-        &request,
-        now_seconds(),
-    )
-    .await?;
+    let (view, _) = db::create_account(&state.pool, &user, &request, now_seconds()).await?;
     state.publish(&user.team_id, Change::Events);
     Ok((StatusCode::CREATED, Json(view)))
 }
@@ -293,15 +303,8 @@ async fn update_account(
             "keyVersion 变更必须同时提供新的加密凭据。",
         ));
     }
-    let (view, _) = db::update_account(
-        &state.pool,
-        &user.team_id,
-        &user.id,
-        &remote_id,
-        &request,
-        now_seconds(),
-    )
-    .await?;
+    let (view, _) =
+        db::update_account(&state.pool, &user, &remote_id, &request, now_seconds()).await?;
     state.publish(&user.team_id, Change::Events);
     Ok(Json(view))
 }
@@ -343,15 +346,7 @@ async fn post_observations(
     for observation in &batch.observations {
         validate_observation(observation, now).map_err(ApiError::bad_request)?;
     }
-    let events = db::insert_observations(
-        &state.pool,
-        &user.team_id,
-        &user.id,
-        &user.name,
-        &batch.observations,
-        now,
-    )
-    .await?;
+    let events = db::insert_observations(&state.pool, &user, &batch.observations, now).await?;
     if !events.is_empty() {
         state.publish(&user.team_id, Change::Events);
     }
@@ -371,7 +366,8 @@ async fn list_events(
 ) -> Result<Json<Vec<EventView>>, ApiError> {
     let since = query.since.unwrap_or(0).max(0);
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
-    let events = db::list_events(&state.pool, &user.team_id, since, limit).await?;
+    let mut events = db::list_events(&state.pool, &user.team_id, since, limit).await?;
+    crate::workspace::redact(&state.pool, &user, &mut events).await?;
     Ok(Json(events))
 }
 
@@ -441,7 +437,10 @@ async fn stream_events(
                     .id(floor.to_string())
                     .data("{}")));
             }
-            let rows = db::list_events(&state.pool, &user.team_id, after, 200)
+            let mut rows = db::list_events(&state.pool, &user.team_id, after, 200)
+                .await
+                .ok()?;
+            crate::workspace::redact(&state.pool, &user, &mut rows)
                 .await
                 .ok()?;
             let wait = rows.len() < 200;

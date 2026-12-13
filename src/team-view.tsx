@@ -12,6 +12,7 @@ import { Button, Modal, Pill } from './ui';
 import { observationStatus, usageSummary } from './team-usage';
 import { TeamAdvanced, sharingPreferences } from './team-advanced';
 import { TeamInvites } from './team-invites';
+import { WorkspacePanel } from './team-workspace';
 import './team-view.css';
 
 export interface TeamConfigInput {
@@ -219,7 +220,8 @@ function SetupCard({view, busy, test, openSettings}: {
   </section>;
 }
 
-export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined}: {
+export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined, changed}: {
+  changed:()=>void;
   joined: () => void;
   view?: TeamView; accounts?: Account[]; now: number; busy: string;
   refresh: () => void; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
@@ -235,13 +237,15 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
   const roles:Record<string,string> = {viewer:'观察者',operator:'状态协作员',member:'成员',admin:'管理员',owner:'所有者'};
   const linkedRemotes = new Set(accounts.map(account => account.team?.remoteId).filter(Boolean));
   const [deleting, setDeleting] = useState<TeamAccount | null>(null);
+  const [clearAccess,setClearAccess]=useState(false);
+  const [clearError,setClearError]=useState('');
   const ready = team.enabled && team.configured;
   const status = !team.enabled ? {label: '未启用', tone: 'neutral'}
     : !team.configured ? {label: '待配置', tone: 'warm'}
     : team.connected ? {label: '已连接', tone: 'good'} : {label: '未连接', tone: 'bad'};
   return <div className="team-view">
     <header className="page-heading team-page-heading"><div className="page-emblem"><Users size={22}/></div>
-      <div><h1>团队</h1><p>查看团队共享的账号状态、额度与新增动态。启用自动导入后，账号凭据以端到端密文同步，服务器无法解密。</p></div>
+      <div><h1>团队</h1><p>管理成员、认领和共享范围。团队目录与个人账号库分开保存。</p></div>
       <div className="page-actions">
         <TeamInvites key={team.teamId} team={team} joined={joined}/>
         <Button onClick={openSettings}><Settings2 size={16}/> 团队设置</Button>
@@ -269,6 +273,17 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
       {team.lastError && <p className="team-status-error" role="alert"><CircleAlert size={15}/><span>{team.lastError}{team.retryAt ? ` · 预计 ${formatDate(team.retryAt,true)} 重试` : ''}</span></p>}
     </section>
 
+    {team.configured && !team.workspace && <div className="ws-actions">
+      <Button onClick={()=>setClearAccess(true)}>仅清除本机访问</Button>
+      {clearAccess && <Modal title="清除本机访问" close={()=>setClearAccess(false)}>
+        <div className="modal-body">
+          <p>清除本机团队密钥、令牌和关联，保留个人账号。服务器成员身份仍有效。如需正式退组，请恢复连接或联系管理员。</p>
+          {clearError&&<p role="alert">{clearError}</p>}
+          <Button kind="danger" onClick={()=>void invoke('workspace_action',{action:{kind:'detach'}})
+            .then(()=>{setClearAccess(false);changed();}).catch(e=>setClearError(String(e)))}>确认清除本机访问</Button>
+        </div>
+      </Modal>}
+    </div>}
     {!ready && <SetupCard view={team} busy={busy} test={test} openSettings={openSettings}/>}
 
     {ready && team.conflicts.length > 0 && <section className="team-panel team-conflicts" aria-label="凭据冲突">
@@ -288,7 +303,7 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
             <small>{local ? `${local.number} · ` : ''}团队版本修订 {conflict.remoteRevision}</small>
             {updateKey && <span role="alert">团队密钥已更新至 v{conflict.remoteKeyVersion}，本机为 v{team.keyVersion}。请在设置中更新团队密钥和版本后重试。</span>}</div>
           <div className="team-conflict-actions">
-            <Button disabled={!!busy || pending || updateKey || !team.autoImport} title={team.autoImport ? undefined : '请先启用自动导入完整账号'} onClick={() => resolveConflict(conflict, 'team')}>
+            <Button disabled={!!busy || pending || updateKey || !team.autoImport} title={team.autoImport ? undefined : '请先启用按需访问团队凭据'} onClick={() => resolveConflict(conflict, 'team')}>
               采用团队版本</Button>
             <Button kind="primary" disabled={!!busy || pending || updateKey || !team.shareAll || !team.uploadSecrets}
               title={team.shareAll && team.uploadSecrets ? undefined : '请先启用共享全部账号和发送加密凭据'}
@@ -299,7 +314,11 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
       })}</ul>
     </section>}
 
-    {ready && <div className="team-board">
+    {ready && team.workspace && <WorkspacePanel key={team.teamId} team={team} accounts={accounts} now={now} changed={changed}
+      detail={account=><ul className="team-account-list"><TeamAccountRow account={account} team={team}
+        numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}
+        onDelete={()=>setDeleting(account)}/></ul>}/>}
+    {ready && !team.workspace && <div className="team-board">
       <section className="team-panel team-shared" aria-label="共享账号">
         <div className="team-panel-heading"><div><h2>共享账号 <span>{team.accounts.length}</span></h2>
           <p>按团队记录计数，含 {team.accounts.filter(row => row.hasSecret).length} 条加密凭据和 {team.accounts.filter(row => !row.hasSecret).length} 条仅状态记录。{team.usageSupported && '登录标记保留到成员下次切换。'}</p></div></div>
@@ -548,7 +567,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
     </TeamAdvanced>
 
     {importConsentRequired && <div className="team-consent">
-      <p role="alert">{sending && '未排除账号的完整邮箱、密码、TOTP、备注和标签等将加密上传。持有团队密钥且有权限的成员可导入。'}{receiving && '团队共享的完整账号将解密保存到本机。'}请确认团队成员可信，并妥善保管团队密钥。</p>
+      <p role="alert">{sending && '在团队页确认发布后，所选账号的邮箱、密码、TOTP、备注和标签会加密上传。'}{receiving && '凭据仅在授权后按需读取，目录不会自动写入个人库。'}请确认团队成员可信，并妥善保管团队密钥。</p>
       <label className="checkbox-text"><input type="checkbox" checked={importConsent} disabled={working}
         onChange={event => setImportConsent(event.target.checked)}/>我理解并同意所选的凭据共享范围</label>
     </div>}

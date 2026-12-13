@@ -76,6 +76,12 @@ async function fixture() {
       short:0, cards:0, network:'401 Unauthorized'},
     {email: 'haven@example.com', manualPlan:'free', manualStatus:'available', purchase:-34},
   ];
+  // Same export on independent synthetic machines, with isolated CLI homes.
+  const cohort = mode==='team-live-fixture' && process.env.QA_TEAM_ACCOUNT_IDS ? JSON.parse(process.env.QA_TEAM_ACCOUNT_IDS) : null;
+  if(cohort){
+    scenarios[4].plan='plus';
+    while(scenarios.length<cohort.length)scenarios.push({...scenarios[0],email:'cohort'+scenarios.length+'@example.com'});
+  }
   const day = (offset) => {
     const date = new Date();
     date.setDate(date.getDate() + offset);
@@ -143,7 +149,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
           [now - 2 * 3600 + 60, 0, shortReset, 95, weekReset]];
       }
     }
-    accounts.push({id:randomUUID(),number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
+    accounts.push({id:cohort?.[index]??randomUUID(),number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
       previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
       rebindDate:'',renewalDate:settings.renewal === undefined ? '' : day(settings.renewal),
       ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
@@ -438,29 +444,11 @@ if (mode === 'team-live') {
   const status = page.getByRole('region',{name:'团队同步状态'});
   await status.getByText('Team',{exact:true}).waitFor({timeout:30000});
   await status.getByText('成员 Alice',{exact:true}).waitFor();
-  const shared = page.getByRole('region',{name:'共享账号'});
-  const liveRow = shared.locator('li.team-account').filter({hasText:'l***@example.com'});
-  await liveRow.waitFor({timeout:30000});
-  await liveRow.getByText('加密凭据',{exact:true}).waitFor();
-  await liveRow.getByText('已在本机',{exact:true}).waitFor();
-  await navigation.getByRole('button',{name:'账号枢纽'}).click();
-  await heading('账号枢纽').waitFor();
-  await page.getByRole('region',{name:'账号列表',exact:true}).getByText('live@example.com',{exact:true}).waitFor({timeout:30000});
-  await button('查看 001 详情').click();
-  const detail = page.getByRole('dialog',{name:'账号详情'});
-  await detail.getByText('live@example.com',{exact:true}).first().waitFor();
-  await detail.getByRole('button',{name:'显示密码'}).click();
-  await detail.getByText('live-password',{exact:true}).waitFor();
-  await detail.getByRole('button',{name:'关闭',exact:true}).click();
-  await navigation.getByRole('button',{name:'团队',exact:true}).click();
-  await heading('团队').waitFor();
-  await liveRow.waitFor({timeout:30000});
-  await liveRow.getByRole('button',{name:'从团队删除',exact:true}).click();
-  const deleteDialog = page.getByRole('dialog',{name:'从团队删除账号'});
-  await deleteDialog.getByRole('button',{name:'从团队删除',exact:true}).click();
-  await liveRow.waitFor({state:'detached',timeout:30000});
-  await page.screenshot({path:join(output,'team-live.png')});
-  console.log('PASS: real Funnel server delivered, imported and deleted a shared account');
+  await page.locator('.ws-cards button').first().waitFor({timeout:30000});
+  const snap=await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+  assert(snap.team.accounts.some(a=>a.hasSecret));
+  assert(!snap.accounts.some(a=>a.email==='live@example.com'));
+  console.log('PASS: live directory remains separate from personal accounts');
   await browser.close();
   process.exit(0);
 }
@@ -483,7 +471,7 @@ if (mode === 'team') {
   await conflicts.waitFor({state:'detached',timeout:20000});
   await page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
   await heading('账号枢纽').waitFor();
-  await page.getByRole('region',{name:'账号列表',exact:true}).getByText('imported@example.com',{exact:true}).waitFor({timeout:30000});
+  assert(!(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'))).accounts.some(row=>row.email==='imported@example.com'));
   await button('查看 GPT-001 详情').click();
   const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
   await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
@@ -496,19 +484,13 @@ if (mode === 'team') {
   await atlasDetail.getByRole('button',{name:'显示密码'}).click();
   await atlasDetail.getByText('team-conflict-password',{exact:true}).waitFor();
   await atlasDetail.getByRole('button',{name:'关闭',exact:true}).click();
-  await button('查看 001 详情').click();
-  const importedDetail = page.getByRole('dialog',{name:'账号详情'});
-  await importedDetail.getByText('imported@example.com',{exact:true}).first().waitFor();
-  await importedDetail.getByRole('button',{name:'显示密码'}).click();
-  await importedDetail.getByText('imported-password',{exact:true}).waitFor();
-  await importedDetail.getByRole('button',{name:'关闭',exact:true}).click();
   await navigation.getByRole('button',{name:'设置',exact:true}).click();
   const settings = page.getByRole('region',{name:'团队同步',exact:true});
   const advanced = settings.locator('details.team-advanced');
   assert.equal(await advanced.getAttribute('open'),null);
   assert.equal(await settings.getByRole('switch',{name:'发送加密凭据'}).count(),0);
   await advanced.getByText('高级设置',{exact:true}).click();
-  for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','自动导入完整账号']) {
+  for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','按需访问团队凭据']) {
     assert(await advanced.getByRole('switch',{name:label,exact:true}).isChecked());
   }
   await advanced.getByText('排除账号',{exact:true}).waitFor();
@@ -517,7 +499,7 @@ if (mode === 'team') {
   await advanced.getByText('高级设置',{exact:true}).click();
   await advanced.getByText('高级设置',{exact:true}).click();
   assert(!await advanced.getByRole('switch',{name:'发送加密凭据'}).isChecked());
-  assert(await advanced.getByRole('switch',{name:'自动导入完整账号'}).isChecked());
+  assert(await advanced.getByRole('switch',{name:'按需访问团队凭据'}).isChecked());
   const teamId = settings.getByLabel('团队 ID',{exact:true});
   const originalId = await teamId.inputValue();
   await teamId.fill('11111111-1111-4111-8111-111111111112');
@@ -530,12 +512,7 @@ if (mode === 'team') {
   await settings.getByText('团队显示名已更新。',{exact:true}).waitFor();
   await navigation.getByRole('button',{name:'团队',exact:true}).click();
   await page.getByText('成员 QA Member',{exact:true}).waitFor();
-  const owned = page.getByRole('region',{name:'共享账号'}).locator('li.team-account')
-    .filter({hasText:'l***@example.com'});
-  await owned.getByText('共享者 QA Member',{exact:true}).waitFor();
-  await owned.getByRole('button',{name:'从团队删除'}).click();
-  await page.getByRole('dialog',{name:'从团队删除账号'}).getByRole('button',{name:'从团队删除'}).click();
-  await owned.waitFor({state:'detached'});
+  assert(!(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'))).accounts.some(row=>row.email==='imported@example.com'));
   await screenshot('team-sync.png');
   await navigation.getByRole('button',{name:'设置',exact:true}).click();
   await settings.getByRole('switch',{name:/启用团队同步/}).uncheck();
@@ -557,19 +534,19 @@ if (mode === 'team') {
     assert.equal(requests.includes(secret), false, `team request leaked ${secret}`);
   }
   assert.equal(requests.includes('/v1/accounts'), true);
-  assert.equal(requests.includes('/v1/observations'), true);
+  assert.equal(requests.includes('/v1/observations'), false);
   assert.equal(requests.includes('include=secret'), false);
   assert(requests.includes('/v1/accounts/secrets'));
   assert(!requests.includes('/v1/me/usage'), 'cancelling a confirmation must not publish a selection');
-  assert.equal(requests.includes('ciphertext'), true);
+  assert.equal(requests.includes('ciphertext'), false);
   const records = requests.trim().split('\n').map(line => JSON.parse(line)).filter(row => row.path.startsWith('/v1/'));
   assert.equal(records[0].path, '/v1/team');
   assert(records.some(row => row.method === 'PATCH' && row.path === '/v1/me'));
-  assert(records.some(row => row.method === 'DELETE'));
+  assert(!records.some(row => row.method === 'DELETE'));
   const observations = records.filter(row => row.path === '/v1/observations').flatMap(row => JSON.parse(row.body).observations);
   assert.equal(new Set(observations.map(row => JSON.stringify(row))).size, observations.length);
-  assert(observations.length > 0 && observations.every(item => item.state !== 'unreachable'));
-  console.log('PASS: encrypted sync, import, conflict resolution, team settings, rename, deletion and disable');
+  assert.equal(observations.length,0);
+  console.log('PASS: legacy metadata, no automatic imports or uploads, conflict, settings, rename and disable');
   await browser.close();
   process.exit(0);
 }
