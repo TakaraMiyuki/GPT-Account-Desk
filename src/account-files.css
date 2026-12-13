@@ -55,6 +55,11 @@ dialog.studio-editor {width:min(920px,calc(100vw - 42px));}
 .edit-sheets h3 {font:650 18px var(--display);color:#293b50;letter-spacing:-.035em;}
 .edit-sheets .field-grid {gap:12px 15px;}
 .edit-sheets .field>input,.edit-sheets .field textarea,.edit-sheets .select-wrap {background:#f8fafc;}
+.edit-sheets .field-with-icon {min-width:0;}
+.edit-sheets .field-with-icon input {min-width:0;background:#f8fafc;padding-right:42px;}
+.edit-sheets .field-with-icon input::-ms-reveal {display:none;}
+.edit-sheets .field-with-icon button {right:5px;width:30px;height:30px;border-radius:6px;color:#526176;}
+.edit-sheets .field-with-icon button:is(:hover,[aria-pressed=true]):not(:disabled) {background:var(--accent-soft);color:var(--accent);}
 /* A batch moves from source copy to a checked manifest. */
 
 dialog.intake-modal {width:min(820px,calc(100vw - 44px));height:fit-content;max-height:calc(100dvh - 48px);}

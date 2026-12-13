@@ -38,6 +38,7 @@ import './workspace.css';
 import './inner-pages.css';
 import './account-files.css';
 import './monitor.css';
+import './night.css';
 import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
 
 const desktop = isTauri();

@@ -133,7 +133,7 @@ function Plot({points, mode, title, pick, axisFormat, step, picked, candleRange,
   const selectable = step ? points.filter(point => !point.endpoint && point.value !== null) : points;
   return <figure className={step ? 'usage-plot market-plot' : 'usage-plot'}>
     <figcaption>{title}{candleRange && <span className="market-averages">
-      {marketAverages.map(({size, color}) => <small key={size} style={{color}}>MA{size}</small>)}
+      {marketAverages.map(({size, color}) => <small key={size} style={{color:`var(--market-ma${size}, ${color})`}}>MA{size}</small>)}
     </span>}{marketGaps.length > 0 && <small className="market-gap-key">未采样</small>}{step && <small className="market-currency">人民币 · CNY</small>}</figcaption>
     <canvas ref={canvas} role="img" aria-label={title} tabIndex={step ? 0 : undefined} onKeyDown={event => {
       if (!step || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;

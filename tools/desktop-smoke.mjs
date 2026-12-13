@@ -592,6 +592,46 @@ const firstNavigation = page.getByRole('navigation',{name:'主要导航'}).getBy
 assert.equal((await firstNavigation.textContent()).trim(),'仪表盘');
 assert.equal(await firstNavigation.getAttribute('aria-current'),'page');
 const localStatus = page.locator('.local-login-status');
+async function checkGripCenter() {
+  const bounds = await page.locator('.drag-indicator').evaluate(node=>{
+    const icon = node.querySelector('svg').getBoundingClientRect();
+    const controls = document.querySelector('.window-controls').getBoundingClientRect();
+    return {
+      offset:icon.left + icon.width / 2 - innerWidth / 2,
+      clearance:controls.left - node.getBoundingClientRect().right,
+    };
+  });
+  assert(Math.abs(bounds.offset) < 1 && bounds.clearance > 0, JSON.stringify(bounds));
+}
+if (mode === 'desktop' || mode === 'compact') {
+  const frame = page.getByRole('banner',{name:'账号簿窗口'});
+  const grip = frame.locator('[data-tauri-drag-region]');
+  await grip.waitFor();
+  const indicator = grip.locator('.drag-indicator');
+  await localStatus.hover();
+  await indicator.evaluate(node=>Promise.all(node.getAnimations().map(animation=>animation.finished)));
+  assert.equal(await indicator.evaluate(node=>getComputedStyle(node).opacity),'0');
+  await grip.hover();
+  await indicator.evaluate(node=>Promise.all(node.getAnimations().map(animation=>animation.finished)));
+  assert.equal(await indicator.evaluate(node=>getComputedStyle(node).opacity),'1');
+  await checkGripCenter();
+  await localStatus.waitFor();
+  const geometry = await frame.evaluate(header=>{
+    const drag = header.querySelector('.window-drag');
+    const controls = [...header.querySelectorAll('.window-controls button')];
+    const hit = node=>{
+      const rect = node.getBoundingClientRect();
+      return document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
+    };
+    return {
+      handle:[drag,...drag.children].every(node=>hit(node)===drag),
+      buttons:controls.every(node=>node.contains(hit(node)) && !node.closest('[data-tauri-drag-region]')),
+      heights:new Set(controls.map(node=>node.offsetHeight)).size,
+      cursor:getComputedStyle(drag).cursor,
+    };
+  });
+  assert.deepEqual(geometry,{handle:true,buttons:true,heights:1,cursor:'grab'});
+}
 if (mode === 'compact' || mode === 'desktop') {
   await localStatus.getByText('点击检测',{exact:true}).waitFor();
   await page.evaluate(()=>{window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));});
@@ -653,6 +693,7 @@ if (mode === 'compact') {
   checkTopmost(false);
   await button('最大化窗口').click();
   await button('还原窗口').waitFor();
+  await checkGripCenter();
   await enter.click();
   await compactSize();
   await page.getByRole('button',{name:'返回完整工作台'}).focus();
@@ -669,6 +710,7 @@ if (mode === 'compact') {
   await expand.click();
   await heading('解锁账号库').waitFor();
   assert.deepEqual(await workspace(),bounds);
+  await checkGripCenter();
   console.log('PASS: native compact sizing and topmost, live quota refresh, account selection, normal/maximized restore, and locked vault');
   await browser.close();
   process.exit(0);
@@ -707,7 +749,7 @@ if (mode === 'update') {
   assert.equal(await panel.getByRole('alert').count(),0);
   const frame = page.getByRole('banner',{name:'账号簿窗口'});
   assert.equal(await frame.locator('[data-tauri-drag-region]').count(),1);
-  assert.equal(await frame.locator('[data-tauri-drag-region]').textContent(),'');
+  assert.match(await frame.locator('[data-tauri-drag-region]').getAttribute('aria-label'),/拖动窗口/);
   await frame.locator('.window-controls').getByText('已解锁',{exact:true}).waitFor();
   assert.equal(await page.getByRole('button',{name:'锁定',exact:true}).count(),0);
   assert.equal(await page.getByRole('button',{name:'锁定账号库',exact:true}).count(),1);
@@ -726,6 +768,7 @@ if (mode === 'update') {
   await panel.getByText('发现新版本 v9.9.9',{exact:true}).waitFor();
   assert.equal(await reminder.count(),0);
   await button('账号枢纽').click();
+  await checkGripCenter();
   await button('新版本 v9.9.9').click();
   await panel.getByRole('button',{name:'更新并重启'}).click();
   await page.getByRole('dialog',{name:'应用更新'}).waitFor();
@@ -760,16 +803,16 @@ if (mode === 'market') {
     const span = el.clientWidth - 91;
     return {observed: 14 + span * .2, internal: 14 + span * .64, trailing: 14 + span * .97};
   });
-  const assertGapShading = async plot => {
+  const assertGapShading = async (plot, expected = [232,235,238,255]) => {
     const pixels = await plot.evaluate((el, positions) => {
       const ctx = el.getContext('2d');
       const ratio = el.width / el.clientWidth;
       const pixel = (x, y) => [...ctx.getImageData(Math.round(x * ratio),Math.round(y * ratio),1,1).data];
       return [pixel(positions.observed,26),pixel(positions.internal,26),pixel(positions.trailing,el.clientHeight - 42)];
     },gapPositions);
-    assert.notDeepEqual(pixels[0],[232,235,238,255]);
-    assert.deepEqual(pixels[1],[232,235,238,255]);
-    assert.deepEqual(pixels[2],[232,235,238,255]);
+    assert.notDeepEqual(pixels[0],expected);
+    assert.deepEqual(pixels[1],expected);
+    assert.deepEqual(pixels[2],expected);
   };
   await assertGapShading(chart);
   await chart.press('ArrowRight');
@@ -788,6 +831,18 @@ if (mode === 'market') {
   await assertGapShading(intraday);
   await intraday.hover({position:{x:gapPositions.trailing,y:100}});
   await page.locator('.usage-chart-caption').getByText(/未采样/).waitFor();
+  await button('设置').click();
+  await button('预览夜间').click();
+  await button('价格监控').click();
+  await button('15 分钟').click();
+  await chart.waitFor();
+  await page.waitForFunction(()=>document.documentElement.dataset.theme==='night');
+  await assertGapShading(chart, [39,50,68,255]);
+  await chart.locator('..').screenshot({path:join(output,'night-market.png'),animations:'disabled'});
+  await button('分时').click();
+  await intraday.waitFor();
+  await assertGapShading(intraday, [39,50,68,255]);
+  console.log('PASS: night palette on candle and intraday charts');
   console.log('PASS: candlestick and intraday views, moving averages, OHLC, and monitored time gaps');
   await browser.close();
   process.exit(0);
@@ -1546,6 +1601,24 @@ await loginBrowser.selectOption('system');
 await button('保存所有设置').click();
 await button('保存所有设置').waitFor({state:'detached'});
 const windowSettings = page.getByRole('region',{name:'外观与窗口'});
+const themeSelect = windowSettings.getByRole('combobox',{name:'界面主题'});
+assert.equal(await themeSelect.inputValue(),'fluent');
+await button('预览夜间').click();
+await page.waitForFunction(()=>getComputedStyle(document.documentElement).colorScheme==='dark');
+assert.equal(await themeSelect.inputValue(),'night');
+assert.equal(await page.evaluate(()=>localStorage.getItem('account-desk.theme')),'night');
+await screenshot('night-settings.png');
+await themeSelect.selectOption('green');
+await page.waitForFunction(()=>document.documentElement.dataset.theme==='green');
+assert.equal(await themeSelect.evaluate(el=>getComputedStyle(el).colorScheme),'light');
+assert.equal(await button('预览玉石绿').getAttribute('aria-pressed'),'true');
+await themeSelect.selectOption('night');
+await page.waitForFunction(()=>document.documentElement.dataset.theme==='night');
+await button('预览极光蓝').click();
+await page.waitForFunction(()=>document.documentElement.dataset.theme==='fluent');
+assert.equal(await themeSelect.evaluate(el=>getComputedStyle(el).colorScheme),'light');
+assert.equal(await themeSelect.inputValue(),'fluent');
+console.log('PASS: night theme, local preference, swatches and switching back to both light themes');
 await windowSettings.getByRole('combobox',{name:'关闭窗口时'}).waitFor();
 assert.equal(await windowSettings.getByRole('switch',{name:/开机自启动/}).count(),1);
 const backupSettings = page.getByRole('region',{name:'加密备份'});
@@ -1939,11 +2012,29 @@ for (const [number,email] of [['GPT-006','batch-first@example.test'],['GPT-007',
     await editCredentials('mock-password','');
   } else {
     await editCredentials('mock----second','JBSWY3DPEHPK3PXP');
+    const toggle = name => editor.getByRole('button',{name,exact:true}).click();
+    await toggle('显示密码');
+    assert.equal(await pass.getAttribute('type'),'text');
+    assert.equal(await seed.getAttribute('type'),'password');
+    await pass.focus();
+    await pass.evaluate(input=>input.setSelectionRange(8,14));
+    await page.keyboard.insertText('edited');
+    await toggle('显示验证器密钥');
+    await toggle('隐藏密码');
+    assert.equal(await pass.getAttribute('type'),'password');
+    assert.equal(await seed.getAttribute('type'),'text');
+    await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+    await editor.getByRole('button',{name:'显示验证器密钥'}).waitFor();
+    assert.equal(await seed.getAttribute('type'),'password');
+    await editor.getByRole('button',{name:'保存账号'}).click();
+    await editCredentials('mock----edited','JBSWY3DPEHPK3PXP');
     await editor.getByLabel('备注',{exact:true}).fill('保留原凭据');
     await editor.getByRole('button',{name:'保存账号'}).click();
-    await editCredentials('mock----second','JBSWY3DPEHPK3PXP');
+    await editCredentials('mock----edited','JBSWY3DPEHPK3PXP');
     await pass.fill('replacement');
+    await toggle('显示验证器密钥');
     await editor.getByLabel('清除已保存密钥',{exact:true}).check();
+    assert(await editor.getByRole('button',{name:'显示验证器密钥'}).isDisabled());
     assert(await seed.isDisabled() && await seed.inputValue()==='');
     await editor.getByRole('button',{name:'保存账号'}).click();
     await editCredentials('replacement','');
