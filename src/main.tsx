@@ -366,7 +366,8 @@ function App() {
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
   async function refresh(ids?: string[], automatic = false) {
-    if (!installReady) {
+    const syncAll = current?.team.enabled && !automatic && !ids;
+    if (!installReady && !syncAll) {
       if (!automatic) setNotice({text: '请先在设置中选择 Codex CLI。', error: true});
       return;
     }
@@ -376,12 +377,27 @@ function App() {
     const started = epoch.current;
     try {
       const checkDesktop = !!current?.team.workspace && !automatic && (!ids || ids.includes(localLogin.accountId ?? ''));
-      const [result, desktopError] = await Promise.all([
-        current?.team.enabled && checkDesktop ? invoke<Snapshot>('snapshot') :
-          invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic}),
-        checkDesktop ? localLogin.refresh() : undefined,
-      ]);
+      const desktopError = checkDesktop ? (installReady ? await localLogin.refresh() : '请先在设置中选择 Codex CLI。') : undefined;
+      if (started !== epoch.current) return;
+      if (syncAll) {
+        try {
+          await syncTeamAndWait();
+        } catch (reason) {
+          if (started === epoch.current) setNotice({text: (desktopError ? '本机额度未更新。' + desktopError + ' ' : '') +
+            '团队同步失败。' + errText(reason), error: true});
+          return;
+        }
+        if (started !== epoch.current) return;
+      }
+      const result = syncAll || checkDesktop ? await invoke<Snapshot>('snapshot') :
+        await invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic});
       if (started !== epoch.current || result.phase !== 'unlocked') return;
+      if (syncAll) {
+        applySnapshot(result);
+        setQuotaNow(seconds());
+        setNotice({text: '团队同步完成。' + (desktopError ? '本机额度未更新。' + desktopError : ''), error: !!desktopError});
+        return;
+      }
       const observations = new Map(result.accounts.map(row => [row.id, row]));
       setBook(latest => latest?.phase !== 'unlocked' ? latest : {...latest, accounts: latest.accounts.map(row => {
         const updated = observations.get(row.id);
@@ -391,7 +407,6 @@ function App() {
             quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
       })});
       setQuotaNow(seconds());
-      if (current?.team.enabled && !ids) void invoke('sync_team_now').catch(()=>{});
       if (!automatic) {
         const paused = result.accounts.filter(row => (!ids || ids.includes(row.id)) &&
           !isManuallyUnavailable(row) && row.observed?.state === 'reauth').length;
@@ -437,10 +452,14 @@ function App() {
     }
   }
 
+  function syncTeamAndWait() {
+    return invoke<TeamView>('sync_team_now', {wait: true});
+  }
+
   function syncTeam() {
-    void run<TeamView>('team-sync', () => invoke('sync_team_now'), result => {
+    void run<TeamView>('team-sync', syncTeamAndWait, result => {
       applyTeam(result);
-      setNotice({text: '已请求立即同步。'});
+      setNotice({text: '团队同步完成。'});
     });
   }
 

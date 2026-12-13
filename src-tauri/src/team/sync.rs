@@ -188,7 +188,15 @@ pub async fn run(app: AppHandle) {
             reconnect = now;
             schedule = Schedule::new(now);
         }
-        let requested = state.team.take_request();
+        // Only requests queued before this cycle can be completed by it.
+        let mut manual = state
+            .team
+            .manual_sync
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        manual.retain(|sender| !sender.is_closed());
+        let requested = state.team.take_request() || !manual.is_empty();
         let dirty = state.team.dirty.swap(false, Ordering::AcqRel);
         if reset && !requested && !state.team.config().enabled {
             continue;
@@ -206,6 +214,9 @@ pub async fn run(app: AppHandle) {
         let session = match Session::start(&state) {
             Ok(session) => session,
             Err(error) => {
+                for sender in manual {
+                    let _ = sender.send(Err(error.clone()));
+                }
                 stream = None;
                 if let Ok(inner) = state.guard() {
                     if inner.current.is_none() || !state.team.config().enabled {
@@ -221,10 +232,17 @@ pub async fn run(app: AppHandle) {
             }
         };
         let result = sync_once(&state, &session, cycle).await;
+        let completion = result.as_ref().map(|_| ()).map_err(Clone::clone);
         {
-            let Ok(_guard) = session.guard(&state) else {
-                let _ = app.emit("team-changed", ());
-                continue;
+            let _guard = match session.guard(&state) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    for sender in manual {
+                        let _ = sender.send(Err(error.clone()));
+                    }
+                    let _ = app.emit("team-changed", ());
+                    continue;
+                }
             };
             let retry_at = match result {
                 Err(error) => {
@@ -256,6 +274,9 @@ pub async fn run(app: AppHandle) {
                 status.retry_at = retry_at;
                 status.sync_ms = Some(now.elapsed().as_millis() as u64);
             }
+        }
+        for sender in manual {
+            let _ = sender.send(completion.clone());
         }
         let _ = app.emit("team-changed", ());
     }

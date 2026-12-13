@@ -21,7 +21,7 @@
   margin: 0 16px 12px;
   padding: 10px 12px;
   border-radius: 10px;
-  background: var(--surface, #f6f8f7);
+  background: var(--panel);
   border: 1px solid var(--line);
 }
 .ws summary {
@@ -95,8 +95,8 @@
 .ws [role='status'] {
   padding: 10px 12px;
   border-radius: 8px;
-  background: #fff4da;
-  color: #785324;
+  background: var(--warm-bg, #fff4da);
+  color: var(--warm, #785324);
 }
 .ws select {
   min-height: 32px;

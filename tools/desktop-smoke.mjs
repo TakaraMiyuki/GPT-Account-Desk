@@ -540,6 +540,35 @@ if (mode === 'team') {
   await page.getByText('成员 QA Member',{exact:true}).waitFor();
   assert(!(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'))).accounts.some(row=>row.email==='imported@example.com'));
   await screenshot('team-sync.png');
+  const mockLog = process.env.TEAM_MOCK_LOG;
+  if (!mockLog) throw new Error('TEAM_MOCK_LOG is required for the team scenario');
+  await navigation.getByRole('button',{name:'账号枢纽'}).click();
+  const refreshAll = button('刷新当前账号与团队');
+  await writeFile(mockLog+'.mode','delayed-error');
+  await refreshAll.click();
+  await page.waitForTimeout(450);
+  assert(await button('检查中…').isDisabled());
+  assert.equal(await page.locator('.toast').filter({hasText:/刷新完成|同步完成/}).count(),0);
+  await page.locator('.toast-error').filter({hasText:'团队同步失败'}).waitFor();
+  await writeFile(mockLog+'.mode','directory');
+  await refreshAll.click();
+  await page.locator('.toast').filter({hasText:'团队同步完成'}).waitFor();
+  await navigation.getByRole('button',{name:'设置',exact:true}).click();
+  await button('预览夜间').click();
+  await navigation.getByRole('button',{name:'账号枢纽'}).click();
+  const summary = page.locator('.ws-hub summary');
+  await summary.click();
+  await page.locator('.ws-tile-info').first().waitFor();
+  const contrast = await summary.evaluate(el => {
+    const lum = color => color.match(/\d+/g).map(Number).reduce((sum,x,i) =>
+      sum+[.2126,.7152,.0722][i]*(x<=10 ? x/3294.6 : ((x/255+.055)/1.055)**2.4),0);
+    const fg = lum(getComputedStyle(el).color);
+    const bg = lum(getComputedStyle(el.closest('.ws-hub')).backgroundColor);
+    return (fg+.05)/(bg+.05);
+  });
+  assert(contrast >= 4.5, 'night directory contrast '+contrast);
+  await screenshot('night-team-hub.png');
+  console.log('PASS: delayed sync failure, successful retry and night team hub contrast',contrast);
   await navigation.getByRole('button',{name:'设置',exact:true}).click();
   await settings.getByRole('switch',{name:/启用团队同步/}).uncheck();
   assert.equal(await advanced.getAttribute('open'),null);
@@ -552,8 +581,6 @@ if (mode === 'team') {
   assert.equal(disabled.team.accounts.length, 0);
   assert(disabled.accounts.some(account => account.email === 'lumen@example.com'));
   assert(!disabled.accounts.some(account => account.team));
-  const mockLog = process.env.TEAM_MOCK_LOG;
-  if (!mockLog) throw new Error('TEAM_MOCK_LOG is required for the team scenario');
   const requests = await readFile(mockLog,'utf8');
   for (const secret of ['mock-login-password','GEZDGNBVGY3TQOJQ','atlas@example.com','用于验证的模拟账号',
     'imported-password','imported@example.com','团队自动导入测试','team-conflict-password','团队冲突版本']) {
@@ -1737,8 +1764,10 @@ assert.equal(await logs.count(),5);
 await button('全部').click();
 await page.getByLabel('筛选账号').selectOption({label:'GPT-003 · poppy@example.com'});
 await logs.filter({hasText:'poppy@example.com'}).first().waitFor();
-assert.equal(await card('Token 消耗').textContent(),'80');
-assert.equal(await logs.count(),2);
+// The 35-token scoped session follows the manual directory assignment to GPT-001.
+// Only the 45 tokens from GPT-003's managed profile should remain here.
+assert.equal(await card('Token 消耗').textContent(),'45');
+assert.equal(await logs.count(),1);
 await page.getByLabel('筛选账号').selectOption('');
 await button('近 30 天').click();
 await card('请求数').filter({hasText:'55'}).waitFor();

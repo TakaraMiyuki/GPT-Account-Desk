@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { createCipheriv, createHash, createHmac, hkdfSync, randomBytes } from 'node:crypto';
 
 const port = Number(process.argv[2] ?? 19762);
@@ -196,6 +196,21 @@ const server = http.createServer((req, res) => {
       return;
     }
     if (url.pathname === '/v1/team') {
+      const scenario = logPath && existsSync(logPath + '.mode') ? readFileSync(logPath + '.mode','utf8') : '';
+      if (scenario === 'delayed-error') {
+        setTimeout(() => res.writeHead(503).end('{}'), 1200);
+        return;
+      }
+      if (scenario === 'directory') {
+        const directory = Object.fromEntries([...accounts.keys()].map((id,index) => [id, {
+          number:index+1, author:team.userId, assignee:null, version:0, level:1,
+          maintenance:false, claims:[], grants:{},
+        }]));
+        res.end(JSON.stringify({...team,role:'viewer',workspace:{
+          device:'qa',time:now,cursor:3,directory,members:[],devices:[],activity:[],audit:[],
+        }}));
+        return;
+      }
       res.end(JSON.stringify(team));
       return;
     }

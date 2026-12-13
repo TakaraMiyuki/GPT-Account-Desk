@@ -1110,7 +1110,8 @@ fn read_rollout_stream(
         let kind = event.kind.as_deref();
         match kind {
             Some("session_meta") => {
-                if !mixed_desktop && data.account_scoped == Some(true) {
+                // Session metadata can fill an unassigned source, never override its owner.
+                if folder_account.is_none() && !mixed_desktop && data.account_scoped == Some(true) {
                     if let Some(user_id) = valid_id_str(data.creator_user_id.as_deref()) {
                         state.account = identities.users.get(user_id).copied().flatten();
                     }

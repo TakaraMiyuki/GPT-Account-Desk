@@ -20,6 +20,44 @@ fn record(id: &str, input: u64, output: u64) -> String {
 }
 
 #[test]
+fn assigned_directory_wins_over_session_creator_on_full_and_incremental_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollout-assigned.jsonl");
+    let [mut source] = source(&dir);
+    source.id = Uuid::from_u128(3);
+    let assigned = Uuid::from_u128(1);
+    let creator = Uuid::from_u128(2);
+    let mut ids = Identities::default();
+    ids.add_user("creator_b", creator);
+    let meta =
+        |user: &str| {
+            serde_json::json!({
+        "type":"session_meta","payload":{"id":"t1","account_scoped":true,"creator_user_id":user}
+    }).to_string() + "\n"
+        };
+    fs::write(&path, meta("creator_b") + &record("a", 100, 1)).unwrap();
+    let scan = |source: &Source, previous| {
+        Index::scan_with_cache(previous, std::slice::from_ref(source), &[], &ids)
+    };
+    let auto = scan(&source, None);
+    assert_eq!(auto.account_totals()[&creator].tokens, 101);
+    source.account_id = Some(assigned);
+    let first = scan(&source, Some(&auto));
+    assert_eq!(first.account_totals()[&assigned].tokens, 101);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all((meta("unknown") + &record("b", 40, 1)).as_bytes())
+        .unwrap();
+    for index in [scan(&source, Some(&first)), scan(&source, None)] {
+        let totals = index.account_totals();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[&assigned].tokens, 142);
+    }
+}
+
+#[test]
 fn rewritten_prefix_with_unchanged_last_record_reassigns_desktop_usage() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rollout-x.jsonl");

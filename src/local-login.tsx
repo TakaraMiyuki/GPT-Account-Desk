@@ -36,7 +36,8 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
     // checks again or switches accounts.
     let paused = false;
     async function check(force = true): Promise<string|undefined> {
-      if (pending.current || (!force && paused)) return;
+      if (pending.current) return force ? '本机检测正在进行，请稍后重试。' : undefined;
+      if (!force && paused) return;
       pending.current = true;
       setChecking(true);
       try {

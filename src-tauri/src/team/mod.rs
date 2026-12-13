@@ -231,6 +231,7 @@ pub struct TeamSync {
     dirty: AtomicBool,
     generation: Mutex<Option<u64>>,
     request: AtomicBool,
+    manual_sync: Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
     storage_failed: AtomicBool,
     usage_lock: tokio::sync::Mutex<()>,
     sent_observations: Mutex<HashMap<String, Vec<u8>>>,
@@ -259,6 +260,7 @@ impl TeamSync {
             dirty: AtomicBool::new(false),
             generation: Mutex::new(None),
             request: AtomicBool::new(false),
+            manual_sync: Mutex::default(),
             storage_failed: AtomicBool::new(false),
             usage_lock: tokio::sync::Mutex::new(()),
             sent_observations: Mutex::default(),
@@ -307,6 +309,9 @@ impl TeamSync {
     // Mutations under AppState::guard invalidate pending network responses.
     pub(crate) fn invalidate(&self) {
         self.epoch.send_modify(|n| *n = n.wrapping_add(1));
+        if let Ok(mut pending) = self.manual_sync.lock() {
+            pending.clear();
+        }
         if let Ok(mut status) = self.status.lock() {
             status.streaming = false;
         }
@@ -1433,11 +1438,34 @@ pub async fn test_team_connection(input: TeamTestInput) -> Result<TeamInfo, Stri
 }
 
 #[tauri::command]
-pub fn sync_team_now(state: State<AppState>) -> Result<TeamView, String> {
-    let mut inner = state.guard()?;
-    inner.expire();
-    inner.vault()?;
-    state.team.request_sync();
+pub async fn sync_team_now(
+    state: State<'_, AppState>,
+    wait: Option<bool>,
+) -> Result<TeamView, String> {
+    if !wait.unwrap_or(false) {
+        let mut inner = state.guard()?;
+        inner.expire();
+        inner.vault()?;
+        state.team.request_sync();
+        return Ok(state.team.view());
+    }
+    let session = sync::Session::start(&state)?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    {
+        let _guard = session.guard(&state)?;
+        state
+            .team
+            .manual_sync
+            .lock()
+            .map_err(|_| "无法请求团队同步。")?
+            .push(sender);
+    }
+    let result = tokio::time::timeout(Duration::from_secs(60), receiver)
+        .await
+        .map_err(|_| "等待团队同步超时，请检查团队状态。")?
+        .map_err(|_| "团队同步已中止，请检查登录和团队设置。")?;
+    result?;
+    let _guard = session.guard(&state)?;
     Ok(state.team.view())
 }
 
