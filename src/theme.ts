@@ -1,9 +1,15 @@
 import { useEffect, useState } from 'react';
 
 const themeKey = 'account-desk.theme';
-export type Theme = 'fluent' | 'green';
+export const themes = [
+  {id: 'fluent', name: '极光蓝'},
+  {id: 'green', name: '玉石绿'},
+  {id: 'night', name: '夜间'},
+] as const;
+export type Theme = typeof themes[number]['id'];
+export const parseTheme = (value: string | null): Theme => themes.find(theme => theme.id === value)?.id ?? 'fluent';
 const readTheme = (): Theme => {
-  try { return localStorage.getItem(themeKey) === 'green' ? 'green' : 'fluent'; }
+  try { return parseTheme(localStorage.getItem(themeKey)); }
   catch { return 'fluent'; }
 };
 

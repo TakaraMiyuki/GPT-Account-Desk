@@ -1,9 +1,5 @@
 import type { UsagePoint } from './usage-charts';
 
-const ink = '#16815e';
-const rise = '#d34036';
-const grid = '#e5eae5';
-const muted = '#64736a';
 export const marketAverages = [{size: 5, color: '#356bc5'}, {size: 10, color: '#b9771a'}, {size: 20, color: '#855ac4'}];
 const intradayTick = new Intl.DateTimeFormat('zh-CN', {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
 const multiDayTick = new Intl.DateTimeFormat('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23'});
@@ -23,6 +19,12 @@ export function drawMarketChart(
   position: (index: number) => number, format: (value: number) => string, picked: string | null,
   candleRange: [number, number] | undefined, gaps: MarketGap[],
 ) {
+  const palette = getComputedStyle(ctx.canvas);
+  const tone = (name: string, fallback: string) => palette.getPropertyValue('--market-' + name).trim() || fallback;
+  const ink = tone('fall', '#16815e');
+  const rise = tone('rise', '#d34036');
+  const grid = tone('grid', '#e5eae5');
+  const muted = tone('axis', '#64736a');
   const {left, right, top, bottom: timeAxis} = marketBounds(width, height);
   const changesTop = timeAxis - 49;
   const bottom = candleRange ? changesTop - 12 : timeAxis;
@@ -48,7 +50,7 @@ export function drawMarketChart(
 
   if (range && range[1] > range[0]) {
     const [start, end] = range;
-    ctx.fillStyle = '#e8ebee';
+    ctx.fillStyle = tone('gap', '#e8ebee');
     for (const gap of gaps) {
       const first = xAt((gap.start - start) / (end - start));
       const last = xAt((gap.end - start) / (end - start));
@@ -132,7 +134,7 @@ export function drawMarketChart(
     for (const {size, color} of marketAverages) {
       let closes: number[] = [];
       let previous: {x: number; y: number} | null = null;
-      ctx.strokeStyle = color;
+      ctx.strokeStyle = tone('ma' + size, color);
       ctx.lineWidth = 1.35;
       for (const [index, point] of points.entries()) {
         if (!point.candle) { closes = []; previous = null; continue; }
@@ -170,7 +172,7 @@ export function drawMarketChart(
     const y = yAt(axisPrice);
     ctx.fillStyle = selected ? '#e6eee9' : ink;
     ctx.beginPath(); ctx.roundRect(right + 2, y - 9, width - right - 5, 18, 3); ctx.fill();
-    ctx.fillStyle = selected ? '#263a30' : '#ffffff';
+    ctx.fillStyle = selected ? '#263a30' : tone('label', '#ffffff');
     ctx.textAlign = 'center';
     ctx.fillText(format(axisPrice), (right + width) / 2, y, width - right - 12);
   }

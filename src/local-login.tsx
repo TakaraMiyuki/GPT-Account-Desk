@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { CircleAlert, Monitor } from 'lucide-react';
+import { CircleAlert, LoaderCircle, Monitor } from 'lucide-react';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { Account, Unlocked } from './domain';
 
@@ -60,7 +60,9 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const title = identity ? identity.email + (account ? '' : ' · 未匹配台账账号') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
   const status = book && executable && <button type="button" className="local-login-status"
     title={`本机 Codex · ${title}。点击检测登录账号及额度，Codex 可能会刷新授权。`} onClick={() => refresh.current()} disabled={switching || checking}>
-    {identity?.quotaError ? <CircleAlert size={13} aria-label="本机额度读取失败"/> : <Monitor size={13}/>} 本机 Codex <span>{label}</span>
+    {checking ? <LoaderCircle className="spin" size={15}/> : identity?.quotaError
+      ? <CircleAlert size={15} aria-label="本机额度读取失败"/> : <Monitor size={15}/>}
+    本机 Codex <span>{label}</span>
   </button>;
   return {accountId: account?.id, status};
 }

@@ -1,0 +1,201 @@
+/* Native controls follow the selected app theme, even on a dark Windows desktop. */
+:root {color-scheme:light;}
+
+/* Shared surfaces and status colours for the night theme. */
+:root[data-theme="night"] {
+  color-scheme:dark;
+  --canvas:#10151f;
+  --paper:#192230;
+  --panel:#151d2a;
+  --subtle:#1e2939;
+  --surface-hover:#243247;
+  --line:#2b3749;
+  --ink:#e6edf7;
+  --display-ink:#f2f6ff;
+  --muted:#a3b1c6;
+  --accent:#92bbff;
+  --accent-hover:#b7d3ff;
+  --accent-soft:#213858;
+  --green-deep:var(--accent);
+  --ring:#92c5ff;
+  --stroke:#3a4960;
+  --good:#76dec0;
+  --good-bg:#153b36;
+  --warm:#f1c57c;
+  --warm-bg:#3a3023;
+  --bad:#ff9d9d;
+  --bad-bg:#43272f;
+  --market-grid:var(--line);
+  --market-axis:var(--muted);
+  --market-gap:#273244;
+  --market-rise:var(--bad);
+  --market-fall:var(--good);
+  --market-label:var(--canvas);
+  --market-ma5:var(--accent);
+  --market-ma10:var(--warm);
+  --market-ma20:#c6a4ff;
+
+  ::selection {background:#34598c;color:#fff;}
+  .window-controls {
+    background:var(--paper);border-color:var(--line);
+    box-shadow:0 2px 5px #0003,0 1px 2px #0002;
+  }
+  .window-frame .window-controls button,.studio-tabs button,.studio-bar .vault-latch {color:#becce0;}
+  .window-frame .window-controls button:hover:not(:disabled) {background:var(--accent-soft);color:var(--accent-hover);}
+  .window-frame .window-controls .window-close:hover:not(:disabled) {background:#be3345;color:white;}
+  .window-frame .local-badge {color:var(--muted);}
+  .local-badge i {background:var(--good);}
+  .drag-indicator {color:#9cc9ff;background:linear-gradient(90deg,transparent,#274469 40% 60%,transparent);}
+  .drag-indicator::before,.drag-indicator::after {background:#679ce0;}
+  .studio-tabs button[aria-current=page] {color:var(--accent);}
+  .studio-tabs small,.search-box kbd {background:#2a384c;color:#c2d0e2;border-color:var(--stroke);}
+  .device-hero p,.device-status,.path-info small {color:var(--muted);}
+  .theme-samples button {border-color:#445675;}
+  .theme-samples button[aria-pressed=true] {outline-color:var(--accent);}
+  .gate {background:var(--canvas);}
+  .gate-actions button,.pinned-credential h1,.launch-copy h1 .title-dot {color:var(--accent);}
+  .pinned-credential-value {background:var(--paper);color:var(--ink);}
+
+  /* Controls, selection and validation. */
+  .button-primary,.id-file-content .connection-actions .button-primary {
+    color:#0c1b32;background:var(--accent);border-color:transparent;
+  }
+  .button-primary:hover:not(:disabled),.id-file-content .connection-actions .button-primary:hover:not(:disabled) {
+    background:var(--accent-hover);color:#0c1b32;
+  }
+  .button-secondary,[data-page=review] .review-action .button-secondary:first-child {
+    color:var(--ink);background:var(--paper);border-color:var(--stroke);
+  }
+  .button-secondary:hover:not(:disabled),.button-ghost:hover:not(:disabled),
+  .search-box button:hover,.detail-col button:hover,.field-with-icon button:hover,.drag-grip:hover {
+    background:var(--surface-hover);color:var(--accent-hover);border-color:var(--stroke);
+  }
+  .field,.checkbox-text,.small-modal-body,.pinned-credential-item>span {color:#c4d1e4;}
+  .search-box,.field input:not([type=checkbox]),.field textarea,.filter-select select,.select-wrap select,
+  .value-podium select,.edit-sheets .field-with-icon input,.edit-sheets .select-wrap {
+    background:var(--canvas);border-color:var(--stroke);color:var(--ink);
+  }
+  .search-box:focus-within,.field input:not([type=checkbox]):focus,.field textarea:focus {border-color:var(--ring);}
+  .field input:not([type=checkbox]):disabled {background:var(--subtle);color:var(--muted);}
+  .field input::placeholder,.field textarea::placeholder,.search-box input::placeholder,
+  .edit-sheets .field-with-icon button,.field-with-icon button,.search-box button,
+  .filter-select svg,.select-wrap svg,.sort-button,.detail-col button,.drag-grip {color:var(--muted);}
+  input[type=checkbox] {accent-color:var(--accent);}
+  .filter-active select,.detailed-filters-active summary,.bulk-bar {background:var(--accent-soft);color:var(--ink);border-color:var(--stroke);}
+  :is(.horizon-switch,.view-switch,.usage-switch) {background:var(--subtle);}
+  :is(.horizon-switch,.view-switch,.usage-switch) button {color:var(--muted);}
+  :is(.horizon-switch,.view-switch,.usage-switch) button[aria-pressed=true] {background:#334868;color:#dceaff;}
+  .text-good,.pool-health-score[data-tone=good],.intake-manifest svg,.settings-team .team-form-note,
+  .connection-panel .login-progress,.pool-reset-delta b {color:var(--good);}
+  .text-warm,.pool-health-score[data-tone=warm],.price-warning,.connection-panel .connection-note,
+  .intake-report .import-preview :is(ul,button),.quota-history {color:var(--warm);}
+  .text-bad,.pool-health-score[data-tone=bad],.form-error,.id-file-content .form-error,.detail-footer .delete-button {color:var(--bad);}
+  .tone-neutral {background:var(--subtle);color:#cbd6e6;}
+  .tone-purple {background:#352d50;color:#d2baff;}
+  .tone-blue,.quota-use-badge {background:var(--accent-soft);color:var(--accent-hover);}
+  .tone-good,.toast,.local-login-badge,.team-test-result {background:var(--good-bg);color:var(--good);border-color:#305a53;}
+  .tone-warm,.price-source-tag,.settings-team .team-consent {background:var(--warm-bg);color:var(--warm);border-color:#705736;}
+  .tone-bad,.toast-error,.detail-footer .delete-button:hover,.team-status-error {background:var(--bad-bg);color:var(--bad);border-color:#72404b;}
+  .team-test-result span {color:var(--good);}
+  .loading,.empty h3,.confirm-email,.form-section h3,.detail-section h4,.detail-identity p {color:var(--ink);}
+
+  /* Dashboard. Keep the artwork on the access pass intact. */
+  [data-page=pool] .launch-scene::before {
+    background:radial-gradient(ellipse at 73% 54%,#295a8c66,transparent 41%),radial-gradient(ellipse at 90% 43%,#5d518039,transparent 35%);
+  }
+  .launch-copy h1,.launch-scene .pool-counts strong,.forecast-value {color:var(--display-ink);}
+  .launch-copy>p,.product-signature,.pool-counts>div,.exhibit-controls,.forecast-detail,
+  .forecast-legend,.forecast-legend small,.horizon-stops button,.pool-preview-status,.pool-grade-scale span {color:var(--muted);}
+  .pass-arrow,.exhibit-controls button {color:var(--ink);background:#223046;border-color:var(--stroke);}
+  .pass-arrow:hover,.exhibit-controls button:hover {background:#354967;}
+  .launch-scene .pool-counts>div+div,.pool-grade-scale span,.pool-resets li button {border-color:var(--edge);}
+  .horizon-chart line {stroke:var(--stroke);}
+  .horizon-chart circle {fill:var(--canvas);}
+  .horizon-stops button[aria-pressed=true],.pool-grade-scale span[data-active=true],.pool-plan-name strong::before {color:var(--accent);}
+  .pool-capacity-week {--instrument:var(--good);}
+  .pool-gauge,.race-track,.quota-line progress,.quota-line progress::-webkit-progress-bar {background:var(--line);}
+  .quota-line progress::-webkit-progress-value {background:#62c6af;}
+  .quota-line progress.quota-warm::-webkit-progress-value {background:var(--warm);}
+  .quota-line progress.quota-low::-webkit-progress-value {background:var(--bad);}
+  .pool-resets li button:hover,.pool-plan summary:hover,.pool-plan-detail {background:var(--subtle);}
+  .pool-resets li button[aria-pressed=true] {background:var(--accent-soft);border-color:var(--accent);}
+  .pool-resets li[data-kind=global] button,.radar-primary[data-state=overdue] {background:var(--warm-bg);border-color:#806742;}
+  .pool-resets li[data-kind=global] button:is(:hover,[aria-pressed=true]) {background:#55462f;border-color:var(--warm);}
+  .radar-forecast {background:var(--good-bg);border-color:var(--good);}
+  .radar-day {background:var(--line);}
+  button.radar-day,.radar-day[data-type=regular],.radar-legend i[data-type=regular] {background:#62bda5;}
+  .radar-day[data-type=both] {background:linear-gradient(135deg,#62bda5 50%,var(--reset-gold) 50%);}
+  button.radar-day:is(:hover,[aria-pressed=true]) {outline-color:var(--ink);}
+
+  /* Accounts, ranking and receipts. Preserve the hue of each plan. */
+  th,.usage-table th {color:var(--muted);background:var(--panel);border-color:var(--edge);}
+  td {color:#c7d3e5;border-color:var(--edge);}
+  tbody tr:hover,.selected-row,.score-race button:hover {background:var(--surface-hover);}
+  .identity-button,.table-id strong,.quota-meter,.score-race button,.value-podium label {color:var(--ink);}
+  .identity-button:hover strong {color:var(--accent);}
+  .plain-indicator,.table-id small,.quota-empty,.quota-duration,.quota-reset,.score-race small {color:var(--muted);}
+  .table-scroller {scrollbar-color:var(--stroke) transparent;}
+  [data-page=accounts] .table-scroller[data-cards=true] tr[data-row] {
+    background:linear-gradient(115deg,var(--paper),var(--panel));border-color:var(--line);border-left-color:#526e93;
+  }
+  [data-page=accounts] .table-scroller[data-cards=true] tr[data-row]:hover {border-color:#5979a3;}
+  :is(.table-scroller,.value-panel) tr:has(.local-login-badge) {--login-fill:#142f30;--login-edge:#50c5a3;}
+  :is(.table-scroller,.value-panel) tr:has(.local-login-badge):hover {--login-fill:#1b3a3a;}
+  [data-page=accounts] .table-scroller[data-cards=true] tr:has(.local-login-badge) {
+    background:linear-gradient(105deg,var(--login-fill),#192c31);border-color:#27564f;border-left-color:var(--login-edge);
+  }
+  .value-first {background:var(--accent-soft);}
+  .pill[class*="plan-"] {
+    background:color-mix(in srgb,var(--plan-ink) 36%,var(--paper));
+    color:color-mix(in srgb,var(--plan-fill) 85%,var(--plan-ink));
+  }
+  .receipt-outline {
+    --face-fill:color-mix(in srgb,var(--paper) 86%,var(--plan-ink));
+    --face-stroke:color-mix(in srgb,var(--plan-fill) 32%,var(--paper));
+    --stack-fill:color-mix(in srgb,var(--plan-ink) 45%,var(--paper));
+    --stack-stroke:var(--stroke);
+  }
+  .receipt-value strong,.receipt-share,.receipt-metrics dd {color:var(--plan-fill);}
+  .receipt-metrics {border-color:var(--stroke);}
+
+  /* Dialogs, editor, quick import and credentials. */
+  .modal::backdrop,.account-receipt-dialog::backdrop {background:#030810a8;}
+  .modal,dialog.modal>.modal-frame,.dossier-modal .detail-body {background:var(--paper);color:var(--ink);border-color:var(--stroke);}
+  .modal .modal-heading,.modal .modal-footer,.edit-index,.import-preview {background:var(--panel);border-color:var(--line);}
+  .edit-sheets .form-section,.detail-section,.form-section+.form-section,.detail-quota,
+  .dossier-record .connection-title,.dossier-record :is(.connection-panel dl,.details-list)>div {border-color:var(--edge);}
+  .edit-proof,.dossier-pass.detail-identity {
+    color:var(--ink);background:linear-gradient(120deg,#1d2d44,color-mix(in srgb,var(--plan-ink,#3b6096) 45%,#182534));
+    border-color:var(--stroke);box-shadow:0 4px 14px #0002;
+  }
+  .edit-proof small,.edit-index nav button,.dossier-record dt,dt,.connection-title,.connection-panel p,.note-text {color:var(--muted);}
+  .edit-index nav button[aria-current] {color:var(--accent);background:var(--accent-soft);border-color:var(--accent);}
+  .edit-sheets h3,.dossier-record .detail-section h4,.dossier-record dd,dd,.dossier-record .note-text {color:var(--ink);}
+  .credential-item,.connection-panel {background:var(--panel);border-color:var(--edge);}
+  .credential-item .otp-code,.intake-route li[data-complete=true],.import-body code {color:var(--good);}
+  .id-file-content .reset-ticket {background:linear-gradient(110deg,#3c3122,#30281f);color:var(--warm);border-color:#695132;}
+  .reset-ticket-stock,.reset-ticket-dates li {border-color:#685239;}
+  .reset-ticket-stock h4,.reset-card-count,.reset-ticket-dates>span,.reset-ticket-dates summary {color:#f0cf99;}
+
+  /* Usage, charts and market data. */
+  .token-hero,.value-podium {border-color:var(--edge);}
+  .token-readout strong,.flow-inputs button,.flow-core {color:var(--ink);}
+  .token-readout p,.token-readout small,.flow-inputs small {color:var(--muted);}
+  .flow-map {background:radial-gradient(ellipse at center,#243459,transparent 70%);}
+  .flow-inputs button {border-color:var(--stroke);}
+  .flow-inputs button[aria-pressed=true],.flow-core {background:var(--accent-soft);border-color:#5178b0;}
+  .flow-core {box-shadow:3px 3px 0 #344a6e66,0 0 22px #678ff744;}
+  [data-page=usage] .telemetry .stats-grid,.telemetry .model-mix,.telemetry .usage-plot,.market-plot {background:var(--panel);}
+  [data-page=usage] .telemetry .stat-card[aria-pressed=true] {background:var(--accent-soft);border-color:var(--accent);}
+  .usage-dot {background:#284054;}
+  .usage-dot-missing {background:var(--panel);border-color:var(--stroke);}
+  .usage-dot-1 {background:#275875;}
+  .usage-dot-2 {background:#327ea0;}
+  .usage-dot-3 {background:#52aecc;}
+  .usage-dot-4 {background:#84ddec;}
+  .market-gap-key::before {background:var(--market-gap);border-color:var(--stroke);}
+  .market-plot+.usage-chart-caption,.stock-book .offer-ladder button,.merchant-details li {background:var(--paper);}
+  .depth-fill {background:#1b403f;}
+  .stock-book .offer-ladder button:is(:hover,[aria-pressed=true]) .depth-fill {background:#285551;}
+  .merchant-details span,.merchant-details small {color:var(--muted);}
+}

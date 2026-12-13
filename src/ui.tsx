@@ -15,7 +15,7 @@ import {
 import { AccountAvatar } from './account-avatar';
 import { AccessPass } from './access-pass';
 import { QuotaMeter, ResetCard } from './quota-ui';
-import type { Theme } from './theme';
+import { parseTheme, themes, type Theme } from './theme';
 
 export function Brand() {
   return <div className="brand"><div className="brand-symbol"><ProductMark size={34}/></div>
@@ -140,6 +140,34 @@ export function Gate({create, working, error, trusted, onUnlock, onDevice, onRes
   </main>;
 }
 
+function CredentialField({kind, value, disabled, placeholder, onChange}: {
+  kind: 'password' | 'totp'; value: string; disabled: boolean; placeholder: string; onChange: (value: string) => void;
+}) {
+  const [visible, setVisible] = useState(false);
+  const label = kind === 'password' ? '密码' : '验证器密钥';
+  const toggle = (visible ? '隐藏' : '显示') + label;
+  const id = 'edit-' + kind;
+  useEffect(() => {
+    if (!visible) return;
+    const hide = () => setVisible(false);
+    if (disabled) hide();
+    window.addEventListener('blur', hide);
+    return () => window.removeEventListener('blur', hide);
+  }, [visible, disabled]);
+  return <div className={kind === 'password' ? 'field' : 'field span-two'}>
+    <label htmlFor={id}>{label}</label>
+    <span className="field-with-icon">
+      <input id={id} type={visible && !disabled ? 'text' : 'password'} value={value} disabled={disabled}
+        autoComplete={kind === 'password' ? 'new-password' : 'off'} autoCapitalize="off" spellCheck={false}
+        maxLength={kind === 'password' ? 4096 : 256} placeholder={placeholder} onChange={e => onChange(e.target.value)}/>
+      <button type="button" title={toggle} aria-label={toggle} aria-controls={id} aria-pressed={visible}
+        disabled={disabled} onMouseDown={e => e.preventDefault()} onClick={() => setVisible(show => !show)}>
+        {visible ? <EyeOff size={17}/> : <Eye size={17}/>}
+      </button>
+    </span>
+  </div>;
+}
+
 export function Editor({account, vaultGeneration, suggested, onSave, onClose, busy}: {
   account: Account | null; vaultGeneration: number; suggested: string; onSave: (input: AccountInput) => Promise<void>; onClose: () => void; busy: boolean;
 }) {
@@ -233,15 +261,13 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
             onChange={e => setSubscriptionPurchaseTime(e.target.value)}/><small>选填，留空按当天 00:00 计算</small></label>}
         </div></div>
         <div id="edit-chapter-2" data-chapter="2" className="form-section"><h3>登录凭据</h3><div className="field-grid">
-          <label className="field"><span>密码</span><input type="password" autoComplete="new-password" maxLength={4096}
+          <CredentialField kind="password" onChange={setPassword}
             value={removePassword ? '' : password ?? saved?.password ?? ''} disabled={loading || removePassword}
-            onChange={e => setPassword(e.target.value)}
-            placeholder={removePassword ? '保存后清除密码' : source.hasPassword ? '留空保留已保存密码' : '选填'}/></label>
+            placeholder={removePassword ? '保存后清除密码' : source.hasPassword ? '留空保留已保存密码' : '选填'}/>
           <SelectField label="2FA 方式" value={factor} options={factorLabels} onChange={setFactor}/>
-          <label className="field span-two"><span>验证器密钥</span><input type="password" autoComplete="off" maxLength={256}
+          <CredentialField kind="totp" onChange={setTotp}
             value={removeTotp ? '' : totp ?? saved?.totp ?? ''} disabled={loading || removeTotp}
-            onChange={e => setTotp(e.target.value)}
-            placeholder={removeTotp ? '保存后清除密钥' : source.hasTotp ? '留空保留已保存密钥' : '选填 · Base32 密钥'}/></label>
+            placeholder={removeTotp ? '保存后清除密钥' : source.hasTotp ? '留空保留已保存密钥' : '选填 · Base32 密钥'}/>
           {source.hasPassword && <label className="checkbox-text"><input type="checkbox" checked={removePassword} onChange={e => setRemovePassword(e.target.checked)}/> 清除已保存密码</label>}
           {source.hasTotp && <label className="checkbox-text"><input type="checkbox" checked={removeTotp} onChange={e => setRemoveTotp(e.target.checked)}/> 清除已保存密钥</label>}
         </div></div>
@@ -498,16 +524,15 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
     <header className="device-hero"><div><h1>设置</h1><p>这台设备上的 Account Desk</p>
       <div className="device-status"><Monitor size={15}/> Windows <span>·</span> {book.deviceTrusted ? '已信任设备' : '标准解锁'}</div></div>
       <div className="theme-samples" role="group" aria-label="主题预览">
-        <button type="button" aria-label="预览极光蓝" aria-pressed={theme==='fluent'} onClick={()=>setTheme('fluent')}/>
-        <button type="button" aria-label="预览玉石绿" aria-pressed={theme==='green'} onClick={()=>setTheme('green')}/>
+        {themes.map(({id, name}) => <button key={id} type="button" data-swatch={id} title={name}
+          aria-label={`预览${name}`} aria-pressed={theme===id} onClick={()=>setTheme(id)}/>)}
       </div></header>
 
     <div className="preferences-body"><section id="pref-0" className="settings-card" aria-label="外观与窗口">
       <div className="settings-heading"><div className="section-icon"><Monitor size={19}/></div><h3>外观与窗口</h3></div>
       <label className="settings-row"><span>界面主题</span><span className="select-wrap">
-        <select value={theme} onChange={event => setTheme(event.target.value === 'green' ? 'green' : 'fluent')}>
-          <option value="fluent">极光蓝</option>
-          <option value="green">玉石绿</option>
+        <select value={theme} onChange={event => setTheme(parseTheme(event.target.value))}>
+          {themes.map(({id, name}) => <option key={id} value={id}>{name}</option>)}
         </select><ChevronDown size={14}/></span></label>
       <WindowSetting busy={!!busy}/>
       <StartupSetting busy={!!busy}/>
