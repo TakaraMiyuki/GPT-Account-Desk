@@ -145,6 +145,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       link = {profile,email:settings.email,online:false,observation:{state:'connected',checkedAt:old,
         lastSuccessAt:old,onlineVerifiedAt:old,email:settings.email,plan:'unknown',detail:null,
         quota:{status:'unknown',windows:[],resetCards:null,nextCardExpiry:null}}};
+      // Simulate an earlier authorization rejection without a background profile scan.
+      if (mode === 'team-fixture' && settings.revoked) link.observation.state = 'reauth';
       if (mode === 'fixture' && index === 0) {
         link.observation.state = 'unreachable';
         link.observation.checkedAt = now - 901;
