@@ -334,7 +334,7 @@ function App() {
   const active = accounts.find(account => account.id === activeId) ?? null;
   const editingAccount = accounts.find(account => account.id === editing) ?? null;
   const attention = useMemo(() => (current?.accounts ?? []).filter(needsAttention), [current]);
-  const totalLinked = accounts.filter(row => (row.linkProfile || row.id === localLogin.accountId) && !isManuallyUnavailable(row)).length;
+  const totalLinked = accounts.filter(row => row.linkProfile && row.observed && row.observed.state !== 'reauth' && !isManuallyUnavailable(row)).length;
   const [quotaNow, setQuotaNow] = useState(seconds);
   const previousQuotaAccounts = useRef(new Map<string, Account>());
   const [usedAt, setUsedAt] = useState<ReadonlyMap<string, number>>(new Map());
@@ -374,7 +374,7 @@ function App() {
     setRefreshing(true);
     const started = epoch.current;
     try {
-      const checkDesktop = !automatic && (!ids || ids.includes(localLogin.accountId ?? ''));
+      const checkDesktop = !!current?.team.workspace && !automatic && (!ids || ids.includes(localLogin.accountId ?? ''));
       const [result, desktopError] = await Promise.all([
         current?.team.enabled && checkDesktop ? invoke<Snapshot>('snapshot') :
           invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic}),
@@ -385,13 +385,24 @@ function App() {
       setBook(latest => latest?.phase !== 'unlocked' ? latest : {...latest, accounts: latest.accounts.map(row => {
         const updated = observations.get(row.id);
         return updated?.linkProfile && row.linkProfile === updated.linkProfile && updated.observed &&
-          row.observed && updated.observed.checkedAt >= row.observed.checkedAt
-          ? {...row, observed: updated.observed, quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
+          row.observed && (updated.observed.state === 'reauth' || updated.observed.checkedAt >= row.observed.checkedAt)
+          ? {...row, observed: updated.observed, reviewConfirmed: updated.reviewConfirmed,
+            quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
       })});
       setQuotaNow(seconds());
       if (current?.team.enabled && !ids) void invoke('sync_team_now').catch(()=>{});
-      if (!automatic) setNotice(desktopError ? {text: '本机额度未更新。' + desktopError, error: true}
-        : {text: 'Codex 刷新完成，可在详情查看结果。'});
+      if (!automatic) {
+        const paused = result.accounts.filter(row => (!ids || ids.includes(row.id)) &&
+          !isManuallyUnavailable(row) && row.observed?.state === 'reauth').length;
+        const failed = result.accounts.filter(row => (!ids || ids.includes(row.id)) && row.linkProfile &&
+          !isManuallyUnavailable(row) && row.observed?.state === 'unreachable').length;
+        const message = [
+          desktopError ? '本机额度未更新。'+desktopError : '',
+          failed ? `${failed} 个账号检查失败，请在详情查看原因。` : '',
+          paused ? `有 ${paused} 个账号需重新登录，已暂停刷新。请在详情中重新连接。` : '',
+        ].join('');
+        setNotice({text: message || 'Codex 刷新完成，可在详情查看结果。', error: !!desktopError || failed > 0});
+      }
     } catch (reason) {
       if (!automatic && started === epoch.current) setNotice({text: errText(reason), error: true});
     } finally {
@@ -487,7 +498,8 @@ function App() {
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
       const age = now - observation.checkedAt;
       if (age < 60) return false;
-      return observation.state === 'unreachable' || !observation.quota || age >= refreshMinutes * 60 ||
+      if (observation.state === 'unreachable') return age >= Math.max(15, refreshMinutes) * 60;
+      return !observation.quota || age >= refreshMinutes * 60 ||
         observation.quota.windows.some(window => window.resetsAt &&
           window.resetsAt > (observation.onlineVerifiedAt ?? 0) && window.resetsAt <= now);
     }).map(row => row.id);
@@ -957,7 +969,8 @@ function App() {
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
       inspect={input => quickImport(input, false)} commit={(input, options) => quickImport(input, true, options)}
       updateBatch={updateImportBatch}/>}
-    {editing !== null && <Editor key={editing} account={editingAccount} suggested={suggested} onSave={save} onClose={() => setEditing(null)} busy={!!busy}/>}
+    {editing !== null && <Editor key={editing} account={editingAccount} vaultGeneration={current.vaultGeneration}
+      suggested={suggested} onSave={save} onClose={() => setEditing(null)} busy={!!busy}/>}
     {(confirmation === 'remove' || confirmation === 'disconnect') && active && <Modal title={confirmation === 'remove' ? '删除账号' : '断开 Codex'} close={() => setConfirmation(null)}>
       <div className="modal-body small-modal-body"><p>{confirmation === 'remove' ? '将永久删除以下账号记录及已保存的凭据。' : '断开后，此账号将停止 Codex 状态检查。'}</p>
         <strong className="confirm-email">{active.email}</strong></div>

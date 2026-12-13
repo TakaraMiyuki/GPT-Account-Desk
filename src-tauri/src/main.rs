@@ -27,6 +27,7 @@ use model::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -75,6 +76,7 @@ struct AppState {
     device_token: PathBuf,
     inner: Mutex<Inner>,
     codex_jobs: tokio::sync::Mutex<()>,
+    desktop_job: tokio::sync::Mutex<()>,
     login_attempt: Mutex<Option<PendingLogin>>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
     usage_scan: Mutex<()>,
@@ -134,6 +136,7 @@ impl AppState {
                 codex_exe,
             }),
             codex_jobs: tokio::sync::Mutex::new(()),
+            desktop_job: tokio::sync::Mutex::new(()),
             login_attempt: Mutex::new(None),
             usage_cache: Mutex::new(None),
             usage_scan: Mutex::new(()),
@@ -230,6 +233,14 @@ impl AppState {
         }
     }
 
+    // This guard outlives a vault lock/unlock or a remounted title bar. Managed
+    // profiles have their own directories and do not use the desktop login.
+    fn reserve_desktop(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, &'static str> {
+        self.desktop_job
+            .try_lock()
+            .map_err(|_| "本机 Codex 正在检测登录或切换账号，请稍后再试。")
+    }
+
     fn profile(&self, id: Uuid) -> PathBuf {
         self.profiles.join(id.to_string())
     }
@@ -290,7 +301,10 @@ fn desktop_account<'a>(accounts: &'a [Account], id: &codex::Identity) -> Option<
         || row.is_manually_unavailable()
         || row.link.as_ref().is_some_and(|link| {
             !link.email.eq_ignore_ascii_case(&id.email)
-                || matches!(link.observation.state, ConnectionState::IdentityMismatch)
+                || matches!(
+                    link.observation.state,
+                    ConnectionState::IdentityMismatch | ConnectionState::Reauth
+                )
         })
     {
         return None;
@@ -315,7 +329,7 @@ async fn local_codex_identity(
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<Option<Value>, String> {
-    let _desktop = state.team.desktop_lock.lock().await;
+    let _desktop = state.reserve_desktop()?;
     let (executable, generation) = {
         let mut inner = state.guard()?;
         inner.vault()?;
@@ -401,6 +415,15 @@ async fn local_codex_identity(
                     state.team.account_changed();
                     let _ = app.emit("team-changed", ());
                 }
+            }
+            Err(reason @ (codex::Failure::IdentityChanged | codex::Failure::Auth)) => {
+                state.team.metrics.failure(&reason, true);
+                team::workspace::schedule(&app, &state, "uncertain", None);
+                // Do not return the initial identity as a verified desktop login.
+                return Ok(Some(json!({
+                    "identityChanged": true,
+                    "quotaError": codex::Failure::IdentityChanged.message()
+                })));
             }
             Err(reason) => {
                 state.team.metrics.failure(&reason, true);
@@ -761,6 +784,28 @@ fn save_account_filters(state: State<AppState>, filters: AccountFilters) -> Resu
         vault.commit(&state.path, book)?;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn read_editor_credentials(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    id: Uuid,
+    vault_generation: u64,
+    edit_version: String,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("请在主窗口编辑账号。".into());
+    }
+    let mut inner = state.guard()?;
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let account = get_account(&vault.book.accounts, id)?;
+    vault.check_edit_version(account, Some(&edit_version))?;
+    // Keep credentials out of snapshots, including the import receipt.
+    Ok(json!({"password": account.password.as_str(), "totp": account.totp.as_str()}))
 }
 
 #[tauri::command]
@@ -1259,12 +1304,12 @@ async fn refresh_accounts(
                 {
                     return None;
                 }
-                if automatic.unwrap_or(false)
-                    && (matches!(
-                        link.observation.state,
-                        ConnectionState::Reauth | ConnectionState::IdentityMismatch
-                    ) || time.saturating_sub(link.observation.checked_at) < 60)
-                {
+                if !codex::refresh_allowed(
+                    &link.observation,
+                    automatic.unwrap_or(false),
+                    time,
+                    vault.book.settings.auto_refresh_minutes,
+                ) {
                     return None;
                 }
                 Some((row.info.id, row.info.email.clone(), link.clone()))
@@ -1278,9 +1323,10 @@ async fn refresh_accounts(
     );
     let mut connections = connections.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut results = std::collections::HashMap::new();
+    let mut results = HashMap::new();
     loop {
-        while tasks.len() < 5 {
+        // Each CLI also opens several connections for workspace and model discovery.
+        while tasks.len() < 3 {
             let Some((id, email, link)) = connections.next() else {
                 break;
             };
@@ -1301,23 +1347,35 @@ async fn refresh_accounts(
         let Some(result) = tasks.join_next().await else {
             break;
         };
-        {
-            let mut inner = state.guard()?;
-            inner.expire();
-            if inner.generation != generation {
-                return Err(LOCKED.into());
-            }
-        }
         let (id, email, profile, observation) = result.map_err(|_| "Codex 检查进程中断。")?;
+        let rejected = matches!(observation.state, ConnectionState::Reauth);
         results.insert(id, (email, profile, observation));
+        let mut inner = state.guard()?;
+        inner.expire();
+        if inner.generation != generation {
+            return Err(LOCKED.into());
+        }
+        // A later lock discards the rest of this batch. Persist a confirmed
+        // rejection now, while the original vault session is still valid.
+        if rejected {
+            commit_refresh_results(&state, inner.vault()?, std::mem::take(&mut results))?;
+        }
     }
     let mut inner = state.guard()?;
     inner.expire();
     if inner.generation != generation {
         return Err(LOCKED.into());
     }
+    commit_refresh_results(&state, inner.vault()?, results)?;
+    Ok(state.view(&inner))
+}
+
+fn commit_refresh_results(
+    state: &AppState,
+    vault: &mut Vault,
+    mut results: HashMap<Uuid, (String, Uuid, model::Observation)>,
+) -> Result<(), String> {
     if !results.is_empty() {
-        let vault = inner.vault()?;
         let mut book = vault.book.clone();
         for row in &mut book.accounts {
             let Some((email, profile, observation)) = results.remove(&row.info.id) else {
@@ -1353,7 +1411,7 @@ async fn refresh_accounts(
         vault.commit(&state.path, book)?;
         state.team.account_changed();
     }
-    Ok(state.view(&inner))
+    Ok(())
 }
 
 fn main() {
@@ -1442,6 +1500,7 @@ fn main() {
             remove_account,
             save_settings,
             save_account_filters,
+            read_editor_credentials,
             reveal_password,
             read_totp,
             copy_credential,

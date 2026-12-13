@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { Account, Unlocked } from './domain';
 
 type Identity = {email: string; userId: string | null; quotaError?: string | null};
-type Login = Identity | 'signed-out' | 'unavailable' | 'checking';
+type Login = Identity | 'idle' | 'signed-out' | 'unavailable' | 'changed';
 export const LocalAccount = createContext<string | undefined>(undefined);
 
 function matchAccount(accounts: Account[], identity: Identity) {
@@ -20,60 +20,66 @@ function matchAccount(accounts: Account[], identity: Identity) {
 export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const generation = book?.vaultGeneration;
   const executable = book?.codexPath;
-  const [login, setLogin] = useState<Login>('checking');
-  const refresh = useRef<() => Promise<string | undefined>>(async () => undefined);
+  const [login, setLogin] = useState<Login>('idle');
+  const refresh = useRef<() => Promise<string|undefined>>(async()=>undefined);
+  const teamDevice = book?.team.enabled && (book.team.shareUsage || book.team.shareAll)
+    && book.team.role !== 'viewer' && book.team.accounts.length ? book.team.workspace?.device : undefined;
+  const pending = useRef(false);
+  const [checking, setChecking] = useState(false);
 
   useEffect(() => {
-    setLogin('checking');
+    setLogin('idle');
     if (generation === undefined || !executable || switching) return;
     let active = true;
-    let pending: Promise<string | undefined> | undefined;
-    let lastCheck = 0;
-    async function read(force: boolean) {
-      lastCheck = Date.now();
+    // The standalone title bar is manual. A connected team observes only this
+    // desktop. Stop automatic retries on a failed authorization until a user
+    // checks again or switches accounts.
+    let paused = false;
+    async function check(force = true): Promise<string|undefined> {
+      if (pending.current || (!force && paused)) return;
+      pending.current = true;
+      setChecking(true);
       try {
-        const identity = await invoke<Identity | null>('local_codex_identity', {force});
-        if (active) setLogin(identity ?? 'signed-out');
-        return identity?.quotaError ?? undefined;
+        const result = await invoke<Identity | {identityChanged:true;quotaError:string} | null>('local_codex_identity', {force});
+        if (!active) return;
+        const changed = result && 'identityChanged' in result;
+        setLogin(changed ? 'changed' : result ?? 'signed-out');
+        paused = !!result?.quotaError;
+        return result?.quotaError ?? undefined;
       } catch (error) {
         if (active) setLogin('unavailable');
+        paused = true;
         return String(error);
+      } finally {
+        pending.current = false;
+        setChecking(false);
       }
     }
-    function check(force = false) {
-      return pending ??= read(force).finally(() => { pending = undefined; });
-    }
-    function onVisible() {
-      if (!document.hidden && Date.now() - lastCheck >= 2000) void check();
-    }
-    refresh.current = () => check(true);
-    void check();
-    const timer = window.setInterval(() => { void check(); }, 60_000);
-    window.addEventListener('focus', onVisible);
-    document.addEventListener('visibilitychange', onVisible);
+    refresh.current = check;
+    const timer = teamDevice ? window.setInterval(()=>void check(false),60_000) : undefined;
+    if (teamDevice) void check(false);
     return () => {
       active = false;
-      refresh.current = async () => undefined;
       window.clearInterval(timer);
-      window.removeEventListener('focus', onVisible);
-      document.removeEventListener('visibilitychange', onVisible);
+      refresh.current = async()=>undefined;
     };
-  }, [generation, executable, switching, book?.team.workspace?.device, !!book?.team.accounts.length]);
+  }, [generation, executable, switching, teamDevice]);
 
-  const identity = book && executable && !switching && typeof login === 'object' ? login : null;
+  const identity = book && executable && !switching && !checking && typeof login === 'object' ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
-  const label = switching ? '正在切换账号' : identity ? account?.number ?? identity.email
-    : login === 'signed-out' ? '未登录 ChatGPT' : login === 'unavailable' ? '读取失败' : '检测中…';
+  const label = switching ? '正在切换账号' : checking ? '检测中…' : identity ? account?.number ?? identity.email
+    : login === 'idle' ? '点击检测' : login === 'signed-out' ? '未登录 ChatGPT'
+    : login === 'changed' ? '登录已变化，请重新检测' : '读取失败';
   const title = identity ? identity.email + (account ? '' : ' · 未匹配台账账号') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
   const status = book && executable && <button type="button" className="local-login-status"
-    title={`本机 Codex · ${title}。点击重新检测`} onClick={() => refresh.current()} disabled={switching}>
+    title={`本机 Codex · ${title}。点击检测登录账号及额度，Codex 可能会刷新授权。`} onClick={() => refresh.current()} disabled={switching || checking}>
     {identity?.quotaError ? <CircleAlert size={13} aria-label="本机额度读取失败"/> : <Monitor size={13}/>} 本机 Codex <span>{label}</span>
   </button>;
-  return {accountId: account?.id, status, refresh: () => refresh.current()};
+  return {accountId: account?.id, status, refresh:()=>refresh.current()};
 }
 
 export function LocalLoginBadge({account}: {account: Account}) {
   return useContext(LocalAccount) === account.id
-    ? <span className="local-login-badge" title="本机 Codex 当前登录的账号">本机登录</span>
+    ? <span className="local-login-badge" title="上次检测到的本机 Codex 账号">本机登录</span>
     : null;
 }

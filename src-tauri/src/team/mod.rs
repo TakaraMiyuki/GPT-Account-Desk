@@ -215,7 +215,6 @@ pub(crate) struct ShareSecret {
 
 pub struct TeamSync {
     pub metrics: workspace::Metrics,
-    pub desktop_lock: tokio::sync::Mutex<()>,
     pub desktop_id: Mutex<Option<Uuid>>,
     data_dir: PathBuf,
     config: Mutex<TeamConfig>,
@@ -243,7 +242,6 @@ impl TeamSync {
             .unwrap_or_default();
         Self {
             metrics: Default::default(),
-            desktop_lock: Default::default(),
             desktop_id: Default::default(),
             data_dir: directory.to_owned(),
             config: Mutex::new(config),

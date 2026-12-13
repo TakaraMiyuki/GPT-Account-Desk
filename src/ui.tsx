@@ -51,7 +51,7 @@ export function RebindPill({account}: {account: Account}) {
 
 export function ConnectionPill({account}: {account: Account}) {
   const status = connectionState(account);
-  if (account.teamQuotaSource || (!account.linkProfile && status)) {
+  if (status !== 'reauth' && (account.teamQuotaSource || (!account.linkProfile && status))) {
     return <span className="plain-indicator"><i />{account.teamQuotaSource ? '团队额度' : '本机额度'}</span>;
   }
   if (!status) return <span className="plain-indicator"><i />未连接</span>;
@@ -141,11 +141,14 @@ export function Gate({create, working, error, trusted, onUnlock, onDevice, onRes
   </main>;
 }
 
-export function Editor({account, suggested, onSave, onClose, busy}: {
-  account: Account | null; suggested: string; onSave: (input: AccountInput) => Promise<void>; onClose: () => void; busy: boolean;
+export function Editor({account, vaultGeneration, suggested, onSave, onClose, busy}: {
+  account: Account | null; vaultGeneration: number; suggested: string; onSave: (input: AccountInput) => Promise<void>; onClose: () => void; busy: boolean;
 }) {
   // Keep the version of the form, even if a team refresh replaces the prop.
-  const [editVersion] = useState(account?.editVersion);
+  const [source] = useState(() => ({
+    id: account?.id ?? null, editVersion: account?.editVersion, vaultGeneration,
+    hasPassword: !!account?.hasPassword, hasTotp: !!account?.hasTotp,
+  }));
   const [number, setNumber] = useState(account?.number ?? suggested);
   const [email, setEmail] = useState(account?.email ?? '');
   const [previousEmail, setPreviousEmail] = useState(account?.previousEmail ?? '');
@@ -158,21 +161,36 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
   const [factor, setFactor] = useState(account?.twoFactor ?? 'unknown');
   const [notes, setNotes] = useState(account?.notes ?? '');
   const [tags, setTags] = useState(account?.tags.join('，') ?? '');
-  const [password, setPassword] = useState('');
-  const [totp, setTotp] = useState('');
+  const [saved, setSaved] = useState<{password: string; totp: string}>();
+  const [password, setPassword] = useState<string>();
+  const [totp, setTotp] = useState<string>();
   const [removePassword, setRemovePassword] = useState(false);
   const [removeTotp, setRemoveTotp] = useState(false);
   const [error, setError] = useState('');
+  const needsCredentials = source.hasPassword || source.hasTotp;
+  const loading = needsCredentials && !saved;
+
+  useEffect(() => {
+    if (!needsCredentials) return;
+    let active = true;
+    const {id, editVersion, vaultGeneration} = source;
+    invoke<{password: string; totp: string}>('read_editor_credentials', {id, editVersion, vaultGeneration})
+      .then(value => { if (active) setSaved(value); })
+      .catch(() => { if (active) setError('无法读取当前账号的凭据，请关闭编辑器后重新打开。'); });
+    return () => { active = false; };
+  }, [source, needsCredentials]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (loading) return;
     setError('');
     try {
       await onSave({
-        id: account?.id ?? null, editVersion, number, email, previousEmail, plan, availability, rebind, rebindDate,
+        id: source.id, editVersion: source.editVersion, number, email, previousEmail, plan, availability, rebind, rebindDate,
         subscriptionPurchaseDate, subscriptionPurchaseTime: subscriptionPurchaseDate ? subscriptionPurchaseTime : '',
         twoFactor: factor, notes, tags: tags.split(/[,，]/), verifiedAt: account?.availability === availability ? account.verifiedAt : null,
-        password: removePassword ? '' : password || undefined, totp: removeTotp ? '' : totp || undefined,
+        password: removePassword ? '' : password && password !== saved?.password ? password : undefined,
+        totp: removeTotp ? '' : totp && totp !== saved?.totp ? totp : undefined,
       });
     } catch (error) { setError(String(error instanceof Error ? error.message : error)); }
   }
@@ -217,14 +235,16 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
         </div></div>
         <div id="edit-chapter-2" data-chapter="2" className="form-section"><h3>登录凭据</h3><div className="field-grid">
           <label className="field"><span>密码</span><input type="password" autoComplete="new-password" maxLength={4096}
-            value={password} disabled={removePassword} onChange={e => setPassword(e.target.value)}
-            placeholder={account?.hasPassword ? '留空保留已保存密码' : '选填'}/></label>
+            value={removePassword ? '' : password ?? saved?.password ?? ''} disabled={loading || removePassword}
+            onChange={e => setPassword(e.target.value)}
+            placeholder={removePassword ? '保存后清除密码' : source.hasPassword ? '留空保留已保存密码' : '选填'}/></label>
           <SelectField label="2FA 方式" value={factor} options={factorLabels} onChange={setFactor}/>
           <label className="field span-two"><span>验证器密钥</span><input type="password" autoComplete="off" maxLength={256}
-            value={totp} disabled={removeTotp} onChange={e => setTotp(e.target.value)}
-            placeholder={account?.hasTotp ? '留空保留已保存密钥' : '选填 · Base32 密钥'}/></label>
-          {account?.hasPassword && <label className="checkbox-text"><input type="checkbox" checked={removePassword} onChange={e => setRemovePassword(e.target.checked)}/> 清除已保存密码</label>}
-          {account?.hasTotp && <label className="checkbox-text"><input type="checkbox" checked={removeTotp} onChange={e => setRemoveTotp(e.target.checked)}/> 清除已保存密钥</label>}
+            value={removeTotp ? '' : totp ?? saved?.totp ?? ''} disabled={loading || removeTotp}
+            onChange={e => setTotp(e.target.value)}
+            placeholder={removeTotp ? '保存后清除密钥' : source.hasTotp ? '留空保留已保存密钥' : '选填 · Base32 密钥'}/></label>
+          {source.hasPassword && <label className="checkbox-text"><input type="checkbox" checked={removePassword} onChange={e => setRemovePassword(e.target.checked)}/> 清除已保存密码</label>}
+          {source.hasTotp && <label className="checkbox-text"><input type="checkbox" checked={removeTotp} onChange={e => setRemoveTotp(e.target.checked)}/> 清除已保存密钥</label>}
         </div></div>
         <div id="edit-chapter-3" data-chapter="3" className="form-section"><h3>标签与备注</h3><div className="field-grid">
           <label className="field span-two"><span>标签</span><input value={tags} onChange={e => setTags(e.target.value)} placeholder="例如「工作，主用」"/></label>
@@ -234,7 +254,7 @@ export function Editor({account, suggested, onSave, onClose, busy}: {
         </div>
       </div>
       <div className="modal-footer"><Button onClick={onClose}>取消</Button>
-        <Button type="submit" kind="primary" disabled={busy}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
+        <Button type="submit" kind="primary" disabled={busy || loading}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
     </form>
   </Modal>;
 }
@@ -337,7 +357,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
 
           </dl>}
           {!unavailable && observation?.detail && <p className="connection-note">{observation.detail}</p>}
-          {!unavailable && !account.teamQuotaSource && observation?.state === 'unreachable' && <p className="connection-note">账号库解锁期间会在约 1 分钟后自动重试。</p>}
+          {!unavailable && !account.teamQuotaSource && observation?.state === 'unreachable' && <p className="connection-note">自动重试至少间隔 15 分钟。网络恢复后可手动刷新。</p>}
           {!unavailable && observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
           {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
@@ -355,7 +375,8 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
             </> : <Button disabled={busyAny || (codexReady && unavailable)} onClick={codexReady ? () => connect(false) : jumpSettings}>
               <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : account.linkProfile ? '重新连接' : '连接 Codex'}
             </Button>}
-            {(desktopLogin || account.linkProfile) && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
+            {account.linkProfile && observation && observation.state !== 'reauth' && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
+            {desktopLogin && !account.linkProfile && !signingIn && <small>点击标题栏「本机 Codex」更新额度</small>}
             {account.linkProfile && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>

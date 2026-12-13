@@ -72,6 +72,14 @@ export function withTeamUsage(accounts: Account[], team: TeamView): Account[] {
         conflict ||
         (account.observed?.onlineVerifiedAt ?? 0) >= report.onlineVerifiedAt) return row;
     const source = report.sourceUser || '团队成员';
+    // A teammate's quota does not restore this device's authorization.
+    if (account.observed?.state === 'reauth') {
+      const local = account.observed;
+      return {...row, teamQuotaSource: source, observed: {
+        ...local, quota: report.quota, onlineVerifiedAt: report.onlineVerifiedAt,
+        detail: (local.detail || '本机需重新登录，请重新连接此账号。') + ' 当前额度来自团队成员 ' + source + '。',
+      }};
+    }
     return {...row, teamQuotaSource: source, observed: {
       state: report.state === 'connected' ? 'connected' : 'unreachable',
       checkedAt: report.observedAt, lastSuccessAt: report.onlineVerifiedAt,

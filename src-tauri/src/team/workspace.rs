@@ -31,10 +31,10 @@ impl Metrics {
             Failure::Auth | Failure::SignedOut => {
                 self.authorization.fetch_add(1, Ordering::Relaxed);
             }
-            Failure::Network => {
+            Failure::Network | Failure::WorkspaceTimeout => {
                 self.connectivity.fetch_add(1, Ordering::Relaxed);
             }
-            Failure::Unsupported => {}
+            Failure::Unsupported | Failure::Request(_) | Failure::IdentityChanged => {}
         }
         if let Ok(mut days) = self.days.lock() {
             let today = model::now() / 86400;
