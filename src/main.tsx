@@ -958,7 +958,8 @@ function App() {
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
       inspect={input => quickImport(input, false)} commit={(input, options) => quickImport(input, true, options)}
       updateBatch={updateImportBatch}/>}
-    {editing !== null && <Editor key={editing} account={editingAccount} suggested={suggested} onSave={save} onClose={() => setEditing(null)} busy={!!busy}/>}
+    {editing !== null && <Editor key={editing} account={editingAccount} vaultGeneration={current.vaultGeneration}
+      suggested={suggested} onSave={save} onClose={() => setEditing(null)} busy={!!busy}/>}
     {(confirmation === 'remove' || confirmation === 'disconnect') && active && <Modal title={confirmation === 'remove' ? '删除账号' : '断开 Codex'} close={() => setConfirmation(null)}>
       <div className="modal-body small-modal-body"><p>{confirmation === 'remove' ? '将永久删除以下账号记录及已保存的凭据。' : '断开后，此账号将停止 Codex 状态检查。'}</p>
         <strong className="confirm-email">{active.email}</strong></div>

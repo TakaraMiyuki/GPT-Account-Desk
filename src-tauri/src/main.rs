@@ -737,6 +737,28 @@ fn save_account_filters(state: State<AppState>, filters: AccountFilters) -> Resu
 }
 
 #[tauri::command]
+fn read_editor_credentials(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    id: Uuid,
+    vault_generation: u64,
+    edit_version: String,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("请在主窗口编辑账号。".into());
+    }
+    let mut inner = state.guard()?;
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let account = get_account(&vault.book.accounts, id)?;
+    vault.check_edit_version(account, Some(&edit_version))?;
+    // Keep credentials out of snapshots, including the import receipt.
+    Ok(json!({"password": account.password.as_str(), "totp": account.totp.as_str()}))
+}
+
+#[tauri::command]
 fn reveal_password(state: State<AppState>, id: Uuid) -> Result<String, String> {
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
@@ -1387,6 +1409,7 @@ fn main() {
             remove_account,
             save_settings,
             save_account_filters,
+            read_editor_credentials,
             reveal_password,
             read_totp,
             copy_credential,

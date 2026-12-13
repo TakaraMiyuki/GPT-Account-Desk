@@ -1876,7 +1876,7 @@ const batchDate = importPanel.getByLabel(/^订阅购买日/);
 await importPanel.getByLabel('导入文本',{exact:true}).fill([
   'batch-first@example.test----mock-password----',
   'atlas@example.com----mock-duplicate----',
-  'batch-second@example.test----mock-password----',
+  'batch-second@example.test----mock----second----otpauth://totp/batch?secret=JBSWY3DPEHPK3PXP',
 ].join('\n'));
 await importButton('检查格式').click();
 await importPanel.getByText('可添加 2 条，跳过 1 条',{exact:true}).waitFor();
@@ -1903,17 +1903,55 @@ await importPanel.getByText('当前编号 GPT-006 至 GPT-007',{exact:true}).wai
 await screenshot('quick-import-batch.png');
 await importButton('完成').click();
 await importPanel.waitFor({state:'hidden'});
+const batchSnapshot = await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+const batchAccount = batchSnapshot.accounts.find(row=>row.email==='batch-second@example.test');
+assert(batchAccount.hasPassword && batchAccount.hasTotp);
+assert(!/mock----second|JBSWY3DPEHPK3PXP/.test(JSON.stringify(batchSnapshot)));
+const readDenied = (vaultGeneration,editVersion) => page.evaluate(args=>
+  window.__TAURI_INTERNALS__.invoke('read_editor_credentials',args).then(()=>false,()=>true),
+  {id:batchAccount.id,vaultGeneration,editVersion});
 await button('锁定账号库').click();
+await page.getByLabel('主密码',{exact:true}).waitFor();
+assert(await readDenied(batchSnapshot.vaultGeneration,batchAccount.editVersion));
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await button('账号枢纽').click();
+assert(await readDenied(batchSnapshot.vaultGeneration,batchAccount.editVersion));
+const newGeneration = await page.evaluate(async()=>(await window.__TAURI_INTERNALS__.invoke('snapshot')).vaultGeneration);
+assert(await readDenied(newGeneration,'stale'));
 for (const [number,email] of [['GPT-006','batch-first@example.test'],['GPT-007','batch-second@example.test']]) {
   await accountRow(email).getByText(number,{exact:true}).waitFor();
   await button('查看 '+number+' 详情').click();
   await dialog.getByText('2028-02-29',{exact:true}).waitFor();
   await dialog.getByText('2028-03-30',{exact:true}).waitFor();
+  const editor = page.getByRole('dialog',{name:'编辑账号',exact:true});
+  const pass = editor.getByLabel('密码',{exact:true});
+  const seed = editor.getByLabel('验证器密钥',{exact:true});
+  const editCredentials = async (password,totp) => {
+    await dialog.getByRole('button',{name:'编辑账号',exact:true}).click();
+    await editor.getByRole('button',{name:'登录凭据'}).click();
+    await editor.locator('input[type=password]:enabled').first().waitFor();
+    assert.equal(await pass.getAttribute('type'),'password');
+    assert.equal(await seed.getAttribute('type'),'password');
+    assert(await pass.inputValue()===password && await seed.inputValue()===totp,'wrong credentials in editor');
+  };
+  if (number==='GPT-006') {
+    await editCredentials('mock-password','');
+  } else {
+    await editCredentials('mock----second','JBSWY3DPEHPK3PXP');
+    await editor.getByLabel('备注',{exact:true}).fill('保留原凭据');
+    await editor.getByRole('button',{name:'保存账号'}).click();
+    await editCredentials('mock----second','JBSWY3DPEHPK3PXP');
+    await pass.fill('replacement');
+    await editor.getByLabel('清除已保存密钥',{exact:true}).check();
+    assert(await seed.isDisabled() && await seed.inputValue()==='');
+    await editor.getByRole('button',{name:'保存账号'}).click();
+    await editCredentials('replacement','');
+  }
+  await editor.getByRole('button',{name:'取消',exact:true}).click();
   await dialog.getByRole('button',{name:'关闭',exact:true}).click();
 }
+console.log('PASS: masked imported credentials after unlock, edit, replacement, removal and stale read rejection');
 await accountRow('haven@example.com').getByText('GPT-005',{exact:true}).waitFor();
 assert.equal(await accountRows.count(),beforeImport+2);
 await page.clock.install();
