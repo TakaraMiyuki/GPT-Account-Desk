@@ -245,7 +245,8 @@ const server = http.createServer((req, res) => {
         identityKey: request.identityKey ?? null,
         hasSecret: !!request.secret,
         secret: request.secret,
-        latest: null,
+        // A teammate has a recent quota even though this device needs to sign in.
+        latest: request.label === 'm***@example.com' ? shared.latest : null,
       };
       accounts.set(account.remoteId, account);
       pushEvent('account.created', account);

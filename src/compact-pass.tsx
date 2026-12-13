@@ -18,7 +18,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
   const stale = observation && quotaStale(observation, now);
   const timestamp = verified && new Date(verified * 1000);
   const time = timestamp ? timestamp.toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit', hour12:false}) : '';
-  const status = refreshing ? '正在刷新' : stale && time ? '上次核验 ' + time : time ? time + ' 已核验' : '待核验';
+  const status = observation?.state === 'reauth' ? '需重新登录' : refreshing ? '正在刷新' : stale && time ? '上次核验 ' + time : time ? time + ' 已核验' : '待核验';
   const canTurn = !locked && ordered.length > 1 && !awaitingScore;
   function turn(step: number) {
     if (canTurn) select(ordered[(index + step + ordered.length) % ordered.length].row.id);
@@ -49,7 +49,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
     </section>
     <footer className="compact-foot">
       <button className="compact-status" type="button" data-fresh={!!verified && !stale} aria-label="刷新当前账号额度"
-        disabled={!account || !observation || !refresh || refreshing} onClick={() => account && refresh?.(account.id)} title="刷新当前账号额度">
+        disabled={!account?.linkProfile || !observation || observation.state === 'reauth' || !refresh || refreshing} onClick={() => account && refresh?.(account.id)} title={account && !account.linkProfile ? "返回完整工作台，点击「本机 Codex」检测登录及额度" : "刷新当前账号额度"}>
         <RefreshCw className={refreshing ? 'spin' : undefined} size={11}/>{error || (locked ? '已锁定' : account ? status : '等待账号')}
       </button>
       <div className="compact-pager">

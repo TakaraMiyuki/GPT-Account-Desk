@@ -188,6 +188,9 @@ try {
   }
   // Haven has no isolated CLI profile on either device.
   const local = async () => (await invoke(a.page,'snapshot')).accounts.find(row=>row.email==='haven@example.com');
+  assert(!(await local()).observed);
+  await a.page.locator('.local-login-status').click();
+  await until(async()=> (await local()).observed?.quota?.windows[0].usedPercent===17,'manual desktop detection');
   const haven = await local();
   assert(!haven.linkProfile && haven.team);
   assert.equal(haven.observed?.quota.windows[0].usedPercent,17);

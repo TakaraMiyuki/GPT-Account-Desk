@@ -50,7 +50,7 @@ export function RebindPill({account}: {account: Account}) {
 
 export function ConnectionPill({account}: {account: Account}) {
   const status = connectionState(account);
-  if (account.teamQuotaSource || (!account.linkProfile && status)) {
+  if (status !== 'reauth' && (account.teamQuotaSource || (!account.linkProfile && status))) {
     return <span className="plain-indicator"><i />{account.teamQuotaSource ? '团队额度' : '本机额度'}</span>;
   }
   if (!status) return <span className="plain-indicator"><i />未连接</span>;
@@ -336,7 +336,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
 
           </dl>}
           {!unavailable && observation?.detail && <p className="connection-note">{observation.detail}</p>}
-          {!unavailable && !account.teamQuotaSource && observation?.state === 'unreachable' && <p className="connection-note">账号库解锁期间会在约 1 分钟后自动重试。</p>}
+          {!unavailable && !account.teamQuotaSource && observation?.state === 'unreachable' && <p className="connection-note">自动重试至少间隔 15 分钟。网络恢复后可手动刷新。</p>}
           {!unavailable && observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
           {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
@@ -354,7 +354,8 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
             </> : <Button disabled={busyAny || (codexReady && unavailable)} onClick={codexReady ? () => connect(false) : jumpSettings}>
               <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : account.linkProfile ? '重新连接' : '连接 Codex'}
             </Button>}
-            {(desktopLogin || account.linkProfile) && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
+            {account.linkProfile && observation && observation.state !== 'reauth' && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
+            {desktopLogin && !account.linkProfile && !signingIn && <small>点击标题栏「本机 Codex」更新额度</small>}
             {account.linkProfile && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>

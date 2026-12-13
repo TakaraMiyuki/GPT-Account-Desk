@@ -9,21 +9,27 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
 use zeroize::Zeroizing;
 
 pub enum Failure {
     Auth,
+    IdentityChanged,
     Network,
+    WorkspaceTimeout,
+    Request(&'static str),
     Unsupported,
 }
 
 impl Failure {
     pub fn message(&self) -> &'static str {
         match self {
-            Self::Auth => "Codex 没有可用的登录授权，请重新登录。",
+            Self::Auth => "Codex 授权不可用，已暂停刷新。请重新连接此账号。",
+            Self::IdentityChanged => "检测期间本机 Codex 登录已变化，请重新检测。",
+            Self::WorkspaceTimeout => "Codex 工作区查询超时，请检查网络和系统代理后重试。",
+            Self::Request(reason) => reason,
             Self::Network => "暂时无法完成 Codex 检查，请稍后重试。",
             Self::Unsupported => "无法通过该 Codex CLI 读取账号，请检查版本或重新选择程序。",
         }
@@ -38,24 +44,28 @@ pub struct Identity {
     pub plan: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum Purpose {
+    ManageProfile,
+    CheckProfile,
+    CheckLocal,
+}
+
 pub(crate) struct Connection {
     child: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
+    diagnostics: Option<Lines<BufReader<ChildStderr>>>,
     next_id: u32,
 }
 
 impl Connection {
-    async fn start(executable: &Path, home: &Path) -> RpcResult<Self> {
-        std::fs::create_dir_all(home).map_err(|_| Failure::Unsupported)?;
-        Self::launch(executable, home, true).await
-    }
-
-    async fn launch(executable: &Path, home: &Path, managed_profile: bool) -> RpcResult<Self> {
+    async fn start(executable: &Path, home: &Path, purpose: Purpose) -> RpcResult<Self> {
         let mut command = Command::new(executable);
         command.args(["app-server", "--listen", "stdio://"]);
         // Only isolated Account Desk profiles require a keyring override.
-        if managed_profile {
+        if !matches!(purpose, Purpose::CheckLocal) {
+            std::fs::create_dir_all(home).map_err(|_| Failure::Unsupported)?;
             command.args(["-c", "cli_auth_credentials_store=\"keyring\""]);
         }
         command
@@ -68,17 +78,25 @@ impl Connection {
             .current_dir(home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(match purpose {
+                Purpose::ManageProfile => Stdio::null(),
+                _ => Stdio::piped(),
+            })
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x08000000);
         let mut child = command.spawn().map_err(|_| Failure::Unsupported)?;
         let input = child.stdin.take().ok_or(Failure::Unsupported)?;
         let output = BufReader::new(child.stdout.take().ok_or(Failure::Unsupported)?).lines();
+        let diagnostics = child
+            .stderr
+            .take()
+            .map(|stream| BufReader::new(stream).lines());
         let mut server = Self {
             child,
             input,
             output,
+            diagnostics,
             next_id: 1,
         };
         server.request("initialize", json!({
@@ -99,12 +117,15 @@ impl Connection {
 
     async fn next(&mut self) -> RpcResult<Value> {
         loop {
-            let line = self
-                .output
-                .next_line()
-                .await
-                .map_err(|_| Failure::Network)?
-                .ok_or(Failure::Unsupported)?;
+            // A refresh can fail during account/read before JSON-RPC returns anything.
+            // Observe only this check's child, without saving or forwarding its logs.
+            let line = tokio::select! {
+                biased;
+                _ = wait_for_auth_failure(&mut self.diagnostics) => return Err(Failure::Auth),
+                line = self.output.next_line() => line,
+            }
+            .map_err(|_| Failure::Network)?
+            .ok_or(Failure::Unsupported)?;
             if let Ok(response) = serde_json::from_str(&line) {
                 return Ok(response);
             }
@@ -118,7 +139,15 @@ impl Connection {
         if !params.is_null() {
             call["params"] = params;
         }
-        timeout(Duration::from_secs(25), async {
+        // account/read can wait for workspace discovery. Give each RPC its own
+        // deadline, so a slow identity check cannot consume the quota budget.
+        let (seconds, timeout_message) = match method {
+            "initialize" => (10, "Codex CLI 启动超时，请检查设置中的程序路径。"),
+            "account/read" => (35, "读取 Codex 身份超时，请检查网络和系统代理。"),
+            "account/rateLimits/read" => (25, "身份已确认，读取 Codex 额度超时，请稍后重试。"),
+            _ => (25, "Codex 请求超时，请稍后重试。"),
+        };
+        timeout(Duration::from_secs(seconds), async {
             self.send(call).await?;
             loop {
                 let response = self.next().await?;
@@ -126,13 +155,26 @@ impl Connection {
                     continue;
                 }
                 if let Some(error) = response.get("error") {
-                    return Err(map_error(error));
+                    return Err(match (map_error(error), method) {
+                        (Failure::Network, "account/read")
+                            if error["message"] == "workspace routing discovery timed out" =>
+                        {
+                            Failure::WorkspaceTimeout
+                        }
+                        (Failure::Network, "account/read") => Failure::Request(
+                            "Codex 未能读取账号身份，请检查网络、系统代理和工作区状态。",
+                        ),
+                        (Failure::Network, "account/rateLimits/read") => {
+                            Failure::Request("身份已确认，Codex 暂时无法读取额度，请稍后重试。")
+                        }
+                        (reason, _) => reason,
+                    });
                 }
                 return response.get("result").cloned().ok_or(Failure::Unsupported);
             }
         })
         .await
-        .map_err(|_| Failure::Network)?
+        .map_err(|_| Failure::Request(timeout_message))?
     }
 
     async fn identity(&mut self) -> RpcResult<Identity> {
@@ -241,29 +283,100 @@ impl Connection {
     }
 }
 
-fn map_error(error: &Value) -> Failure {
-    let message = error["message"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if error["code"].as_i64() == Some(-32601) {
-        return Failure::Unsupported;
-    }
-    if [
-        "401",
-        "unauthorized",
-        "reauthentication",
-        "re-authenticate",
-        "sign in again",
-        "not authenticated",
-        "not logged in",
-        "refresh_token",
-        "token refresh failed",
-        "requires chatgpt authentication",
+fn revoked(message: &str) -> bool {
+    [
+        "token_revoked",
+        "refresh_token_reused",
+        "refresh_token_expired",
+        "refresh token was revoked",
+        "refresh token has been revoked",
+        "refresh token has already been used",
+        "refresh token has expired",
+        "invalidated oauth token",
     ]
     .iter()
     .any(|word| message.contains(word))
+}
+
+fn http_401(message: &str) -> bool {
+    // An elapsed time, port, or request ID can also be 401.
+    let mut previous = "";
+    for word in message
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '.')
+        .filter(|word| !word.is_empty())
     {
+        if word == "401"
+            && (matches!(
+                previous,
+                "http" | "status" | "statuscode" | "httpstatuscode"
+            ) || previous.starts_with("http/"))
+        {
+            return true;
+        }
+        previous = word;
+    }
+    false
+}
+
+async fn wait_for_auth_failure(diagnostics: &mut Option<Lines<BufReader<ChildStderr>>>) {
+    if let Some(lines) = diagnostics {
+        while let Ok(Some(mut line)) = lines.next_line().await {
+            line.make_ascii_lowercase();
+            if revoked(&line)
+                || (line.contains("failed to refresh token")
+                    && (http_401(&line) || line.contains("401 unauthorized")))
+            {
+                return;
+            }
+        }
+        *diagnostics = None;
+    }
+    std::future::pending().await
+}
+
+fn auth_error(value: &Value) -> bool {
+    if let Some(fields) = value.as_object() {
+        return fields.iter().any(|(key, val)| {
+            matches!(
+                key.as_str(),
+                "code"
+                    | "message"
+                    | "data"
+                    | "error"
+                    | "status"
+                    | "statusCode"
+                    | "httpStatusCode"
+                    | "error_description"
+                    | "cause"
+            ) && auth_error(val)
+        });
+    }
+    let Some(text) = value.as_str() else {
+        return value.as_u64() == Some(401);
+    };
+    let message = text.to_ascii_lowercase();
+    revoked(&message)
+        || message.trim() == "401"
+        || http_401(&message)
+        || [
+            "unauthorized",
+            "reauthentication",
+            "re-authenticate",
+            "sign in again",
+            "not authenticated",
+            "not logged in",
+            "invalid_grant",
+            "requires chatgpt authentication",
+        ]
+        .iter()
+        .any(|word| message.contains(word))
+}
+
+fn map_error(error: &Value) -> Failure {
+    if error["code"].as_i64() == Some(-32601) {
+        return Failure::Unsupported;
+    }
+    if auth_error(error) {
         return Failure::Auth;
     }
     Failure::Network
@@ -291,34 +404,27 @@ pub async fn local_session(executable: &Path) -> RpcResult<Option<(Connection, I
     if !home.try_exists().map_err(|_| Failure::Unsupported)? {
         return Ok(None);
     }
-    timeout(Duration::from_secs(10), async {
-        let mut server = Connection::launch(executable, &home, false).await?;
-        match server.identity().await {
-            Ok(identity) => Ok(Some((server, identity))),
-            Err(Failure::Auth) => Ok(None),
-            Err(error) => Err(error),
-        }
-    })
-    .await
-    .unwrap_or(Err(Failure::Network))
+    let mut server = Connection::start(executable, &home, Purpose::CheckLocal).await?;
+    match server.identity().await {
+        Ok(identity) => Ok(Some((server, identity))),
+        Err(Failure::Auth) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcResult<Observation> {
-    timeout(Duration::from_secs(15), async {
-        let mut observation = initial_observation(expected);
-        refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
-        // The user can switch the desktop login while the request is in flight.
-        let current = server.identity().await?;
-        if !expected.email.eq_ignore_ascii_case(&current.email)
-            || expected.user_id != current.user_id
-        {
-            return Err(Failure::Auth);
-        }
-        observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
-        Ok(observation)
-    })
-    .await
-    .unwrap_or(Err(Failure::Network))
+    let mut observation = initial_observation(expected);
+    refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
+    // The user can switch the desktop login while the request is in flight.
+    let current = server.identity().await.map_err(|error| match error {
+        Failure::Auth => Failure::IdentityChanged,
+        other => other,
+    })?;
+    if !expected.email.eq_ignore_ascii_case(&current.email) || expected.user_id != current.user_id {
+        return Err(Failure::IdentityChanged);
+    }
+    observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
+    Ok(observation)
 }
 
 pub async fn discover_executable() -> Option<PathBuf> {
@@ -358,7 +464,7 @@ pub async fn authorize<F: Future<Output = ()>>(
     let mut server = tokio::select! {
         biased;
         _ = login::cancelled(&mut signal) => return Err(login::Error::Cancelled),
-        result = Connection::start(executable, home) => result.map_err(|error| error.message())?,
+        result = Connection::start(executable, home, Purpose::ManageProfile) => result.map_err(|error| error.message())?,
     };
     server
         .login(
@@ -436,6 +542,27 @@ fn record_failure(outcome: &mut Observation, error: Failure) {
     outcome.detail = Some(error.message().into());
 }
 
+pub fn refresh_allowed(
+    previous: &Observation,
+    automatic: bool,
+    time: u64,
+    interval_minutes: u16,
+) -> bool {
+    // A bulk refresh must not revive a rejected profile. Reconnecting creates a new one.
+    if matches!(previous.state, ConnectionState::Reauth) {
+        return false;
+    }
+    if !automatic {
+        return true;
+    }
+    let age = time.saturating_sub(previous.checked_at);
+    match previous.state {
+        ConnectionState::IdentityMismatch => false,
+        ConnectionState::Unreachable => age >= u64::from(interval_minutes.max(15)) * 60,
+        _ => age >= 60,
+    }
+}
+
 pub async fn check(
     executable: &Path,
     home: &Path,
@@ -446,9 +573,17 @@ pub async fn check(
     let mut outcome = previous.clone();
     outcome.checked_at = now();
     outcome.detail = None;
-    let result = timeout(Duration::from_secs(15), async {
-        let mut server = Connection::start(executable, home).await?;
-        let identity = server.identity().await?;
+    let result: RpcResult<()> = async {
+        let mut server = Connection::start(executable, home, Purpose::CheckProfile).await?;
+        // Only the isolated profile may retry an explicit routing timeout.
+        // Never restart the CLI or repeat a rejected authorization.
+        let identity = match server.identity().await {
+            Err(Failure::WorkspaceTimeout) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                server.identity().await?
+            }
+            other => other?,
+        };
         let matches = identity.email.eq_ignore_ascii_case(linked_email)
             && published_identity.is_none_or(|email| email.eq_ignore_ascii_case(&identity.email));
         outcome.email = Some(identity.email);
@@ -471,9 +606,8 @@ pub async fn check(
             outcome.plan = identity.plan.clone();
         }
         refresh_quota(&mut server, &mut outcome, identity.plan).await
-    })
-    .await
-    .unwrap_or(Err(Failure::Network));
+    }
+    .await;
     if let Err(error) = result {
         record_failure(&mut outcome, error);
     }
@@ -481,7 +615,7 @@ pub async fn check(
 }
 
 pub async fn logout(executable: &Path, home: &Path) -> Result<(), String> {
-    let mut server = Connection::start(executable, home)
+    let mut server = Connection::start(executable, home, Purpose::ManageProfile)
         .await
         .map_err(|err| err.message())?;
     let result = server.request("account/logout", Value::Null).await;
@@ -493,6 +627,160 @@ pub async fn logout(executable: &Path, home: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_auth_rejections_from_transient_failures() {
+        for error in [
+            json!({"code": 401}),
+            json!({"code": -32603, "message": "Your access token could not be refreshed. Please log out and sign in again."}),
+            json!({"message": "Encountered invalidated oauth token for user, failing request"}),
+            json!({"message": "token_revoked"}),
+            json!({"data": {"error": {"code": "refresh_token_revoked"}}}),
+            json!({"data": {"httpStatusCode": 401}}),
+            json!({"message": "Failed to refresh token status=401 Unauthorized"}),
+            json!({"message": "HTTP/1.1 401"}),
+            json!({"message": "response status: 401"}),
+            json!({"data":{"statusCode":"401"}}),
+        ] {
+            assert!(matches!(map_error(&error), Failure::Auth));
+        }
+        for error in [
+            json!({"message": "request 4010 timed out"}),
+            json!({"message": "workspace timed out after 401 ms"}),
+            json!({"message": "failed to refresh token after 401 ms"}),
+            json!({"message": "request 401 timed out"}),
+            json!({"message": "token refresh failed: 503 Service Unavailable"}),
+            json!({"message": "Your workspace is out of credits."}),
+            json!({"data": {"requestId": 401}}),
+        ] {
+            assert!(matches!(map_error(&error), Failure::Network));
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_when_refresh_fails_before_the_identity_response() {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node.exe"))
+            .find(|file| file.is_file())
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("app-server"), r#"
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id, method} = JSON.parse(line);
+                if (method === 'initialize') console.log(JSON.stringify({id, result:{}}));
+                if (method === 'account/read') {
+                    console.error('ERROR codex_login::auth::manager: Failed to refresh token status=401 Unauthorized');
+                    // No RPC response. A timeout would previously become Unreachable.
+                }
+            });
+        "#).unwrap();
+        let mut prior: Observation = serde_json::from_value(json!({
+            "state":"unreachable", "checkedAt":100, "onlineVerifiedAt":50
+        }))
+        .unwrap();
+        assert!(!refresh_allowed(&prior, true, 999, 0));
+        assert!(refresh_allowed(&prior, true, 1000, 0));
+        assert!(!refresh_allowed(&prior, true, 1000, 30));
+        assert!(refresh_allowed(&prior, false, 101, 30));
+        let rejected = timeout(
+            Duration::from_secs(5),
+            check(&node, home.path(), "test@example.com", &prior, None),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rejected.state, ConnectionState::Reauth));
+        assert_eq!(rejected.online_verified_at, Some(50));
+        assert_eq!(rejected.detail.as_deref(), Some(Failure::Auth.message()));
+        for automatic in [true, false] {
+            assert!(!refresh_allowed(&rejected, automatic, u64::MAX, 0));
+        }
+        prior.state = ConnectionState::Connected;
+        assert!(refresh_allowed(&prior, true, 160, 0));
+    }
+
+    #[tokio::test]
+    async fn retries_workspace_timeout_once_and_never_retries_auth() {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node.exe"))
+            .find(|file| file.is_file())
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("app-server"), r#"
+            const fs = require('node:fs');
+            const mode = fs.readFileSync('mode','utf8');
+            let reads = 0;
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id,method,params}=JSON.parse(line);
+                if (!id) return;
+                if (method==='account/read') {
+                    if (params.refreshToken !== false) process.exit(1);
+                    fs.appendFileSync('reads','x');
+                    if (++reads===1 || mode!=='recover') {
+                        const error = {code:-32603, message:'workspace routing discovery timed out'};
+                        if (mode==='auth') error.data={status:401};
+                        console.log(JSON.stringify({id,error})); return;
+                    }
+                }
+                const result = method==='account/read' ? {account:{type:'chatgpt',email:'test@example.com'}} :
+                    {rateLimits:{planType:'plus',primary:{usedPercent:21}}};
+                console.log(JSON.stringify({id,result}));
+            });
+        "#).unwrap();
+        let prior: Observation = serde_json::from_value(json!({
+            "state":"unreachable","checkedAt":1,"onlineVerifiedAt":1
+        }))
+        .unwrap();
+        for mode in ["recover", "offline", "auth"] {
+            std::fs::write(home.path().join("mode"), mode).unwrap();
+            std::fs::write(home.path().join("reads"), "").unwrap();
+            let result = check(&node, home.path(), "test@example.com", &prior, None).await;
+            let count = std::fs::read(home.path().join("reads")).unwrap().len();
+            match mode {
+                "recover" => {
+                    assert!(count == 2 && matches!(result.state, ConnectionState::Connected))
+                }
+                "offline" => {
+                    assert!(count == 2 && matches!(result.state, ConnectionState::Unreachable));
+                    assert_eq!(
+                        result.detail.as_deref(),
+                        Some(Failure::WorkspaceTimeout.message())
+                    );
+                    assert_eq!(result.online_verified_at, Some(1));
+                }
+                _ => assert!(count == 1 && matches!(result.state, ConnectionState::Reauth)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_identity_still_gets_a_separate_quota_deadline() {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node.exe"))
+            .find(|file| file.is_file())
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("app-server"),
+            r#"
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id,method}=JSON.parse(line);
+                if (!id) return;
+                const identity = method === 'account/read';
+                const result = identity ? {account:{type:'chatgpt',email:'slow@example.com'}} :
+                    {rateLimits:{planType:'plus',primary:{usedPercent:21}}};
+                setTimeout(()=>console.log(JSON.stringify({id,result})), identity ? 16000 : 0);
+            });
+        "#,
+        )
+        .unwrap();
+        let prior: Observation = serde_json::from_value(json!({
+            "state":"unreachable","checkedAt":1
+        }))
+        .unwrap();
+        let result = check(&node, home.path(), "slow@example.com", &prior, None).await;
+        assert!(matches!(result.state, ConnectionState::Connected));
+        assert!(result.online_verified_at.is_some() && result.quota.is_some());
+    }
 
     #[tokio::test]
     async fn cancels_the_server_login_by_id_after_browser_handoff() {
@@ -522,7 +810,7 @@ mod tests {
             r#"{"type":"commonjs"}"#,
         )
         .unwrap();
-        let mut server = Connection::start(&node, directory.path())
+        let mut server = Connection::start(&node, directory.path(), Purpose::ManageProfile)
             .await
             .unwrap_or_else(|error| panic!("{}", error.message()));
         let attempt = login::Attempt::new();

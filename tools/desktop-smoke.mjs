@@ -73,7 +73,7 @@ async function fixture() {
     {email: 'poppy@example.com', manualPlan:'unknown', manualStatus:'unchecked', plan:'go',
       short:90, week:96, cards:null, purchase:-34},
     {email: 'mira@example.com', manualPlan:'free', manualStatus:'available', plan:'free',
-      short:0, cards:0, network:'401 Unauthorized'},
+      short:0, cards:0, revoked:true},
     {email: 'haven@example.com', manualPlan:'free', manualStatus:'available', purchase:-34},
   ];
   const day = (offset) => {
@@ -98,6 +98,16 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const {id, method} = JSON.parse(line);
   if (!id) return;
   let result = {};
+  if (method === 'account/read' && fs.existsSync('hold-profile')) {
+    fs.writeFileSync('profile-running','1');
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (let i=0; i<400 && !fs.existsSync('release-profile'); i++) Atomics.wait(wait,0,0,25);
+  }
+  if (method === 'account/read' && (scenario.revoked || fs.existsSync('revoke-profile'))) {
+    fs.appendFileSync('rejected-checks.txt','x');
+    console.error('ERROR codex_login::auth::manager: Failed to refresh token status=401 Unauthorized');
+    return;
+  }
   if (method === 'account/read') result = {account: {type:'chatgpt',email:scenario.email,planType:scenario.manualPlan},userId:'user_fixture_'+scenario.index};
   if (method === 'account/usage/read') {
     if (scenario.index === 3 || fs.existsSync('simulate-offline')) {
@@ -131,7 +141,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         quota:{status:'unknown',windows:[],resetCards:null,nextCardExpiry:null}}};
       if (mode === 'fixture' && index === 0) {
         link.observation.state = 'unreachable';
-        link.observation.checkedAt = now - 75;
+        link.observation.checkedAt = now - 901;
         link.observation.detail = '模拟上一次额度检查超时。';
         link.quotaHistory = [[now - 3600,12,now + 8100,33,now + 3 * 86400],
           [now - 1800,22,now + 8100,43,now + 3 * 86400]];
@@ -203,6 +213,12 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     await writeFile(join(localHome,'app-server'), String.raw`
 const fs = require('node:fs');
 if (process.argv.includes('-c') || process.env.CODEX_HOME !== process.cwd()) process.exit(1);
+fs.appendFileSync('local-launches.txt','x');
+if (fs.existsSync('hold-check') && !fs.existsSync('check-running')) {
+  fs.writeFileSync('check-running','1');
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (let i=0; i<300 && !fs.existsSync('release-check'); i++) Atomics.wait(wait,0,0,25);
+}
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const {id,method,params} = JSON.parse(line);
   if (method === 'initialized') return;
@@ -475,6 +491,14 @@ if (mode === 'team') {
   await page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
   await heading('账号枢纽').waitFor();
   await page.getByRole('region',{name:'账号列表',exact:true}).getByText('imported@example.com',{exact:true}).waitFor({timeout:30000});
+  await button('查看 GPT-004 详情').click();
+  const connection = dialog.locator('.connection-panel');
+  await connection.getByText('需重新登录',{exact:true}).waitFor();
+  await connection.getByText(/当前额度来自团队成员 Alice/).waitFor();
+  await connection.getByRole('progressbar',{name:/剩余 58%/}).waitFor();
+  assert.equal(await connection.getByRole('button',{name:'刷新',exact:true}).count(),0);
+  await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+  console.log('PASS: teammate quota preserves local reauthentication and disables refresh');
   await button('查看 GPT-001 详情').click();
   const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
   await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
@@ -567,6 +591,15 @@ if (mode === 'team') {
 const firstNavigation = page.getByRole('navigation',{name:'主要导航'}).getByRole('button').first();
 assert.equal((await firstNavigation.textContent()).trim(),'仪表盘');
 assert.equal(await firstNavigation.getAttribute('aria-current'),'page');
+const localStatus = page.locator('.local-login-status');
+if (mode === 'compact' || mode === 'desktop') {
+  await localStatus.getByText('点击检测',{exact:true}).waitFor();
+  await page.evaluate(()=>{window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));});
+  assert(!(await readdir(localHome)).includes('local-launches.txt'));
+  assert.equal(await page.locator('.local-login-badge').count(),0);
+  await localStatus.click();
+  await localStatus.getByText('GPT-001',{exact:true}).waitFor();
+}
 if (mode === 'compact') {
   const workspace = () => page.evaluate(()=>({x:screenX,y:screenY,w:innerWidth,h:innerHeight}));
   const enter = button('进入紧凑模式');
@@ -1133,9 +1166,17 @@ await detailedPanel.waitFor({state:'hidden'});
 await page.getByText('Codex 可用',{exact:true}).first().waitFor();
 await page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('Codex 可用',{exact:true}).waitFor();
 const atlasRow = accountRow('atlas@example.com');
-const localStatus = page.locator('.local-login-status');
 const marked = accountRows.locator('.local-login-badge');
+await accountRow('mira@example.com').getByText('需重新登录',{exact:true}).first().waitFor();
+const rejectedProfile = await page.evaluate(async () =>
+  (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.email==='mira@example.com').linkProfile);
+await page.evaluate(()=>{window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));});
+await button('刷新 Codex').click();
+await page.getByText(/有 1 个账号需重新登录/).waitFor();
+assert.equal(await readFile(join(data,'codex',rejectedProfile,'rejected-checks.txt'),'utf8'),'x');
 await atlasRow.getByText('本机登录',{exact:true}).waitFor();
+assert.equal(await readFile(join(localHome,'local-launches.txt'),'utf8'),'x');
+console.log('PASS: rejected identity stops before quota, bulk refresh skips it, only click starts local Codex');
 assert.equal(await marked.count(),1);
 const cardFill = row => row.evaluate(el => getComputedStyle(el).backgroundImage);
 const lumenRow = accountRow('lumen@example.com');
@@ -1915,5 +1956,90 @@ await page.waitForFunction(old => {
 const upgradedTexture = await avatarTexture(dialog);
 assert.equal(upgradedTexture.shape,freeTexture.shape);
 assert.notEqual(upgradedTexture.image,freeTexture.image);
+await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+await localStatus.getByText('点击检测',{exact:true}).waitFor();
+const localStarts = () => readFile(join(localHome,'local-launches.txt'),'utf8');
+const beforeIdle = await localStarts();
+await page.clock.fastForward(65_000);
+await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+await changeLocalLogin({email:'haven@example.com',userId:'user_haven',limits:{planType:'plus',
+  primary:{usedPercent:17,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3600}}},'GPT-005');
+const manualDesktop = await page.evaluate(async () =>
+  (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.email==='haven@example.com'));
+assert(!manualDesktop.linkProfile);
+assert.equal(manualDesktop.observed?.quota?.windows[0].usedPercent,17);
+assert.equal(await localStarts(),beforeIdle+'x');
+console.log('PASS: no idle desktop detection and manual quota without a linked profile');
+
+// Keep a local read open while replacing the vault session. A new UI session
+// must not open another CLI or switch the desktop login under the first one.
+const beforeLock = await localStarts();
+await writeFile(join(localHome,'hold-check'),'1');
+await localStatus.click();
+for (let i=0; i<60 && !(await readdir(localHome)).includes('check-running'); i++) await page.waitForTimeout(50);
+assert((await readdir(localHome)).includes('check-running'));
+await button('锁定账号库').click();
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await localStatus.getByText('检测中…',{exact:true}).waitFor();
+assert(await localStatus.isDisabled());
+const rejected = await page.evaluate(async () => {
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  return Promise.all([
+    invoke('local_codex_identity',{force:true}),
+    invoke('switch_desktop_account',{id:'00000000-0000-0000-0000-000000000000'}),
+  ].map(request => request.then(() => false, error => String(error).includes('本机 Codex 正在检测登录或切换账号'))));
+});
+assert.deepEqual(rejected,[true,true]);
+assert.equal(await localStarts(),beforeLock+'x');
+await writeFile(join(localHome,'release-check'),'1');
+await localStatus.getByText('点击检测',{exact:true}).waitFor();
+await localStatus.click();
+await localStatus.getByText('GPT-005',{exact:true}).waitFor();
+assert.equal(await localStarts(),beforeLock+'xx');
+console.log('PASS: local detection and desktop switching stay exclusive across lock and unlock');
+await changeLocalLogin({email:'haven@example.com',userId:'user_haven',limits:{planType:'plus',
+  primary:{usedPercent:91,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3600}},
+  switchTo:{email:'other@example.com'}},'登录已变化，请重新检测');
+assert.equal(await page.locator('.local-login-badge').count(),0);
+const snapshot = () => page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+const original = (await snapshot()).accounts;
+assert.equal(original.find(row=>row.email==='haven@example.com').observed.quota.windows[0].usedPercent,17);
+console.log('PASS: changed desktop login clears the badge and discards the unverified quota');
+
+// Stop the batch between a confirmed rejection and another profile's response.
+const [slow,denied] = original.filter(row=>row.linkProfile && row.observed?.state==='connected' && row.availability!=='unavailable');
+assert(slow && denied);
+const slowDir = join(data,'codex',slow.linkProfile);
+const deniedDir = join(data,'codex',denied.linkProfile);
+await writeFile(join(slowDir,'hold-profile'),'1');
+await writeFile(join(deniedDir,'revoke-profile'),'1');
+const runBatch = ids => page.evaluate(ids=>window.__TAURI_INTERNALS__.invoke('refresh_accounts',{ids,automatic:false})
+  .then(()=>null,error=>String(error)),ids);
+const pendingBatch = runBatch([slow.id,denied.id]);
+const deniedState = async () => (await snapshot()).accounts.find(row=>row.id===denied.id).observed.state;
+for (let i=0; i<100; i++) {
+  if ((await readdir(slowDir)).includes('profile-running') && await deniedState()==='reauth') break;
+  await page.waitForTimeout(50);
+}
+assert((await readdir(slowDir)).includes('profile-running'));
+assert.equal(await deniedState(),'reauth');
+await button('锁定账号库').click();
+await page.getByLabel('主密码',{exact:true}).waitFor();
+await writeFile(join(slowDir,'release-profile'),'1');
+assert.match(await pendingBatch,/账号库已锁定/);
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await localStatus.getByText('点击检测',{exact:true}).waitFor();
+assert.equal(await deniedState(),'reauth');
+// Unlock may already be refreshing other profiles. Wait only for that job.
+let batchError = await runBatch([denied.id]);
+for (let i=0; i<50 && batchError==='已有 Codex 操作，请稍候。'; i++) {
+  await page.waitForTimeout(100);
+  batchError = await runBatch([denied.id]);
+}
+assert.equal(batchError,null);
+assert.equal(await readFile(join(deniedDir,'rejected-checks.txt'),'utf8'),'x');
+console.log('PASS: locking during a slow batch preserves earlier 401 and blocks retry');
 console.log('PASS: account receipts, plan-linked contour avatars, Codex status, review, filters, quick import, overdue days, quota, usage and prices');
 await browser.close();
