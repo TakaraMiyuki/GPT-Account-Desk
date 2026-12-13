@@ -379,8 +379,9 @@ function App() {
       setBook(latest => latest?.phase !== 'unlocked' ? latest : {...latest, accounts: latest.accounts.map(row => {
         const updated = observations.get(row.id);
         return updated?.linkProfile && row.linkProfile === updated.linkProfile && updated.observed &&
-          row.observed && updated.observed.checkedAt >= row.observed.checkedAt
-          ? {...row, observed: updated.observed, quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
+          row.observed && (updated.observed.state === 'reauth' || updated.observed.checkedAt >= row.observed.checkedAt)
+          ? {...row, observed: updated.observed, reviewConfirmed: updated.reviewConfirmed,
+            quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
       })});
       setQuotaNow(seconds());
       if (!automatic) {

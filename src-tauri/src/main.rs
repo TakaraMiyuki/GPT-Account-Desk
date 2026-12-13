@@ -27,6 +27,7 @@ use model::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -385,6 +386,13 @@ async fn local_codex_identity(
                     state.team.account_changed();
                     let _ = app.emit("team-changed", ());
                 }
+            }
+            Err(codex::Failure::IdentityChanged | codex::Failure::Auth) => {
+                // Do not return the initial identity as a verified desktop login.
+                return Ok(Some(json!({
+                    "identityChanged": true,
+                    "quotaError": codex::Failure::IdentityChanged.message()
+                })));
             }
             Err(reason) => error = Some(reason.message()),
         }
@@ -1203,7 +1211,7 @@ async fn refresh_accounts(
     };
     let mut connections = connections.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut results = std::collections::HashMap::new();
+    let mut results = HashMap::new();
     loop {
         // Each CLI also opens several connections for workspace and model discovery.
         while tasks.len() < 3 {
@@ -1227,23 +1235,35 @@ async fn refresh_accounts(
         let Some(result) = tasks.join_next().await else {
             break;
         };
-        {
-            let mut inner = state.guard()?;
-            inner.expire();
-            if inner.generation != generation {
-                return Err(LOCKED.into());
-            }
-        }
         let (id, email, profile, observation) = result.map_err(|_| "Codex 检查进程中断。")?;
+        let rejected = matches!(observation.state, ConnectionState::Reauth);
         results.insert(id, (email, profile, observation));
+        let mut inner = state.guard()?;
+        inner.expire();
+        if inner.generation != generation {
+            return Err(LOCKED.into());
+        }
+        // A later lock discards the rest of this batch. Persist a confirmed
+        // rejection now, while the original vault session is still valid.
+        if rejected {
+            commit_refresh_results(&state, inner.vault()?, std::mem::take(&mut results))?;
+        }
     }
     let mut inner = state.guard()?;
     inner.expire();
     if inner.generation != generation {
         return Err(LOCKED.into());
     }
+    commit_refresh_results(&state, inner.vault()?, results)?;
+    Ok(state.view(&inner))
+}
+
+fn commit_refresh_results(
+    state: &AppState,
+    vault: &mut Vault,
+    mut results: HashMap<Uuid, (String, Uuid, model::Observation)>,
+) -> Result<(), String> {
     if !results.is_empty() {
-        let vault = inner.vault()?;
         let mut book = vault.book.clone();
         for row in &mut book.accounts {
             let Some((email, profile, observation)) = results.remove(&row.info.id) else {
@@ -1279,7 +1299,7 @@ async fn refresh_accounts(
         vault.commit(&state.path, book)?;
         state.team.account_changed();
     }
-    Ok(state.view(&inner))
+    Ok(())
 }
 
 fn main() {

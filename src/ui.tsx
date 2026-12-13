@@ -50,7 +50,7 @@ export function RebindPill({account}: {account: Account}) {
 
 export function ConnectionPill({account}: {account: Account}) {
   const status = connectionState(account);
-  if (account.teamQuotaSource || (!account.linkProfile && status)) {
+  if (status !== 'reauth' && (account.teamQuotaSource || (!account.linkProfile && status))) {
     return <span className="plain-indicator"><i />{account.teamQuotaSource ? '团队额度' : '本机额度'}</span>;
   }
   if (!status) return <span className="plain-indicator"><i />未连接</span>;

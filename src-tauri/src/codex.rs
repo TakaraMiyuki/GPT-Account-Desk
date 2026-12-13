@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 pub enum Failure {
     Auth,
+    IdentityChanged,
     Network,
     WorkspaceTimeout,
     Request(&'static str),
@@ -26,6 +27,7 @@ impl Failure {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Auth => "Codex 授权不可用，已暂停刷新。请重新连接此账号。",
+            Self::IdentityChanged => "检测期间本机 Codex 登录已变化，请重新检测。",
             Self::WorkspaceTimeout => "Codex 工作区查询超时，请检查网络和系统代理后重试。",
             Self::Request(reason) => reason,
             Self::Network => "暂时无法完成 Codex 检查，请稍后重试。",
@@ -296,17 +298,34 @@ fn revoked(message: &str) -> bool {
     .any(|word| message.contains(word))
 }
 
-fn contains_401(message: &str) -> bool {
-    message
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| part == "401")
+fn http_401(message: &str) -> bool {
+    // An elapsed time, port, or request ID can also be 401.
+    let mut previous = "";
+    for word in message
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '.')
+        .filter(|word| !word.is_empty())
+    {
+        if word == "401"
+            && (matches!(
+                previous,
+                "http" | "status" | "statuscode" | "httpstatuscode"
+            ) || previous.starts_with("http/"))
+        {
+            return true;
+        }
+        previous = word;
+    }
+    false
 }
 
 async fn wait_for_auth_failure(diagnostics: &mut Option<Lines<BufReader<ChildStderr>>>) {
     if let Some(lines) = diagnostics {
         while let Ok(Some(mut line)) = lines.next_line().await {
             line.make_ascii_lowercase();
-            if revoked(&line) || (line.contains("failed to refresh token") && contains_401(&line)) {
+            if revoked(&line)
+                || (line.contains("failed to refresh token")
+                    && (http_401(&line) || line.contains("401 unauthorized")))
+            {
                 return;
             }
         }
@@ -337,7 +356,8 @@ fn auth_error(value: &Value) -> bool {
     };
     let message = text.to_ascii_lowercase();
     revoked(&message)
-        || contains_401(&message)
+        || message.trim() == "401"
+        || http_401(&message)
         || [
             "unauthorized",
             "reauthentication",
@@ -396,9 +416,12 @@ pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcRe
     let mut observation = initial_observation(expected);
     refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
     // The user can switch the desktop login while the request is in flight.
-    let current = server.identity().await?;
+    let current = server.identity().await.map_err(|error| match error {
+        Failure::Auth => Failure::IdentityChanged,
+        other => other,
+    })?;
     if !expected.email.eq_ignore_ascii_case(&current.email) || expected.user_id != current.user_id {
-        return Err(Failure::Auth);
+        return Err(Failure::IdentityChanged);
     }
     observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
     Ok(observation)
@@ -615,11 +638,17 @@ mod tests {
             json!({"data": {"error": {"code": "refresh_token_revoked"}}}),
             json!({"data": {"httpStatusCode": 401}}),
             json!({"message": "Failed to refresh token status=401 Unauthorized"}),
+            json!({"message": "HTTP/1.1 401"}),
+            json!({"message": "response status: 401"}),
+            json!({"data":{"statusCode":"401"}}),
         ] {
             assert!(matches!(map_error(&error), Failure::Auth));
         }
         for error in [
             json!({"message": "request 4010 timed out"}),
+            json!({"message": "workspace timed out after 401 ms"}),
+            json!({"message": "failed to refresh token after 401 ms"}),
+            json!({"message": "request 401 timed out"}),
             json!({"message": "token refresh failed: 503 Service Unavailable"}),
             json!({"message": "Your workspace is out of credits."}),
             json!({"data": {"requestId": 401}}),

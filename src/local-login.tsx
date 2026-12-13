@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { Account, Unlocked } from './domain';
 
 type Identity = {email: string; userId: string | null; quotaError?: string | null};
-type Login = Identity | 'idle' | 'signed-out' | 'unavailable';
+type Login = Identity | 'idle' | 'signed-out' | 'unavailable' | 'changed';
 export const LocalAccount = createContext<string | undefined>(undefined);
 
 function matchAccount(accounts: Account[], identity: Identity) {
@@ -34,8 +34,8 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
       pending.current = true;
       setChecking(true);
       try {
-        const identity = await invoke<Identity | null>('local_codex_identity', {force: true});
-        if (active) setLogin(identity ?? 'signed-out');
+        const result = await invoke<Identity | {identityChanged: true} | null>('local_codex_identity', {force: true});
+        if (active) setLogin(result && 'identityChanged' in result ? 'changed' : result ?? 'signed-out');
       } catch {
         if (active) setLogin('unavailable');
       } finally {
@@ -55,7 +55,8 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const identity = book && executable && !switching && !checking && typeof login === 'object' ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
   const label = switching ? '正在切换账号' : checking ? '检测中…' : identity ? account?.number ?? identity.email
-    : login === 'idle' ? '点击检测' : login === 'signed-out' ? '未登录 ChatGPT' : '读取失败';
+    : login === 'idle' ? '点击检测' : login === 'signed-out' ? '未登录 ChatGPT'
+    : login === 'changed' ? '登录已变化，请重新检测' : '读取失败';
   const title = identity ? identity.email + (account ? '' : ' · 未匹配台账账号') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
   const status = book && executable && <button type="button" className="local-login-status"
     title={`本机 Codex · ${title}。点击检测登录账号及额度，Codex 可能会刷新授权。`} onClick={() => refresh.current()} disabled={switching || checking}>

@@ -68,12 +68,17 @@ impl QuotaConsumption {
     }
 
     pub fn record(&mut self, before: &QuotaSample, after: &QuotaSample) {
-        if before.0 >= after.0 {
+        if before.0 > after.0 {
             return;
         }
         let delta = |old, reset, used, next_reset| {
             let reset = reset?;
             let next_reset = next_reset?;
+            // Timestamps have second precision. Only a positive change in
+            // the same active window is meaningful when the times tie.
+            if before.0 == after.0 && (reset != next_reset || used <= old) {
+                return None;
+            }
             if reset == next_reset && after.0 < reset && used >= old {
                 Some(used - old)
             } else if before.0 < reset && reset <= after.0 && after.0 < next_reset {
@@ -332,6 +337,22 @@ mod tests {
         let reset_early = QuotaSample(130, 1.0, Some(240), 37.0, Some(400));
         total.record(&third, &reset_early);
         assert_eq!((total.short, total.week), (Some(19.0), Some(7.0)));
+    }
+
+    #[test]
+    fn counts_same_second_increments_without_replaying_duplicates_or_resets() {
+        let first = QuotaSample(10, 17.0, Some(100), 38.0, Some(400));
+        let second = QuotaSample(10, 29.0, Some(100), 38.0, Some(400));
+        let last = QuotaSample(11, 32.0, Some(100), 40.0, Some(400));
+        let mut total = QuotaConsumption::default();
+        total.fill_missing(&first);
+        total.record(&first, &second);
+        assert_eq!(total.short, Some(29.0));
+        total.record(&second, &second);
+        total.record(&second, &QuotaSample(10, 50.0, Some(200), 30.0, Some(400)));
+        total.record(&second, &QuotaSample(9, 60.0, Some(100), 50.0, Some(400)));
+        total.record(&second, &last);
+        assert_eq!((total.short, total.week), (Some(32.0), Some(40.0)));
     }
 
     #[test]
