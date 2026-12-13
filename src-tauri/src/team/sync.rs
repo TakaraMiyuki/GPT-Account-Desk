@@ -381,6 +381,52 @@ async fn sync_once(state: &AppState, session: &Session, cycle: Cycle) -> Result<
     Ok(supported)
 }
 
+pub(super) async fn send_observations(
+    state: &AppState,
+    session: &Session,
+    observations: &[super::ObservationUpload],
+) -> Result<(), String> {
+    if observations.is_empty() {
+        return Ok(());
+    }
+    let client = http_client()?;
+    let base = session.config.server_url.trim_end_matches('/');
+    let token = session.token.as_str();
+    // The server accepts at most 500 observations and 256 KiB per request.
+    for chunk in observations.chunks(100) {
+        state
+            .team
+            .metrics
+            .reports
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        session.check(state)?;
+        let batch = ObservationBatch {
+            observations: chunk.to_vec(),
+        };
+        let response = client
+            .post(format!("{base}/v1/observations"))
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body(&batch)?)
+            .send()
+            .await
+            .map_err(|error| format!("上传团队状态失败: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("上传团队状态失败: HTTP {}", response.status()));
+        }
+        let _guard = session.guard(state)?;
+        let mut sent = state
+            .team
+            .sent_observations
+            .lock()
+            .map_err(|_| "无法保存上报记录。")?;
+        for row in chunk {
+            sent.insert(row.account_id.clone(), body(row)?);
+        }
+    }
+    Ok(())
+}
+
 async fn upload(
     state: &AppState,
     session: &Session,
@@ -563,38 +609,7 @@ async fn upload(
             }
         }
     }
-    // The server accepts at most 500 observations and 256 KiB per request.
-    for chunk in observations.chunks(100) {
-        state
-            .team
-            .metrics
-            .reports
-            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        session.check(state)?;
-        let batch = ObservationBatch {
-            observations: chunk.to_vec(),
-        };
-        let response = client
-            .post(format!("{base}/v1/observations"))
-            .bearer_auth(token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body(&batch)?)
-            .send()
-            .await
-            .map_err(|error| format!("上传团队状态失败: {error}"))?;
-        if !response.status().is_success() {
-            return Err(format!("上传团队状态失败: HTTP {}", response.status()));
-        }
-        let _guard = session.guard(state)?;
-        let mut sent = state
-            .team
-            .sent_observations
-            .lock()
-            .map_err(|_| "无法保存上报记录。")?;
-        for row in chunk {
-            sent.insert(row.account_id.clone(), body(row)?);
-        }
-    }
+    send_observations(state, session, &observations).await?;
     if !notices.is_empty() {
         let _guard = session.guard(state)?;
         notices.sort();
@@ -1309,6 +1324,86 @@ mod tests {
             "latest": null
         })
         .to_string()
+    }
+
+    #[tokio::test]
+    async fn team_desktop_login_rechecks_access_and_revision_without_importing() {
+        use crate::team::desktop::Login;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![]);
+        let key = enable_team(&state, true);
+        let source = sample_account("101", "demo@example.com", "example-only");
+        let mut row = remote_account(&key, &source, "test-field", 3);
+        let id = row.remote_id.clone();
+        let info = |level| {
+            json!({"teamId":TEAM,"teamName":"QA","userId":"qa","userName":"Test","protocolVersion":2,
+            "role":"member","workspace":{"device":"pc","directory":{(id.clone()):{"level":level}}}})
+        };
+        let verify = || ("/v1/team", 200, info(3).to_string());
+        let response = serde_json::to_string(&[&row]).unwrap();
+        let next = remote_account(&key, &source, "new-version", 4);
+        let (addr, requests) = mock_server(vec![
+            verify(),
+            ("/v1/accounts/secrets", 200, response.clone()),
+            verify(),
+            ("/v1/accounts/secrets", 200, response),
+            verify(),
+            (
+                "/v1/accounts/secrets",
+                200,
+                serde_json::to_string(&[next]).unwrap(),
+            ),
+            ("/v1/team", 200, info(2).to_string()),
+        ]);
+        state.team.config.lock().unwrap().server_url = format!("http://{addr}");
+        row.secret = None;
+        state.team.apply_poll(
+            vec![],
+            vec![row],
+            Some(serde_json::from_value(info(3)).unwrap()),
+        );
+        let start =
+            |device: &str, revision| Login::start(&state, device.into(), id.clone(), revision);
+        assert!(start("other", 3).is_err());
+        assert!(start("pc", 2).is_err());
+        let login = start("pc", 3).unwrap();
+        let email = &source.info.email;
+        assert!(login.field(&state, email, true).await.unwrap().as_str() == "test-field");
+        assert_eq!(login.field(&state, email, false).await.unwrap().len(), 6);
+        login.bind(&state, email).unwrap();
+        assert_eq!(state.team.desktop_remote(email), Some(id.clone()));
+        assert_eq!(state.team.desktop_remote("other@example.com"), None);
+        assert!(login
+            .field(&state, email, true)
+            .await
+            .err()
+            .unwrap()
+            .contains("更新"));
+        assert!(login
+            .field(&state, email, true)
+            .await
+            .err()
+            .unwrap()
+            .contains("未授权"));
+        state.team.status.lock().unwrap().workspace = info(2)["workspace"].clone();
+        assert_eq!(state.team.desktop_remote(email), None);
+        assert!(login.check(&state).is_err());
+        assert!(state
+            .guard()
+            .unwrap()
+            .vault()
+            .unwrap()
+            .book
+            .accounts
+            .is_empty());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 7);
+        assert!(requests
+            .iter()
+            .all(|r| !r.contains("test-field") && !r.contains(email)));
+        state.team.stop();
+        assert!(login.check(&state).is_err());
     }
 
     #[tokio::test]

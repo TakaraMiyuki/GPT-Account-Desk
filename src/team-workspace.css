@@ -117,7 +117,30 @@
   position: relative;
   min-width: 0;
 }
-.ws-tile button {
+.ws-tile:has(.ws-tile-login) {
+  display: grid;
+  grid-template-rows: 1fr auto;
+}
+.ws-tile:has(.ws-tile-login) .ws-tile-info {
+  border-radius: 12px 12px 0 0;
+}
+.ws-tile-login {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px;
+  color: var(--accent);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
+  font-weight: 600;
+}
+.ws-tile-login:enabled:hover {
+  background: var(--accent-soft);
+}
+.ws-tile-info {
   display: grid;
   position: relative;
   align-content: center;
@@ -134,8 +157,8 @@
   color: var(--ink);
   overflow-wrap: anywhere;
 }
-.ws-tile button:hover,
-.ws-tile:has(:checked) button {
+.ws-tile-info:hover,
+.ws-tile:has(:checked) .ws-tile-info {
   border-color: #198467;
   box-shadow: 0 3px 10px #2545320b;
 }
@@ -149,7 +172,7 @@
   font-size: 12px;
   color: var(--muted);
 }
-.ws-tile svg {
+.ws-tile-info svg {
   position: absolute;
   right: 12px;
   top: 14px;

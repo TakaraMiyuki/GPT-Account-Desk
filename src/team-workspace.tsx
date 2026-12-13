@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { ArrowUpRight, Users, ShieldCheck, Radio, UserCheck } from 'lucide-react';
+import { ArrowUpRight, LogIn, Users, ShieldCheck, Radio, UserCheck } from 'lucide-react';
 import { Button, Modal, Pill } from './ui';
 import { formatDate, type Account, type TeamAccount, type TeamView } from './domain';
-import { usageSummary, observationStatus } from './team-usage';
+import { UsageWarning, usageSummary, observationStatus } from './team-usage';
 import './team-workspace.css';
 
 const roles: Record<string, string> = {
@@ -34,7 +34,10 @@ const actions: Record<string, string> = {
   'member.disabled': '停用成员',
 };
 type Action = Record<string, unknown> & { kind: string };
+export type TeamSwitch = { id: string; revision: number; device: string };
 type Props = {
+  switchAccount: (selection: TeamSwitch) => void;
+  switchBusy: boolean;
   team: TeamView;
   accounts: Account[];
   now: number;
@@ -44,7 +47,17 @@ type Props = {
   detail?: (row: TeamAccount) => ReactNode;
 };
 
-export function WorkspacePanel({ team, accounts, now, changed, hub, query = '', detail }: Props) {
+export function WorkspacePanel({
+  team,
+  accounts,
+  now,
+  changed,
+  switchAccount,
+  switchBusy,
+  hub,
+  query = '',
+  detail,
+}: Props) {
   const [tab, setTab] = useState(0),
     [filter, setFilter] = useState(0),
     [selected, setSelected] = useState('');
@@ -53,6 +66,7 @@ export function WorkspacePanel({ team, accounts, now, changed, hub, query = '', 
   const [busy, setBusy] = useState(false),
     [notice, message] = useState('');
   const [pending, confirm] = useState<{ items: Action[]; text: string } | null>(null);
+  const [login, setLogin] = useState<TeamSwitch | null>(null);
   const ws = team.workspace;
   if (!ws) return null;
   const dir = ws.directory,
@@ -96,6 +110,17 @@ export function WorkspacePanel({ team, accounts, now, changed, hub, query = '', 
   const active = all.find((r) => r.remoteId === selected),
     entry = dir[selected];
   const activeUsage = usageSummary(team, selected);
+  const loginRow = all.find((row) => row.remoteId === login?.id);
+  const canLogin = (row: TeamAccount) =>
+    row.hasSecret && dir[row.remoteId]?.level >= 3 && team.credentialsConfigured && team.autoImport;
+  const offerLogin = (row: TeamAccount) =>
+    setLogin({ id: row.remoteId, revision: row.revision, device: ws.device });
+  const validLogin =
+    login &&
+    loginRow &&
+    canLogin(loginRow) &&
+    loginRow.revision === login.revision &&
+    ws.device === login.device;
   const stats = team.diagnostics;
   const summary = accounts.map((a) => {
     const remote = a.team?.remoteId ?? a.teamUsageId;
@@ -182,6 +207,7 @@ export function WorkspacePanel({ team, accounts, now, changed, hub, query = '', 
                 setSelected(id);
                 message('');
               }}
+              className="ws-tile-info"
               aria-label={'团队账号 ' + num(id)}
             >
               <strong>{num(id)}</strong>
@@ -195,6 +221,17 @@ export function WorkspacePanel({ team, accounts, now, changed, hub, query = '', 
                 </small>
               )}
             </button>
+            {hub && canLogin(row) && (
+              <button
+                type="button"
+                className="ws-tile-login"
+                disabled={disabled || switchBusy}
+                aria-label={'一键登录 ' + num(id)}
+                onClick={() => offerLogin(row)}
+              >
+                <LogIn size={14} /> 一键登录
+              </button>
+            )}
             {!hub && d.level >= 2 && !d.claims.includes(me ?? '') && d.assignee !== me && (
               <input
                 type="checkbox"
@@ -210,7 +247,7 @@ export function WorkspacePanel({ team, accounts, now, changed, hub, query = '', 
       })}
     </div>
   );
-  if (hub && !shown.length && !active) return null;
+  if (hub && !shown.length && !active && !login) return null;
   const diagnostics = stats && [
     ['桌面额度检查', stats.desktop],
     ['独立配置检查', stats.profiles],
@@ -577,7 +614,47 @@ export function WorkspacePanel({ team, accounts, now, changed, hub, query = '', 
         </>
       )}
       {notice && !active && <p role="status">{notice}</p>}
-      {active && entry && (
+      {login && (
+        <Modal title="一键登录团队账号" close={() => setLogin(null)}>
+          <div className="modal-body small-modal-body">
+            {validLogin && loginRow ? (
+              <>
+                <strong className="confirm-email">
+                  {num(login.id)} · {loginRow.label}
+                </strong>
+                <p>
+                  来源 · {loginRow.owner}
+                  {dir[login.id].maintenance ? ' · 维护中' : ''}
+                </p>
+                <UsageWarning account={{ teamUsage: usageSummary(team, login.id) }} />
+                <p>
+                  请先结束 Codex
+                  中正在运行的任务。确认后将退出当前账号，通过无痕窗口登录所选账号。遇到额外验证时请在浏览器中完成。
+                </p>
+                <p>凭据不会写入个人账号库。退出团队不会自动注销 Codex。</p>
+              </>
+            ) : (
+              <p role="alert">团队账号或访问权限已变化，请重新选择。</p>
+            )}
+            {!team.connected && <p role="alert">团队连接已中断，请恢复连接后重试。</p>}
+          </div>
+          <div className="modal-footer">
+            <Button onClick={() => setLogin(null)}>取消</Button>
+            <Button
+              kind="danger"
+              disabled={!validLogin || switchBusy || disabled}
+              onClick={() => {
+                setLogin(null);
+                setSelected('');
+                switchAccount(login);
+              }}
+            >
+              退出并自动登录
+            </Button>
+          </div>
+        </Modal>
+      )}
+      {!login && active && entry && (
         <Modal title={num(selected) + ' · 团队详情'} close={() => setSelected('')}>
           <div className="modal-body ws">
             {detail?.(active) ?? (
@@ -605,6 +682,9 @@ export function WorkspacePanel({ team, accounts, now, changed, hub, query = '', 
               entry.level >= 3 &&
               (team.credentialsConfigured && team.autoImport ? (
                 <div className="ws-actions">
+                  <Button kind="primary" disabled={disabled || switchBusy} onClick={() => offerLogin(active)}>
+                    <LogIn size={15} /> 一键登录
+                  </Button>
                   {['email', 'password', 'code'].map((f, i) => (
                     <Button key={f} disabled={disabled} onClick={() => void copy(f)}>
                       {['复制邮箱', '复制密码', '复制动态验证码'][i]}
@@ -614,6 +694,7 @@ export function WorkspacePanel({ team, accounts, now, changed, hub, query = '', 
               ) : (
                 <p>在团队设置中配置密钥并启用按需访问。该记录不会写入个人库。</p>
               ))}
+            {active.hasSecret && entry.level < 3 && <p>一键登录需要管理员授予该账号的凭据读取权限。</p>}
             {!hub && (
               <>
                 <div className="ws-actions">

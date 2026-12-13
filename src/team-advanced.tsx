@@ -27,7 +27,7 @@ export function TeamAdvanced({value,change,disabled,hasKey,children}:{
       ? '共享全部账号已关闭，暂停发送凭据。'
       : '仅加密上传在团队页确认发布的账号。关闭不会撤回已共享的副本。')}
     {option('autoImport','按需访问团队凭据',hasKey
-      ? '经授权后按需复制，不会自动导入个人库。'
+      ? '经授权后可一键登录或按需复制，凭据不会自动导入个人库。'
       : '配置团队密钥并确认接收后生效。未配置时只同步团队状态。')}
     {children}
   </details>;

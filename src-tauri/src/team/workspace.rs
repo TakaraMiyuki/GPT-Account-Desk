@@ -145,7 +145,7 @@ impl TeamSync {
     }
 }
 
-async fn post(session: &Session, action: &Value) -> Result<(), String> {
+pub(super) async fn post(session: &Session, action: &Value) -> Result<(), String> {
     let response = http_client()?
         .post(format!(
             "{}/v1/workspace",
@@ -247,9 +247,40 @@ pub async fn workspace_copy(
     field: String,
 ) -> Result<(), String> {
     let session = Session::start(&state)?;
+    let bundle = authorized_bundle(&state, &session, &id, None).await?;
+    let mut guard = session.guard(&state)?;
+    let code;
+    let text = match field.as_str() {
+        "email" => bundle.email.as_str(),
+        "password" => bundle.password.as_str(),
+        "code" => {
+            code = Zeroizing::new(model::totp_code(&bundle.totp, model::now())?);
+            code.as_str()
+        }
+        _ => return Err("不支持该操作。".into()),
+    };
+    if text.is_empty() {
+        return Err("该字段为空。".into());
+    }
+    guard.vault()?.activity();
+    crate::copy_and_clear(app, text)
+}
+
+// The server checks the device and effective access again on the secret endpoint.
+// A login must keep using exactly the record that was shown for confirmation.
+pub(super) async fn authorized_bundle(
+    state: &AppState,
+    session: &Session,
+    id: &str,
+    selection: Option<(&str, u64)>,
+) -> Result<SecretBundle, String> {
+    session.check(state)?;
     let info = session.verify().await?;
-    session.check(&state)?;
-    if info.workspace["directory"][&id]["level"]
+    session.check(state)?;
+    if selection.is_some_and(|(device, _)| info.workspace["device"].as_str() != Some(device)) {
+        return Err("团队设备已变化，请重新选择账号。".into());
+    }
+    if info.workspace["directory"][id]["level"]
         .as_i64()
         .unwrap_or(0)
         < 3
@@ -280,26 +311,19 @@ pub async fn workspace_copy(
         .iter()
         .find(|row| row.remote_id == id)
         .ok_or("该账号不可用。")?;
-    let mut guard = session.guard(&state)?;
-    let bundle = super::sync::decrypt_remote(&key, &session.config, row)?;
-    let code;
-    let text = match field.as_str() {
-        "email" => bundle.email.as_str(),
-        "password" => bundle.password.as_str(),
-        "code" => {
-            code = Zeroizing::new(model::totp_code(&bundle.totp, model::now())?);
-            code.as_str()
-        }
-        _ => return Err("不支持该操作。".into()),
-    };
-    if text.is_empty() {
-        return Err("该字段为空。".into());
+    if selection.is_some_and(|(_, revision)| row.revision != revision) {
+        return Err("团队凭据已更新，请刷新后重新确认。".into());
     }
-    guard.vault()?.activity();
-    crate::copy_and_clear(app, text)
+    session.check(state)?;
+    super::sync::decrypt_remote(&key, &session.config, row)
 }
 
 pub fn schedule(app: &AppHandle, state: &AppState, kind: &'static str, id: Option<Uuid>) {
+    if kind != "uncertain" {
+        if let Ok(mut remote) = state.team.remote_desktop.lock() {
+            *remote = None;
+        }
+    }
     // An uncertain read preserves the server's last mark but blocks fresh uploads.
     if let Ok(mut active) = state.team.desktop_id.lock() {
         *active = id;

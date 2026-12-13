@@ -361,10 +361,21 @@ async fn local_codex_identity(
         team::workspace::schedule(&app, &state, "logout", None);
         return Ok(None);
     };
-    let (matched, target) = {
+    let (matched, target, remote) = {
         let mut inner = state.guard()?;
         validate(&mut inner)?;
-        let account = desktop_account(&inner.vault()?.book.accounts, &identity);
+        let accounts = &inner.vault()?.book.accounts;
+        let account = desktop_account(accounts, &identity);
+        // Conflicting, excluded or disabled personal profiles must never fall
+        // through to a remote-only match.
+        let remote = if accounts
+            .iter()
+            .any(|a| a.info.email.eq_ignore_ascii_case(&identity.email))
+        {
+            None
+        } else {
+            state.team.desktop_remote(&identity.email)
+        };
         let matched = account.map(|a| a.info.id);
         let changed = state.team.desktop_id.lock().is_ok_and(|id| *id != matched);
         (
@@ -381,10 +392,11 @@ async fn local_codex_identity(
                             .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
                 })
                 .map(|row| row.info.id),
+            remote,
         )
     };
     let mut error = None;
-    if let Some(id) = target {
+    if target.is_some() || remote.is_some() {
         state
             .team
             .metrics
@@ -395,7 +407,20 @@ async fn local_codex_identity(
         validate(&mut inner)?;
         let vault = inner.vault()?;
         match result {
+            Ok(observation) if remote.is_some() => {
+                if let Some(remote_id) = remote.as_ref().filter(|id| {
+                    state.team.desktop_remote(&identity.email).as_ref() == Some(*id)
+                        && !vault
+                            .book
+                            .accounts
+                            .iter()
+                            .any(|a| a.info.email.eq_ignore_ascii_case(&identity.email))
+                }) {
+                    team::desktop::report_desktop(&app, &state, remote_id.clone(), &observation);
+                }
+            }
             Ok(mut observation) => {
+                let id = target.ok_or("本机账号已更改。")?;
                 if let Some(current) =
                     desktop_account(&vault.book.accounts, &identity).filter(|row| {
                         row.info.id == id
@@ -436,8 +461,9 @@ async fn local_codex_identity(
         validate(&mut inner)?;
         if error.is_some() {
             team::workspace::schedule(&app, &state, "uncertain", None);
-        } else if desktop_account(&inner.vault()?.book.accounts, &identity).map(|a| a.info.id)
-            == matched
+        } else if remote.is_none()
+            && desktop_account(&inner.vault()?.book.accounts, &identity).map(|a| a.info.id)
+                == matched
         {
             team::workspace::schedule(
                 &app,
@@ -1138,7 +1164,7 @@ async fn connect_codex(
             // If autofill stops, the same OAuth attempt stays available for manual completion.
             let _ = desktop_switch::fill_browser_login(
                 app_state,
-                id,
+                desktop_switch::LoginSource::Local(id),
                 email,
                 generation,
                 browser,
@@ -1544,6 +1570,7 @@ fn main() {
             team::workspace::team_attempt,
             team::workspace::workspace_action,
             team::workspace::workspace_copy,
+            team::desktop::switch_team_desktop_account,
             team::invites::create_team_invite,
             team::invites::list_team_invites,
             team::invites::revoke_team_invite,

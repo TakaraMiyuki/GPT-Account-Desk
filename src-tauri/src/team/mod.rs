@@ -1,4 +1,5 @@
 mod crypto;
+pub mod desktop;
 pub mod invites;
 mod protocol;
 mod secrets;
@@ -216,6 +217,7 @@ pub(crate) struct ShareSecret {
 pub struct TeamSync {
     pub metrics: workspace::Metrics,
     pub desktop_id: Mutex<Option<Uuid>>,
+    remote_desktop: Mutex<Option<desktop::Binding>>,
     data_dir: PathBuf,
     config: Mutex<TeamConfig>,
     status: Mutex<TeamStatus>,
@@ -243,6 +245,7 @@ impl TeamSync {
         Self {
             metrics: Default::default(),
             desktop_id: Default::default(),
+            remote_desktop: Default::default(),
             data_dir: directory.to_owned(),
             config: Mutex::new(config),
             status: Mutex::new(TeamStatus::default()),
@@ -489,6 +492,9 @@ impl TeamSync {
     }
 
     pub fn stop(&self) {
+        if let Ok(mut remote) = self.remote_desktop.lock() {
+            *remote = None;
+        }
         if let Ok(mut id) = self.desktop_id.lock() {
             *id = None;
         }

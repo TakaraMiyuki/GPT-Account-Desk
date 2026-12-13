@@ -117,7 +117,7 @@ export function UsageBadge({usage}: {usage?: Account['teamUsage']}) {
   return usage ? <span className="team-link-badge team-usage" title={usage.detail}>{usage.label}</span> : null;
 }
 
-export function UsageWarning({account}: {account: Account}) {
+export function UsageWarning({account}: {account: Pick<Account, 'teamUsage'>}) {
   const usage = account.teamUsage;
   return usage?.others ? <p className="team-usage-warning" role="status">
     该账号可能正在被使用，是否切换？<br/><small>{usage.detail}</small>

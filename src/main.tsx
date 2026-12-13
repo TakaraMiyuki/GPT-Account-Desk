@@ -28,7 +28,7 @@ import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
 import { HubTeamInfo, UsageWarning, withTeamUsage } from './team-usage';
-import { WorkspacePanel } from './team-workspace';
+import { WorkspacePanel, type TeamSwitch } from './team-workspace';
 import { TeamPage, TeamSettingsCard, type TeamConfigInput, type TeamTestInput, type TeamTestResult } from './team-view';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
@@ -672,6 +672,15 @@ function App() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [loginId]);
 
+  function switchTeamAccount(selection: TeamSwitch) {
+    if (busyRef.current) return;
+    setNotice(null);
+    void run('switch-desktop', () => invoke('switch_team_desktop_account', selection), () => {
+      refreshSnapshot();
+      setNotice({text:'已核对 Codex 桌面客户端的团队账号。'});
+    });
+  }
+
   function reportSelection(account: Account) {
     if (!current?.team.enabled || !current.team.shareUsage) return () => {};
     const started=epoch.current, attempt=crypto.randomUUID();
@@ -844,7 +853,7 @@ function App() {
           assignSource={(id, account) => run<Snapshot>('assign-usage-source', () => invoke('assign_usage_source', {id, account}), applySnapshot)}
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
-        : page === 'team' ? <TeamPage view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
+        : page === 'team' ? <TeamPage switchAccount={switchTeamAccount} view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
           test={testTeamConnection} openSettings={() => go('settings')} resolveConflict={resolveTeamConflict}
           deleteAccount={deleteTeamAccount} changed={refreshSnapshot} joined={()=>{refreshSnapshot();setNotice({text:'已加入团队，正在同步团队状态。'});}}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
@@ -888,7 +897,7 @@ function App() {
               </select><ChevronDown size={13}/></label>}
           </div>
           {page==='accounts' && current.team.enabled && current.team.workspace &&
-            <WorkspacePanel key={current.team.teamId} team={current.team} accounts={accounts} now={quotaNow} changed={refreshSnapshot} hub query={query}/>}
+            <WorkspacePanel switchAccount={switchTeamAccount} switchBusy={!!busy} key={current.team.teamId} team={current.team} accounts={accounts} now={quotaNow} changed={refreshSnapshot} hub query={query}/>}
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>

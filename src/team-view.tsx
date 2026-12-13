@@ -12,7 +12,7 @@ import { Button, Modal, Pill } from './ui';
 import { observationStatus, usageSummary } from './team-usage';
 import { TeamAdvanced, sharingPreferences } from './team-advanced';
 import { TeamInvites } from './team-invites';
-import { WorkspacePanel } from './team-workspace';
+import { WorkspacePanel, type TeamSwitch } from './team-workspace';
 import './team-view.css';
 
 export interface TeamConfigInput {
@@ -220,7 +220,8 @@ function SetupCard({view, busy, test, openSettings}: {
   </section>;
 }
 
-export function TeamPage({view, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined, changed}: {
+export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined, changed}: {
+  switchAccount:(selection:TeamSwitch)=>void;
   changed:()=>void;
   joined: () => void;
   view?: TeamView; accounts?: Account[]; now: number; busy: string;
@@ -336,7 +337,7 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
       })}</ul>
     </section>}
 
-    {ready && team.workspace && <WorkspacePanel key={team.teamId} team={team} accounts={accounts} now={now} changed={changed}
+    {ready && team.workspace && <WorkspacePanel switchAccount={switchAccount} switchBusy={!!busy} key={team.teamId} team={team} accounts={accounts} now={now} changed={changed}
       detail={account=><ul className="team-account-list"><TeamAccountRow account={account} team={team}
         numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}
         onDelete={()=>setDeleting(account)}/></ul>}/>}

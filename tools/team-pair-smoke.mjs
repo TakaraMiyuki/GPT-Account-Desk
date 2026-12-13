@@ -329,8 +329,46 @@ try {
   assert(!(await invoke(b.page,'snapshot')).accounts.some(row=>row.email===added));
   await b.page.locator('.ws-hub summary').click();
   await b.page.locator('.ws-hub .ws-tile button').first().click();
-  await b.page.getByRole('dialog',{name:/团队详情/}).waitFor();
+  const remoteDetail=b.page.getByRole('dialog',{name:/团队详情/});
+  await remoteDetail.waitFor();
+  assert.equal(await remoteDetail.getByRole('button',{name:'一键登录'}).count(),0);
   await b.page.keyboard.press('Escape');
+  const directoryOnly=(await invoke(b.page,'read_team')).accounts.find(row=>
+    !b.accounts.some(local=>local.team?.remoteId===row.remoteId));
+  assert(directoryOnly?.hasSecret);
+  const sharedId=directoryOnly.remoteId;
+  await until(async()=> (await workspace(a)).directory[sharedId],'published team ID');
+  const allow=async value=>command(a,'access',{accountId:sharedId,version:(await workspace(a)).directory[sharedId].version,value,target:b.user});
+  await allow('3');
+  await invoke(a.page,'mark_team_usage',{id:personal.id});
+  await refreshed(b,v=>v.usage.some(m=>m.accountId===sharedId)&&v.workspace.directory[sharedId].level===3);
+  const tile=b.page.locator('.ws-hub .ws-tile').first();
+  await tile.getByRole('button',{name:/一键登录 GPT-/}).click();
+  const teamLogin=b.page.getByRole('dialog',{name:'一键登录团队账号'});
+  await teamLogin.getByText(/该账号可能正在被使用/).waitFor();
+  const proceed=teamLogin.getByRole('button',{name:'退出并自动登录'});
+  assert(await proceed.isEnabled());
+  assert(!(await teamLogin.innerText()).includes('fixture-password'));
+  await teamLogin.screenshot({path:join(dir,'team-login.png'),scale:'css'});
+  await teamLogin.getByRole('button',{name:'取消'}).click();
+  // Exercise the native command only with a deliberately invalid device.
+  // Do not launch an actual browser or sign out the desktop during smoke tests.
+  await assert.rejects(invoke(b.page,'switch_team_desktop_account',{
+    id:sharedId,revision:directoryOnly.revision,device:'invalid-test-device'
+  }),/团队账号或权限已变化/);
+  const number=(await workspace(b)).directory[sharedId].number;
+  await teamPage(b.page);
+  await click(b.page,'团队账号 GPT-'+String(number).padStart(3,'0'));
+  await remoteDetail.getByRole('button',{name:'一键登录',exact:true}).click();
+  await teamLogin.waitFor();
+  await allow('2');
+  await teamLogin.getByText(/访问权限已变化/).waitFor();
+  assert(await proceed.isDisabled());
+  await teamLogin.getByRole('button',{name:'取消'}).click();
+  await b.page.keyboard.press('Escape');
+  assert(!(await invoke(b.page,'snapshot')).accounts.some(row=>row.email===added));
+  await mark(a,0);
+  console.log('PASS: authorized team-only switch entry, warning, cancellation and live revocation, no local copy');
   await mark(b,0);
   await refreshed(a,v=>v.usage.filter(m=>m.accountId===first).length===2);
   await mark(a,1);
