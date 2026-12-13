@@ -1,6 +1,6 @@
 use chrono::{DateTime, Datelike, Local, Timelike};
 use serde::{
-    de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
+    de::{self, DeserializeSeed, MapAccess, Visitor},
     Deserialize, Deserializer, Serialize, Serializer,
 };
 use serde_json::Value;
@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -138,7 +138,6 @@ impl Request {
 
 const LINE_LIMIT: usize = 2 * 1024 * 1024;
 const HEAD_LIMIT: usize = 512;
-const TAIL_SIG_LEN: usize = 64;
 
 #[inline]
 fn head_might_match(head: &[u8]) -> bool {
@@ -255,6 +254,48 @@ fn read_matching_line(
 
 // --- Zero-DOM, Value-compatible tolerant JSON deserializers ---
 
+// serde's IgnoredAny skips validation of escapes, UTF-8, numeric ranges
+// and nesting. Discard unknown fields without accepting corrupt events.
+struct CheckedSkip;
+impl<'de> Deserialize<'de> for CheckedSkip {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Skip;
+        impl<'de> Visitor<'de> for Skip {
+            type Value = CheckedSkip;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<CheckedSkip, E> {
+                Ok(CheckedSkip)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<CheckedSkip, E> {
+                Ok(CheckedSkip)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<CheckedSkip, E> {
+                Ok(CheckedSkip)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<CheckedSkip, E> {
+                Ok(CheckedSkip)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<CheckedSkip, E> {
+                Ok(CheckedSkip)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<CheckedSkip, E> {
+                Ok(CheckedSkip)
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<CheckedSkip, A::Error> {
+                while seq.next_element::<CheckedSkip>()?.is_some() {}
+                Ok(CheckedSkip)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<CheckedSkip, A::Error> {
+                while map.next_entry::<CheckedSkip, CheckedSkip>()?.is_some() {}
+                Ok(CheckedSkip)
+            }
+        }
+        deserializer.deserialize_any(Skip)
+    }
+}
+
 fn deserialize_tolerant_str<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -290,11 +331,11 @@ where
             Ok(None)
         }
         fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            while seq.next_element::<CheckedSkip>()?.is_some() {}
             Ok(None)
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            while map.next_entry::<CheckedSkip, CheckedSkip>()?.is_some() {}
             Ok(None)
         }
     }
@@ -333,11 +374,11 @@ where
             Ok(None)
         }
         fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            while seq.next_element::<CheckedSkip>()?.is_some() {}
             Ok(None)
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            while map.next_entry::<CheckedSkip, CheckedSkip>()?.is_some() {}
             Ok(None)
         }
     }
@@ -376,11 +417,11 @@ where
             Ok(None)
         }
         fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            while seq.next_element::<CheckedSkip>()?.is_some() {}
             Ok(None)
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            while map.next_entry::<CheckedSkip, CheckedSkip>()?.is_some() {}
             Ok(None)
         }
     }
@@ -446,7 +487,7 @@ impl<'de> DeserializeSeed<'de> for RawUsageSeed {
                             out.output_tokens = map.next_value_seed(TolerantU64Seed)?;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<CheckedSkip>()?;
                         }
                     }
                 }
@@ -474,7 +515,7 @@ impl<'de> DeserializeSeed<'de> for RawUsageSeed {
                 Ok(None)
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedSkip>()?.is_some() {}
                 Ok(None)
             }
         }
@@ -503,7 +544,7 @@ impl<'de> DeserializeSeed<'de> for RawSettingsSeed {
                     if key.as_ref() == "model" {
                         out.model = map.next_value_seed(TolerantStrSeed)?;
                     } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
+                        let _ = map.next_value::<CheckedSkip>()?;
                     }
                 }
                 Ok(Some(out))
@@ -530,7 +571,7 @@ impl<'de> DeserializeSeed<'de> for RawSettingsSeed {
                 Ok(None)
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedSkip>()?.is_some() {}
                 Ok(None)
             }
         }
@@ -565,7 +606,7 @@ impl<'de> DeserializeSeed<'de> for RawInfoSeed {
                             out.total_token_usage = map.next_value_seed(RawUsageSeed)?;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<CheckedSkip>()?;
                         }
                     }
                 }
@@ -593,7 +634,7 @@ impl<'de> DeserializeSeed<'de> for RawInfoSeed {
                 Ok(None)
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedSkip>()?.is_some() {}
                 Ok(None)
             }
         }
@@ -626,7 +667,7 @@ impl<'de> DeserializeSeed<'de> for RawWindowSeed {
                         }
                         "resets_at" => out.resets_at = map.next_value_seed(TolerantU64Seed)?,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<CheckedSkip>()?;
                         }
                     }
                 }
@@ -654,7 +695,7 @@ impl<'de> DeserializeSeed<'de> for RawWindowSeed {
                 Ok(None)
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedSkip>()?.is_some() {}
                 Ok(None)
             }
         }
@@ -712,7 +753,7 @@ impl<'de> DeserializeSeed<'de> for RateLimitsFieldSeed {
                         "primary" => out.primary = map.next_value_seed(RawWindowSeed)?,
                         "secondary" => out.secondary = map.next_value_seed(RawWindowSeed)?,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<CheckedSkip>()?;
                         }
                     }
                 }
@@ -734,7 +775,7 @@ impl<'de> DeserializeSeed<'de> for RateLimitsFieldSeed {
                 Ok(RateLimitsField::NonNull(None))
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedSkip>()?.is_some() {}
                 Ok(RateLimitsField::NonNull(None))
             }
         }
@@ -787,7 +828,7 @@ impl<'de> DeserializeSeed<'de> for RawPayloadSeed {
                             out.rate_limits = map.next_value_seed(RateLimitsFieldSeed)?;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<CheckedSkip>()?;
                         }
                     }
                 }
@@ -815,7 +856,7 @@ impl<'de> DeserializeSeed<'de> for RawPayloadSeed {
                 Ok(None)
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedSkip>()?.is_some() {}
                 Ok(None)
             }
         }
@@ -846,7 +887,7 @@ impl<'de> Deserialize<'de> for RawEvent {
                         "timestamp" => out.timestamp = map.next_value_seed(TolerantStrSeed)?,
                         "payload" => out.payload = map.next_value_seed(RawPayloadSeed)?,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<CheckedSkip>()?;
                         }
                     }
                 }
@@ -874,7 +915,7 @@ impl<'de> Deserialize<'de> for RawEvent {
                 Ok(RawEvent::default())
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedSkip>()?.is_some() {}
                 Ok(RawEvent::default())
             }
         }
@@ -922,48 +963,126 @@ struct RolloutState {
     model: String,
     thread: String,
     prior: Option<Tokens>,
-    explicit: Tokens,
+    counted_since_total: Tokens,
     pending: Option<(String, Request, Tokens)>,
 }
 
 #[derive(Clone)]
 struct CachedFile {
     path: PathBuf,
-    len: u64,
-    modified_ns: Option<i128>,
+    stamp: FileStamp,
     scanned_at_ns: i128,
-    tail_sig: String,
+    digest: [u8; 32],
     ended_with_newline: bool,
     account: Option<Uuid>,
     mixed_desktop: bool,
     state: RolloutState,
-    requests: Vec<(String, Request)>,
+    requests: Arc<HashMap<String, Request>>,
 }
 
-const RACY_MTIME_WINDOW_NS: i128 = 20_000_000; // 20 ms covers Windows ~15.6 ms NTFS timer tick
+// LastWriteTime can be restored by a copy or backup tool. Check the filesystem's
+// change time too, and never trust timestamps from the same tick as the scan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified_ns: Option<i128>,
+    changed_ns: Option<i128>,
+    created: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn validate_read(&self, file: &mut File, consumed: u64, digest: &[u8; 32]) -> io::Result<()> {
+        if consumed == self.len {
+            let after = Self::read(file)?;
+            if after == *self {
+                return Ok(());
+            }
+            // Active writers may keep appending. Publish the bounded snapshot
+            // only if the parsed prefix is still intact.
+            if after.len > self.len {
+                file.rewind()?;
+                if verified_prefix(file, self.len, digest)?.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "rollout changed while scanning",
+        ))
+    }
+
+    fn read(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            len: meta.len(),
+            modified_ns: meta.modified().ok().map(system_time_nanos),
+            changed_ns: change_time_ns(file, &meta),
+            created: meta.created().ok(),
+        })
+    }
+}
+
+#[cfg(windows)]
+fn change_time_ns(file: &File, _: &fs::Metadata) -> Option<i128> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: file owns the live handle and the output buffer matches FileBasicInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    (ok != 0 && info.ChangeTime > 0)
+        .then(|| (i128::from(info.ChangeTime) - 116_444_736_000_000_000) * 100)
+}
+
+#[cfg(unix)]
+fn change_time_ns(_: &File, meta: &fs::Metadata) -> Option<i128> {
+    use std::os::unix::fs::MetadataExt;
+    Some(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn change_time_ns(_: &File, _: &fs::Metadata) -> Option<i128> {
+    None
+}
 
 impl CachedFile {
     fn matches_metadata(&self, item: &DiscoveredFile) -> bool {
-        let (Some(cached_mtime), Some(item_mtime)) = (self.modified_ns, item.modified_ns) else {
+        let (Some(modified), Some(changed)) = (self.stamp.modified_ns, self.stamp.changed_ns)
+        else {
             return false;
         };
-        self.len == item.len
-            && cached_mtime == item_mtime
-            && (self.scanned_at_ns - cached_mtime).abs() > RACY_MTIME_WINDOW_NS
-            && self.account == item.account
+        self.account == item.account
             && self.mixed_desktop == item.mixed_desktop
+            && self.scanned_at_ns - modified.max(changed) > 20_000_000
+            && File::open(&item.path)
+                .and_then(|file| FileStamp::read(&file))
+                .ok()
+                == Some(self.stamp)
     }
 }
 
-fn read_tail_sig(file: &mut File, len: u64) -> io::Result<String> {
-    let take = (len as usize).min(TAIL_SIG_LEN);
-    if take == 0 {
-        return Ok(String::new());
+// Hash exactly the bytes consumed by the parser, including skipped lines.
+// The cache retains only the digest, never a raw fragment of a conversation.
+struct HashReader<R> {
+    inner: R,
+    hash: Sha256,
+}
+
+impl<R: Read> Read for HashReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
     }
-    file.seek(SeekFrom::Start(len - take as u64))?;
-    let mut buf = [0u8; TAIL_SIG_LEN];
-    file.read_exact(&mut buf[..take])?;
-    Ok(data_encoding::HEXLOWER.encode(&buf[..take]))
 }
 
 fn read_rollout_stream(
@@ -1038,14 +1157,15 @@ fn read_rollout_stream(
                     });
                 let name =
                     model_name_str(data.model.as_deref()).unwrap_or_else(|| state.model.clone());
-                if let Some((key, previous, _)) = state.pending.replace((
-                    key,
-                    Request::new(time, name, state.account, tokens),
-                    tokens,
-                )) {
-                    insert_request(requests, key, previous);
+                if let Some((prev_key, previous, _)) = state.pending.take() {
+                    insert_request(requests, prev_key, previous);
                 }
-                state.explicit = state.explicit.sum(tokens);
+                // Replayed response IDs are already included in the request map.
+                if !requests.contains_key(&key) {
+                    state.counted_since_total = state.counted_since_total.sum(tokens);
+                }
+                state.pending =
+                    Some((key, Request::new(time, name, state.account, tokens), tokens));
             }
             Some("event_msg") if data.kind.as_deref() == Some("token_count") => {
                 let Some(time) = timestamp_str(event.timestamp.as_deref()) else {
@@ -1067,47 +1187,44 @@ fn read_rollout_stream(
                 } else {
                     identities.window_owner_raw(limits, time)
                 };
+                let mut paired = false;
                 if let Some((key, mut request, usage)) = state.pending.take() {
                     if time.abs_diff(request.time) <= 60_000 && last == Some(usage) {
+                        paired = true;
                         request.account_id = owner;
                     } else if folder_account.is_none() && !limits.is_null() {
                         request.account_id = None;
                     }
                     insert_request(requests, key, request);
                 }
-                if total.is_none() && last.is_none() {
-                    continue;
-                }
-                if total.is_some() && total == state.prior {
-                    state.explicit = Tokens::default();
-                    continue;
-                }
-                let mut tokens = match (total, state.prior, last) {
-                    (Some(total), Some(previous), _)
-                        if total.input >= previous.input && total.output >= previous.output =>
-                    {
-                        total.delta(previous)
+                // A last-only event is independent unless it matched a pending
+                // response. Its amount can legitimately equal an earlier one.
+                let tokens = match total {
+                    None if paired => continue,
+                    None => {
+                        let Some(last) = last else { continue };
+                        last
                     }
-                    (Some(total), _, last) => last.unwrap_or(total),
-                    (None, _, Some(last)) => last,
-                    _ => continue,
+                    Some(total) => {
+                        if state.prior == Some(total) {
+                            continue;
+                        }
+                        let counted = std::mem::take(&mut state.counted_since_total);
+                        match state.prior.replace(total) {
+                            Some(prev)
+                                if total.input >= prev.input && total.output >= prev.output =>
+                            {
+                                // Subtract both explicit responses and standalone
+                                // last-only events already emitted in this interval.
+                                let delta = total.delta(prev);
+                                state.counted_since_total = counted.delta(delta);
+                                delta.delta(counted)
+                            }
+                            _ if paired => continue,
+                            _ => last.unwrap_or_else(|| total.delta(counted)),
+                        }
+                    }
                 };
-                if total.is_some() {
-                    state.prior = total;
-                }
-                // Modern records precede compatibility counters for the same response.
-                // Count only the remainder when the cumulative counter covers several responses.
-                if state.explicit.total() > 0 {
-                    if last == Some(state.explicit) || tokens == state.explicit {
-                        tokens = Tokens::default();
-                    } else if total.is_some()
-                        && tokens.input >= state.explicit.input
-                        && tokens.output >= state.explicit.output
-                    {
-                        tokens = tokens.delta(state.explicit);
-                    }
-                }
-                state.explicit = Tokens::default();
                 if tokens.total() == 0 {
                     continue;
                 }
@@ -1116,6 +1233,9 @@ fn read_rollout_stream(
                     "count:{}:{time}:{}:{}",
                     state.thread, sequence.input, sequence.output
                 );
+                if total.is_none() && !requests.contains_key(&key) {
+                    state.counted_since_total = state.counted_since_total.sum(tokens);
+                }
                 insert_request(
                     requests,
                     key,
@@ -1128,6 +1248,15 @@ fn read_rollout_stream(
     Ok(())
 }
 
+fn verified_prefix(file: &mut File, len: u64, digest: &[u8; 32]) -> io::Result<Option<Sha256>> {
+    let mut prefix = HashReader {
+        inner: file.take(len),
+        hash: Sha256::new(),
+    };
+    let n = io::copy(&mut prefix, &mut io::sink())?;
+    Ok((n == len && prefix.hash.clone().finalize()[..] == digest[..]).then_some(prefix.hash))
+}
+
 fn scan_single_file(
     path: PathBuf,
     folder_account: Option<Uuid>,
@@ -1138,132 +1267,77 @@ fn scan_single_file(
     line: &mut Vec<u8>,
 ) -> io::Result<CachedFile> {
     let mut file = File::open(&path)?;
-    // Capture a consistent length and mtime snapshot before bounding the stream read.
-    let actual_meta = file.metadata()?;
-    let actual_len = actual_meta.len();
-    let actual_mtime = modified_stamp(&actual_meta);
-
-    // Try append-only resumption if file strictly grew from a clean newline boundary and tail matches.
+    let stamp = FileStamp::read(&file)?;
+    let mut hash = Sha256::new();
+    let mut start = 0;
+    // A rewritten file can have the same last record at the old boundary.
+    // Reuse parser/identity state only after verifying the entire prefix.
+    let mut resume = None;
     if let Some(prev) = prior_cache.filter(|prev| {
         prev.ended_with_newline
-            && !prev.tail_sig.is_empty()
             && prev.account == folder_account
             && prev.mixed_desktop == mixed_desktop
-            && actual_len > prev.len
-            && prev.len > 0
+            && stamp.len > prev.stamp.len
+            && prev.stamp.len != 0
     }) {
-        if let Ok(sig) = read_tail_sig(&mut file, prev.len) {
-            if sig == prev.tail_sig {
-                file.seek(SeekFrom::Start(prev.len))?;
-                let delta_budget = actual_len - prev.len;
-                let mut state = prev.state.clone();
-                let mut requests: HashMap<String, Request> = prev
-                    .requests
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                let mut ended_with_newline = true;
-                let mut bytes_consumed = 0u64;
-                {
-                    let mut reader =
-                        BufReader::with_capacity(64 * 1024, (&mut file).take(delta_budget));
-                    read_rollout_stream(
-                        &mut reader,
-                        folder_account,
-                        mixed_desktop,
-                        identities,
-                        &mut state,
-                        &mut requests,
-                        line,
-                        &mut ended_with_newline,
-                        &mut bytes_consumed,
-                    )?;
-                }
-                let parsed_len = prev.len + bytes_consumed;
-                let (tail_sig, resumable) = if bytes_consumed == delta_budget {
-                    match read_tail_sig(&mut file, parsed_len) {
-                        Ok(sig) => (sig, ended_with_newline),
-                        Err(_) => (String::new(), false),
-                    }
-                } else {
-                    // Concurrent truncation during delta read: fall back to a full read from 0.
-                    (String::new(), false)
-                };
-                if bytes_consumed == delta_budget {
-                    let mut entries: Vec<(String, Request)> = requests.into_iter().collect();
-                    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    return Ok(CachedFile {
-                        path,
-                        len: parsed_len,
-                        modified_ns: actual_mtime,
-                        scanned_at_ns: scan_start_ns,
-                        tail_sig,
-                        ended_with_newline: resumable,
-                        account: folder_account,
-                        mixed_desktop,
-                        state,
-                        requests: entries,
-                    });
-                }
-            }
+        if let Some(prefix_hash) = verified_prefix(&mut file, prev.stamp.len, &prev.digest)? {
+            start = prev.stamp.len;
+            hash = prefix_hash;
+            resume = Some(prev);
+        } else {
+            file.rewind()?;
         }
-        file.seek(SeekFrom::Start(0))?;
     }
-
-    let mut state = RolloutState {
-        account: folder_account,
-        model: String::new(),
-        thread: path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        prior: None,
-        explicit: Tokens::default(),
-        pending: None,
+    let (mut state, mut requests) = match resume {
+        Some(prev) => (prev.state.clone(), (*prev.requests).clone()),
+        None => (
+            RolloutState {
+                account: folder_account,
+                model: String::new(),
+                thread: path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                prior: None,
+                counted_since_total: Tokens::default(),
+                pending: None,
+            },
+            HashMap::new(),
+        ),
     };
-    let mut requests = HashMap::new();
     let mut ended_with_newline = true;
-    let mut bytes_consumed = 0u64;
-    {
-        let mut reader = BufReader::with_capacity(128 * 1024, (&mut file).take(actual_len));
-        read_rollout_stream(
-            &mut reader,
-            folder_account,
-            mixed_desktop,
-            identities,
-            &mut state,
-            &mut requests,
-            line,
-            &mut ended_with_newline,
-            &mut bytes_consumed,
-        )?;
-    }
-    let (tail_sig, resumable) = if bytes_consumed == actual_len {
-        match read_tail_sig(&mut file, bytes_consumed) {
-            Ok(sig) => (sig, ended_with_newline),
-            Err(_) => (String::new(), false),
-        }
-    } else {
-        (String::new(), false)
-    };
-    let mut entries: Vec<(String, Request)> = requests.into_iter().collect();
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut bytes_consumed = 0;
+    let mut reader = BufReader::with_capacity(
+        128 * 1024,
+        HashReader {
+            inner: (&mut file).take(stamp.len - start),
+            hash,
+        },
+    );
+    read_rollout_stream(
+        &mut reader,
+        folder_account,
+        mixed_desktop,
+        identities,
+        &mut state,
+        &mut requests,
+        line,
+        &mut ended_with_newline,
+        &mut bytes_consumed,
+    )?;
+    let digest = reader.into_inner().hash.finalize().into();
+    stamp.validate_read(&mut file, start + bytes_consumed, &digest)?;
     Ok(CachedFile {
         path,
-        len: bytes_consumed,
-        modified_ns: if bytes_consumed == actual_len {
-            actual_mtime
-        } else {
-            None
-        },
+        stamp,
         scanned_at_ns: scan_start_ns,
-        tail_sig,
-        ended_with_newline: resumable,
+        digest,
+        ended_with_newline,
         account: folder_account,
         mixed_desktop,
         state,
-        requests: entries,
+        requests: Arc::new(requests),
     })
 }
 
@@ -1272,10 +1346,6 @@ fn system_time_nanos(time: SystemTime) -> i128 {
         Ok(d) => d.as_nanos() as i128,
         Err(e) => -(e.duration().as_nanos() as i128),
     }
-}
-
-fn modified_stamp(meta: &fs::Metadata) -> Option<i128> {
-    meta.modified().ok().map(system_time_nanos)
 }
 
 #[cfg(windows)]
@@ -1293,7 +1363,11 @@ fn is_reparse_point(_entry: &fs::DirEntry) -> bool {
     true
 }
 
-fn insert_request(requests: &mut HashMap<String, Request>, key: String, request: Request) {
+fn insert_request<K: std::hash::Hash + Eq>(
+    requests: &mut HashMap<K, Request>,
+    key: K,
+    request: Request,
+) {
     requests
         .entry(key)
         .and_modify(|previous| {
@@ -1512,39 +1586,13 @@ struct DailyRollup {
     tz_probes: Vec<(i64, i32)>,
 }
 
-const WINTER_PROBE_MS: i64 = 1_768_478_400_000; // 2026-01-15T12:00:00Z
-const SUMMER_PROBE_MS: i64 = 1_784_116_800_000; // 2026-07-15T12:00:00Z
-
 impl DailyRollup {
     fn build(requests: &[Request]) -> Option<Self> {
         // Ensure descending timestamp order so contiguous day blocks are valid.
         if requests.windows(2).any(|w| w[0].time < w[1].time) {
             return None;
         }
-        let mut tz_probes = Vec::with_capacity(6);
-        let mut seen_offsets = Vec::<i32>::with_capacity(4);
-        let mut add_probe = |ms: i64| -> Option<()> {
-            let offset = DateTime::from_timestamp_millis(ms)?
-                .with_timezone(&Local)
-                .offset()
-                .local_minus_utc();
-            if !tz_probes.iter().any(|&(t, _)| t == ms) {
-                tz_probes.push((ms, offset));
-            }
-            if !seen_offsets.contains(&offset) {
-                seen_offsets.push(offset);
-            }
-            Some(())
-        };
-        add_probe(WINTER_PROBE_MS)?;
-        add_probe(SUMMER_PROBE_MS)?;
-        if let Some(first) = requests.first() {
-            add_probe(first.time)?;
-        }
-        if let Some(last) = requests.last() {
-            add_probe(last.time)?;
-        }
-
+        let mut tz_probes = Vec::new();
         let mut models: Vec<String> = Vec::new();
         let mut model_map: HashMap<&str, u32> = HashMap::new();
         let mut blocks: Vec<DayBlock> = Vec::new();
@@ -1636,11 +1684,15 @@ impl DailyRollup {
                 cells[cell_idx].totals.add(req);
                 i += 1;
             }
-            if let Some(dt) = DateTime::from_timestamp_millis(block_lo_ms) {
-                let offset = dt.with_timezone(&Local).offset().local_minus_utc();
-                if !seen_offsets.contains(&offset) {
-                    seen_offsets.push(offset);
-                    tz_probes.push((block_lo_ms, offset));
+            // A zone change can affect only a few historical dates. Probe
+            // both ends of every populated day, including short DST days.
+            for ms in [requests[block_start].time, requests[i - 1].time] {
+                if tz_probes.last().is_none_or(|&(t, _)| t != ms) {
+                    let offset = DateTime::from_timestamp_millis(ms)?
+                        .with_timezone(&Local)
+                        .offset()
+                        .local_minus_utc();
+                    tz_probes.push((ms, offset));
                 }
             }
             blocks.push(DayBlock {
@@ -1685,8 +1737,6 @@ pub struct Index {
 
 struct DiscoveredFile {
     path: PathBuf,
-    len: u64,
-    modified_ns: Option<i128>,
     account: Option<Uuid>,
     mixed_desktop: bool,
 }
@@ -1723,17 +1773,31 @@ impl Index {
         totals_map.into_iter().collect()
     }
 
-    #[allow(dead_code)]
+    pub fn shares_snapshot(&self, previous: &Self) -> bool {
+        Arc::ptr_eq(&self.requests, &previous.requests)
+    }
+
+    #[cfg(test)]
     pub fn scan(sources: &[Source], managed: &[Source], identities: &Identities) -> Self {
         Self::scan_with_cache(None, sources, managed, identities)
     }
 
-    pub fn scan_with_cache(
+    #[cfg(test)]
+    fn scan_with_cache(
         previous: Option<&Self>,
         sources: &[Source],
         managed: &[Source],
         identities: &Identities,
     ) -> Self {
+        Self::try_scan_with_cache(previous, sources, managed, identities).unwrap()
+    }
+
+    pub fn try_scan_with_cache(
+        previous: Option<&Self>,
+        sources: &[Source],
+        managed: &[Source],
+        identities: &Identities,
+    ) -> io::Result<Self> {
         let scan_start_ns = system_time_nanos(SystemTime::now());
         let identities_fingerprint = identities.fingerprint();
         let prev_usable = previous.filter(|prev| {
@@ -1801,14 +1865,8 @@ impl Index {
                         let mixed_desktop = account.is_none()
                             && (source.id.is_nil()
                                 || desktop.as_ref().is_some_and(|root| path.starts_with(root)));
-                        let (len, modified_ns) = match entry.metadata() {
-                            Ok(meta) => (meta.len(), modified_stamp(&meta)),
-                            Err(_) => (u64::MAX, None),
-                        };
                         discovered.push(DiscoveredFile {
                             path,
-                            len,
-                            modified_ns,
                             account,
                             mixed_desktop,
                         });
@@ -1817,47 +1875,21 @@ impl Index {
             }
         }
 
-        // Fast path: check if every discovered file matches the previous cache entry exactly.
-        if let Some(prev) = prev_usable {
-            if prev.file_cache.len() == discovered.len()
-                && prev.inaccessible == inaccessible
-                && discovered.iter().all(|item| {
-                    prev_by_path
-                        .get(item.path.as_path())
-                        .is_some_and(|cached| cached.matches_metadata(item))
-                })
-            {
-                let daily_rollup = OnceLock::new();
-                if let Some(existing) = prev.daily_rollup.get() {
-                    let _ = daily_rollup.set(existing.as_ref().map(Arc::clone));
-                }
-                return Self {
-                    requests: Arc::clone(&prev.requests),
-                    files: prev.files,
-                    inaccessible,
-                    scanned_at: Local::now().timestamp_millis(),
-                    identities_fingerprint,
-                    file_cache: Arc::clone(&prev.file_cache),
-                    daily_rollup,
-                };
-            }
-        }
-
         // Partition files into cache hits vs. files requiring parsing (fresh or append-delta).
-        enum Slot {
-            Cached(CachedFile),
+        enum Slot<'a> {
+            Cached(&'a CachedFile),
             Pending(usize),
         }
         let mut slots = Vec::with_capacity(discovered.len());
-        let mut to_parse: Vec<(DiscoveredFile, Option<CachedFile>)> = Vec::new();
+        let mut to_parse: Vec<(DiscoveredFile, Option<&CachedFile>)> = Vec::new();
         for item in discovered {
             if let Some(cached) = prev_by_path.remove(item.path.as_path()) {
                 if cached.matches_metadata(&item) {
-                    slots.push(Slot::Cached(cached.clone()));
+                    slots.push(Slot::Cached(cached));
                     continue;
                 }
                 let parse_idx = to_parse.len();
-                to_parse.push((item, Some(cached.clone())));
+                to_parse.push((item, Some(cached)));
                 slots.push(Slot::Pending(parse_idx));
             } else {
                 let parse_idx = to_parse.len();
@@ -1866,98 +1898,110 @@ impl Index {
             }
         }
 
-        let parsed: Vec<io::Result<CachedFile>> = if to_parse.len() <= 2 {
-            let mut line = Vec::with_capacity(4096);
-            to_parse
-                .into_iter()
-                .map(|(item, prev)| {
-                    scan_single_file(
-                        item.path,
-                        item.account,
-                        item.mixed_desktop,
-                        identities,
-                        prev.as_ref(),
-                        scan_start_ns,
-                        &mut line,
-                    )
-                })
-                .collect()
-        } else {
+        if let Some(prev) = prev_usable {
+            if to_parse.is_empty() && prev_by_path.is_empty() && prev.inaccessible == inaccessible {
+                let daily_rollup = OnceLock::new();
+                if let Some(existing) = prev.daily_rollup.get() {
+                    let _ = daily_rollup.set(existing.as_ref().map(Arc::clone));
+                }
+                return Ok(Self {
+                    requests: Arc::clone(&prev.requests),
+                    files: prev.files,
+                    inaccessible,
+                    scanned_at: Local::now().timestamp_millis(),
+                    identities_fingerprint,
+                    file_cache: Arc::clone(&prev.file_cache),
+                    daily_rollup,
+                });
+            }
+        }
+
+        let parse = |(item, prev): &(DiscoveredFile, Option<&CachedFile>), line: &mut Vec<u8>| {
+            let attempt = |prior, buf: &mut Vec<u8>| {
+                scan_single_file(
+                    item.path.clone(),
+                    item.account,
+                    item.mixed_desktop,
+                    identities,
+                    prior,
+                    scan_start_ns,
+                    buf,
+                )
+            };
+            match attempt(*prev, line) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => attempt(None, line),
+                result => result,
+            }
+        };
+        let mut parsed_slots: Vec<Option<io::Result<CachedFile>>> =
+            (0..to_parse.len()).map(|_| None).collect();
+        if to_parse.len() > 2 {
             let threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .min(to_parse.len());
+                .min(8);
             let chunk_size = to_parse.len().div_ceil(threads);
-            let mut items: Vec<Option<(DiscoveredFile, Option<CachedFile>)>> =
-                to_parse.into_iter().map(Some).collect();
-            let mut results: Vec<Option<io::Result<CachedFile>>> =
-                (0..items.len()).map(|_| None).collect();
             std::thread::scope(|scope| {
-                for (in_chunk, out_chunk) in items
-                    .chunks_mut(chunk_size)
-                    .zip(results.chunks_mut(chunk_size))
+                for (items, results) in to_parse
+                    .chunks(chunk_size)
+                    .zip(parsed_slots.chunks_mut(chunk_size))
                 {
-                    scope.spawn(move || {
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
                         let mut line = Vec::with_capacity(4096);
-                        for (src, dst) in in_chunk.iter_mut().zip(out_chunk.iter_mut()) {
-                            if let Some((item, prev)) = src.take() {
-                                *dst = Some(scan_single_file(
-                                    item.path,
-                                    item.account,
-                                    item.mixed_desktop,
-                                    identities,
-                                    prev.as_ref(),
-                                    scan_start_ns,
-                                    &mut line,
-                                ));
-                            }
+                        for (item, dst) in items.iter().zip(results) {
+                            *dst = Some(parse(item, &mut line));
                         }
                     });
                 }
             });
-            results.into_iter().map(Option::unwrap).collect()
-        };
-
-        let mut parsed_slots: Vec<Option<io::Result<CachedFile>>> =
-            parsed.into_iter().map(Some).collect();
-        let mut requests = HashMap::new();
-        let mut files = 0u64;
+        }
+        // Small batches and any workers the OS couldn't start run on this thread.
+        let mut line = Vec::new();
         let mut next_cache = Vec::with_capacity(slots.len());
 
         for slot in slots {
             let entry = match slot {
-                Slot::Cached(cached) => Ok(cached),
-                Slot::Pending(idx) => parsed_slots[idx].take().unwrap(),
+                Slot::Cached(cached) => Ok(cached.clone()),
+                Slot::Pending(idx) => parsed_slots[idx]
+                    .take()
+                    .unwrap_or_else(|| parse(&to_parse[idx], &mut line)),
             };
             match entry {
-                Ok(cached) => {
-                    for (key, req) in &cached.requests {
-                        insert_request(&mut requests, key.clone(), req.clone());
-                    }
-                    if let Some((key, req, _)) = &cached.state.pending {
-                        insert_request(&mut requests, key.clone(), req.clone());
-                    }
-                    files += 1;
-                    next_cache.push(cached);
-                }
+                Ok(cached) => next_cache.push(cached),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
                 Err(_) => {
                     inaccessible += 1;
                 }
             }
         }
 
+        let files = next_cache.len() as u64;
+        // Borrow deduplication keys; the file cache already owns them.
+        let mut requests = HashMap::new();
+        for cached in &next_cache {
+            for (key, req) in cached.requests.iter() {
+                insert_request(&mut requests, key.as_str(), req.clone());
+            }
+            if let Some((key, req, _)) = &cached.state.pending {
+                insert_request(&mut requests, key.as_str(), req.clone());
+            }
+        }
         let mut requests: Vec<_> = requests.into_values().collect();
         requests.sort_unstable_by(|a, b| {
             b.time
                 .cmp(&a.time)
                 .then(a.model.cmp(&b.model))
                 .then(a.input.cmp(&b.input))
+                .then(a.account_id.cmp(&b.account_id))
+                .then(a.output.cmp(&b.output))
+                .then(a.cached_input.cmp(&b.cached_input))
+                .then(a.cache_write.cmp(&b.cache_write))
         });
 
         let daily_rollup = OnceLock::new();
         let _ = daily_rollup.set(DailyRollup::build(&requests).map(Arc::new));
 
-        Self {
+        Ok(Self {
             requests: Arc::new(requests),
             files,
             inaccessible,
@@ -1965,7 +2009,7 @@ impl Index {
             identities_fingerprint,
             file_cache: Arc::new(next_cache),
             daily_rollup,
-        }
+        })
     }
 
     pub fn query(&self, query: &Query) -> LocalUsage {
@@ -2250,8 +2294,14 @@ pub struct Totals {
     tokens: u64,
     input: u64,
     cached_input: u64,
-    cost: f64,
+    // Integer nanodollars keep sums independent of grouping and scan order.
+    #[serde(rename = "cost", serialize_with = "serialize_cost")]
+    cost_nanos: u128,
     priced_requests: u64,
+}
+
+fn serialize_cost<S: Serializer>(nanos: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(*nanos as f64 / 1_000_000_000.0)
 }
 
 impl Totals {
@@ -2265,7 +2315,9 @@ impl Totals {
         self.cached_input = self.cached_input.saturating_add(request.cached_input);
         if let Some(cost) = request.estimated_cost {
             self.priced_requests += 1;
-            self.cost += cost;
+            self.cost_nanos = self
+                .cost_nanos
+                .saturating_add((cost * 1_000_000_000.0).round() as u128);
         }
     }
 
@@ -2275,7 +2327,7 @@ impl Totals {
         self.input = self.input.saturating_add(other.input);
         self.cached_input = self.cached_input.saturating_add(other.cached_input);
         self.priced_requests = self.priced_requests.saturating_add(other.priced_requests);
-        self.cost += other.cost;
+        self.cost_nanos = self.cost_nanos.saturating_add(other.cost_nanos);
     }
 }
 
@@ -2293,6 +2345,9 @@ pub struct LocalUsage {
     inaccessible: u64,
     scanned_at: i64,
 }
+
+#[cfg(test)]
+mod regressions;
 
 #[cfg(test)]
 mod tests {
@@ -2392,12 +2447,7 @@ mod tests {
         assert_eq!(a.input, b.input);
         assert_eq!(a.cached_input, b.cached_input);
         assert_eq!(a.priced_requests, b.priced_requests);
-        assert!(
-            (a.cost - b.cost).abs() <= 1e-9,
-            "cost mismatch: {} vs {}",
-            a.cost,
-            b.cost
-        );
+        assert_eq!(a.cost_nanos, b.cost_nanos);
     }
 
     fn assert_usage_eq(a: &LocalUsage, b: &LocalUsage) {
@@ -2812,7 +2862,7 @@ mod tests {
     }
 
     #[test]
-    fn parser_edge_cases_match_original_semantics() {
+    fn parser_edge_cases_match_original_except_paired_counter_replay() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("sessions");
         let managed_dir = root.join("managed");
@@ -2860,6 +2910,13 @@ mod tests {
             &mut expected_map,
         )
         .unwrap();
+        // The old parser charged r2 a second time via the first last_token_usage.
+        // Keep the differential check for every other record.
+        let first_counter = timestamp_str(Some("2026-12-02T01:00:05Z")).unwrap();
+        let replay = expected_map
+            .remove(&format!("count:t_edge:{first_counter}:350:45"))
+            .unwrap();
+        assert_eq!((replay.input, replay.output), (200, 20));
         let mut expected_reqs: Vec<_> = expected_map.into_values().collect();
         expected_reqs.sort_unstable_by(|a, b| {
             b.time
@@ -2893,9 +2950,10 @@ mod tests {
             assert_eq!(actual.estimated_cost, expected.estimated_cost);
         }
         // Oversized >2MB line and unterminated EOF line must NOT be counted;
-        // remainder from second token_count (500-350-100 = 50) MUST be counted.
+        // the second counter contributes 510 - 350 - 100 = 60 input tokens.
         let totals = idx.account_totals();
-        assert_eq!(totals.get(&acc_user).unwrap().requests, 5);
+        assert_eq!(totals[&acc_user].requests, 4);
+        assert_eq!(totals[&acc_user].input, 460);
         assert_eq!(totals.get(&acc_managed).unwrap().requests, 1);
     }
 
@@ -3036,10 +3094,14 @@ mod tests {
             bce_dt.format("%Y-%m-%dT%H:00").to_string()
         );
 
-        // 3. DailyRollup probes include both winter & summer solstices plus dataset endpoints.
+        // 3. Also check days between the dataset endpoints with the same offset.
+        const SUMMER_PROBE_MS: i64 = 1_784_116_800_000;
+        const WINTER_PROBE_MS: i64 = 1_768_478_400_000;
+        let middle = 1_772_409_600_000;
         let sorted = Index {
             requests: Arc::new(vec![
                 Request::new(SUMMER_PROBE_MS + 1000, "gpt-6.2-sol".into(), None, tokens),
+                Request::new(middle, "gpt-6.2-sol".into(), None, tokens),
                 Request::new(WINTER_PROBE_MS - 1000, "gpt-6.2-sol".into(), None, tokens),
             ]),
             files: 1,
@@ -3049,10 +3111,15 @@ mod tests {
             file_cache: Arc::new(Vec::new()),
             daily_rollup: OnceLock::new(),
         };
-        let rollup = DailyRollup::build(&sorted.requests).unwrap();
-        assert!(rollup.tz_probes.iter().any(|&(t, _)| t == WINTER_PROBE_MS));
-        assert!(rollup.tz_probes.iter().any(|&(t, _)| t == SUMMER_PROBE_MS));
+        let mut rollup = DailyRollup::build(&sorted.requests).unwrap();
         assert!(rollup.matches_current_timezone());
+        let probe = rollup
+            .tz_probes
+            .iter_mut()
+            .find(|(ms, _)| *ms == middle)
+            .unwrap();
+        probe.1 += 3600;
+        assert!(!rollup.matches_current_timezone());
 
         // 4. Serialized Index JSON has ZERO file_cache bloat (identical schema to original).
         let dir = tempfile::tempdir().unwrap();

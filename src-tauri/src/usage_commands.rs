@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub struct Cache {
     generation: u64,
     stored: Arc<StoredUsage>,
+    persisted: bool,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -318,13 +319,14 @@ async fn read_usage<T: Send + 'static>(
             )
         };
         let cache_file = state.path.with_file_name("usage-index.cache");
-        let previous = state
+        let (previous, persisted) = state
             .usage_cache
             .lock()
             .map_err(|_| "无法读取用量缓存。")?
             .as_ref()
             .filter(|cache| generation == cache.generation && sources == cache.stored.sources)
-            .map(|cache| Arc::clone(&cache.stored));
+            .map(|cache| (Some(Arc::clone(&cache.stored)), cache.persisted))
+            .unwrap_or((None, true));
         let previous = previous.or_else(|| {
             key.read::<StoredUsage>(&cache_file)
                 .filter(|stored| stored.sources == sources)
@@ -333,7 +335,7 @@ async fn read_usage<T: Send + 'static>(
 
         let mut scanned = false;
         let stored = if matches!(mode, UsageRead::Cached) {
-            let Some(stored) = previous else {
+            let Some(stored) = previous.clone() else {
                 return Ok(None);
             };
             stored
@@ -353,12 +355,16 @@ async fn read_usage<T: Send + 'static>(
             }) {
                 Arc::clone(previous)
             } else {
-                let index = usage::Index::scan_with_cache(
-                    previous.as_deref().map(|stored| &stored.index),
+                let index = usage::Index::try_scan_with_cache(
+                    previous
+                        .as_deref()
+                        .filter(|_| !matches!(mode, UsageRead::Force))
+                        .map(|stored| &stored.index),
                     &sources.selected,
                     &managed,
                     &sources.identities,
-                );
+                )
+                .map_err(|_| "日志在扫描期间发生变化，本次未更新统计，请稍后重试。".to_string())?;
                 if previous.as_ref().is_some_and(|prior| {
                     index.inaccessible > prior.index.inaccessible
                         || prior.managed.iter().any(|source| !managed.contains(source))
@@ -374,6 +380,11 @@ async fn read_usage<T: Send + 'static>(
             }
         };
 
+        let write_needed = scanned
+            && (!persisted
+                || !previous.as_ref().is_some_and(|prior| {
+                    prior.managed == stored.managed && stored.index.shares_snapshot(&prior.index)
+                }));
         {
             let mut inner = state.guard()?;
             inner.expire();
@@ -392,11 +403,16 @@ async fn read_usage<T: Send + 'static>(
                 *cache = Some(Cache {
                     generation,
                     stored: Arc::clone(&stored),
+                    persisted: !write_needed,
                 });
             }
         }
-        if scanned {
-            let _ = key.write(&cache_file, stored.as_ref());
+        // Retry failed writes on a later scan, even if its files are unchanged.
+        if write_needed && key.write(&cache_file, stored.as_ref()).is_ok() {
+            let mut cache = state.usage_cache.lock().map_err(|_| "无法保存用量缓存。")?;
+            if let Some(current) = cache.as_mut().filter(|c| Arc::ptr_eq(&c.stored, &stored)) {
+                current.persisted = true;
+            }
         }
         let result = read(&stored.index);
         let mut inner = state.guard()?;
