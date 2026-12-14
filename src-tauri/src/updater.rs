@@ -1,4 +1,3 @@
-use reqwest::{header, redirect, Client};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,14 +10,20 @@ use std::{
 use tauri::State;
 
 const RELEASES: &str = "https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/latest";
-const TAG_PAGE: &str = "https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/tag/";
-const API: &str = "https://api.github.com/repos/TakaraMiyuki/GPT-Account-Desk/releases";
+const API: &str = "repos/TakaraMiyuki/GPT-Account-Desk/releases";
+const MISSING_CLI: &str =
+    "未找到 GitHub CLI。请安装 gh 并运行 gh auth login --hostname github.com，然后重新检查更新。";
+const LOGIN_REQUIRED: &str =
+    "请运行 gh auth login --hostname github.com 登录有仓库访问权限的 GitHub 账号。";
+const ACCESS_ERROR: &str = "无法访问私有发布。请确认已接受仓库邀请，使用 gh auth status 检查当前账号，并确认仓库已有正式版。";
+const NETWORK_ERROR: &str = "连接 GitHub 超时或中断，请检查网络和系统代理后重试。";
+const CLI_ERROR: &str = "GitHub CLI 请求失败。请运行 gh auth status 检查登录状态，或稍后重试。";
+const TOO_LARGE: &str = "下载内容超过预期大小。";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const EXE: &str = "Account Desk.exe";
 const DLL: &str = "WebView2Loader.dll";
 const MAX_ZIP: usize = 96 * 1024 * 1024;
 const MAX_BINARY: u64 = 160 * 1024 * 1024;
-const NETWORK_ERROR: &str = "无法连接 GitHub 获取更新，请稍后重试。";
 const INVALID_PACKAGE: &str = "发布包内容不符合 Windows x64 更新格式。";
 
 #[derive(Default)]
@@ -79,104 +84,228 @@ fn update_asset(release: &Release) -> Option<(&Asset, &str)> {
         .then_some((asset, digest))
 }
 
-fn github_client() -> Result<Client, String> {
-    Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
-        .user_agent(concat!("AccountDesk/", env!("CARGO_PKG_VERSION")))
-        .redirect(redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() < 5
-                && attempt.url().scheme() == "https"
-                && attempt.url().port_or_known_default() == Some(443)
-                && matches!(
-                    attempt.url().host_str(),
-                    Some(
-                        "api.github.com"
-                            | "github.com"
-                            | "release-assets.githubusercontent.com"
-                            | "objects.githubusercontent.com"
-                            | "github-releases.githubusercontent.com"
-                    )
-                )
-            {
-                attempt.follow()
+fn gh_executable() -> Result<PathBuf, String> {
+    // Prefer the standard installation. Never search the app's working directory implicitly.
+    let standard = ["ProgramFiles", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(|var| {
+            let root = PathBuf::from(std::env::var_os(var)?);
+            Some(root.join(if var == "ProgramFiles" {
+                "GitHub CLI"
             } else {
-                attempt.error("unexpected GitHub asset redirect")
-            }
-        }))
-        .build()
-        .map_err(|_| NETWORK_ERROR.into())
+                "Programs/GitHub CLI"
+            }))
+        });
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    standard
+        .chain(std::env::split_paths(&path))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("gh.exe"))
+        .find(|file| file.is_file())
+        .ok_or_else(|| MISSING_CLI.to_owned())
 }
 
-async fn read_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
-    if !response.status().is_success() {
-        return Err(format!(
-            "GitHub 返回 HTTP {}，请稍后重试。",
-            response.status().as_u16()
-        ));
+fn https_proxy(servers: &str) -> Option<String> {
+    let address = if servers.contains('=') {
+        servers.split(';').find_map(|entry| {
+            let (scheme, value) = entry.split_once('=')?;
+            scheme
+                .trim()
+                .eq_ignore_ascii_case("https")
+                .then_some(value.trim())
+        })?
+    } else {
+        servers.trim()
+    };
+    let proxy = if address.contains("://") {
+        address.to_owned()
+    } else {
+        format!("http://{address}")
+    };
+    let parsed = url::Url::parse(&proxy).ok()?;
+    (matches!(parsed.scheme(), "http" | "https" | "socks5")
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.path().trim_matches('/').is_empty()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none())
+    .then_some(proxy)
+}
+
+fn system_proxy() -> Option<String> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    if std::env::var_os("HTTPS_PROXY").is_some() {
+        return None;
     }
-    let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| NETWORK_ERROR)? {
-        if chunk.len() > limit - data.len() {
-            return Err("下载内容超过预期大小。".into());
+    let settings = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    if settings.get_value::<u32, _>("ProxyEnable").ok()? == 0 {
+        return None;
+    }
+    https_proxy(&settings.get_value::<String, _>("ProxyServer").ok()?)
+}
+
+// gh may include signed download URLs in errors. Return only fixed, sanitized messages.
+fn gh_failure(code: Option<i32>, stderr: &[u8]) -> &'static str {
+    let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if code == Some(4) || message.contains("gh auth login") || message.contains("http 401") {
+        LOGIN_REQUIRED
+    } else if message.contains("http 429") || message.contains("rate limit") {
+        "GitHub 请求次数已达上限，请稍后重试。"
+    } else if message.contains("http 403") || message.contains("http 404") {
+        ACCESS_ERROR
+    } else if [
+        "timeout",
+        "timed out",
+        "eof",
+        "connection reset",
+        "connectex",
+        "http 502",
+        "http 503",
+        "http 504",
+        "no such host",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+    {
+        NETWORK_ERROR
+    } else {
+        CLI_ERROR
+    }
+}
+
+async fn run_gh(
+    mut command: tokio::process::Command,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "无法启动 GitHub CLI，请检查 gh 安装。")?;
+    async fn read_pipe(
+        pipe: impl tokio::io::AsyncRead + Unpin,
+        limit: usize,
+        overflow: &'static str,
+    ) -> Result<Vec<u8>, &'static str> {
+        let mut data = Vec::new();
+        pipe.take(limit as u64 + 1)
+            .read_to_end(&mut data)
+            .await
+            .map_err(|_| CLI_ERROR)?;
+        if data.len() > limit {
+            return Err(overflow);
         }
-        data.extend_from_slice(&chunk);
+        Ok(data)
+    }
+    let (data, diagnostic) = tokio::try_join!(
+        read_pipe(child.stdout.take().ok_or(CLI_ERROR)?, limit, TOO_LARGE),
+        read_pipe(child.stderr.take().ok_or(CLI_ERROR)?, 16 * 1024, CLI_ERROR)
+    )?;
+    let status = child.wait().await.map_err(|_| CLI_ERROR)?;
+    if !status.success() {
+        return Err(gh_failure(status.code(), &diagnostic));
     }
     Ok(data)
 }
 
-async fn latest(client: &Client) -> Result<Release, String> {
-    let response = client
-        .get(format!("{API}/latest"))
-        .header(header::ACCEPT, "application/vnd.github+json")
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|_| NETWORK_ERROR)?;
-    if matches!(response.status().as_u16(), 403 | 429) {
-        // The public latest-release link resolves without using the REST API quota.
-        // Only API metadata supplies the asset digest required for in-app installation.
-        let limited = format!(
-            "GitHub 更新接口返回 HTTP {}，暂时无法确认最新版本。可打开发布页查看。",
-            response.status().as_u16()
-        );
-        let page = client
-            .head(RELEASES)
-            .timeout(Duration::from_secs(15))
-            .send()
+// Only retry the API via gh's native direct route for a local Windows proxy.
+// Asset redirects keep using the proxy. Never override an explicit HTTPS_PROXY.
+fn retry_no_proxy(proxy: &str, existing: &str) -> Option<String> {
+    let parsed = url::Url::parse(proxy).ok()?;
+    let local = match parsed.host()? {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(name) => name == "localhost",
+    };
+    local.then(|| {
+        if existing.is_empty() {
+            "api.github.com".into()
+        } else {
+            format!("{existing},api.github.com")
+        }
+    })
+}
+
+async fn gh_get(
+    endpoint: &str,
+    accept: &str,
+    limit: usize,
+    seconds: u64,
+) -> Result<Vec<u8>, String> {
+    let gh = gh_executable()?;
+    let proxy = system_proxy();
+    for attempt in 0..3 {
+        let mut command = tokio::process::Command::new(&gh);
+        command
+            .current_dir(gh.parent().ok_or(MISSING_CLI)?)
+            .args([
+                "api",
+                "--hostname",
+                "github.com",
+                "--method",
+                "GET",
+                "--header",
+                accept,
+                endpoint,
+            ])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("GH_PAGER", "cat")
+            .env_remove("GH_DEBUG")
+            .env_remove("GH_FORCE_TTY")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN");
+        if let Some(proxy) = &proxy {
+            command.env("HTTPS_PROXY", proxy);
+            if attempt == 1 {
+                let existing = std::env::var("NO_PROXY").unwrap_or_default();
+                if let Some(exclusions) = retry_no_proxy(proxy, &existing) {
+                    command.env("NO_PROXY", exclusions);
+                }
+            }
+        }
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let result = tokio::time::timeout(Duration::from_secs(seconds), run_gh(command, limit))
             .await
-            .map_err(|_| limited.clone())?;
-        let tag = page.url().as_str().strip_prefix(TAG_PAGE);
-        let tag = tag
-            .filter(|tag| page.status().is_success() && stable_tag(tag))
-            .ok_or(limited)?;
-        return Ok(Release {
-            tag_name: tag.to_owned(),
-            prerelease: false,
-            draft: false,
-            body: Some("GitHub 更新接口暂不可用。已通过正式发布页确认版本，可点击「打开 GitHub 发布页」下载 Windows x64 安装包。".into()),
-            assets: Vec::new(),
-        });
+            .unwrap_or(Err(NETWORK_ERROR));
+        match result {
+            Err(NETWORK_ERROR) if attempt < 2 => {
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await
+            }
+            other => return other.map_err(str::to_owned),
+        }
     }
-    let body = read_body(response, 512 * 1024).await?;
+    unreachable!()
+}
+
+async fn latest() -> Result<Release, String> {
+    let body = gh_get(
+        &format!("{API}/latest"),
+        "Accept: application/vnd.github+json",
+        512 * 1024,
+        15,
+    )
+    .await?;
     serde_json::from_slice(&body).map_err(|_| "无法识别 GitHub 发布信息。".into())
 }
 
-fn stable_tag(tag: &str) -> bool {
-    tag.strip_prefix('v')
-        .and_then(|value| Version::parse(value).ok())
-        .is_some_and(|version| version.pre.is_empty())
-}
-
-async fn download_package(client: &Client, asset: &Asset, digest: &str) -> Result<Vec<u8>, String> {
-    let response = client
-        .get(format!("{API}/assets/{}", asset.id))
-        .header(header::ACCEPT, "application/octet-stream")
-        .send()
-        .await
-        .map_err(|_| NETWORK_ERROR)?;
-    let data = read_body(response, asset.size).await?;
+async fn download_package(asset: &Asset, digest: &str) -> Result<Vec<u8>, String> {
+    let data = gh_get(
+        &format!("{API}/assets/{}", asset.id),
+        "Accept: application/octet-stream",
+        asset.size,
+        90,
+    )
+    .await?;
     if data.len() != asset.size
         || !format!("{:x}", Sha256::digest(&data)).eq_ignore_ascii_case(digest)
     {
@@ -187,7 +316,7 @@ async fn download_package(client: &Client, asset: &Asset, digest: &str) -> Resul
 
 #[tauri::command]
 pub async fn check_update() -> Result<UpdateInfo, String> {
-    let release = latest(&github_client()?).await?;
+    let release = latest().await?;
     let current = Version::parse(CURRENT).expect("Cargo version is valid");
     let available = published_version(&release, &current).map(|version| Available {
         version: version.to_string(),
@@ -229,15 +358,14 @@ pub async fn install_update(
         .tempdir_in(directory)
         .map_err(|_| "安装目录不可写，请从 GitHub 发布页手动升级。")?;
 
-    let client = github_client()?;
-    let release = latest(&client).await?;
+    let release = latest().await?;
     let current = Version::parse(CURRENT).expect("Cargo version is valid");
     if published_version(&release, &current).is_none_or(|latest| latest.to_string() != version) {
         return Err("最新版本已变化，请重新检查更新。".into());
     }
     let (asset, digest) =
         update_asset(&release).ok_or("此版本没有可校验的更新包，请从发布页手动升级。")?;
-    let data = download_package(&client, asset, digest).await?;
+    let data = download_package(asset, digest).await?;
     let path = work.path().to_owned();
     tauri::async_runtime::spawn_blocking(move || stage_package(data, &path))
         .await
@@ -340,6 +468,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_release_failures_hide_cli_output() {
+        assert_eq!(gh_failure(Some(4), b""), LOGIN_REQUIRED);
+        assert_eq!(gh_failure(Some(1), b"HTTP 401"), LOGIN_REQUIRED);
+        assert_eq!(gh_failure(Some(1), b"Not Found (HTTP 404)"), ACCESS_ERROR);
+        assert_eq!(gh_failure(Some(1), b"HTTP 403"), ACCESS_ERROR);
+        assert_eq!(
+            gh_failure(Some(1), b"Get signed-url?secret=fixture: EOF"),
+            NETWORK_ERROR
+        );
+        assert_eq!(gh_failure(Some(1), b"secret=fixture"), CLI_ERROR);
+        assert_ne!(
+            gh_failure(Some(1), b"API rate limit exceeded (HTTP 403)"),
+            ACCESS_ERROR
+        );
+    }
+
+    #[test]
+    fn proxy_selection_uses_only_the_https_route() {
+        assert_eq!(
+            https_proxy("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            https_proxy("http=localhost:1;https=localhost:2").as_deref(),
+            Some("http://localhost:2")
+        );
+        assert_eq!(https_proxy("http=localhost:1"), None);
+        assert_eq!(https_proxy("http://name:pass@localhost:1"), None);
+    }
+
+    #[test]
+    fn network_retry_only_excludes_the_api_for_loopback_proxies() {
+        assert_eq!(
+            retry_no_proxy("http://127.0.0.1:7897", "localhost").as_deref(),
+            Some("localhost,api.github.com")
+        );
+        assert_eq!(
+            retry_no_proxy("http://[::1]:7897", "").as_deref(),
+            Some("api.github.com")
+        );
+        assert_eq!(retry_no_proxy("http://proxy.example.com:8080", ""), None);
+    }
+
+    #[tokio::test]
+    async fn gh_pipes_preserve_binary_and_reject_excess_or_failed_responses() {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node.exe"))
+            .find(|file| file.is_file())
+            .unwrap();
+        let command = |script: &str| {
+            let mut child = tokio::process::Command::new(&node);
+            child.args(["-e", script]);
+            #[cfg(windows)]
+            child.creation_flags(0x08000000);
+            child
+        };
+        let binary = "process.stdout.write(Buffer.from([0,255,10,13]))";
+        assert_eq!(run_gh(command(binary), 4).await.unwrap(), [0, 255, 10, 13]);
+        assert_eq!(run_gh(command(binary), 3).await, Err(TOO_LARGE));
+        let fail = "process.stdout.write('oops');console.error('HTTP 404');process.exitCode=1";
+        assert_eq!(run_gh(command(fail), 10).await, Err(ACCESS_ERROR));
+    }
+
+    #[test]
     fn chooses_only_newer_stable_releases_and_verified_portable_assets() {
         let mut release: Release = serde_json::from_value(serde_json::json!({
             "tag_name": "v0.2.10", "prerelease": false, "draft": false,
@@ -394,21 +586,23 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "checks the public Windows release, including when the API is rate-limited"]
-    async fn resolves_the_public_stable_version() {
-        let release = latest(&github_client().unwrap()).await.unwrap();
-        assert!(stable_tag(&release.tag_name));
+    #[ignore = "requires gh access to the private Windows release"]
+    async fn resolves_the_private_stable_version() {
+        let release = latest().await.unwrap();
+        assert!(Version::parse(release.tag_name.strip_prefix('v').unwrap())
+            .unwrap()
+            .pre
+            .is_empty());
         assert!(!release.draft && !release.prerelease);
-        println!("Latest public release: {}", release.tag_name);
+        println!("Latest private release: {}", release.tag_name);
     }
 
     #[tokio::test]
-    #[ignore = "downloads the current public Windows release from GitHub"]
-    async fn downloads_and_verifies_the_public_package() {
-        let client = github_client().unwrap();
-        let release = latest(&client).await.unwrap();
+    #[ignore = "downloads the current private Windows release from GitHub"]
+    async fn downloads_and_verifies_the_private_package() {
+        let release = latest().await.unwrap();
         let (asset, digest) = update_asset(&release).unwrap();
-        let bytes = download_package(&client, asset, digest).await.unwrap();
+        let bytes = download_package(asset, digest).await.unwrap();
         stage_package(bytes, tempfile::tempdir().unwrap().path()).unwrap();
     }
 }

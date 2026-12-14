@@ -84,6 +84,9 @@ export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppU
   return <section id="pref-5" className="settings-card settings-update" aria-label="应用更新">
     <div className="settings-heading"><div className="section-icon"><Download size={19}/></div>
       <div><h3>应用更新</h3><p>当前版本 v{current}</p></div></div>
+    <p className="usage-note">{update.checking ? '正在通过 GitHub CLI 检查私有仓库更新…'
+      : update.info ? '已通过 GitHub CLI 验证私有仓库访问权限。'
+      : <>自动使用 GitHub CLI 当前账号。尚未登录时，请运行 <code>gh auth login --hostname github.com</code>。</>}</p>
     <div className="settings-row">
       <span role="status">{update.checking ? '正在检查更新…' : available ? '发现新版本 v' + available.version
         : update.info ? '已是最新版本' : update.error ? '未能确认最新版本' : '点击检查更新'}</span>

@@ -3,7 +3,7 @@ param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','Pool','Compact','Team','TeamLive')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive')]
     [string]$Scenario = 'Offline'
 )
 
@@ -104,6 +104,7 @@ try {
         'Pool' { 'pool' }
         'Market' { 'market' }
         'Update' { 'update' }
+        'UpdateLive' { 'update-live' }
     }
     node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $mode $data $endpoint $run $app.Id
     if ($LASTEXITCODE -ne 0) { throw "Desktop verification failed in scenario $Scenario." }

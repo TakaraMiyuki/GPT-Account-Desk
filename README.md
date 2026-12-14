@@ -23,13 +23,21 @@
 
 ## 安装与升级
 
-1. 从 [最新正式版](https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/latest) 下载 Windows x64 ZIP。同页提供版本说明与 SHA-256。
+1. 使用有仓库访问权限的 GitHub 账号登录浏览器，接受协作邀请后，从 [最新正式版](https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/latest) 下载 Windows x64 ZIP。同页提供版本说明与 SHA-256。
 2. 解压后双击 **Account Desk.exe**。请将随附的 `WebView2Loader.dll` 与程序放在同一目录。运行需要 Microsoft Edge WebView2 Runtime。
 3. 首次启动时设置主密码。使用 Codex 额度功能时，在「设置」中配置 Codex CLI。需要在原有 Windows Codex 客户端换号时，先结束其中正在运行的任务，再在目标账号详情的「登录凭据」下选择「自动切换 Codex 账号」。确认后，账号簿尝试退出旧账号，将 Codex 的登录链接交给所选登录浏览器的无痕窗口，在那里填写登录凭据并核对登录邮箱。遇到额外验证时，可以在登录页继续。
 
 升级时先关闭旧版，再运行新版。默认数据目录为 `%LOCALAPPDATA%\local.accountdesk.vault`，新版会读取原有账号、设置和本机 Codex 连接。若旧版使用了 `--data-dir`，新版也使用同一个路径，例如 `--data-dir "D:\我的账号库"`。
 
-带「应用更新」入口的客户端会在解锁后和运行期间检查 GitHub 上的正式版。收到提醒后可在「设置 → 应用更新」选择「更新并重启」。客户端会校验 ZIP 并在原目录替换程序文件。首次升级到支持客户端内更新的版本时，请按上述步骤手动升级一次。
+### 私有仓库更新
+
+已发布的 v2.1.0 及更早客户端只支持匿名检查。首次使用私有更新时，请手动安装 v2.1.1 或更高版本。仅登录浏览器不会让旧客户端自动获得访问权限。
+
+1. 客户端会自动使用当前 Windows 用户的 [GitHub CLI](https://cli.github.com/) 登录状态检查仓库访问权限。已登录且有权限时无需重新授权。尚未登录时，请安装 GitHub CLI，在终端运行 `gh auth login --hostname github.com`，使用能访问本仓库的账号登录。每位成员使用自己的账号。
+2. 在「设置 → 应用更新」点击「检查更新」。程序也会在解锁后及持续解锁期间每 4 小时检查一次。有新正式版时，点击「更新并重启」下载、校验并替换程序。
+3. 若提示无权限，运行 `gh auth status --hostname github.com` 检查当前账号，确认已接受邀请。多账号用户可运行 `gh auth switch --hostname github.com` 切换。浏览器中的 GitHub 发布页需要单独登录。
+
+检查和下载由本机 gh 完成。使用 Windows 本地回环代理且连接失败时，程序会尝试直连 GitHub API 一次。若希望所有重试均沿用指定代理，可在启动前显式设置 HTTPS_PROXY。账号簿不会要求粘贴 GitHub 令牌，也不会把令牌写入账号库或同步给团队。Codex 额度自动刷新的开关与程序更新互相独立。
 
 ## 台账操作
 

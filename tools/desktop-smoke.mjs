@@ -412,7 +412,7 @@ if (mode === 'update') {
     });
     window.fetch = async (url, options) => {
       if (url === 'http://ipc.localhost/check_update') {
-        if (window.fixtureCheckFails) return result('GitHub 返回 HTTP 403','error');
+        if (window.fixtureCheckFails) return result('无法访问私有发布。请运行 gh auth status 检查当前账号。','error');
         const available = window.offerFixtureUpdate ? {version:'9.9.9',notes:'模拟版本说明',canInstall:true} : null;
         return result({currentVersion,available});
       }
@@ -734,14 +734,27 @@ if (mode === 'desktop') {
   await confirmation.getByRole('button',{name:'取消',exact:true}).click();
   await confirmation.waitFor({state:'hidden'});
 }
+if (mode === 'update-live') {
+  await button('设置').click();
+  const panel = page.getByRole('region',{name:'应用更新',exact:true});
+  const result = panel.getByRole('status').filter({hasText:/已是最新版本|发现新版本|未能确认最新版本/});
+  await result.waitFor({timeout:60000});
+  if ((await result.innerText()).includes('未能确认')) throw new Error(await panel.getByRole('alert').innerText());
+  console.log('PASS: authenticated release check after unlock',await result.innerText());
+  await browser.close();
+  process.exit(0);
+}
 if (mode === 'update') {
   await button('设置').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
   await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
+  await panel.getByText('已通过 GitHub CLI 验证私有仓库访问权限。',{exact:true}).waitFor();
+  assert.equal(await panel.locator('code').count(),0);
   await page.evaluate(() => { window.fixtureCheckFails = true; });
   await panel.getByRole('button',{name:'检查更新'}).click();
   await panel.getByRole('status').filter({hasText:'未能确认最新版本'}).waitFor();
-  await panel.getByRole('alert').filter({hasText:'HTTP 403'}).waitFor();
+  await panel.getByRole('alert').filter({hasText:'gh auth status'}).waitFor();
+  await panel.getByText('gh auth login --hostname github.com',{exact:true}).waitFor();
   assert.equal(await panel.getByText('已是最新版本',{exact:true}).count(),0);
   await page.evaluate(() => { window.fixtureCheckFails = false; });
   await panel.getByRole('button',{name:'检查更新'}).click();

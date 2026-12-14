@@ -42,6 +42,7 @@ cd F:\GPT-Account-Desk-example
 ./tools/desktop-smoke.ps1 -Scenario DefaultLogs
 ./tools/desktop-smoke.ps1 -Scenario LivePrice
 ./tools/desktop-smoke.ps1 -Scenario Update
+./tools/desktop-smoke.ps1 -Scenario UpdateLive
 ./tools/desktop-smoke.ps1 -Scenario Team
 ./tools/update-smoke.ps1
 ./tools/update-smoke.ps1 -SimulateFailure
@@ -63,7 +64,16 @@ cargo build --manifest-path server/Cargo.toml --locked
 node ./tools/team-pair-smoke.mjs
 ```
 
-`Update` 场景检查 GitHub 正式版接口和界面反馈，需要联网。`update-smoke.ps1` 用独立模拟库检查 Windows 文件替换和保留 `--data-dir` 参数的重启，加 `-SimulateFailure` 可验证部分替换失败后的回退。发布时在同一 GitHub Release 上传 `Account-Desk-v<版本>-windows-x64.zip`，ZIP 根目录需包含 `Account Desk.exe` 和 `WebView2Loader.dll`。客户端用 GitHub API 返回的附件 SHA-256 校验下载。
+`Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，使用当前用户已登录的 gh 验证真实的后台版本检查，不执行安装。实际请求调用已登录的 `gh.exe api --hostname github.com`，仅访问固定仓库的最新正式版和附件。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理。如果 Windows 手动代理指向回环地址，遇到临时网络错误时，第一次重试仅让 api.github.com 直连，附件重定向仍走代理。最后一次重试恢复原路由。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。
+
+通过 `gh auth login --hostname github.com` 登录有私有仓库访问权限的账号后，可运行以下真实网络测试。它们读取最新版本、下载附件，并在临时目录校验解压，不会安装或重启客户端。
+
+```powershell
+. ./tools/rust-env.ps1
+cargo test --manifest-path src-tauri/Cargo.toml --release --features tauri/custom-protocol --locked updater::tests:: -- --ignored --test-threads=1
+```
+
+`update-smoke.ps1` 用独立模拟库检查 Windows 文件替换和保留 `--data-dir` 参数的重启，加 `-SimulateFailure` 可验证部分替换失败后的回退。发布时在同一 GitHub Release 上传 `Account-Desk-v<版本>-windows-x64.zip`，ZIP 根目录需包含 `Account Desk.exe` 和 `WebView2Loader.dll`。客户端用 GitHub API 返回的附件 SHA-256 校验下载。
 
 ## 代码入口
 
