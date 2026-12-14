@@ -386,6 +386,34 @@ mod tests {
     }
 
     #[test]
+    fn refresh_modes_migrate_and_round_trip_in_the_encrypted_vault() {
+        let mut vault = Vault::new("Refresh settings regression test").unwrap();
+        assert_eq!(vault.book.settings.auto_refresh_minutes, 5);
+        for (old, new) in [(0, 5), (15, 10), (30, 10), (60, 10)] {
+            let book: Book = serde_json::from_value(serde_json::json!({
+                "accounts": [],
+                "settings": {"autoRefreshMinutes": old, "lockMinutes": 5, "reviewDays": 30}
+            }))
+            .unwrap();
+            assert_eq!(book.settings.auto_refresh_minutes, new);
+            book.settings.validate().unwrap();
+        }
+        for minutes in [0, 5, 10] {
+            vault.book.settings.auto_refresh_minutes = minutes;
+            let bytes = vault.encrypt(&vault.book).unwrap();
+            let reopened = Vault::decrypt(&bytes, vault.key.clone()).unwrap();
+            assert_eq!(reopened.book.settings.auto_refresh_minutes, minutes);
+            let legacy = serde_json::to_value(&reopened.book).unwrap();
+            let fallback = legacy["settings"]["autoRefreshMinutes"].as_u64().unwrap();
+            assert!([0, 15, 30, 60].contains(&fallback));
+        }
+        for invalid in [1, 15, 30, 60] {
+            vault.book.settings.auto_refresh_minutes = invalid;
+            assert!(vault.book.settings.validate().is_err());
+        }
+    }
+
+    #[test]
     fn idle_lock_can_be_disabled() {
         let mut vault = Vault::new("Never lock regression test!").unwrap();
         vault.last_activity = Instant::now() - Duration::from_secs(360);

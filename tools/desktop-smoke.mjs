@@ -1591,6 +1591,44 @@ await button('关闭').click();
 await button('关闭提示').click();
 await button('设置').click();
 await heading('设置').waitFor();
+const refreshMode = page.getByRole('combobox',{name:'Codex 自动刷新'});
+assert.deepEqual(await refreshMode.locator('option').allTextContents(),['每 5 分钟','每 10 分钟','关闭']);
+assert.equal(await refreshMode.inputValue(),'5'); // The 2.1.0 fixture encoded smart mode as zero.
+const saveRefreshMode = async minutes => {
+  await refreshMode.selectOption(String(minutes));
+  await button('保存设置').click();
+  await page.waitForFunction(async expected =>
+    (await window.__TAURI_INTERNALS__.invoke('snapshot')).settings.autoRefreshMinutes === expected, minutes);
+};
+await saveRefreshMode(10);
+await saveRefreshMode(0);
+await button('账号枢纽').click();
+const automaticCalls = await page.evaluate(() => {
+  const fetch = window.fetch;
+  const now = Date.now;
+  let calls = 0;
+  try {
+    Date.now = () => now() + 3600_000;
+    window.fetch = (url, init) => {
+      if (String(url).endsWith('/refresh_accounts')) calls++;
+      return fetch.call(window, url, init);
+    };
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('online'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    return calls;
+  } finally {
+    window.fetch = fetch;
+    Date.now = now;
+  }
+});
+assert.equal(automaticCalls,0);
+await button('刷新 Codex').click();
+await page.getByText(/有 1 个账号需重新登录/).waitFor();
+await button('设置').click();
+assert.equal(await refreshMode.inputValue(),'0');
+await saveRefreshMode(5);
+console.log('PASS: legacy smart refresh, 5/10/off options, and manual refresh while off');
 const loginBrowser = page.getByRole('combobox',{name:'登录浏览器'});
 assert.equal(await loginBrowser.inputValue(), 'system');
 await loginBrowser.selectOption('brave');

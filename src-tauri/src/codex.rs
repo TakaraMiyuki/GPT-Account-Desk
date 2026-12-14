@@ -555,12 +555,15 @@ pub fn refresh_allowed(
     if !automatic {
         return true;
     }
-    let age = time.saturating_sub(previous.checked_at);
-    match previous.state {
-        ConnectionState::IdentityMismatch => false,
-        ConnectionState::Unreachable => age >= u64::from(interval_minutes.max(15)) * 60,
-        _ => age >= 60,
+    if interval_minutes == 0 || matches!(previous.state, ConnectionState::IdentityMismatch) {
+        return false;
     }
+    let minutes = if matches!(previous.state, ConnectionState::Unreachable) {
+        interval_minutes.max(15)
+    } else {
+        interval_minutes
+    };
+    time.saturating_sub(previous.checked_at) >= u64::from(minutes) * 60
 }
 
 pub async fn check(
@@ -678,10 +681,12 @@ mod tests {
             "state":"unreachable", "checkedAt":100, "onlineVerifiedAt":50
         }))
         .unwrap();
-        assert!(!refresh_allowed(&prior, true, 999, 0));
-        assert!(refresh_allowed(&prior, true, 1000, 0));
-        assert!(!refresh_allowed(&prior, true, 1000, 30));
-        assert!(refresh_allowed(&prior, false, 101, 30));
+        for minutes in [5, 10] {
+            assert!(!refresh_allowed(&prior, true, 999, minutes));
+            assert!(refresh_allowed(&prior, true, 1000, minutes));
+        }
+        assert!(!refresh_allowed(&prior, true, u64::MAX, 0));
+        assert!(refresh_allowed(&prior, false, 101, 0));
         let rejected = timeout(
             Duration::from_secs(5),
             check(&node, home.path(), "test@example.com", &prior, None),
@@ -695,7 +700,14 @@ mod tests {
             assert!(!refresh_allowed(&rejected, automatic, u64::MAX, 0));
         }
         prior.state = ConnectionState::Connected;
-        assert!(refresh_allowed(&prior, true, 160, 0));
+        assert!(!refresh_allowed(&prior, true, u64::MAX, 0));
+        assert!(refresh_allowed(&prior, false, 101, 0));
+        for minutes in [5, 10] {
+            let due = prior.checked_at + u64::from(minutes) * 60;
+            assert!(!refresh_allowed(&prior, true, due - 1, minutes));
+            assert!(refresh_allowed(&prior, true, due, minutes));
+            assert!(!refresh_allowed(&rejected, true, u64::MAX, minutes));
+        }
     }
 
     #[tokio::test]

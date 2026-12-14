@@ -359,7 +359,7 @@ function App() {
     const timer = setInterval(() => setQuotaNow(seconds()), 30_000);
     return () => clearInterval(timer);
   }, [!!current]);
-  const refreshMinutes = current?.settings.autoRefreshMinutes || 5;
+  const refreshMinutes = current?.settings.autoRefreshMinutes ?? 0;
   const installReady = Boolean(current?.codexPath);
   const tags = Array.from(new Set([...accounts.flatMap(row => row.tags), ...(savedFilters[filterPage].tags ?? []).filter(Boolean)]))
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
@@ -483,23 +483,21 @@ function App() {
 
   const refreshDue = useRef(() => {});
   refreshDue.current = () => {
+    if (!refreshMinutes) return;
     const now = seconds();
     const due = (localBook?.accounts ?? []).filter(row => {
       if (!row.linkProfile || isManuallyUnavailable(row)) return false;
       const observation = row.observed;
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
       const age = now - observation.checkedAt;
-      if (age < 60) return false;
-      if (observation.state === 'unreachable') return age >= Math.max(15, refreshMinutes) * 60;
-      return !observation.quota || age >= refreshMinutes * 60 ||
-        observation.quota.windows.some(window => window.resetsAt &&
-          window.resetsAt > (observation.onlineVerifiedAt ?? 0) && window.resetsAt <= now);
+      const minutes = observation.state === 'unreachable' ? Math.max(15, refreshMinutes) : refreshMinutes;
+      return age >= minutes * 60;
     }).map(row => row.id);
     if (due.length) void refresh(due, true);
   };
 
   useEffect(() => {
-    if (!current || !totalLinked || !installReady) return;
+    if (!refreshMinutes || !totalLinked || !installReady) return;
     const check = () => refreshDue.current();
     const initial = window.setTimeout(check, 350);
     const timer = window.setInterval(check, 15_000);
@@ -514,7 +512,7 @@ function App() {
       window.removeEventListener('online', check);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [!!current, !!totalLinked, installReady]);
+  }, [refreshMinutes, !!totalLinked, installReady]);
 
   const matchingRows = useMemo(() => {
     if (!current || (page !== 'accounts' && page !== 'review')) return [];
@@ -943,7 +941,7 @@ function App() {
       <strong>{accounts.find(row=>row.id===drag.from)?.number}</strong></div>}
     {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
       cache={usageCache.receipts} connected={!!usageKey}/>}
-    {active && editing === null && !confirmation && <Detail key={active.id} account={active} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
+    {active && editing === null && !confirmation && <Detail key={active.id} account={active} autoRefresh={refreshMinutes > 0} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
       remove={() => setConfirmation('remove')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}

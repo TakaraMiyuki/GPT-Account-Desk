@@ -204,7 +204,7 @@ export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'h
 export interface Settings {
   lockMinutes: number;
   reviewDays: number;
-  autoRefreshMinutes: number;
+  autoRefreshMinutes: 0 | 5 | 10;
   browser: string;
 }
 

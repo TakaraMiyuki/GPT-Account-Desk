@@ -284,8 +284,8 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
   </Modal>;
 }
 
-export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, teamExcluded, setTeamExclusion}:
-  {account: Account; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
+export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, teamExcluded, setTeamExclusion}:
+  {account: Account; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
@@ -382,7 +382,7 @@ export function Detail({account, takeOrigin, close, edit, mark, remove, copy, pi
 
           </dl>}
           {!unavailable && observation?.detail && <p className="connection-note">{observation.detail}</p>}
-          {!unavailable && !account.teamQuotaSource && observation?.state === 'unreachable' && <p className="connection-note">自动重试至少间隔 15 分钟。网络恢复后可手动刷新。</p>}
+          {!unavailable && !account.teamQuotaSource && observation?.state === 'unreachable' && <p className="connection-note">{autoRefresh ? '自动重试至少间隔 15 分钟。' : '已关闭自动刷新。'}网络恢复后可手动刷新。</p>}
           {!unavailable && observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
           {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
@@ -539,7 +539,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
     </section>
     <section id="pref-1" className="settings-card" aria-label="锁定与刷新"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><h3>锁定与刷新</h3></div>
       {select('闲置后自动锁定', 'lockMinutes', [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [30, '30 分钟'], [0, '永不']])}
-      {select('Codex 自动刷新', 'autoRefreshMinutes', [[0, '智能（每 5 分钟）'], [15, '每 15 分钟'], [30, '每 30 分钟'], [60, '每 60 分钟']])}
+      {select('Codex 自动刷新', 'autoRefreshMinutes', [[5, '每 5 分钟'], [10, '每 10 分钟'], [0, '关闭']])}
       <div className="settings-row"><span className="path-info"><strong>信任此设备，记住主密码</strong>
         <small>同一 Windows 用户重新打开应用时自动解锁。</small></span>
         <Button disabled={!!busy} onClick={() => trust(!book.deviceTrusted)}>{book.deviceTrusted ? '撤销信任' : '信任此设备'}</Button></div>

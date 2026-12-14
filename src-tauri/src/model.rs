@@ -162,7 +162,7 @@ impl Default for Settings {
         Self {
             lock_minutes: 5,
             review_days: 30,
-            auto_refresh_minutes: 0,
+            auto_refresh_minutes: 5,
             browser: default_browser_setting(),
         }
     }
@@ -195,6 +195,52 @@ pub struct DetailedFilters {
     pub connections: Option<Vec<String>>,
 }
 
+// The vault predates the UI's 0 = off convention. Keep a valid fallback
+// for 2.1.0 readers, which reject intervals other than 0/15/30/60.
+mod vault_settings {
+    use super::Settings;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stored {
+        #[serde(flatten)]
+        settings: Settings,
+        #[serde(default)]
+        codex_refresh_minutes: Option<u16>,
+    }
+
+    pub fn serialize<S: Serializer>(settings: &Settings, s: S) -> Result<S::Ok, S::Error> {
+        let minutes = settings.auto_refresh_minutes;
+        Stored {
+            settings: Settings {
+                auto_refresh_minutes: match minutes {
+                    5 => 0,
+                    10 => 15,
+                    _ => 60,
+                },
+                ..settings.clone()
+            },
+            codex_refresh_minutes: Some(minutes),
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Settings, D::Error> {
+        let stored = Stored::deserialize(d)?;
+        let mut settings = stored.settings;
+        settings.auto_refresh_minutes = match stored.codex_refresh_minutes {
+            Some(minutes) => minutes,
+            None => match settings.auto_refresh_minutes {
+                0 => 5,
+                15 | 30 | 60 => 10,
+                _ => return Err(serde::de::Error::custom("invalid legacy refresh interval")),
+            },
+        };
+        Ok(settings)
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Book {
@@ -203,6 +249,7 @@ pub struct Book {
     pub manual_order: bool,
     #[serde(default)]
     pub has_custom_order: bool,
+    #[serde(with = "vault_settings")]
     pub settings: Settings,
     #[serde(default)]
     pub account_filters: AccountFilters,
@@ -529,7 +576,7 @@ impl Settings {
     pub fn validate(&self) -> Result<(), String> {
         if ![0, 1, 5, 15, 30].contains(&self.lock_minutes)
             || ![7, 14, 30, 60, 90].contains(&self.review_days)
-            || ![0, 15, 30, 60].contains(&self.auto_refresh_minutes)
+            || ![0, 5, 10].contains(&self.auto_refresh_minutes)
             || !matches!(
                 self.browser.as_str(),
                 "system" | "firefox" | "edge" | "chrome" | "brave"
