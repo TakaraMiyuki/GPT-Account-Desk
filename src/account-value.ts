@@ -41,6 +41,7 @@ export function accountValue(account: Account, now: number) {
     return {kind: 'pending', reason: status ? connectionLabels[status] : '未连接 Codex'} as const;
   }
   const quota = observation.quota;
+  if (observation.identityUnverified) return {kind: 'pending', reason: '仅匹配邮箱，身份待核对'} as const;
   if (!quota || quotaStale(observation, now)) return {kind: 'pending', reason: '额度待刷新'} as const;
   if (quota.status === 'workspaceLimited') return {kind: 'blocked', reason: '工作区受限'} as const;
 

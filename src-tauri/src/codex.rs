@@ -376,6 +376,7 @@ fn revoked(message: &str) -> bool {
         "token_revoked",
         "refresh_token_reused",
         "refresh_token_expired",
+        "refresh_token_invalidated",
         "refresh token was revoked",
         "refresh token has been revoked",
         "refresh token has already been used",
@@ -502,6 +503,9 @@ fn map_error(error: &Value, method: &str, refresh_temporary: bool) -> Failure {
     if refresh_temporary || (found.temporary && found.unauthorized) {
         return Failure::RefreshTemporary;
     }
+    if error["message"] == "account changed during workspace routing discovery" {
+        return Failure::IdentityChanged;
+    }
     if found.unauthorized && method == "account/rateLimits/read" {
         return Failure::QuotaDenied;
     }
@@ -553,7 +557,14 @@ pub async fn local_session(
 pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcResult<Observation> {
     let mut observation = initial_observation(expected);
     refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
-    // The user can switch the desktop login while the request is in flight.
+    confirm_identity(&mut server, expected).await?;
+    observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
+    Ok(observation)
+}
+
+// A login can change while quota is in flight. Verify it again before either
+// storing a local badge or replacing an existing managed authorization.
+async fn confirm_identity(server: &mut Connection, expected: &Identity) -> RpcResult<()> {
     let current = server.identity().await.map_err(|error| match error {
         Failure::SignedOut => Failure::IdentityChanged,
         other => other,
@@ -564,8 +575,7 @@ pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcRe
     {
         return Err(Failure::IdentityChanged);
     }
-    observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
-    Ok(observation)
+    Ok(())
 }
 
 pub async fn discover_executable() -> Option<PathBuf> {
@@ -636,8 +646,17 @@ async fn observe_authorized(
         .into());
     }
     let mut observation = initial_observation(&identity);
-    if let Err(error) = refresh_quota(server, &mut observation, identity.plan).await {
-        record_failure(&mut observation, error);
+    match refresh_quota(server, &mut observation, identity.plan.clone()).await {
+        Ok(()) => confirm_identity(server, &identity)
+            .await
+            .map_err(|error| error.message())?,
+        Err(
+            error @ (Failure::Auth
+            | Failure::SignedOut
+            | Failure::IdentityChanged
+            | Failure::IdentityUnclear(_)),
+        ) => return Err(error.message().into()),
+        Err(error) => record_failure(&mut observation, error),
     }
     Ok(observation)
 }
@@ -651,6 +670,7 @@ fn initial_observation(identity: &Identity) -> Observation {
         email: Some(identity.email.clone()),
         user_id: identity.user_id.clone(),
         workspace_id: identity.workspace_id.clone(),
+        identity_unverified: identity.user_id.is_none(),
         plan: identity.plan.clone(),
         detail: None,
         quota: None,
@@ -669,6 +689,7 @@ async fn refresh_quota(
     let verified = now();
     outcome.checked_at = verified;
     outcome.state = ConnectionState::Connected;
+    outcome.identity_unverified = outcome.user_id.is_none();
     outcome.detail = outcome
         .user_id
         .is_none()
@@ -683,7 +704,7 @@ async fn refresh_quota(
 fn record_failure(outcome: &mut Observation, error: Failure) {
     outcome.state = match error {
         Failure::Auth | Failure::SignedOut => ConnectionState::Reauth,
-        Failure::IdentityUnclear(_) => ConnectionState::IdentityMismatch,
+        Failure::IdentityUnclear(_) | Failure::IdentityChanged => ConnectionState::IdentityMismatch,
         _ => ConnectionState::Unreachable,
     };
     outcome.detail = Some(error.message().into());
@@ -768,6 +789,13 @@ pub async fn check(
         outcome.user_id = previous.user_id.clone();
         outcome.workspace_id = previous.workspace_id.clone();
         record_failure(&mut outcome, error);
+        if matches!(previous.state, ConnectionState::IdentityMismatch)
+            && matches!(outcome.state, ConnectionState::Unreachable)
+        {
+            // A failed manual review must not silently resume background checks.
+            outcome.state = ConnectionState::IdentityMismatch;
+            outcome.detail = Some("身份仍待核对，本次复核未成功。已保留旧归属和暂停状态。".into());
+        }
     }
     outcome
 }
@@ -1139,6 +1167,7 @@ mod tests {
         let prior = Observation {
             user_id: None,
             workspace_id: None,
+            identity_unverified: false,
             state: ConnectionState::Connected,
             checked_at: 500,
             last_success_at: Some(500),
@@ -1164,6 +1193,7 @@ mod tests {
         )
         .await;
         assert!(matches!(first.state, ConnectionState::Connected));
+        assert!(first.identity_unverified);
         assert_eq!(first.email.as_deref(), Some("first@example.com"));
         assert_eq!(first.plan.as_deref(), Some("pro"));
         assert_eq!(first.online_verified_at, first.last_success_at);

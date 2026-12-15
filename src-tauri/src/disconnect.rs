@@ -45,6 +45,19 @@ struct Intent {
     nonce: Uuid,
 }
 
+pub fn ensure_exclusive(accounts: &[Account], id: Uuid, profile: Uuid) -> Result<(), String> {
+    if accounts.iter().any(|other| {
+        other.info.id != id
+            && other
+                .link
+                .as_ref()
+                .is_some_and(|link| link.profile == profile)
+    }) {
+        return Err("多个账号指向同一授权目录，已停止清理。".into());
+    }
+    Ok(())
+}
+
 fn prepare(
     vault: &mut Vault,
     path: &Path,
@@ -53,15 +66,7 @@ fn prepare(
     recovery: Option<Uuid>,
 ) -> Result<Intent, String> {
     let mut book = vault.book.clone();
-    if book.accounts.iter().any(|other| {
-        other.info.id != id
-            && other
-                .link
-                .as_ref()
-                .is_some_and(|link| link.profile == profile)
-    }) {
-        return Err("多个账号指向同一授权目录，已停止断开。".into());
-    }
+    ensure_exclusive(&book.accounts, id, profile)?;
     let row = get_account_mut(&mut book.accounts, id)?;
     let link = row.link.as_ref().ok_or("这个账号尚未连接。")?;
     if link.profile != profile || link.pending_disconnect != recovery {
@@ -115,7 +120,11 @@ pub fn recover(vault: &mut Vault, path: &Path, profiles: &Path) -> Result<(), St
         }
     }
     if changed {
-        vault.commit(path, book)?;
+        // If the file is still held read-only, retain the original journal
+        // and let the user open the rest of the book while recovery is pending.
+        vault
+            .commit(path, book)
+            .map_err(|_| "无法保存断开结果，已保留待核对状态。请检查账号库的写入权限。")?;
     }
     Ok(())
 }

@@ -10,7 +10,7 @@ export function usageSummary(team: TeamView, remoteId?: string): Account['teamUs
   const others = names.filter((_, i) => rows[i].userId !== team.userId).join('、');
   const detail = rows.map((row, i) => names[i] + ' · ' + formatDate(row.markedAt, true)).join('，');
   return {
-    label: (rows.length === 1 ? names[0] : rows.length + ' 人') + (team.connected ? '上次选择' : '曾选择'),
+    label: (rows.length === 1 ? names[0] : rows.length + ' 人') + (team.connected ? ' · 上次选择' : ' · 曾选择'),
     detail: (team.connected ? '登录标记' : '离线缓存') + ' · ' + detail + '。当前在线和任务状态未知。',
     others,
   };

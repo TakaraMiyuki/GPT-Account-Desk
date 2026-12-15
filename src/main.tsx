@@ -691,7 +691,7 @@ function App() {
     }), result => {
       if (!result.cancelled && result.snapshot.phase === 'unlocked') {
         const bound = result.snapshot.accounts.find(row => row.id === account.id);
-        if (bound?.linkProfile && bound.observed?.state !== 'reauth' && bound.observed?.state !== 'identityMismatch') {
+        if (bound?.linkProfile && bound.observed?.state === 'connected' && !bound.observed.identityUnverified) {
           reportSelection(bound);
         }
       }

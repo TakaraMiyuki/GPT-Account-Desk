@@ -46,6 +46,7 @@ export interface Observation {
   email: string | null;
   userId?: string;
   workspaceId?: string;
+  identityUnverified?: boolean;
   plan: string | null;
   detail: string | null;
   quota: Quota | null;
@@ -396,6 +397,7 @@ export function effectiveStatus(account: Account, time: number): AccountStatus {
     case 'identityMismatch': return {label: '账号待确认', kind: 'unchecked', tone: 'warm'};
   }
   const observation = account.observed!;
+  if (observation.identityUnverified) return {label: '仅匹配邮箱', kind: 'unchecked', tone: 'warm'};
   const quota = observation.quota;
   if (!quota || quotaStale(observation, time)) return {label: '额度待刷新', kind: 'unchecked', tone: 'warm'};
   switch (quota.status) {

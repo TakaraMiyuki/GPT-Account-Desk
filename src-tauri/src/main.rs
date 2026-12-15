@@ -128,7 +128,8 @@ impl AppState {
             None
         };
         if let Some(vault) = current.as_mut() {
-            disconnect::recover(vault, &path, &directory.join("codex"))?;
+            // A read-only book still exposes the pending marker for review.
+            let _ = disconnect::recover(vault, &path, &directory.join("codex"));
         }
         Ok(Self {
             path,
@@ -343,8 +344,11 @@ async fn local_codex_identity(
     };
     let session = codex::local_session(&executable, proxy).await;
     let validate = |inner: &mut Inner| -> Result<(), String> {
-        inner.vault()?;
-        if inner.generation != generation || inner.codex_exe.as_ref() != Some(&executable) {
+        let current_proxy = inner.vault()?.book.settings.codex_proxy;
+        if current_proxy != proxy
+            || inner.generation != generation
+            || inner.codex_exe.as_ref() != Some(&executable)
+        {
             return Err("账号库或 Codex 配置已更改。".into());
         }
         Ok(())
@@ -452,11 +456,15 @@ async fn unlock(
         } else {
             return Err("账号库的状态已变化，请重新打开此窗口。".into());
         };
-        disconnect::recover(&mut vault, &state.path, &state.profiles)?;
-        let warning = match remember {
+        let recovery = disconnect::recover(&mut vault, &state.path, &state.profiles).err();
+        let device_warning = match remember {
             Some(true) => vault.remember_device(&state.device_token).err(),
             Some(false) => device::forget(&state.device_token).err(),
             None => None,
+        };
+        let warning = match (recovery, device_warning) {
+            (Some(a), Some(b)) => Some(a + &b),
+            (a, b) => a.or(b),
         };
         inner.current = Some(vault);
         inner.notify_lock = false;
@@ -476,7 +484,7 @@ async fn unlock_device(app: AppHandle) -> Result<Value, String> {
         if inner.current.is_none() {
             let mut vault = Vault::from_device(&state.path, &state.device_token)
                 .map_err(|_| "本机解锁凭据不可用，请输入主密码。")?;
-            disconnect::recover(&mut vault, &state.path, &state.profiles)?;
+            let _ = disconnect::recover(&mut vault, &state.path, &state.profiles);
             inner.current = Some(vault);
             inner.notify_lock = false;
             inner.generation += 1;
@@ -712,6 +720,9 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
             .link
             .as_ref()
             .map(|link| link.profile);
+        if let Some(profile) = profile {
+            disconnect::ensure_exclusive(&book.accounts, id, profile)?;
+        }
         if profile.is_some() && exe.as_ref().is_none_or(|path| !path.is_file()) {
             return Err("请先恢复 Codex CLI 路径，以便移除此账号的本地授权。".into());
         }
@@ -1059,6 +1070,9 @@ async fn connect_codex(
         vault.activity();
         let row = get_account(&vault.book.accounts, id)?;
         row.require_stable_link()?;
+        if let Some(link) = &row.link {
+            disconnect::ensure_exclusive(&vault.book.accounts, id, link.profile)?;
+        }
         if row.is_manually_unavailable() {
             return Err(CODEX_ACCOUNT_UNAVAILABLE.into());
         }
@@ -1129,6 +1143,14 @@ async fn connect_codex(
         }
         if !row.info.email.eq_ignore_ascii_case(&expected_email) {
             return Err("授权期间账号邮箱发生变化，请重新连接。".into());
+        }
+        if (row.link.is_some() || row.desktop.is_some())
+            && (!matches!(observation.state, ConnectionState::Connected)
+                || observation.identity_unverified)
+        {
+            return Err(
+                "新授权尚未完成身份和额度核验，已保留原连接。请核对工作区和网络后再试。".into(),
+            );
         }
         if !pending.begin_commit() {
             return Err(login::Error::Cancelled);
@@ -1317,7 +1339,6 @@ async fn refresh_accounts(
         };
         let (id, email, profile, observation) = result.map_err(|_| "Codex 检查进程中断。")?;
         let rejected = matches!(observation.state, ConnectionState::Reauth);
-        results.insert(id, (email, profile, observation));
         let mut inner = state.guard()?;
         inner.expire();
         if inner.generation != generation {
@@ -1326,7 +1347,15 @@ async fn refresh_accounts(
         // A later lock discards the rest of this batch. Persist a confirmed
         // rejection now, while the original vault session is still valid.
         if rejected {
-            commit_refresh_results(&state, inner.vault()?, std::mem::take(&mut results))?;
+            // Keep other successes in one batch so a rejection cannot split
+            // simultaneous observations of a duplicate, previously unknown ID.
+            commit_refresh_results(
+                &state,
+                inner.vault()?,
+                HashMap::from([(id, (email, profile, observation))]),
+            )?;
+        } else {
+            results.insert(id, (email, profile, observation));
         }
     }
     let mut inner = state.guard()?;

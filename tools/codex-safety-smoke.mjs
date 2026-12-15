@@ -208,12 +208,18 @@ export async function verify(page,data,master) {
     await status.getByText(/登录已变化/).waitFor();
     assert.equal((await get(4)).observed,null);
     assert.equal(await page.locator('.local-login-badge').count(),0);
+    setLogin({email:beforeLogin.email,limits});
+    await status.click();
+    await status.getByText('GPT-005',{exact:true}).waitFor();
+    assert.equal((await get(4)).observed.identityUnverified,true);
+    await page.locator('tbody tr').filter({hasText:'haven@example.com'}).getByText('仅匹配邮箱',{exact:true}).waitFor();
+    assert.equal(await page.locator('.local-login-badge').count(),0);
     setLogin(beforeLogin);
     await status.click();
     await status.getByText('GPT-005',{exact:true}).waitFor();
     await page.locator('.local-login-badge').first().waitFor();
     assert.equal((await get(4)).observed.userId,'user_haven');
-    assert.equal(readFileSync(join(local,'local-launches.txt'),'utf8'),'xx');
+    assert.equal(readFileSync(join(local,'local-launches.txt'),'utf8'),'xxx');
     console.log('PASS: no stale identity persisted, badge only after explicit verified check');
 
     // Lock the vault while the mock app-server is processing account/logout.
@@ -254,8 +260,8 @@ export async function verify(page,data,master) {
     assert(!existsSync(folder(1)) && existsSync(folder(2)) && existsSync(folder(3)));
     assert.deepEqual(events('account/logout'),[0,1]);
     stats.logoutTargets = events('account/logout');
-    assert.equal(readFileSync(join(local,'local-launches.txt'),'utf8'),'xx');
-    stats.localStarts = 2;
+    assert.equal(readFileSync(join(local,'local-launches.txt'),'utf8'),'xxx');
+    stats.localStarts = 3;
     console.log('PASS: interrupted logout is never replayed, explicit cleanup leaves adjacent profiles intact');
   }
 }

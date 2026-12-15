@@ -51,6 +51,7 @@ export function RebindPill({account}: {account: Account}) {
 export function ConnectionPill({account}: {account: Account}) {
   if (account.pendingDisconnect) return <Pill tone="warm">断开待核对</Pill>;
   const status = connectionState(account);
+  if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm">身份待核对</Pill>;
   if (status !== 'reauth' && (account.teamQuotaSource || (!account.linkProfile && status))) {
     return <span className="plain-indicator"><i />{account.teamQuotaSource ? '团队额度' : '本机额度'}</span>;
   }

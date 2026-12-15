@@ -62,7 +62,8 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const identity = book && executable && !switching && !checking && typeof login === 'object' && !('status' in login) ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
   const verified = account && identity?.verifiedAccount === account.id && !account.pendingDisconnect &&
-    account.observed?.state !== 'identityMismatch' && account.observed?.state !== 'reauth';
+    account.availability !== 'unavailable' && account.observed?.state === 'connected' &&
+    !!identity.userId && identity.userId === account.observed.userId;
   const label = switching ? '正在切换账号' : checking ? '检测中…' : issue ? issues[issue.status] : identity ? account?.number ?? identity.email
     : login === 'idle' ? switched ? '邮箱已核对 · 待检测' : '点击检测' : login === 'signed-out' ? '未登录 ChatGPT'
     : login === 'changed' ? '登录已变化，请重新检测' : '读取失败';

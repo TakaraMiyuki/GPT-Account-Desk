@@ -67,6 +67,8 @@ pub struct Observation {
     pub user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub identity_unverified: bool,
     pub plan: Option<String>,
     pub detail: Option<String>,
     #[serde(default)]
@@ -319,7 +321,8 @@ impl Account {
                 if !matches!(
                     link.state,
                     ConnectionState::IdentityMismatch | ConnectionState::Reauth
-                ) && local.online_verified_at > link.online_verified_at =>
+                ) && local.online_verified_at > link.online_verified_at
+                    && local.checked_at >= link.checked_at =>
             {
                 Some(local)
             }

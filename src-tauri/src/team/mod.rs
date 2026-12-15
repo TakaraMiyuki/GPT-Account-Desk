@@ -1138,6 +1138,7 @@ impl TeamSync {
                 })
                 .filter(|value| {
                     value.checked_at > 0
+                        && !value.identity_unverified
                         && !matches!(value.state, model::ConnectionState::IdentityMismatch)
                 })
                 .map(|value| ObservationUpload {

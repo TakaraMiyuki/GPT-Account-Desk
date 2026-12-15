@@ -4,7 +4,8 @@ param(
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
     [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive','CodexSafety')]
-    [string]$Scenario = 'Offline'
+    [string]$Scenario = 'Offline',
+    [switch]$SkipClipboard
 )
 
 $ErrorActionPreference = 'Stop'
@@ -115,7 +116,8 @@ try {
         'Update' { 'update' }
         'UpdateLive' { 'update-live' }
     }
-    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $mode $data $endpoint $run $app.Id
+    $clipboardMode = if ($SkipClipboard) { 'skip-clipboard' } else { 'check-clipboard' }
+    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $mode $data $endpoint $run $app.Id $clipboardMode
     if ($LASTEXITCODE -ne 0) { throw "Desktop verification failed in scenario $Scenario." }
     Write-Output $run
 } finally {
