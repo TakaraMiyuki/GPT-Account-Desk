@@ -53,9 +53,32 @@ cd F:\GPT-Account-Desk-example
 
 `Team` 用 `tools/team-mock.mjs` 启动本地 HTTP 模拟团队服务器（端口为 `-Port + 1`），用合成 vault 验证团队页的状态/额度、加密凭据上传、团队成员新账号自动导入，以及上传请求不包含密码/TOTP/完整邮箱/备注。该场景不需要真实团队服务器或账号。团队同步仍默认关闭；启用、服务器地址、令牌、团队密钥、自动导入和排除列表在「设置 → 团队同步」中配置。
 
+### Codex 联动回归
+
+先完成 `Check` 和 `Build`。下列测试使用独立的 `.qa` 模拟库，按顺序运行。`-SkipClipboard` 跳过对系统剪贴板的操作。若设置了 `CARGO_TARGET_DIR`，把 `$client` 指向该目录的 `release\account-desk.exe`。`Empty` 场景要求能保留显式空字符串的 PowerShell 7.5 或更高版本。
+
+```powershell
+$client = 'src-tauri/target/release/account-desk.exe'
+./tools/switch-guard-test.ps1
+./tools/desktop-smoke.ps1 -Executable $client -Scenario CodexSafety -SkipClipboard -Port 29861
+./tools/codex-login-smoke.ps1 -Executable $client -Output .qa/login -Port 29863
+./tools/desktop-smoke.ps1 -Executable $client -Scenario Team -SkipClipboard -Port 29865
+./tools/desktop-smoke.ps1 -Executable $client -Scenario Offline -SkipClipboard -Port 29867
+./tools/disconnect-restart-smoke.ps1 -Executable $client -Port 29870
+foreach ($case in 'Inherited','Missing','Override','Empty') {
+    ./tools/update-smoke.ps1 -Executable $client -ProxyCase $case -Port 29876
+}
+./tools/update-smoke.ps1 -Executable $client -SimulateFailure -Port 29878
+```
+
+- 窗口保护测试只载入 PowerShell 脚本中的任务判断函数，输入模拟控件。桌面切换测试停在取消或拦截分支，不执行真实退出。无法用这些样例证明所有隐藏任务已结束。
+- `CodexSafety` 覆盖待核对身份、跨工作区冲突、核验期间换号、后台范围和锁库恢复。固定用量样例的 6 个文件共 7 次请求，合计 6,833 个 Token，其中原账号 2,311、另一账号 80、未分配 4,442。异常核验前后须保持一致。
+- 冷启动脚本使用从指定端口开始的 5 个端口。它只中断自己启动的测试进程，验证注销前、注销中、清理完成后和写回前的恢复。保留目录时只允许明确清理本地关联。
+- 更新脚本在模拟安装目录中替换程序。`Inherited` 保留调用者的环境，`Missing` 删除四项进程变量，`Override` 模拟部分覆盖，`Empty` 模拟显式空值。每组均由模拟 CLI 核对自动、关闭、进程与用户四种模式。只输出来源、字段数量与相等性。普通终端继承测试无法证明其父进程是 Explorer，复核启动链时应另行记录父进程。
+
 ### 双客户端回归
 
-在仓库根目录运行。服务端是 `server/` 下独立构建的 Rust 工作区。测试自动在 `.qa/pair-*` 分配本地数据库、临时成员、模拟账号库和独立端口。两个桌面实例通过本地服务同步，模拟登录只发标记，不会实际切换 Codex。先运行 `Build` 以确保桌面程序对应当前源码。
+在仓库根目录运行。服务端是 `server/` 下独立构建的 Rust 工作区。测试自动在 `.qa/pair-*` 分配本地数据库、临时成员、模拟账号库和独立端口。两个桌面实例通过本地服务同步，模拟登录只发标记，不会实际切换 Codex。先运行 `Build` 以确保桌面程序对应当前源码。非默认构建目录可用 `ACCOUNT_DESK_SMOKE_SERVER` 和 `ACCOUNT_DESK_SMOKE_CLIENT` 指定两个可执行文件。
 
 ```powershell
 . ./tools/rust-env.ps1

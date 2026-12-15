@@ -9,8 +9,8 @@ import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 
-const server = resolve('server/target/debug/account-desk-server.exe');
-const desktop = resolve('src-tauri/target/release/account-desk.exe');
+const server = resolve(process.env.ACCOUNT_DESK_SMOKE_SERVER ?? 'server/target/debug/account-desk-server.exe');
+const desktop = resolve(process.env.ACCOUNT_DESK_SMOKE_CLIENT ?? 'src-tauri/target/release/account-desk.exe');
 const dir = resolve('.qa', 'pair-' + randomUUID());
 await mkdir(dir, {recursive:true});
 const config = join(dir,'local.toml');

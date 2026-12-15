@@ -43,7 +43,9 @@ impl Failure {
             Self::WorkspaceUnavailable => {
                 "工作区路由或访问权限暂不可用，请先核对工作区与网络再检查。"
             }
-            Self::IdentityChanged => "检测期间本机 Codex 登录已变化，请重新检测。",
+            Self::IdentityChanged => {
+                "检测期间 Codex 登录已变化，已丢弃本次额度。请重新核对身份和工作区。"
+            }
             Self::IdentityUnclear(reason) => reason,
             Self::WorkspaceTimeout => "Codex 工作区查询超时，请检查网络和系统代理后重试。",
             Self::Request(reason) => reason,
@@ -562,8 +564,8 @@ pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcRe
     Ok(observation)
 }
 
-// A login can change while quota is in flight. Verify it again before either
-// storing a local badge or replacing an existing managed authorization.
+// A login can change while quota is in flight. Verify it again before
+// storing a local badge, replacing an authorization or attributing a new quota.
 async fn confirm_identity(server: &mut Connection, expected: &Identity) -> RpcResult<()> {
     let current = server.identity().await.map_err(|error| match error {
         Failure::SignedOut => Failure::IdentityChanged,
@@ -743,8 +745,6 @@ pub async fn check(
     published_identity: Option<&str>,
 ) -> Observation {
     let mut outcome = previous.clone();
-    outcome.checked_at = now();
-    outcome.detail = None;
     let result: RpcResult<()> = async {
         let mut server = Connection::start(executable, home, Purpose::CheckProfile, proxy).await?;
         // Only the isolated profile may retry an explicit routing timeout.
@@ -770,24 +770,24 @@ pub async fn check(
             identity.workspace_id.as_deref(),
         )
         .map_err(Failure::IdentityUnclear)?;
-        outcome.email = Some(identity.email);
-        outcome.user_id = identity.user_id;
-        outcome.workspace_id = identity.workspace_id;
-        if outcome
-            .plan
-            .as_ref()
-            .is_none_or(|plan| plan.eq_ignore_ascii_case("unknown"))
-        {
-            outcome.plan = identity.plan.clone();
+        // A legacy row may lack its display email. It already matched the
+        // ledger and link above, independently of permission to read quota.
+        if previous.user_id.is_none() && previous.email.is_none() {
+            outcome.email = Some(identity.email.clone());
         }
-        refresh_quota(&mut server, &mut outcome, identity.plan).await
+        // Stage the complete observation. Even the successful quota and its
+        // timestamp must be discarded if the second read sees another user.
+        let mut candidate = initial_observation(&identity);
+        refresh_quota(&mut server, &mut candidate, identity.plan.clone()).await?;
+        if identity.user_id.is_some() {
+            confirm_identity(&mut server, &identity).await?;
+        }
+        outcome = candidate;
+        Ok(())
     }
     .await;
     if let Err(error) = result {
-        // A failed quota read must not promote a newly observed identifier
-        // using the timestamp from an earlier successful read.
-        outcome.user_id = previous.user_id.clone();
-        outcome.workspace_id = previous.workspace_id.clone();
+        outcome.checked_at = now();
         record_failure(&mut outcome, error);
         if matches!(previous.state, ConnectionState::IdentityMismatch)
             && matches!(outcome.state, ConnectionState::Unreachable)
@@ -1017,6 +1017,55 @@ mod tests {
                 _ => assert!(count == 1 && matches!(result.state, ConnectionState::Unreachable)),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn managed_change_during_quota_does_not_commit_partial_success() {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node.exe"))
+            .find(|file| file.is_file())
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
+        std::fs::write(home.path().join("app-server"), r#"
+            let after=false;
+            require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+                const {id,method,params}=JSON.parse(line);
+                if(!id) return;
+                let result={};
+                if(method==='account/read') {
+                    if(params.refreshToken!==false) process.exit(1);
+                    result={account:{type:'chatgpt',email:'one@example.com'},userId:'one',workspaceId:after?'other':'original'};
+                }
+                if(method==='account/rateLimits/read') {
+                    after=true;
+                    result={rateLimits:{planType:'pro',primary:{usedPercent:99}}};
+                }
+                console.log(JSON.stringify({id,result}));
+            });
+        "#).unwrap();
+        let prior: Observation = serde_json::from_value(json!({
+            "state":"connected","checkedAt":10,"onlineVerifiedAt":10,"lastSuccessAt":10,
+            "userId":"one","workspaceId":"original","plan":"plus","email":"one@example.com"
+        }))
+        .unwrap();
+        let changed = check(
+            &node,
+            ProxyMode::Process,
+            home.path(),
+            "one@example.com",
+            &prior,
+            None,
+        )
+        .await;
+        assert!(matches!(changed.state, ConnectionState::IdentityMismatch));
+        assert_eq!(changed.workspace_id, prior.workspace_id);
+        assert_eq!(changed.online_verified_at, prior.online_verified_at);
+        assert_eq!(changed.last_success_at, prior.last_success_at);
+        assert_eq!(changed.plan, prior.plan);
+        assert!(changed.quota.is_none());
+        assert!(!refresh_allowed(&changed, true, u64::MAX, 5));
+        assert!(refresh_allowed(&changed, false, u64::MAX, 5));
     }
 
     #[tokio::test]

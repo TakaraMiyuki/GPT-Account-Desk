@@ -40,6 +40,11 @@ export function prepare(data) {
     if(method==='account/rateLimits/read' && mode==='quota') {
       return console.log(JSON.stringify({id,error:{code:-32603,message:'401 Unauthorized'}}));
     }
+    if(method==='account/rateLimits/read' && mode==='changed-during-check') {
+      fs.writeFileSync('case','other');
+      const primary={usedPercent:99,windowDurationMins:300};
+      return console.log(JSON.stringify({id,result:{rateLimits:{planType:'pro',primary}}}));
+    }
     `;
     assert(original.includes('let result = {};'));
     writeFileSync(path,original.replace('let result = {};',hook+'\nlet result = {};'));
@@ -140,14 +145,31 @@ export async function verify(page,data,master) {
   await refused(/已停用/);
   await refresh([0]);
   assert.deepEqual(events('initialize').sort(),[0,1,2,3]);
+  await page.keyboard.press('Escape');
+  await button('仪表盘').click();
+  const serial = page.locator('.pass-mount .pass-id small');
+  await serial.waitFor();
+  for(let i=0;i<start.accounts.length && await serial.textContent()!=='GPT-001';i++) {
+    await button('下一张通行证').click();
+  }
+  assert.equal(await serial.textContent(),'GPT-001');
+  await button('翻转通行证').focus();
+  await page.keyboard.press('Space');
+  const quick = button('快捷切换账号');
+  await quick.waitFor();
+  assert(await quick.isDisabled());
+  assert.match(await quick.getAttribute('title'),/已停用/);
+  assert.equal(await prompt.count(),0);
+  await button('账号枢纽').click();
+  await button('查看 GPT-001 详情').click();
   await button('确认可用',detail).click();
   await wait(async()=>await toggle.isEnabled(),'restore availability');
   await refused(/已更改/);
   await page.keyboard.press('Escape');
   assert.deepEqual(events('account/logout'),[]);
   assert(!existsSync(join(data,'default-codex','local-launches.txt')));
-  stats.guards = ['unknown','disabled','stale','cancelled'];
-  console.log('PASS: disabled and stale target, cancel focus, no actual Desktop action');
+  stats.guards = ['unknown','disabled-detail','disabled-shortcut','disabled-backend','stale','cancelled'];
+  console.log('PASS: disabled detail, shortcut and backend, stale target, cancel focus, no actual Desktop action');
   await checks();
   writeFileSync(join(data,'safety-results.json'),JSON.stringify(stats,null,2));
   async function checks() {
@@ -183,11 +205,21 @@ export async function verify(page,data,master) {
     assert.equal((await check(1,'duplicate')).state,'identityMismatch');
     assert.equal((await check(1,'')).state,'connected');
     const previous = (await get(1)).observed;
+    const switched = await check(1,'changed-during-check');
+    assert.equal(switched.state,'identityMismatch');
+    assert.match(switched.detail,/登录已变化/);
+    for (const field of ['userId','plan','lastSuccessAt','onlineVerifiedAt','quota']) {
+      assert.deepEqual(switched[field],previous[field]);
+    }
+    const stillPaused = await check(1,'quota');
+    assert.equal(stillPaused.state,'identityMismatch');
+    assert.equal((await check(1,'')).state,'connected');
+    const recovered = (await get(1)).observed;
     const denied = await check(1,'quota');
     assert.equal(denied.state,'unreachable');
     assert.match(denied.detail,/额度请求被拒绝/);
-    assert.equal(denied.lastSuccessAt,previous.lastSuccessAt);
-    assert.deepEqual(denied.quota,previous.quota);
+    assert.equal(denied.lastSuccessAt,recovered.lastSuccessAt);
+    assert.deepEqual(denied.quota,recovered.quota);
     const mixed = await check(2,'refresh-failure');
     assert.equal(mixed.state,'unreachable');
     assert.match(mixed.detail,/刷新服务暂不可用|工作区路由/);
@@ -195,7 +227,7 @@ export async function verify(page,data,master) {
     await refresh([1,2,3],true);
     assert.equal(events('initialize').length,prior);
     assert.equal((await check(2,'')).state,'connected');
-    stats.usageCases = ['changed','missing','ambiguous','workspace','duplicate','recovered'];
+    stats.usageCases = ['changed','missing','ambiguous','workspace','duplicate','changed-during-check','recovered'];
     console.log('PASS: stable 6-file/7-request accounting, quota-only rejection and temporary refresh');
 
     const local = join(data,'default-codex');

@@ -115,26 +115,64 @@ pub fn migrate(row: &mut Account) {
         .filter(|obs| {
             obs.user_id.is_some()
                 && obs.online_verified_at.is_some()
+                && !obs.identity_unverified
                 && obs
                     .email
                     .as_ref()
                     .is_some_and(|email| email.eq_ignore_ascii_case(&row.info.email))
                 && !matches!(obs.state, ConnectionState::IdentityMismatch)
         });
-    let Some(first) = observations.next() else {
+    let Some(mut best) = observations.next() else {
         return;
     };
-    if observations.any(|other| {
-        first.user_id != other.user_id
-            || (first.workspace_id.is_some()
+    for other in observations {
+        if best.user_id != other.user_id
+            || (best.workspace_id.is_some()
                 && other.workspace_id.is_some()
-                && first.workspace_id != other.workspace_id)
-    }) {
-        return;
+                && best.workspace_id != other.workspace_id)
+        {
+            return;
+        }
+        // The older CLI may have omitted the workspace in just one source.
+        // Keep the confirmed scope together with its own verification time.
+        if best.workspace_id.is_none() && other.workspace_id.is_some() {
+            best = other;
+        }
     }
     row.owner = Some(Owner {
-        user_id: first.user_id.clone().unwrap(),
-        workspace_id: first.workspace_id.clone(),
-        confirmed_at: first.online_verified_at.unwrap(),
+        user_id: best.user_id.clone().unwrap(),
+        workspace_id: best.workspace_id.clone(),
+        confirmed_at: best.online_verified_at.unwrap(),
     });
+}
+
+#[test]
+fn legacy_profiles_keep_the_verified_scope_and_reject_conflicts() {
+    use serde_json::json;
+    let (mut rows, _) =
+        crate::import::plan("one@example.com----example----", &[], &Default::default()).unwrap();
+    let row = &mut rows[0];
+    let email = &row.info.email;
+    row.link = Some(serde_json::from_value(json!({
+        "profile":Uuid::new_v4(),"email":email,
+        "observation":{"state":"connected","email":email,"checkedAt":20,"onlineVerifiedAt":20,"userId":"first"}
+    })).unwrap());
+    row.desktop = Some(
+        serde_json::from_value(json!({
+            "state":"connected","email":email,"checkedAt":10,"onlineVerifiedAt":10,
+            "userId":"first","workspaceId":"one"
+        }))
+        .unwrap(),
+    );
+    migrate(row);
+    let owner = row.owner.take().unwrap();
+    assert_eq!(owner.workspace_id.as_deref(), Some("one"));
+    assert_eq!(owner.confirmed_at, 10);
+    row.link.as_mut().unwrap().observation.workspace_id = Some("two".into());
+    migrate(row);
+    assert!(row.owner.is_none());
+    row.link.as_mut().unwrap().observation.workspace_id = None;
+    row.desktop.as_mut().unwrap().user_id = Some("second".into());
+    migrate(row);
+    assert!(row.owner.is_none());
 }
