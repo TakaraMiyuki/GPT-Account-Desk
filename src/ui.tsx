@@ -521,6 +521,9 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
   {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; teamCard: ReactNode; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
+  const proxy = book.proxyReport;
+  const proxySource = {process: '启动环境', user: 'Windows 用户环境', off: '已关闭传递'}[proxy.source];
+  const variables = (names: string[] | null) => names === null ? '无法读取' : names.join('、') || '未设置';
   const changed = Object.keys(settings).some(key => settings[key as keyof Settings] !== book.settings[key as keyof Settings]);
   const select = (label: string, field: keyof Settings, choices: [number, string][]) => (
     <label className="settings-row"><span>{label}</span><span className="select-wrap">
@@ -568,7 +571,30 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
           <option value="chrome">Google Chrome</option>
           <option value="brave">Brave</option>
         </select><ChevronDown size={14}/></span></label>
-      {settings.browser !== book.settings.browser && <div className="settings-actions">
+      <label className="settings-row">
+        <span className="path-info"><strong>Codex 代理变量</strong>
+          <small>仅影响本应用下次启动的 Codex CLI。自动模式在启动环境整组缺失时读取 Windows 用户设置。</small>
+        </span>
+        <span className="select-wrap"><select aria-label="Codex 代理变量" value={settings.codexProxy} disabled={!!busy}
+          onChange={event => setSettings({...settings, codexProxy: event.target.value as Settings['codexProxy']})}>
+          <option value="auto">自动补齐</option>
+          <option value="process">仅启动环境</option>
+          <option value="user">仅用户环境</option>
+          <option value="off">不传代理变量</option>
+        </select><ChevronDown size={14}/></span>
+      </label>
+      <div className="proxy-report path-info">
+        <strong>当前来源 · {proxySource}</strong>
+        <small>{variables(proxy.effective)}</small>
+        <small>{proxy.matchesUser === null ? '无法核对 Windows 用户环境。' :
+          proxy.matchesUser ? '启动环境与用户环境一致。' : proxy.source === 'user' ? '启动环境与用户环境不同，已整组采用用户设置。' :
+          proxy.source === 'off' ? '已关闭代理变量传递。' : '启动环境与用户环境不同。请核对启动参数，环境更新后可重新打开应用。'}</small>
+        <details className="settings-help"><summary>查看变量来源</summary>
+          <p>启动环境 · {variables(proxy.process)}<br/>用户环境 · {variables(proxy.user)}</p>
+          <p>仅列出非空变量名。代理与绕行规则来自同一组设置。实际网络路径还取决于 CLI 自身配置和系统代理。</p>
+        </details>
+      </div>
+      {(settings.browser !== book.settings.browser || settings.codexProxy !== book.settings.codexProxy) && <div className="settings-actions">
         <Button kind="primary" disabled={!!busy} onClick={() => void onSave(settings)}><Check size={16}/> 保存所有设置</Button>
       </div>}
       <details className="settings-help"><summary>如何连接账号</summary><p>找到 Codex CLI 后，在账号详情中点「连接 Codex」，再使用该账号的邮箱完成浏览器授权。</p></details>

@@ -207,6 +207,7 @@ export interface Settings {
   lockMinutes: number;
   reviewDays: number;
   autoRefreshMinutes: 0 | 5 | 10;
+  codexProxy: 'auto' | 'process' | 'user' | 'off';
   browser: string;
 }
 
@@ -236,6 +237,11 @@ export interface Unlocked {
   accountFilters: AccountFilters;
   team: TeamView;
   codexPath: string | null;
+  proxyReport: {
+    source: 'process' | 'user' | 'off';
+    process: string[]; user: string[] | null; effective: string[] | null;
+    matchesUser: boolean | null;
+  };
   deviceTrusted: boolean;
   manualOrder: boolean;
   hasCustomOrder: boolean;

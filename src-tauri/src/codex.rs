@@ -1,3 +1,4 @@
+use crate::codex_proxy::Mode as ProxyMode;
 use crate::model::{now, ConnectionState, Observation};
 use crate::{browser, login, ownership, quota};
 use serde_json::{json, Value};
@@ -134,8 +135,14 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    async fn start(executable: &Path, home: &Path, purpose: Purpose) -> RpcResult<Self> {
+    async fn start(
+        executable: &Path,
+        home: &Path,
+        purpose: Purpose,
+        proxy: ProxyMode,
+    ) -> RpcResult<Self> {
         let mut command = Command::new(executable);
+        proxy.apply(&mut command).map_err(Failure::Request)?;
         command.args(["app-server", "--listen", "stdio://"]);
         // Only isolated Account Desk profiles require a keyring override.
         if !matches!(purpose, Purpose::CheckLocal) {
@@ -527,12 +534,15 @@ pub fn local_home() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-pub async fn local_session(executable: &Path) -> RpcResult<Option<(Connection, Identity)>> {
+pub async fn local_session(
+    executable: &Path,
+    proxy: ProxyMode,
+) -> RpcResult<Option<(Connection, Identity)>> {
     let home = local_home().ok_or(Failure::Unsupported)?;
     if !home.try_exists().map_err(|_| Failure::Unsupported)? {
         return Ok(None);
     }
-    let mut server = Connection::start(executable, &home, Purpose::CheckLocal).await?;
+    let mut server = Connection::start(executable, &home, Purpose::CheckLocal, proxy).await?;
     match server.identity().await {
         Ok(identity) => Ok(Some((server, identity))),
         Err(Failure::SignedOut) => Ok(None),
@@ -584,6 +594,7 @@ pub async fn discover_executable() -> Option<PathBuf> {
 
 pub async fn authorize<F: Future<Output = ()>>(
     executable: &Path,
+    proxy: ProxyMode,
     home: &Path,
     expected_email: &str,
     attempt: &login::Attempt,
@@ -595,7 +606,7 @@ pub async fn authorize<F: Future<Output = ()>>(
     let mut server = tokio::select! {
         biased;
         _ = login::cancelled(&mut signal) => return Err(login::Error::Cancelled),
-        result = Connection::start(executable, home, Purpose::ManageProfile) => result.map_err(|error| error.message())?,
+        result = Connection::start(executable, home, Purpose::ManageProfile, proxy) => result.map_err(|error| error.message())?,
     };
     server
         .login(
@@ -704,6 +715,7 @@ pub fn refresh_allowed(
 
 pub async fn check(
     executable: &Path,
+    proxy: ProxyMode,
     home: &Path,
     linked_email: &str,
     previous: &Observation,
@@ -713,7 +725,7 @@ pub async fn check(
     outcome.checked_at = now();
     outcome.detail = None;
     let result: RpcResult<()> = async {
-        let mut server = Connection::start(executable, home, Purpose::CheckProfile).await?;
+        let mut server = Connection::start(executable, home, Purpose::CheckProfile, proxy).await?;
         // Only the isolated profile may retry an explicit routing timeout.
         // Never restart the CLI or repeat a rejected authorization.
         let identity = match server.identity().await {
@@ -760,8 +772,8 @@ pub async fn check(
     outcome
 }
 
-pub async fn logout(executable: &Path, home: &Path) -> Result<(), String> {
-    let mut server = Connection::start(executable, home, Purpose::ManageProfile)
+pub async fn logout(executable: &Path, home: &Path, proxy: ProxyMode) -> Result<(), String> {
+    let mut server = Connection::start(executable, home, Purpose::ManageProfile, proxy)
         .await
         .map_err(|err| err.message())?;
     let result = server.request("account/logout", Value::Null).await;
@@ -889,7 +901,14 @@ mod tests {
         assert!(refresh_allowed(&prior, false, 101, 0));
         let rejected = timeout(
             Duration::from_secs(5),
-            check(&node, home.path(), "test@example.com", &prior, None),
+            check(
+                &node,
+                ProxyMode::Process,
+                home.path(),
+                "test@example.com",
+                &prior,
+                None,
+            ),
         )
         .await
         .unwrap();
@@ -945,7 +964,15 @@ mod tests {
         for mode in ["recover", "offline", "auth"] {
             std::fs::write(home.path().join("mode"), mode).unwrap();
             std::fs::write(home.path().join("reads"), "").unwrap();
-            let result = check(&node, home.path(), "test@example.com", &prior, None).await;
+            let result = check(
+                &node,
+                ProxyMode::Process,
+                home.path(),
+                "test@example.com",
+                &prior,
+                None,
+            )
+            .await;
             let count = std::fs::read(home.path().join("reads")).unwrap().len();
             match mode {
                 "recover" => {
@@ -989,7 +1016,15 @@ mod tests {
             "state":"unreachable","checkedAt":1
         }))
         .unwrap();
-        let result = check(&node, home.path(), "slow@example.com", &prior, None).await;
+        let result = check(
+            &node,
+            ProxyMode::Process,
+            home.path(),
+            "slow@example.com",
+            &prior,
+            None,
+        )
+        .await;
         assert!(matches!(result.state, ConnectionState::Connected));
         assert!(result.online_verified_at.is_some() && result.quota.is_some());
     }
@@ -1022,9 +1057,14 @@ mod tests {
             r#"{"type":"commonjs"}"#,
         )
         .unwrap();
-        let mut server = Connection::start(&node, directory.path(), Purpose::ManageProfile)
-            .await
-            .unwrap_or_else(|error| panic!("{}", error.message()));
+        let mut server = Connection::start(
+            &node,
+            directory.path(),
+            Purpose::ManageProfile,
+            ProxyMode::Process,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message()));
         let attempt = login::Attempt::new();
         let mut signal = attempt.subscribe();
         let (result, _) = tokio::join!(
@@ -1116,6 +1156,7 @@ mod tests {
         };
         let first = check(
             &node,
+            ProxyMode::Process,
             &directory.path().join("first"),
             "first@example.com",
             &prior,
@@ -1129,6 +1170,7 @@ mod tests {
         assert_eq!(first.quota.unwrap().reset_cards, Some(2));
         let second = check(
             &node,
+            ProxyMode::Process,
             &directory.path().join("second"),
             "second@example.com",
             &prior,
@@ -1150,6 +1192,7 @@ mod tests {
         assert_eq!(second.quota.unwrap().reset_cards, Some(7));
         let mismatch = check(
             &node,
+            ProxyMode::Process,
             &directory.path().join("first"),
             "first@example.com",
             &prior,

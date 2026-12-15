@@ -157,6 +157,8 @@ pub struct Settings {
     pub lock_minutes: u16,
     pub review_days: u16,
     pub auto_refresh_minutes: u16,
+    #[serde(default)]
+    pub codex_proxy: crate::codex_proxy::Mode,
     #[serde(default = "default_browser_setting")]
     pub browser: String,
 }
@@ -171,6 +173,7 @@ impl Default for Settings {
             lock_minutes: 5,
             review_days: 30,
             auto_refresh_minutes: 5,
+            codex_proxy: Default::default(),
             browser: default_browser_setting(),
         }
     }

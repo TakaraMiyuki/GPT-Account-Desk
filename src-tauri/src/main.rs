@@ -4,6 +4,7 @@ mod autostart;
 mod browser;
 mod clipboard;
 mod codex;
+mod codex_proxy;
 mod compact_window;
 mod credential_window;
 mod desktop_switch;
@@ -193,6 +194,7 @@ impl AppState {
                 json!({
                     "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": accounts,
                     "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
+                    "proxyReport": vault.book.settings.codex_proxy.report(),
                     "usageSources": vault.book.usage_sources, "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
                     "team": self.team.view()
                 })
@@ -330,16 +332,16 @@ async fn local_codex_identity(
     force: Option<bool>,
 ) -> Result<Option<Value>, String> {
     let _desktop = state.reserve_desktop()?;
-    let (executable, generation) = {
+    let (executable, generation, proxy) = {
         let mut inner = state.guard()?;
-        inner.vault()?;
+        let proxy = inner.vault()?.book.settings.codex_proxy;
         let exe = inner
             .codex_exe
             .clone()
             .ok_or("请先在设置中选择 Codex CLI。")?;
-        (exe, inner.generation)
+        (exe, inner.generation, proxy)
     };
-    let session = codex::local_session(&executable).await;
+    let session = codex::local_session(&executable, proxy).await;
     let validate = |inner: &mut Inner| -> Result<(), String> {
         inner.vault()?;
         if inner.generation != generation || inner.codex_exe.as_ref() != Some(&executable) {
@@ -672,7 +674,12 @@ fn mark_accounts(
     Ok(state.view(&inner))
 }
 
-async fn release_profile(state: &AppState, exe: Option<&Path>, profile: Uuid) -> bool {
+async fn release_profile(
+    state: &AppState,
+    exe: Option<&Path>,
+    profile: Uuid,
+    proxy: codex_proxy::Mode,
+) -> bool {
     let home = state.profile(profile);
     if disconnect::absent(&home) {
         return true;
@@ -683,7 +690,7 @@ async fn release_profile(state: &AppState, exe: Option<&Path>, profile: Uuid) ->
     if !disconnect::owned_directory(&state.profiles, &home) {
         return false;
     }
-    if codex::logout(exe, &home).await.is_err() {
+    if codex::logout(exe, &home, proxy).await.is_err() {
         return false;
     }
     disconnect::clear_local(&state.profiles, &home)
@@ -695,7 +702,7 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         .codex_jobs
         .try_lock()
         .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
-    let (profile, exe) = {
+    let (profile, exe, proxy) = {
         let mut inner = state.guard()?;
         let exe = inner.codex_exe.clone();
         let vault = inner.vault()?;
@@ -721,10 +728,10 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         }
         state.team.clear_conflict(id);
         state.team.invalidate();
-        (profile, exe)
+        (profile, exe, vault.book.settings.codex_proxy)
     };
     let warning = match profile {
-        Some(profile) if !release_profile(&state, exe.as_deref(), profile).await => {
+        Some(profile) if !release_profile(&state, exe.as_deref(), profile, proxy).await => {
             Some("记录已删除，但 Codex 本地授权清理失败。")
         }
         _ => None,
@@ -1031,7 +1038,7 @@ async fn connect_codex(
         .try_lock()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let pending = Arc::new(login::Attempt::new());
-    let (exe, expected_email, generation, old_profile, browser) = {
+    let (exe, expected_email, generation, old_profile, browser, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
         let exe = inner
@@ -1064,6 +1071,7 @@ async fn connect_codex(
             generation,
             row.link.as_ref().map(|link| link.profile),
             vault.book.settings.browser.clone(),
+            vault.book.settings.codex_proxy,
         )
     };
     let profile = Uuid::new_v4();
@@ -1072,6 +1080,7 @@ async fn connect_codex(
     let browser = browser.as_str();
     let authorized = codex::authorize(
         &exe,
+        proxy,
         &state.profile(profile),
         &expected_email,
         &pending,
@@ -1137,7 +1146,7 @@ async fn connect_codex(
     let response = match result {
         Ok(()) => {
             let warning = match old_profile {
-                Some(previous) if !release_profile(&state, Some(&exe), previous).await => {
+                Some(previous) if !release_profile(&state, Some(&exe), previous, proxy).await => {
                     Some("新连接已建立，但旧的本地授权清理失败。")
                 }
                 _ => None,
@@ -1153,7 +1162,7 @@ async fn connect_codex(
             }
             let cleanup = tokio::time::timeout(
                 Duration::from_secs(5),
-                release_profile(&state, Some(&exe), profile),
+                release_profile(&state, Some(&exe), profile, proxy),
             )
             .await
             .unwrap_or(false);
@@ -1187,7 +1196,7 @@ async fn refresh_accounts(
         .codex_jobs
         .try_lock()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
-    let (exe, connections, generation) = {
+    let (exe, connections, generation, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
         let exe = inner
@@ -1226,7 +1235,12 @@ async fn refresh_accounts(
                 Some((row.info.id, row.info.email.clone(), link.clone()))
             })
             .collect::<Vec<_>>();
-        (exe, connections, generation)
+        (
+            exe,
+            connections,
+            generation,
+            vault.book.settings.codex_proxy,
+        )
     };
     let mut connections = connections.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
@@ -1242,6 +1256,7 @@ async fn refresh_accounts(
             tasks.spawn(async move {
                 let observation = codex::check(
                     &exe,
+                    proxy,
                     &profile_home,
                     &link.email,
                     &link.observation,

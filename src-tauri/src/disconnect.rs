@@ -132,7 +132,7 @@ pub async fn disconnect_codex(
         .codex_jobs
         .try_lock()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
-    let (exe, intent) = {
+    let (exe, intent, proxy) = {
         let mut inner = state.guard()?;
         let exe = inner.codex_exe.clone();
         if recovery.is_none()
@@ -145,13 +145,13 @@ pub async fn disconnect_codex(
         let intent = prepare(vault, &state.path, id, profile, recovery)?;
         vault.activity();
         state.team.account_changed();
-        (exe, intent)
+        (exe, intent, vault.book.settings.codex_proxy)
     };
     let _ = app.emit("team-changed", ());
     let cleared = if recovery.is_some() {
         clear_local(&state.profiles, &state.profile(profile))
     } else {
-        release_profile(&state, exe.as_deref(), profile).await
+        release_profile(&state, exe.as_deref(), profile, proxy).await
     };
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
