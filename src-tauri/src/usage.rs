@@ -137,7 +137,9 @@ fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> 
     loop {
         let buffer = reader.fill_buf()?;
         if buffer.is_empty() {
-            return Ok(false);
+            // A complete final JSON object is valid without a newline.
+            // Partial objects still fail the JSON parser below.
+            return Ok(!over_limit && !line.is_empty());
         }
         let end = buffer
             .iter()
@@ -229,11 +231,11 @@ fn read_rollout(
         let kind = event["type"].as_str();
         match kind {
             Some("session_meta") => {
-                if data["account_scoped"].as_bool() == Some(true) {
-                    if let Some(user_id) = valid_id(&data["creator_user_id"]) {
-                        account = identities.get(user_id).copied().flatten();
-                    }
-                }
+                account = if data["account_scoped"].as_bool() == Some(true) {
+                    scoped_owner(data, identities)
+                } else {
+                    folder_account
+                };
                 if let Some(id) = valid_id(&data["id"]) {
                     thread = id.to_owned();
                 }
@@ -338,7 +340,18 @@ fn insert_request(requests: &mut HashMap<String, Request>, key: String, request:
         .or_insert(request);
 }
 
-pub type Identities = BTreeMap<String, Option<Uuid>>;
+pub type Identities = BTreeMap<String, Option<(Uuid, Option<String>)>>;
+
+fn scoped_owner(data: &Value, identities: &Identities) -> Option<Uuid> {
+    let user_id = valid_id(&data["creator_user_id"])?;
+    let (owner, workspace) = identities.get(user_id)?.as_ref()?;
+    for key in ["workspace_id", "creator_workspace_id", "account_id"] {
+        if !data[key].is_null() && Some(valid_id(&data[key])?) != workspace.as_deref() {
+            return None;
+        }
+    }
+    Some(*owner)
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct Index {
@@ -550,4 +563,84 @@ pub struct LocalUsage {
     files: u64,
     inaccessible: u64,
     scanned_at: i64,
+}
+
+#[test]
+fn scoped_records_never_fall_back_to_the_folder_owner() {
+    use serde_json::json;
+    let id = Uuid::new_v4();
+    let owners = Identities::from([
+        ("a".to_owned(), Some((id, Some("one".into())))),
+        ("dup".to_owned(), None),
+    ]);
+    for creator in [
+        Value::Null,
+        json!(""),
+        json!("b"),
+        json!("dup"),
+        json!("a b"),
+    ] {
+        assert!(scoped_owner(&json!({"creator_user_id":creator}), &owners).is_none());
+    }
+    assert!(scoped_owner(
+        &json!({"creator_user_id":"a","workspace_id":"two"}),
+        &owners
+    )
+    .is_none());
+    assert_eq!(
+        scoped_owner(
+            &json!({"creator_user_id":"a","workspace_id":"one"}),
+            &owners
+        ),
+        Some(id)
+    );
+    let root = tempfile::tempdir().unwrap();
+    let second = Uuid::new_v4();
+    let mut sources = vec![];
+    for (index, (account, scoped, tokens)) in [
+        (Some(id), None, vec![1100, 100]),
+        (Some(id), Some("a"), vec![1111]),
+        (Some(id), Some("b"), vec![2222]),
+        (Some(id), Some(""), vec![2220]),
+        (Some(second), None, vec![45]),
+        (Some(second), None, vec![35]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let folder = root.path().join(index.to_string());
+        fs::create_dir_all(&folder).unwrap();
+        let mut lines = vec![json!({"type":"session_meta","payload":{"account_scoped":scoped.is_some(),"creator_user_id":scoped}}).to_string()];
+        for n in tokens {
+            lines.push(json!({"type":"token_usage_record","timestamp":"2026-12-15T01:02:03Z","payload":{
+                "response_id":format!("sample_{n}"),"model":"example","usage":{"input_tokens":n,"output_tokens":0}
+            }}).to_string());
+        }
+        fs::write(folder.join("rollout-fixture.jsonl"), lines.join("\n")).unwrap();
+        sources.push(Source {
+            id: Uuid::new_v4(),
+            account_id: account,
+            folder,
+        });
+    }
+    let report = Index::scan(&sources, &[], &owners).query(&Query {
+        from: None,
+        account: None,
+        unassigned: false,
+        model: None,
+        hourly: false,
+        page: 0,
+    });
+    assert_eq!(
+        (report.files, report.totals.requests, report.totals.tokens),
+        (6, 7, 6833)
+    );
+    assert_eq!(
+        (
+            report.accounts[&id].tokens,
+            report.unassigned.tokens,
+            report.accounts[&second].tokens
+        ),
+        (2311, 4442, 80)
+    );
 }

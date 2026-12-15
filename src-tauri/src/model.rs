@@ -65,6 +65,8 @@ pub struct Observation {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     pub plan: Option<String>,
     pub detail: Option<String>,
     #[serde(default)]
@@ -126,6 +128,9 @@ pub struct Account {
     pub link: Option<Link>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<Observation>,
+    // Local-only anchor for historical usage. Never inferred from team marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::ownership::Owner>,
 }
 
 impl Availability {
@@ -558,6 +563,7 @@ impl AccountInput {
             .filter(|account| account.info.email.eq_ignore_ascii_case(&email))
             .and_then(Account::tracked_quota);
         Ok(Account {
+            owner: existing.and_then(|e| e.owner.clone()),
             desktop: existing
                 .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
                 .and_then(|e| e.desktop.clone()),

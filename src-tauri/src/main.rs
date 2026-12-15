@@ -12,6 +12,7 @@ mod disconnect;
 mod import;
 mod login;
 mod model;
+mod ownership;
 mod prices;
 mod quota;
 mod radar;
@@ -288,13 +289,26 @@ fn snapshot(state: State<AppState>) -> Result<Value, String> {
     Ok(state.view(&inner))
 }
 
-fn desktop_account<'a>(accounts: &'a [Account], id: &codex::Identity) -> Option<&'a Account> {
+fn desktop_account<'a>(
+    accounts: &'a [Account],
+    id: &codex::Identity,
+) -> Result<Option<&'a Account>, &'static str> {
     let mut matches = accounts
         .iter()
         .filter(|row| row.info.email.eq_ignore_ascii_case(&id.email));
-    let row = matches.next()?;
-    if matches.next().is_some()
-        || row.is_manually_unavailable()
+    let Some(row) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err("邮箱匹配多条记录，请核对后再检测。");
+    }
+    ownership::validate(
+        accounts,
+        row.info.id,
+        id.user_id.as_deref(),
+        id.workspace_id.as_deref(),
+    )?;
+    if row.is_manually_unavailable()
         || row.pending_disconnect().is_some()
         || row.link.as_ref().is_some_and(|link| {
             !link.email.eq_ignore_ascii_case(&id.email)
@@ -304,20 +318,9 @@ fn desktop_account<'a>(accounts: &'a [Account], id: &codex::Identity) -> Option<
                 )
         })
     {
-        return None;
+        return Err("台账中的授权待核对，请先检查账号详情。");
     }
-    for observation in row
-        .desktop
-        .iter()
-        .chain(row.link.iter().map(|link| &link.observation))
-    {
-        if let (Some(known), Some(actual)) = (&observation.user_id, &id.user_id) {
-            if known != actual {
-                return None;
-            }
-        }
-    }
-    Some(row)
+    Ok(Some(row))
 }
 
 #[tauri::command]
@@ -350,10 +353,15 @@ async fn local_codex_identity(
         validate(&mut *state.guard()?)?;
         return Ok(None);
     };
+    let mut error = None;
     let target = {
         let mut inner = state.guard()?;
         validate(&mut inner)?;
         desktop_account(&inner.vault()?.book.accounts, &identity)
+            .unwrap_or_else(|reason| {
+                error = Some(reason);
+                None
+            })
             .filter(|row| {
                 force.unwrap_or(false)
                     || row
@@ -363,7 +371,6 @@ async fn local_codex_identity(
             })
             .map(|row| row.info.id)
     };
-    let mut error = None;
     let mut verified = None;
     if let Some(id) = target {
         let result = codex::desktop_quota(server, &identity).await;
@@ -371,25 +378,24 @@ async fn local_codex_identity(
         validate(&mut inner)?;
         let vault = inner.vault()?;
         match result {
-            Ok(mut observation) => {
-                if let Some(current) =
-                    desktop_account(&vault.book.accounts, &identity).filter(|row| {
-                        row.info.id == id
-                            && row.observation().is_none_or(|old| {
-                                old.online_verified_at <= observation.online_verified_at
-                            })
-                    })
-                {
-                    if observation.user_id.is_none() {
-                        observation.user_id =
-                            current.observation().and_then(|old| old.user_id.clone());
-                    }
+            Ok(observation) => {
+                if desktop_account(&vault.book.accounts, &identity)?.is_some_and(|row| {
+                    row.info.id == id
+                        && row.observation().is_none_or(|old| {
+                            old.online_verified_at <= observation.online_verified_at
+                        })
+                }) {
                     let mut book = vault.book.clone();
                     let row = get_account_mut(&mut book.accounts, id)?;
+                    ownership::pin(row, &observation);
                     row.track_observation(&observation);
                     row.desktop = Some(observation);
                     vault.commit(&state.path, book)?;
-                    verified = Some(id);
+                    if identity.user_id.is_some() {
+                        verified = Some(id);
+                    } else {
+                        error = Some(ownership::NO_ID);
+                    }
                     state.team.account_changed();
                     let _ = app.emit("team-changed", ());
                 }
@@ -1081,6 +1087,12 @@ async fn connect_codex(
             return Err(LOCKED.into());
         }
         let vault = inner.vault()?;
+        ownership::validate(
+            &vault.book.accounts,
+            id,
+            observation.user_id.as_deref(),
+            observation.workspace_id.as_deref(),
+        )?;
         let mut book = vault.book.clone();
         let row = get_account_mut(&mut book.accounts, id)?;
         if row.is_manually_unavailable() {
@@ -1092,6 +1104,7 @@ async fn connect_codex(
         if !pending.begin_commit() {
             return Err(login::Error::Cancelled);
         }
+        ownership::pin(row, &observation);
         row.info.review_confirmed = false;
         row.info.tracked_quota = row.tracked_quota();
         row.desktop = None;
@@ -1259,6 +1272,14 @@ fn commit_refresh_results(
 ) -> Result<(), String> {
     if !results.is_empty() {
         let mut book = vault.book.clone();
+        let mut counts = HashMap::<String, usize>::new();
+        for (_, _, observation) in results.values() {
+            if matches!(observation.state, ConnectionState::Connected) {
+                if let Some(user) = &observation.user_id {
+                    *counts.entry(user.clone()).or_default() += 1;
+                }
+            }
+        }
         for row in &mut book.accounts {
             let Some((email, profile, observation)) = results.remove(&row.info.id) else {
                 continue;
@@ -1273,7 +1294,29 @@ fn commit_refresh_results(
             {
                 continue;
             }
-            row.track_observation(&observation);
+            if matches!(observation.state, ConnectionState::Connected) {
+                let user = observation.user_id.as_deref();
+                let validation = if user.is_some_and(|id| counts.get(id).copied().unwrap_or(0) > 1)
+                {
+                    Err(ownership::DUPLICATE)
+                } else {
+                    ownership::validate(
+                        &vault.book.accounts,
+                        row.info.id,
+                        user,
+                        observation.workspace_id.as_deref(),
+                    )
+                };
+                if let Err(reason) = validation {
+                    let old = &mut row.link.as_mut().unwrap().observation;
+                    old.checked_at = observation.checked_at;
+                    old.detail = Some(reason.into());
+                    old.state = ConnectionState::IdentityMismatch;
+                    continue;
+                }
+                ownership::pin(row, &observation);
+                row.track_observation(&observation);
+            }
             if let Some(link) = row.link.as_mut() {
                 if let Some(sample) = quota::sample(&observation) {
                     if link

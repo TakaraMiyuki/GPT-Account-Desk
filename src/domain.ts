@@ -45,6 +45,7 @@ export interface Observation {
   onlineVerifiedAt: number | null;
   email: string | null;
   userId?: string;
+  workspaceId?: string;
   plan: string | null;
   detail: string | null;
   quota: Quota | null;

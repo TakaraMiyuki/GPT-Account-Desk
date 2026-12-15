@@ -13,7 +13,7 @@ function matchAccount(accounts: Account[], identity: Identity) {
   if (matches.length !== 1) return;
   const row = matches[0];
   const knownId = (!row.linkProfile || row.linkedEmail?.toLowerCase() === email) ? row.observed?.userId : undefined;
-  if (knownId && identity.userId && knownId !== identity.userId) return;
+  if (knownId && knownId !== identity.userId) return;
   return row;
 }
 
@@ -57,7 +57,8 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
 
   const identity = book && executable && !switching && !checking && typeof login === 'object' ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
-  const verified = account && identity?.verifiedAccount === account.id;
+  const verified = account && identity?.verifiedAccount === account.id && !account.pendingDisconnect &&
+    account.observed?.state !== 'identityMismatch' && account.observed?.state !== 'reauth';
   const label = switching ? '正在切换账号' : checking ? '检测中…' : identity ? account?.number ?? identity.email
     : login === 'idle' ? switched ? '邮箱已核对 · 待检测' : '点击检测' : login === 'signed-out' ? '未登录 ChatGPT'
     : login === 'changed' ? '登录已变化，请重新检测' : '读取失败';

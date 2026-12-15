@@ -238,7 +238,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const desktop = {email:'haven@example.com',userId:'user_haven',limits:{planType:'plus',
       primary:{usedPercent:17,windowDurationMins:300,resetsAt:now+3600},
       secondary:{usedPercent:38,windowDurationMins:10080,resetsAt:now+86400}}};
-    await writeFile(localLoginFile,JSON.stringify(mode === 'fixture' ? {email:'ATLAS@example.com',userId:'user_fixture_0'}
+    await writeFile(localLoginFile,JSON.stringify(mode === 'fixture' ? {email:'ATLAS@example.com',userId:'user_fixture_0',
+      limits:{planType:'pro',primary:{usedPercent:32,windowDurationMins:300,resetsAt:now+3600},
+        secondary:{usedPercent:53,windowDurationMins:10080,resetsAt:now+86400}}}
       : process.env.TEAM_JOIN_FIXTURE === '1' ? null : desktop));
     if (mode === 'team-live-fixture') {
       const scoped = event('session_meta',{id:'desktop_scoped',account_scoped:true,creator_user_id:desktop.userId},0);
@@ -1273,7 +1275,10 @@ async function changeLocalLogin(login, label) {
   await localStatus.click();
   await localStatus.getByText(label,{exact:true}).waitFor();
 }
-await changeLocalLogin({email:'lumen@example.com'},'GPT-002');
+await changeLocalLogin({email:'lumen@example.com'},'lumen@example.com');
+assert.equal(await marked.count(),0);
+await changeLocalLogin({email:'lumen@example.com',userId:'user_fixture_1',limits:{planType:'plus',
+  primary:{usedPercent:100,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3600}}},'GPT-002');
 await lumenRow.getByText('本机登录',{exact:true}).waitFor();
 assert.equal(await cardFill(lumenRow),loginFill);
 assert.equal(await cardFill(atlasRow),normalFill);
@@ -1284,7 +1289,8 @@ await changeLocalLogin({email:'outside@example.com'},'outside@example.com');
 assert.equal(await marked.count(),0);
 await changeLocalLogin(null,'未登录 ChatGPT');
 assert.equal(await marked.count(),0);
-await changeLocalLogin({email:'atlas@example.com',userId:'user_fixture_0'},'GPT-001');
+await changeLocalLogin({email:'atlas@example.com',userId:'user_fixture_0',limits:{planType:'pro',
+  primary:{usedPercent:32,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3600}}},'GPT-001');
 await atlasRow.getByText('本机登录',{exact:true}).waitFor();
 await screenshot('local-login.png');
 console.log('PASS: local login badge follows the default profile, rejects conflicting identities and clears on sign-out');

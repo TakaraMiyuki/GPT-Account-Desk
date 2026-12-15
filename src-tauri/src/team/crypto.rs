@@ -64,6 +64,13 @@ impl TeamKey {
         if let Some(user_id) = account
             .link
             .as_ref()
+            .filter(|link| {
+                link.pending_disconnect.is_none()
+                    && !matches!(
+                        link.observation.state,
+                        crate::model::ConnectionState::IdentityMismatch
+                    )
+            })
             .and_then(|link| link.observation.user_id.as_deref())
             .filter(|value| !value.is_empty())
         {

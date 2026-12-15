@@ -1,5 +1,5 @@
 use crate::model::{now, ConnectionState, Observation};
-use crate::{browser, login, quota};
+use crate::{browser, login, ownership, quota};
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 pub enum Failure {
     Auth,
     IdentityChanged,
+    IdentityUnclear(&'static str),
     Network,
     WorkspaceTimeout,
     Request(&'static str),
@@ -28,6 +29,7 @@ impl Failure {
         match self {
             Self::Auth => "Codex 授权不可用，已暂停刷新。请重新连接此账号。",
             Self::IdentityChanged => "检测期间本机 Codex 登录已变化，请重新检测。",
+            Self::IdentityUnclear(reason) => reason,
             Self::WorkspaceTimeout => "Codex 工作区查询超时，请检查网络和系统代理后重试。",
             Self::Request(reason) => reason,
             Self::Network => "暂时无法完成 Codex 检查，请稍后重试。",
@@ -41,7 +43,51 @@ pub type RpcResult<T> = Result<T, Failure>;
 pub struct Identity {
     pub email: String,
     pub user_id: Option<String>,
+    pub workspace_id: Option<String>,
     pub plan: Option<String>,
+}
+
+fn identity_field(result: &Value, name: &str) -> RpcResult<Option<String>> {
+    let mut field = None;
+    for value in [&result[name], &result["account"][name]] {
+        if value.is_null() {
+            continue;
+        }
+        let id =
+            crate::usage::valid_id(value).ok_or(Failure::IdentityUnclear(ownership::AMBIGUOUS))?;
+        if field.is_some_and(|known| known != id) {
+            return Err(Failure::IdentityUnclear(ownership::AMBIGUOUS));
+        }
+        field = Some(id);
+    }
+    Ok(field.map(str::to_owned))
+}
+
+fn workspace_field(result: &Value) -> RpcResult<Option<String>> {
+    let mut workspace =
+        identity_field(result, "workspaceId")?.or(identity_field(result, "accountId")?);
+    for list in [&result["workspaces"], &result["account"]["workspaces"]] {
+        if list.is_null() {
+            continue;
+        }
+        let ambiguous = || Failure::IdentityUnclear(ownership::AMBIGUOUS);
+        let values = list.as_array().ok_or_else(ambiguous)?;
+        let ids = values
+            .iter()
+            .map(|item| {
+                crate::usage::valid_id(item)
+                    .or_else(|| crate::usage::valid_id(&item["id"]))
+                    .or_else(|| crate::usage::valid_id(&item["workspaceId"]))
+                    .ok_or_else(ambiguous)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        match &workspace {
+            Some(id) if ids.contains(&id.as_str()) => (),
+            None if ids.len() == 1 => workspace = Some(ids[0].to_owned()),
+            _ => return Err(ambiguous()),
+        }
+    }
+    Ok(workspace)
 }
 
 #[derive(Clone, Copy)]
@@ -191,9 +237,8 @@ impl Connection {
             .ok_or(Failure::Unsupported)?;
         Ok(Identity {
             email: email.into(),
-            user_id: crate::usage::valid_id(&result["userId"])
-                .or_else(|| crate::usage::valid_id(&account["userId"]))
-                .map(str::to_owned),
+            user_id: identity_field(&result, "userId")?,
+            workspace_id: workspace_field(&result)?,
             plan: quota::reported_plan(&account["planType"]),
         })
     }
@@ -420,7 +465,10 @@ pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcRe
         Failure::Auth => Failure::IdentityChanged,
         other => other,
     })?;
-    if !expected.email.eq_ignore_ascii_case(&current.email) || expected.user_id != current.user_id {
+    if !expected.email.eq_ignore_ascii_case(&current.email)
+        || expected.user_id != current.user_id
+        || expected.workspace_id != current.workspace_id
+    {
         return Err(Failure::IdentityChanged);
     }
     observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
@@ -508,6 +556,7 @@ fn initial_observation(identity: &Identity) -> Observation {
         online_verified_at: None,
         email: Some(identity.email.clone()),
         user_id: identity.user_id.clone(),
+        workspace_id: identity.workspace_id.clone(),
         plan: identity.plan.clone(),
         detail: None,
         quota: None,
@@ -526,6 +575,10 @@ async fn refresh_quota(
     let verified = now();
     outcome.checked_at = verified;
     outcome.state = ConnectionState::Connected;
+    outcome.detail = outcome
+        .user_id
+        .is_none()
+        .then(|| ownership::NO_ID.to_owned());
     outcome.last_success_at = Some(verified);
     outcome.online_verified_at = Some(verified);
     outcome.plan = report.plan.or(plan);
@@ -534,10 +587,10 @@ async fn refresh_quota(
 }
 
 fn record_failure(outcome: &mut Observation, error: Failure) {
-    outcome.state = if matches!(error, Failure::Auth) {
-        ConnectionState::Reauth
-    } else {
-        ConnectionState::Unreachable
+    outcome.state = match error {
+        Failure::Auth => ConnectionState::Reauth,
+        Failure::IdentityUnclear(_) => ConnectionState::IdentityMismatch,
+        _ => ConnectionState::Unreachable,
     };
     outcome.detail = Some(error.message().into());
 }
@@ -589,18 +642,21 @@ pub async fn check(
         };
         let matches = identity.email.eq_ignore_ascii_case(linked_email)
             && published_identity.is_none_or(|email| email.eq_ignore_ascii_case(&identity.email));
-        outcome.email = Some(identity.email);
         if !matches {
-            outcome.state = ConnectionState::IdentityMismatch;
-            outcome.detail = Some("当前授权邮箱与台账或绑定邮箱不同，请确认后重新连接。".into());
-            outcome.user_id = None;
-            outcome.plan = None;
-            outcome.quota = None;
-            return Ok(());
+            return Err(Failure::IdentityUnclear(
+                "当前授权邮箱与台账或绑定邮箱不同，请确认后重新连接。",
+            ));
         }
-        if identity.user_id.is_some() {
-            outcome.user_id = identity.user_id;
-        }
+        ownership::compare(
+            previous.user_id.as_deref(),
+            previous.workspace_id.as_deref(),
+            identity.user_id.as_deref(),
+            identity.workspace_id.as_deref(),
+        )
+        .map_err(Failure::IdentityUnclear)?;
+        outcome.email = Some(identity.email);
+        outcome.user_id = identity.user_id;
+        outcome.workspace_id = identity.workspace_id;
         if outcome
             .plan
             .as_ref()
@@ -612,6 +668,10 @@ pub async fn check(
     }
     .await;
     if let Err(error) = result {
+        // A failed quota read must not promote a newly observed identifier
+        // using the timestamp from an earlier successful read.
+        outcome.user_id = previous.user_id.clone();
+        outcome.workspace_id = previous.workspace_id.clone();
         record_failure(&mut outcome, error);
     }
     outcome
@@ -630,6 +690,29 @@ pub async fn logout(executable: &Path, home: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_or_mismatched_identity_requires_review() {
+        assert!(identity_field(&json!({"account":{"userId":"a"},"userId":"b"}), "userId").is_err());
+        assert!(workspace_field(&json!({"workspaces":["one","two"]})).is_err());
+        assert!(workspace_field(&json!({"workspaces":["one"],"workspaceId":"other"})).is_err());
+        assert_eq!(
+            workspace_field(&json!({"workspaces":["one","two"],"workspaceId":"two"}))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("two")
+        );
+        for (user, scope) in [
+            (None, Some("one")),
+            (Some("b"), Some("one")),
+            (Some("a"), None),
+            (Some("a"), Some("two")),
+        ] {
+            assert!(ownership::compare(Some("a"), Some("one"), user, scope).is_err());
+        }
+        assert!(ownership::compare(Some("a"), Some("one"), Some("a"), Some("one")).is_ok());
+    }
 
     #[test]
     fn distinguishes_auth_rejections_from_transient_failures() {
@@ -898,6 +981,7 @@ mod tests {
         }
         let prior = Observation {
             user_id: None,
+            workspace_id: None,
             state: ConnectionState::Connected,
             checked_at: 500,
             last_success_at: Some(500),
@@ -949,6 +1033,6 @@ mod tests {
         )
         .await;
         assert!(matches!(mismatch.state, ConnectionState::IdentityMismatch));
-        assert!(mismatch.quota.is_none());
+        assert_eq!(mismatch.quota.unwrap().reset_cards, Some(7));
     }
 }

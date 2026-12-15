@@ -14,7 +14,7 @@ type Status<T> = {cache: Map<string, T>; key: string; revision: number; pending:
 export function usageScope(book: Unlocked | null) {
   if (!book) return '';
   const profiles = book.accounts.filter(row => row.linkProfile && row.email.toLowerCase() === row.linkedEmail?.toLowerCase()
-    && row.observed?.state !== 'identityMismatch').map(row => [row.id, row.linkProfile, row.observed?.userId]).sort();
+    && !row.pendingDisconnect).map(row => [row.id, row.linkProfile, row.observed?.userId, row.observed?.workspaceId]).sort();
   const desktop = book.accounts.filter(row => !row.linkProfile && row.observed?.userId)
     .map(row => [row.id, row.observed?.userId]).sort();
   return book.usageSources.length || profiles.length ? JSON.stringify([book.vaultGeneration, book.usageSources, profiles, desktop]) : '';

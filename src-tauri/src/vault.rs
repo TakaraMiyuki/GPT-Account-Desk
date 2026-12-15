@@ -181,6 +181,7 @@ impl Vault {
             serde_json::from_slice(&clear).map_err(|_| "加密库内的资料无法读取。")?;
         book.settings.validate()?;
         for account in &mut book.accounts {
+            crate::ownership::migrate(account);
             let info = &mut account.info;
             let legacy_date = std::mem::take(&mut info.renewal_date);
             if info.subscription_purchase_date.is_empty() {
@@ -228,6 +229,7 @@ impl Vault {
     pub fn export_backup(&self, path: &Path) -> Result<(), String> {
         let mut backup = self.book.clone();
         for row in &mut backup.accounts {
+            row.owner = None;
             row.link = None;
             row.desktop = None;
         }
@@ -251,7 +253,7 @@ impl Vault {
             .book
             .accounts
             .iter()
-            .any(|row| row.link.is_some() || row.desktop.is_some())
+            .any(|row| row.link.is_some() || row.desktop.is_some() || row.owner.is_some())
             || self.book.accounts.iter().map(manual_state).ne(decoded
                 .book
                 .accounts
@@ -275,6 +277,17 @@ impl Vault {
             })
             .collect();
         for row in &mut self.book.accounts {
+            row.owner = current.and_then(|vault| {
+                vault
+                    .book
+                    .accounts
+                    .iter()
+                    .find(|old| {
+                        old.info.id == row.info.id
+                            && old.info.email.eq_ignore_ascii_case(&row.info.email)
+                    })
+                    .and_then(|old| old.owner.clone())
+            });
             row.link = None;
             row.desktop = None;
             if let Some((email, link)) = linked.get(&row.info.id) {
