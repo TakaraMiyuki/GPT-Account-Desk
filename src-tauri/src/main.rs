@@ -416,6 +416,7 @@ async fn local_codex_identity(
         )
     };
     let mut verified = None;
+    let mut verified_team: Option<String> = None;
     if target.is_some() || remote.is_some() {
         state
             .team
@@ -439,6 +440,7 @@ async fn local_codex_identity(
                             .any(|a| a.info.email.eq_ignore_ascii_case(&identity.email))
                 }) {
                     team::desktop::report_desktop(&app, &state, remote_id.clone(), &observation);
+                    verified_team = Some(remote_id.clone());
                 }
             }
             Ok(observation) => {
@@ -500,7 +502,7 @@ async fn local_codex_identity(
         }
     }
     Ok(Some(
-        json!({"email": identity.email, "userId": identity.user_id, "quotaError": error, "verifiedAccount": verified}),
+        json!({"email": identity.email, "userId": identity.user_id, "quotaError": error, "verifiedAccount": verified, "verifiedTeamAccount": verified_team}),
     ))
 }
 

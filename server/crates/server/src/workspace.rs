@@ -3,7 +3,7 @@ use crate::{
     error::ApiError,
     state::{AppState, Change},
 };
-use account_desk_protocol::{now_seconds, AccountView, EventView};
+use account_desk_protocol::{now_seconds, AccountView, EventView, ObservationView, Quota};
 use axum::{extract::State, http::StatusCode, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -63,26 +63,77 @@ pub async fn snapshot(pool: &SqlitePool, user: &AuthUser) -> Result<Value, ApiEr
     sqlx::query("UPDATE devices SET last_seen=? WHERE id=? AND revoked_at IS NULL AND COALESCE(last_seen,0)<?")
  .bind(now).bind(&user.device_id).bind(now-20).execute(pool).await?;
     let mut tx = pool.begin().await?;
+    let day_bucket = |seen: Option<i64>| seen.map(|s| s - s.rem_euclid(86_400));
+    let can_manage = user.can_manage();
     let members=sqlx::query("SELECT u.id,u.name,u.role,max(d.last_seen) seen,count(d.id) n FROM users u LEFT JOIN devices d ON d.user_id=u.id AND d.revoked_at IS NULL WHERE u.team_id=? AND u.disabled=0 GROUP BY u.id ORDER BY u.created_at,u.id")
- .bind(&user.team_id).fetch_all(&mut *tx).await?.into_iter().map(|r|json!({"id":r.get::<String,_>("id"),"name":r.get::<String,_>("name"),"role":r.get::<String,_>("role"),"seen":r.get::<Option<i64>,_>("seen"),"devices":r.get::<i64,_>("n")})).collect::<Vec<_>>();
+ .bind(&user.team_id).fetch_all(&mut *tx).await?.into_iter().map(|r|{
+    let seen = if can_manage { day_bucket(r.get::<Option<i64>,_>("seen")) } else { None };
+    json!({"id":r.get::<String,_>("id"),"name":r.get::<String,_>("name"),"role":r.get::<String,_>("role"),"seen":seen,"devices":r.get::<i64,_>("n")})
+ }).collect::<Vec<_>>();
     let devices=sqlx::query("SELECT d.id,d.user_id,d.label,d.last_seen FROM devices d JOIN users u ON d.user_id=u.id WHERE u.team_id=? AND (u.id=? OR ?) AND d.revoked_at IS NULL AND u.disabled=0")
- .bind(&user.team_id).bind(&user.id).bind(user.can_manage()).fetch_all(&mut *tx).await?.into_iter().map(|r|json!({"id":r.get::<String,_>("id"),"userId":r.get::<String,_>("user_id"),"label":r.get::<String,_>("label"),"seen":r.get::<Option<i64>,_>("last_seen")})).collect::<Vec<_>>();
-    let activity=sqlx::query("SELECT d.user_id,d.id,a.account_id,a.verified_at,a.uncertain,d.last_seen FROM device_activity a JOIN devices d ON d.id=a.device_id JOIN effective_access e ON e.remote_id=a.account_id AND e.user_id=? WHERE e.team_id=? AND e.level>0 AND d.revoked_at IS NULL")
- .bind(&user.id).bind(&user.team_id).fetch_all(&mut *tx).await?.into_iter().map(|r|json!({"userId":r.get::<String,_>("user_id"),"mine":r.get::<String,_>("id")==user.device_id,"accountId":r.get::<String,_>("account_id"),"at":r.get::<i64,_>("verified_at"),"uncertain":r.get::<bool,_>("uncertain"),"seen":r.get::<Option<i64>,_>("last_seen")})).collect::<Vec<_>>();
+ .bind(&user.team_id).bind(&user.id).bind(can_manage).fetch_all(&mut *tx).await?.into_iter().map(|r|json!({"id":r.get::<String,_>("id"),"userId":r.get::<String,_>("user_id"),"label":r.get::<String,_>("label"),"seen":day_bucket(r.get::<Option<i64>,_>("last_seen"))})).collect::<Vec<_>>();
+    let activity=sqlx::query("SELECT d.user_id,d.id,a.account_id,a.uncertain FROM device_activity a JOIN devices d ON d.id=a.device_id JOIN effective_access e ON e.remote_id=a.account_id AND e.user_id=? WHERE e.team_id=? AND e.level>0 AND d.revoked_at IS NULL AND a.verified_at>=? AND COALESCE(d.last_seen,a.verified_at)>=?")
+ .bind(&user.id).bind(&user.team_id).bind(now-180).bind(now-150).fetch_all(&mut *tx).await?.into_iter().map(|r|json!({"userId":r.get::<String,_>("user_id"),"mine":r.get::<String,_>("id")==user.device_id,"accountId":r.get::<String,_>("account_id"),"at":now,"uncertain":r.get::<bool,_>("uncertain"),"seen":Value::Null})).collect::<Vec<_>>();
     let mut directory = serde_json::Map::new();
-    for r in sqlx::query("SELECT a.remote_id,a.team_number,a.owner_user_id,a.assignee,a.maintenance,a.control_version,e.level,
+    for r in sqlx::query("SELECT a.remote_id,a.team_number,a.owner_user_id,a.assignee,a.maintenance,a.team_tag,a.control_version,e.level,
    (SELECT json_group_array(user_id) FROM account_claims WHERE account_id=a.remote_id) claims,
    (SELECT json_group_object(user_id,level) FROM account_access WHERE account_id=a.remote_id) grants
    FROM accounts a JOIN effective_access e ON e.remote_id=a.remote_id AND e.user_id=? WHERE e.team_id=? AND e.level>0 AND a.deleted_at IS NULL ORDER BY a.team_number")
  .bind(&user.id).bind(&user.team_id).fetch_all(&mut *tx).await?{
    let grants=if user.can_manage(){serde_json::from_str::<Value>(r.get("grants")).unwrap_or(json!({}))}else{json!({})};
-   directory.insert(r.get("remote_id"),json!({"number":r.get::<i64,_>("team_number"),"author":r.get::<String,_>("owner_user_id"),"assignee":r.get::<Option<String>,_>("assignee"),"maintenance":r.get::<bool,_>("maintenance"),"version":r.get::<i64,_>("control_version"),"level":r.get::<i64,_>("level"),"claims":serde_json::from_str::<Value>(r.get("claims")).unwrap_or(json!([])),"grants":grants}));
+   directory.insert(r.get("remote_id"),json!({"number":r.get::<i64,_>("team_number"),"author":r.get::<String,_>("owner_user_id"),"assignee":r.get::<Option<String>,_>("assignee"),"maintenance":r.get::<bool,_>("maintenance"),"tag":r.get::<Option<String>,_>("team_tag"),"version":r.get::<i64,_>("control_version"),"level":r.get::<i64,_>("level"),"claims":serde_json::from_str::<Value>(r.get("claims")).unwrap_or(json!([])),"grants":grants}));
  }
     let mut audit = Vec::new();
-    if user.can_manage() {
-        for r in sqlx::query("SELECT id,action,actor,target,created_at FROM admin_log WHERE team_id=? ORDER BY id DESC LIMIT 30").bind(&user.team_id).fetch_all(&mut *tx).await?{
-   audit.push(json!({"id":r.get::<i64,_>("id"),"action":r.get::<String,_>("action"),"actor":r.get::<String,_>("actor"),"target":r.get::<String,_>("target"),"at":r.get::<i64,_>("created_at")}));
-  }
+    let audit_rows = if can_manage {
+        sqlx::query(
+            "SELECT id,action,actor,target,created_at FROM admin_log WHERE team_id=? ORDER BY id DESC LIMIT 120",
+        )
+        .bind(&user.team_id)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        sqlx::query(
+            "SELECT l.id,l.action,l.actor,l.target,l.created_at FROM admin_log l
+             WHERE l.team_id=?
+               AND l.action NOT LIKE 'access.%'
+               AND EXISTS (SELECT 1 FROM effective_access e WHERE e.remote_id=l.target AND e.user_id=? AND e.team_id=? AND e.level>0)
+             ORDER BY l.id DESC LIMIT 60",
+        )
+        .bind(&user.team_id)
+        .bind(&user.id)
+        .bind(&user.team_id)
+        .fetch_all(&mut *tx)
+        .await?
+    };
+    let mut missing_targets = Vec::new();
+    for r in audit_rows {
+        let target: String = r.get("target");
+        if !directory.contains_key(&target) {
+            missing_targets.push(target.clone());
+        }
+        audit.push(json!({"id":r.get::<i64,_>("id"),"action":r.get::<String,_>("action"),"actor":r.get::<String,_>("actor"),"target":target,"at":r.get::<i64,_>("created_at")}));
+    }
+    let mut audit_targets = serde_json::Map::new();
+    if !missing_targets.is_empty() {
+        for r in sqlx::query(
+            "SELECT a.remote_id, a.team_number, a.label FROM accounts a
+             JOIN effective_access e ON e.remote_id=a.remote_id AND e.user_id=?1
+             WHERE a.team_id=?2 AND e.level>0 AND a.remote_id IN (SELECT value FROM json_each(?3))",
+        )
+        .bind(&user.id)
+        .bind(&user.team_id)
+        .bind(json!(missing_targets).to_string())
+        .fetch_all(&mut *tx)
+        .await?
+        {
+            audit_targets.insert(
+                r.get("remote_id"),
+                json!({
+                    "number": r.get::<Option<i64>, _>("team_number"),
+                    "label": r.get::<String, _>("label"),
+                }),
+            );
+        }
     }
     // Repeated identical measurements only move this timestamp. They do
     // not produce another history entry or wake all subscribers.
@@ -104,7 +155,7 @@ pub async fn snapshot(pool: &SqlitePool, user: &AuthUser) -> Result<Value, ApiEr
         .await?;
     tx.commit().await?;
     Ok(
-        json!({"device":user.device_id,"members":members,"devices":devices,"activity":activity,"directory":directory,"audit":audit,"cursor":cursor,"time":now,"verified":verified}),
+        json!({"device":user.device_id,"members":members,"devices":devices,"activity":activity,"directory":directory,"audit":audit,"auditTargets":audit_targets,"cursor":cursor,"time":now,"verified":verified}),
     )
 }
 
@@ -156,7 +207,9 @@ pub async fn act(
     let manage = user.can_manage();
     let mut subject = a.target.clone();
     let mut hint = Change::Profile;
+    let mut also_events = false;
     let mut notify = true;
+    let mut log_action: Option<String> = None;
     let role = &user.role;
     let id = &a.account_id;
     let level=sqlx::query_scalar::<_,i64>("SELECT e.level FROM effective_access e JOIN accounts a ON a.remote_id=e.remote_id WHERE e.team_id=? AND e.user_id=? AND e.remote_id=? AND a.deleted_at IS NULL").bind(team).bind(uid).bind(id).fetch_optional(&mut *c).await?.unwrap_or_default();
@@ -228,17 +281,31 @@ pub async fn act(
                 return Err(ApiError::forbidden());
             }
             if old=="owner" && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users WHERE team_id=? AND role='owner' AND disabled=0 AND id<>?)").bind(team).bind(&subject).fetch_one(&mut *c).await?{return Err(ApiError::conflict("最后一名所有者请先移交权限。"))}
+            let before_log_id: i64 =
+                sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM admin_log")
+                    .fetch_one(&mut *c)
+                    .await?;
             if a.kind == "role" {
                 if !matches!(a.value.as_str(), "viewer" | "operator" | "member")
                     && !(role == "owner" && matches!(a.value.as_str(), "admin" | "owner"))
                 {
                     return Err(ApiError::forbidden());
                 }
+                if a.value == old {
+                    tx.commit().await?;
+                    return Ok(StatusCode::NO_CONTENT);
+                }
                 sqlx::query("UPDATE users SET role=? WHERE id=?")
                     .bind(&a.value)
                     .bind(&subject)
                     .execute(&mut *c)
                     .await?;
+                sqlx::query("DELETE FROM admin_log WHERE id>? AND team_id=? AND actor='cli'")
+                    .bind(before_log_id)
+                    .bind(team)
+                    .execute(&mut *c)
+                    .await?;
+                log_action = Some(format!("role.{old}.{}", a.value));
             } else {
                 sqlx::query("UPDATE users SET disabled=1 WHERE id=?")
                     .bind(&subject)
@@ -254,6 +321,11 @@ pub async fn act(
                 sqlx::query("UPDATE accounts SET assignee=NULL,control_version=control_version+1 WHERE assignee=?").bind(&subject).execute(&mut *c).await?;
                 sqlx::query("DELETE FROM account_access WHERE user_id=?")
                     .bind(&subject)
+                    .execute(&mut *c)
+                    .await?;
+                sqlx::query("DELETE FROM admin_log WHERE id>? AND team_id=? AND actor='cli'")
+                    .bind(before_log_id)
+                    .bind(team)
                     .execute(&mut *c)
                     .await?;
             }
@@ -272,19 +344,38 @@ pub async fn act(
             {
                 return Err(ApiError::forbidden());
             }
+            let before_log_id: i64 =
+                sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM admin_log")
+                    .fetch_one(&mut *c)
+                    .await?;
             sqlx::query("UPDATE devices SET revoked_at=? WHERE id=?")
                 .bind(now)
                 .bind(&subject)
                 .execute(&mut *c)
                 .await?;
+            sqlx::query("DELETE FROM admin_log WHERE id>? AND team_id=? AND actor='cli'")
+                .bind(before_log_id)
+                .bind(team)
+                .execute(&mut *c)
+                .await?;
         }
-        "claim" | "withdraw" | "assign" | "access" | "maintenance" => {
-            if level < 2 {
+        "claim" | "withdraw" | "assign" | "access" | "maintenance" | "tag" | "status" => {
+            // Check per-action RBAC and required version BEFORE running control_version CAS.
+            let allowed = match a.kind.as_str() {
+                "claim" | "withdraw" | "tag" => level >= 2,
+                "assign" | "access" => level >= 2 && manage,
+                "maintenance" | "status" => level >= 4,
+                _ => false,
+            };
+            if !allowed {
                 return Err(ApiError::forbidden());
             }
+            let version = a
+                .version
+                .ok_or_else(|| ApiError::bad_request("缺少 version。"))?;
             subject.clone_from(id);
             if sqlx::query("UPDATE accounts SET control_version=control_version+1 WHERE remote_id=? AND team_id=? AND control_version=? AND deleted_at IS NULL")
-     .bind(id).bind(team).bind(a.version).execute(&mut *c).await?.rows_affected()!=1{return Err(ApiError::conflict("归属或权限已变化，请刷新后重试。"))}
+     .bind(id).bind(team).bind(version).execute(&mut *c).await?.rows_affected()!=1{return Err(ApiError::conflict("归属或权限已变化，请刷新后重试。"))}
             match a.kind.as_str() {
                 "claim" => {
                     sqlx::query("INSERT INTO account_claims VALUES(?,?,?)")
@@ -301,7 +392,7 @@ pub async fn act(
                         .execute(&mut *c)
                         .await?;
                 }
-                "assign" if manage => {
+                "assign" => {
                     if !a.target.is_empty() {
                         member(c, team, &a.target).await?;
                     }
@@ -315,14 +406,125 @@ pub async fn act(
                         .execute(&mut *c)
                         .await?;
                 }
-                "maintenance" if level >= 4 => {
+                "maintenance" => {
                     sqlx::query("UPDATE accounts SET maintenance=? WHERE remote_id=?")
                         .bind(a.value == "on")
                         .bind(id)
                         .execute(&mut *c)
                         .await?;
                 }
-                "access" if manage => {
+                "tag" => {
+                    let trimmed = a.value.trim();
+                    if trimmed.chars().count() > 5 || trimmed.chars().any(char::is_control) {
+                        return Err(ApiError::bad_request("团队标记最多 5 个字。"));
+                    }
+                    sqlx::query("UPDATE accounts SET team_tag=nullif(?,'') WHERE remote_id=?")
+                        .bind(trimmed)
+                        .bind(id)
+                        .execute(&mut *c)
+                        .await?;
+                }
+                "status" => {
+                    let status_val = a.value.trim();
+                    let plan: String = sqlx::query_scalar(
+                        "SELECT plan FROM accounts WHERE remote_id=? AND team_id=? AND deleted_at IS NULL",
+                    )
+                    .bind(id)
+                    .bind(team)
+                    .fetch_optional(&mut *c)
+                    .await?
+                    .unwrap_or_else(|| "unknown".into());
+                    let prev_state_row: Option<String> = sqlx::query_scalar(
+                        "SELECT state FROM observations
+                         WHERE account_id=? AND team_id=? ORDER BY observed_at DESC, id DESC LIMIT 1",
+                    )
+                    .bind(id)
+                    .bind(team)
+                    .fetch_optional(&mut *c)
+                    .await?;
+                    let prev_quota: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+                        "SELECT quota_json, online_verified_at FROM observations
+                         WHERE account_id=? AND team_id=? AND quota_json IS NOT NULL
+                         ORDER BY online_verified_at DESC, id DESC LIMIT 1",
+                    )
+                    .bind(id)
+                    .bind(team)
+                    .fetch_optional(&mut *c)
+                    .await?;
+                    let prev_state = prev_state_row
+                        .as_deref()
+                        .filter(|s| {
+                            matches!(
+                                *s,
+                                "connected" | "reauth" | "unreachable" | "identityMismatch"
+                            )
+                        })
+                        .unwrap_or("connected");
+                    let (availability, obs_state) = match status_val {
+                        "available" => ("available", "connected"),
+                        "reauth" => ("available", "reauth"),
+                        "unavailable" => ("unavailable", prev_state),
+                        "unchecked" => ("unchecked", "connected"),
+                        _ => return Err(ApiError::bad_request("无效的团队状态。")),
+                    };
+                    let quota_json = prev_quota.as_ref().and_then(|(q, _)| q.clone());
+                    let verified_at = prev_quota.as_ref().and_then(|(_, v)| *v);
+                    let max_observed: Option<i64> = sqlx::query_scalar(
+                        "SELECT MAX(observed_at) FROM observations WHERE account_id = ?1",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut *c)
+                    .await?;
+                    let obs_at = now
+                        .max(max_observed.unwrap_or(now))
+                        .min(account_desk_protocol::MAX_TIMESTAMP);
+                    sqlx::query(
+                        "INSERT INTO observations
+                         (account_id, team_id, user_id, observed_at, plan, availability, state, quota_json, online_verified_at, received_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    )
+                    .bind(id)
+                    .bind(team)
+                    .bind(uid)
+                    .bind(obs_at)
+                    .bind(&plan)
+                    .bind(availability)
+                    .bind(obs_state)
+                    .bind(&quota_json)
+                    .bind(verified_at)
+                    .bind(now)
+                    .execute(&mut *c)
+                    .await?;
+                    let quota = quota_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Quota>(raw).ok());
+                    let obs_view = ObservationView {
+                        observed_at: obs_at,
+                        plan,
+                        availability: availability.to_owned(),
+                        state: obs_state.to_owned(),
+                        quota,
+                        online_verified_at: verified_at,
+                        source_user: user.name.clone(),
+                    };
+                    let payload = json!({
+                        "accountId": id,
+                        "observation": obs_view,
+                    });
+                    sqlx::query(
+                        "INSERT INTO events (team_id, kind, account_id, payload_json, created_at)
+                         VALUES (?1, 'observation.updated', ?2, ?3, ?4)",
+                    )
+                    .bind(team)
+                    .bind(id)
+                    .bind(payload.to_string())
+                    .bind(now)
+                    .execute(&mut *c)
+                    .await?;
+                    log_action = Some(format!("status.{status_val}"));
+                    also_events = true;
+                }
+                "access" => {
                     let who = member(c, team, &a.target).await?;
                     let n = a
                         .value
@@ -345,12 +547,21 @@ pub async fn act(
         _ => return Err(ApiError::bad_request("未知操作")),
     }
     if hint != Change::Usage {
-        let action = match a.kind.as_str() {
+        let action = log_action.unwrap_or_else(|| match a.kind.as_str() {
             "assign" => format!("assign.{}", a.target),
             "access" => format!("access.{}.{}", a.target, a.value),
             "maintenance" => format!("maintenance.{}", if a.value == "on" { "on" } else { "off" }),
+            "tag" => {
+                let trimmed = a.value.trim();
+                if trimmed.is_empty() {
+                    "tag.clear".into()
+                } else {
+                    format!("tag.set.{trimmed}")
+                }
+            }
+            "status" => format!("status.{}", a.value.trim()),
             _ => a.kind.clone(),
-        };
+        });
         sqlx::query(
             "INSERT INTO admin_log(team_id,action,actor,target,created_at) VALUES(?,?,?,?,?)",
         )
@@ -365,6 +576,9 @@ pub async fn act(
     tx.commit().await?;
     if notify {
         s.publish(team, hint);
+        if also_events {
+            s.publish(team, Change::Events);
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

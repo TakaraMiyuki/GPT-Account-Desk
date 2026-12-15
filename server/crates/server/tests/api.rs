@@ -1542,3 +1542,692 @@ async fn sse_live_events_are_scoped_to_the_token_team() {
         "team B received team A's SSE event: {body}"
     );
 }
+
+#[tokio::test]
+async fn team_tag_sync_edit_log_and_admin_parity() {
+    let server = spawn().await;
+    let id = remote_id();
+    create_account(&server, &id).await;
+
+    // Create an admin and a regular member in the same team.
+    let admin_token = auth::generate_token();
+    let admin_id = db::create_user_with_role(
+        &server.pool,
+        &server.team_id,
+        "Alili",
+        &auth::hash_token(&[0xab; 32], &admin_token),
+        &admin_token[..12],
+        "admin",
+    )
+    .await
+    .unwrap();
+    let member_token = auth::generate_token();
+    let member_id = db::create_user_with_role(
+        &server.pool,
+        &server.team_id,
+        "Mio",
+        &auth::hash_token(&[0xab; 32], &member_token),
+        &member_token[..12],
+        "member",
+    )
+    .await
+    .unwrap();
+
+    let http = client();
+    let ws = |tok: &str| {
+        let http = http.clone();
+        let addr = server.addr;
+        let tok = tok.to_owned();
+        async move {
+            let body: Value = http
+                .get(format!("http://{addr}/v1/team"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            body["workspace"].clone()
+        }
+    };
+
+    // 1. Tag validation: >5 chars rejected with 400.
+    let v0 = ws(&admin_token).await["directory"][&id]["version"]
+        .as_i64()
+        .unwrap();
+    let too_long = http
+        .post(format!("http://{}/v1/workspace", server.addr))
+        .bearer_auth(&admin_token)
+        .json(&json!({"kind":"tag","accountId":id,"value":"超过五个字的","version":v0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_long.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Admin sets 5-char CJK tag -> synced to owner AND regular member.
+    let set_tag = http
+        .post(format!("http://{}/v1/workspace", server.addr))
+        .bearer_auth(&admin_token)
+        .json(&json!({"kind":"tag","accountId":id,"value":"主力高配号","version":v0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_tag.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        ws(&server.token).await["directory"][&id]["tag"],
+        json!("主力高配号")
+    );
+    assert_eq!(
+        ws(&member_token).await["directory"][&id]["tag"],
+        json!("主力高配号")
+    );
+
+    // 3. Clearing tag syncs null to everyone.
+    let v1 = ws(&member_token).await["directory"][&id]["version"]
+        .as_i64()
+        .unwrap();
+    let clear_tag = http
+        .post(format!("http://{}/v1/workspace", server.addr))
+        .bearer_auth(&member_token)
+        .json(&json!({"kind":"tag","accountId":id,"value":"","version":v1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_tag.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(ws(&server.token).await["directory"][&id]["tag"].is_null());
+    assert!(ws(&admin_token).await["directory"][&id]["tag"].is_null());
+
+    // 4. Admin has full owner-level account edit parity: direct claim (assign), maintenance, status, plan, access, delete.
+    let v2 = ws(&admin_token).await["directory"][&id]["version"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(&json!({"kind":"assign","accountId":id,"target":admin_id,"version":v2}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    let v3 = ws(&admin_token).await["directory"][&id]["version"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(&json!({"kind":"status","accountId":id,"value":"reauth","version":v3}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    let v4 = ws(&admin_token).await["directory"][&id]["version"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(&json!({"kind":"maintenance","accountId":id,"value":"on","version":v4}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        http.patch(format!("http://{}/v1/accounts/{id}", server.addr))
+            .bearer_auth(&admin_token)
+            .json(&json!({"plan":"pro"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    let v5 = ws(&admin_token).await["directory"][&id]["version"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(
+                &json!({"kind":"access","accountId":id,"target":member_id,"value":"3","version":v5})
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+
+    // 5. Team edit log is visible to regular members for accounts they can access.
+    let member_audit = ws(&member_token).await["audit"].as_array().unwrap().clone();
+    let actions: Vec<&str> = member_audit
+        .iter()
+        .filter_map(|row| row["action"].as_str())
+        .collect();
+    for expected in [
+        "account.created",
+        "tag.set.主力高配号",
+        "tag.clear",
+        "maintenance.on",
+        "status.reauth",
+        "plan.pro",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "member team log missing {expected}: {actions:?}"
+        );
+    }
+
+    // 6. Admin can delete owner's account directly, and deletion is recorded in log.
+    assert_eq!(
+        http.delete(format!("http://{}/v1/accounts/{id}", server.addr))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    let after_del = ws(&member_token).await["audit"].as_array().unwrap().clone();
+    assert!(after_del
+        .iter()
+        .any(|row| row["action"] == "account.deleted" && row["target"] == id));
+}
+
+#[tokio::test]
+async fn redacts_member_presence_and_omits_stale_activity() {
+    let server = spawn().await;
+    let id = remote_id();
+    create_account(&server, &id).await;
+
+    let member_token = auth::generate_token();
+    db::create_user_with_role(
+        &server.pool,
+        &server.team_id,
+        "Mio",
+        &auth::hash_token(&[0xab; 32], &member_token),
+        &member_token[..12],
+        "member",
+    )
+    .await
+    .unwrap();
+
+    let http = client();
+    // Owner reports active desktop login.
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&server.token)
+            .json(&json!({"kind":"login","accountId":id}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+
+    // Trigger member snapshot: non-admin must NOT receive any member `seen` timestamps,
+    // and live activity must not expose `seen`.
+    let member_body: Value = http
+        .get(format!("http://{}/v1/team", server.addr))
+        .bearer_auth(&member_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_ws = &member_body["workspace"];
+    for m in member_ws["members"].as_array().unwrap() {
+        assert!(
+            m["seen"].is_null(),
+            "non-admin member should not receive seen timestamp: {m}"
+        );
+    }
+    let acts = member_ws["activity"].as_array().unwrap();
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0]["accountId"], id);
+    assert!(acts[0]["seen"].is_null());
+
+    // Owner/admin receives only day-bucketed seen timestamps (never minute/second precision).
+    let owner_body: Value = http
+        .get(format!("http://{}/v1/team", server.addr))
+        .bearer_auth(&server.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for m in owner_body["workspace"]["members"].as_array().unwrap() {
+        if let Some(s) = m["seen"].as_i64() {
+            assert_eq!(s % 86_400, 0, "admin seen must be day-bucketed, got {s}");
+        }
+    }
+
+    // Backdate device_activity beyond 180s -> server omits stale activity completely.
+    sqlx::query("UPDATE device_activity SET verified_at = verified_at - 600")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let after_stale: Value = http
+        .get(format!("http://{}/v1/team", server.addr))
+        .bearer_auth(&member_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_stale["workspace"]["activity"], json!([]));
+}
+
+#[tokio::test]
+async fn admin_status_overrides_prior_verified_quota_and_audit_redacts_access() {
+    let server = spawn().await;
+    let id = remote_id();
+    create_account(&server, &id).await;
+
+    let admin_token = auth::generate_token();
+    db::create_user_with_role(
+        &server.pool,
+        &server.team_id,
+        "Alili",
+        &auth::hash_token(&[0xab; 32], &admin_token),
+        &admin_token[..12],
+        "admin",
+    )
+    .await
+    .unwrap();
+    let member_token = auth::generate_token();
+    let member_id = db::create_user_with_role(
+        &server.pool,
+        &server.team_id,
+        "Mio",
+        &auth::hash_token(&[0xab; 32], &member_token),
+        &member_token[..12],
+        "member",
+    )
+    .await
+    .unwrap();
+
+    let http = client();
+    let now = account_desk_protocol::now_seconds();
+
+    // Seed a verified connected observation with quota BEFORE admin overrides status.
+    assert_eq!(
+        http.post(format!("http://{}/v1/observations", server.addr))
+            .bearer_auth(&server.token)
+            .json(&json!({
+                "observations": [{
+                    "accountId": id,
+                    "observedAt": now - 30,
+                    "plan": "plus",
+                    "availability": "available",
+                    "state": "connected",
+                    "onlineVerifiedAt": now - 30,
+                    "quota": {
+                        "windows": [{"usedPercent": 20.0, "durationMinutes": 300, "resetsAt": now + 3600}],
+                        "resetCards": null,
+                        "nextCardExpiry": null,
+                        "cardExpiries": [],
+                        "status": "available"
+                    }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // RBAC checked before CAS: member calling status without version -> 403, admin without version -> 400.
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&member_token)
+            .json(&json!({"kind":"status","accountId":id,"value":"reauth"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(&json!({"kind":"status","accountId":id,"value":"reauth"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    let ws_ver = |tok: &str| {
+        let http = http.clone();
+        let addr = server.addr;
+        let tok = tok.to_owned();
+        let id = id.clone();
+        async move {
+            let b: Value = http
+                .get(format!("http://{addr}/v1/team"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            b["workspace"]["directory"][&id]["version"]
+                .as_i64()
+                .unwrap()
+        }
+    };
+    let get_latest = || {
+        let http = http.clone();
+        let addr = server.addr;
+        let tok = admin_token.clone();
+        let id = id.clone();
+        async move {
+            let rows: Vec<Value> = http
+                .get(format!("http://{addr}/v1/accounts"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            rows.into_iter().find(|r| r["remoteId"] == id).unwrap()["latest"].clone()
+        }
+    };
+
+    // Admin sets status -> reauth: must NOT be shadowed by prior connected quota!
+    let v = ws_ver(&admin_token).await;
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(&json!({"kind":"status","accountId":id,"value":"reauth","version":v}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    let latest = get_latest().await;
+    assert_eq!(latest["state"], "reauth");
+    assert_eq!(latest["quota"]["windows"][0]["usedPercent"], 20.0);
+
+    // Event payload uses standard { accountId, observation: { ... } } schema.
+    let ev: Vec<Value> = http
+        .get(format!("http://{}/v1/events?since=0", server.addr))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let obs_event = ev
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "observation.updated")
+        .unwrap();
+    assert_eq!(obs_event["payload"]["observation"]["state"], "reauth");
+    assert_eq!(
+        obs_event["payload"]["observation"]["quota"]["windows"][0]["usedPercent"],
+        20.0
+    );
+
+    // Admin sets status -> unavailable, then back to available.
+    let v = ws_ver(&admin_token).await;
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(&json!({"kind":"status","accountId":id,"value":"unavailable","version":v}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(get_latest().await["availability"], "unavailable");
+
+    let v = ws_ver(&admin_token).await;
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(&json!({"kind":"status","accountId":id,"value":"available","version":v}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    let restored = get_latest().await;
+    assert_eq!(restored["availability"], "available");
+    assert_eq!(restored["state"], "connected");
+
+    // Admin PATCH returns canDelete == true.
+    let patched: Value = http
+        .patch(format!("http://{}/v1/accounts/{id}", server.addr))
+        .bearer_auth(&admin_token)
+        .json(&json!({"plan":"team"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["canDelete"], true);
+
+    // Non-admin audit excludes access.* grants, and deleted account info is preserved in auditTargets.
+    let v = ws_ver(&admin_token).await;
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(
+                &json!({"kind":"access","accountId":id,"target":member_id,"value":"3","version":v})
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        http.delete(format!("http://{}/v1/accounts/{id}", server.addr))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    let member_team: Value = http
+        .get(format!("http://{}/v1/team", server.addr))
+        .bearer_auth(&member_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_actions: Vec<&str> = member_team["workspace"]["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["action"].as_str())
+        .collect();
+    assert!(
+        !member_actions.iter().any(|a| a.starts_with("access.")),
+        "non-admin audit leaked access grant: {member_actions:?}"
+    );
+    assert!(member_team["workspace"]["auditTargets"][&id]["number"]
+        .as_i64()
+        .is_some());
+}
+
+#[tokio::test]
+async fn stale_usage_retention_with_empty_account_and_skewed_status_override() {
+    let server = spawn().await;
+    let acc1 = remote_id();
+    let acc2 = remote_id();
+    create_account(&server, &acc1).await;
+    create_account(&server, &acc2).await;
+
+    let admin_token = auth::generate_token();
+    db::create_user_with_role(
+        &server.pool,
+        &server.team_id,
+        "Admin",
+        &auth::hash_token(&[0xab; 32], &admin_token),
+        &admin_token[..12],
+        "admin",
+    )
+    .await
+    .unwrap();
+    let member_token = auth::generate_token();
+    db::create_user_with_role(
+        &server.pool,
+        &server.team_id,
+        "Member",
+        &auth::hash_token(&[0xab; 32], &member_token),
+        &member_token[..12],
+        "member",
+    )
+    .await
+    .unwrap();
+
+    let http = client();
+    let now = account_desk_protocol::now_seconds();
+
+    // 1) Stale PUT /v1/me/usage (>300s) must be omitted from GET /v1/team.
+    http.put(format!("http://{}/v1/me/usage", server.addr))
+        .bearer_auth(&member_token)
+        .json(&json!({"accountId": acc1}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    sqlx::query("UPDATE member_usage SET marked_at = marked_at - 360")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let team_info: Value = http
+        .get(format!("http://{}/v1/team", server.addr))
+        .bearer_auth(&server.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        team_info["usage"].as_array().unwrap().is_empty(),
+        "stale PUT /v1/me/usage (>300s) leaked in /v1/team: {team_info}"
+    );
+
+    // 2) Retention must still prune expired observations on acc1 even though acc2 has 0 observations.
+    let old1 = now - 40 * 86_400;
+    let old2 = now - 35 * 86_400;
+    for ts in [old1, old2] {
+        sqlx::query(
+            "INSERT INTO observations (account_id, team_id, user_id, observed_at, plan, availability, state, received_at)
+             SELECT ?1, ?2, id, ?3, 'plus', 'available', 'connected', ?3 FROM users WHERE team_id=?2 LIMIT 1",
+        )
+        .bind(&acc1)
+        .bind(&server.team_id)
+        .bind(ts)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+    db::retention(&server.pool, 30).await.unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM observations WHERE account_id=?1")
+            .bind(&acc1)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining, 1,
+        "retention should prune older row even when acc2 has 0 observations"
+    );
+
+    // 3) Admin status override beats a clock-skewed future client observation (+120s).
+    http.post(format!("http://{}/v1/observations", server.addr))
+        .bearer_auth(&server.token)
+        .json(&json!({
+            "observations": [{
+                "accountId": acc1,
+                "observedAt": now + 120,
+                "plan": "plus",
+                "availability": "available",
+                "state": "connected",
+                "onlineVerifiedAt": now + 120,
+                "quota": {
+                    "windows": [{"usedPercent": 10.0, "durationMinutes": 300, "resetsAt": now + 3600}],
+                    "resetCards": null,
+                    "nextCardExpiry": null,
+                    "cardExpiries": [],
+                    "status": "available"
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let ws: Value = http
+        .get(format!("http://{}/v1/team", server.addr))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ver = ws["workspace"]["directory"][&acc1]["version"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        http.post(format!("http://{}/v1/workspace", server.addr))
+            .bearer_auth(&admin_token)
+            .json(&json!({"kind":"status","accountId":acc1,"value":"unavailable","version":ver}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    let accounts: Vec<Value> = http
+        .get(format!("http://{}/v1/accounts", server.addr))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = accounts.iter().find(|r| r["remoteId"] == acc1).unwrap();
+    assert_eq!(row["latest"]["availability"], "unavailable");
+}

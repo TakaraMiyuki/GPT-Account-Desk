@@ -46,6 +46,7 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
         include_str!("../../../migrations/0005_invites.sql"),
         include_str!("../../../migrations/0006_account_aliases.sql"),
         include_str!("../../../migrations/0007_workspace.sql"),
+        include_str!("../../../migrations/0008_team_tag.sql"),
     ];
     let current = MIGRATIONS.len() as i64;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
@@ -243,13 +244,16 @@ pub async fn team_info(
     .bind(team_id)
     .fetch_optional(pool)
     .await?;
+    let now = now_seconds();
     let usage = sqlx::query(
         "SELECT u.id,u.name,m.account_id,m.marked_at FROM member_usage m
          JOIN users u ON u.id=m.user_id JOIN accounts a ON a.remote_id=m.account_id
          WHERE u.team_id=?1 AND a.team_id=?1 AND u.disabled=0 AND a.deleted_at IS NULL
+           AND m.marked_at >= ?2
          ORDER BY m.marked_at DESC, u.id",
     )
     .bind(team_id)
+    .bind(now - 300)
     .fetch_all(pool)
     .await?
     .into_iter()
@@ -365,7 +369,13 @@ FROM accounts a
 JOIN users u ON u.id = a.owner_user_id
 LEFT JOIN observations o ON o.id = COALESCE(
     (SELECT o2.id FROM observations o2 WHERE o2.account_id=a.remote_id AND o2.quota_json IS NOT NULL
-      AND o2.online_verified_at IS NOT NULL AND o2.state='connected'
+      AND o2.online_verified_at IS NOT NULL AND o2.state='connected' AND o2.availability='available'
+      AND NOT EXISTS (
+          SELECT 1 FROM observations o3
+          WHERE o3.account_id=a.remote_id
+            AND (o3.state='reauth' OR o3.availability!='available')
+            AND (o3.observed_at > o2.observed_at OR (o3.observed_at = o2.observed_at AND o3.id > o2.id))
+      )
       ORDER BY o2.online_verified_at DESC, o2.id DESC LIMIT 1),
     (SELECT o2.id FROM observations o2
      WHERE o2.account_id = a.remote_id
@@ -551,6 +561,16 @@ pub async fn create_account(
         secret: None,
         latest: None,
     };
+    sqlx::query(
+        "INSERT INTO admin_log(team_id,action,actor,target,created_at)
+         VALUES (?1,'account.created',?2,?3,?4)",
+    )
+    .bind(team_id)
+    .bind(owner_id)
+    .bind(&request.remote_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     let event = insert_event_tx(
         &mut tx,
         team_id,
@@ -587,20 +607,22 @@ pub async fn update_account(
     .ok_or_else(|| ApiError::not_found("账号不存在。"))?;
     if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM effective_access WHERE user_id=? AND remote_id=? AND level>=4)")
         .bind(requester_id).bind(remote_id).fetch_one(&mut *tx).await? {return Err(ApiError::forbidden());}
+    let prev_label: String = row.get("label");
+    let prev_plan: String = row.get("plan");
     let label: String = request
         .label
         .as_deref()
         .map(account_desk_protocol::validate_label)
         .transpose()
         .map_err(ApiError::bad_request)?
-        .unwrap_or_else(|| row.get("label"));
+        .unwrap_or_else(|| prev_label.clone());
     let plan: String = request
         .plan
         .as_deref()
         .map(account_desk_protocol::validate_plan)
         .transpose()
         .map_err(ApiError::bad_request)?
-        .unwrap_or_else(|| row.get("plan"));
+        .unwrap_or_else(|| prev_plan.clone());
     let current_revision: i64 = row.get("revision");
     let current_key_version: Option<i64> = row.get("key_version");
     let (revision, key_version, secret_nonce, secret_ciphertext) = match &request.secret {
@@ -638,10 +660,17 @@ pub async fn update_account(
             )
         }
     };
-    let identity_key: Option<String> = request
-        .identity_key
-        .clone()
-        .or_else(|| row.get("identity_key"));
+    let existing_identity: Option<String> = row.get("identity_key");
+    if request.identity_key.is_some()
+        && existing_identity.is_some()
+        && request.identity_key != existing_identity
+        && request.secret.is_none()
+    {
+        return Err(ApiError::bad_request(
+            "修改已有 identityKey 必须同时提供新的加密凭据和 baseRevision。",
+        ));
+    }
+    let identity_key: Option<String> = request.identity_key.clone().or(existing_identity.clone());
     let updated = sqlx::query(
         "UPDATE accounts
          SET label = ?1, plan = ?2, updated_at = ?3, revision = ?4,
@@ -663,6 +692,31 @@ pub async fn update_account(
     .await?;
     if updated.rows_affected() == 0 {
         return Err(ApiError::conflict("账号已被其他成员更新，请先刷新。"));
+    }
+    if plan != prev_plan {
+        sqlx::query(
+            "INSERT INTO admin_log(team_id,action,actor,target,created_at)
+             VALUES (?1,?2,?3,?4,?5)",
+        )
+        .bind(team_id)
+        .bind(format!("plan.{plan}"))
+        .bind(requester_id)
+        .bind(remote_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if label != prev_label || request.secret.is_some() || identity_key != existing_identity {
+        sqlx::query(
+            "INSERT INTO admin_log(team_id,action,actor,target,created_at)
+             VALUES (?1,'account.updated',?2,?3,?4)",
+        )
+        .bind(team_id)
+        .bind(requester_id)
+        .bind(remote_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
     }
     let payload = json!({
         "remoteId": remote_id,
@@ -686,10 +740,18 @@ pub async fn update_account(
         .bind(remote_id)
         .fetch_optional(&mut *tx)
         .await?;
-    let view = view_row
+    let mut view = view_row
         .map(|row| row_to_account(row, false, Some(requester_id)))
         .transpose()?
         .ok_or_else(|| ApiError::not_found("账号不存在。"))?;
+    let eff_level: i64 =
+        sqlx::query_scalar("SELECT level FROM effective_access WHERE user_id=?1 AND remote_id=?2")
+            .bind(requester_id)
+            .bind(remote_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0);
+    view.can_delete = eff_level >= 5;
     tx.commit().await?;
     Ok((view, event))
 }
@@ -891,7 +953,7 @@ pub async fn insert_observations(
         }
         if state == "connected" && quota_json.is_some() && verified_at.is_some() {
             let refreshed=sqlx::query("UPDATE observations SET observed_at=?,online_verified_at=?,received_at=?
-                WHERE id=(SELECT id FROM observations WHERE account_id=? ORDER BY online_verified_at DESC,id DESC LIMIT 1)
+                WHERE id=(SELECT id FROM observations WHERE account_id=? ORDER BY observed_at DESC,id DESC LIMIT 1)
                 AND user_id=? AND plan=? AND availability=? AND state='connected' AND quota_json=? AND online_verified_at<?")
                 .bind(upload.observed_at).bind(verified_at).bind(now).bind(&upload.account_id).bind(user_id).bind(&plan).bind(&availability).bind(&quota_json).bind(verified_at).execute(&mut *tx).await?;
             if refreshed.rows_affected() > 0 {
@@ -1011,15 +1073,33 @@ pub async fn retention(pool: &SqlitePool, retention_days: u32) -> Result<(), sql
         "DELETE FROM observations
          WHERE observed_at < ?1
            AND id NOT IN (
-               SELECT id FROM (
-                   SELECT id, ROW_NUMBER() OVER (
-                       PARTITION BY account_id
-                       ORDER BY (quota_json IS NOT NULL AND online_verified_at IS NOT NULL AND state='connected') DESC,
-                                CASE WHEN quota_json IS NOT NULL AND state='connected' THEN online_verified_at END DESC,
-                                (state != 'unreachable' OR quota_json IS NOT NULL OR online_verified_at IS NOT NULL) DESC,
-                                observed_at DESC, id DESC
-                   ) AS position FROM observations
-               ) WHERE position = 1
+               SELECT kept_id FROM (
+                   SELECT COALESCE(
+                       (SELECT o2.id FROM observations o2
+                        WHERE o2.account_id = a.remote_id
+                          AND o2.quota_json IS NOT NULL
+                          AND o2.online_verified_at IS NOT NULL
+                          AND o2.state = 'connected'
+                          AND o2.availability = 'available'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM observations o3
+                              WHERE o3.account_id = a.remote_id
+                                AND (o3.state = 'reauth' OR o3.availability != 'available')
+                                AND (o3.observed_at > o2.observed_at OR (o3.observed_at = o2.observed_at AND o3.id > o2.id))
+                          )
+                        ORDER BY o2.online_verified_at DESC, o2.id DESC LIMIT 1),
+                       (SELECT o2.id FROM observations o2
+                        WHERE o2.account_id = a.remote_id
+                          AND (o2.state != 'unreachable' OR o2.quota_json IS NOT NULL OR o2.online_verified_at IS NOT NULL)
+                        ORDER BY o2.observed_at DESC, o2.id DESC LIMIT 1),
+                       (SELECT o2.id FROM observations o2
+                        WHERE o2.account_id = a.remote_id
+                        ORDER BY o2.observed_at DESC, o2.id DESC LIMIT 1)
+                   ) AS kept_id
+                   FROM accounts a
+                   WHERE a.deleted_at IS NULL
+               )
+               WHERE kept_id IS NOT NULL
            )",
     )
     .bind(observation_cutoff)

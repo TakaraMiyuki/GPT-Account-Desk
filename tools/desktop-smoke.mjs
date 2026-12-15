@@ -433,9 +433,10 @@ execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',
 }
 
 if (mode === 'ranking') await page.clock.install();
-if (mode === 'update') {
+// Keep live release reminders out of all isolated desktop scenarios.
+{
   const {version} = JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8'));
-  await page.evaluate(currentVersion => {
+  const mockUpdates = currentVersion => {
     const fetch = window.fetch.bind(window);
     const result = (value, status = 'ok') => new Response(JSON.stringify(value), {
       headers:{'Content-Type':'application/json','Tauri-Response':status}
@@ -452,7 +453,9 @@ if (mode === 'update') {
       }
       return fetch(url,options);
     };
-  },version);
+  };
+  await page.addInitScript(mockUpdates,version);
+  await page.evaluate(mockUpdates,version);
 }
 if (mode === 'compact') {
   await page.evaluate(() => {
@@ -479,7 +482,7 @@ if (mode === 'team-live') {
   await heading('团队').waitFor();
   const status = page.getByRole('region',{name:'团队同步状态'});
   await status.getByText('Team',{exact:true}).waitFor({timeout:30000});
-  await status.getByText('成员 Alice',{exact:true}).waitFor();
+  await page.getByRole('region',{name:'团队成员'}).getByRole('button',{name:/Alice（我）/}).waitFor();
   await page.locator('.ws-cards button').first().waitFor({timeout:30000});
   const snap=await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
   assert(snap.team.accounts.some(a=>a.hasSecret));
@@ -519,10 +522,10 @@ if (mode === 'team') {
   await button('查看 GPT-001 详情').click();
   const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
   await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
-  await atlasDetail.getByText(/小周 · 上次选择/).waitFor();
+  await atlasDetail.getByText(/小周近期选择/).waitFor();
   await atlasDetail.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const warning = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
-  await warning.getByText(/其他成员曾选择此账号/).waitFor();
+  await warning.getByText(/其他成员近期选择或登录过此账号/).waitFor();
   assert(await warning.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   assert(await warning.getByRole('button',{name:'取消',exact:true}).evaluate(b=>document.activeElement===b));
   await warning.getByRole('checkbox',{name:/我已确认/}).check();
@@ -552,7 +555,7 @@ if (mode === 'team') {
   await cancelLogin.click();
   await atlasDetail.getByText('已取消 Codex 登录。',{exact:true}).waitFor();
   assert.equal(await snapshotBinding(),originalBinding);
-  await atlasDetail.getByText(/小周 · 上次选择/).waitFor();
+  await atlasDetail.getByText(/小周近期选择/).waitFor();
   console.log('PASS: cancelled switch and pending login preserve the original profile and prior selection');
   const selectionRequests = async () => (await readFile(process.env.TEAM_MOCK_LOG,'utf8')).trim().split('\n')
     .map(line=>JSON.parse(line)).filter(row=>row.path==='/v1/me/usage' && row.method==='PUT');
@@ -580,8 +583,11 @@ if (mode === 'team') {
   await atlasDetail.getByRole('button',{name:'显示密码'}).click();
   await atlasDetail.getByText('team-conflict-password',{exact:true}).waitFor();
   await atlasDetail.getByRole('button',{name:'关闭',exact:true}).click();
-  await navigation.getByRole('button',{name:'设置',exact:true}).click();
+  await navigation.getByRole('button',{name:'团队设置',exact:true}).click();
   const settings = page.getByRole('region',{name:'团队同步',exact:true});
+  const connectionPanel=settings.locator('details.crew-connection');
+  await connectionPanel.waitFor();
+  if(await connectionPanel.getAttribute('open')===null) await connectionPanel.locator('summary').click();
   const advanced = settings.locator('details.team-advanced');
   assert.equal(await advanced.getAttribute('open'),null);
   assert.equal(await settings.getByRole('switch',{name:'发送加密凭据'}).count(),0);
@@ -626,10 +632,10 @@ if (mode === 'team') {
   await navigation.getByRole('button',{name:'设置',exact:true}).click();
   await button('预览夜间').click();
   await navigation.getByRole('button',{name:'账号枢纽'}).click();
-  const summary = page.locator('.ws-hub summary');
-  await summary.click();
+  const hubHeading = page.locator('.ws-hub .ws-hub-title h3');
+  await hubHeading.waitFor();
   await page.locator('.ws-tile-info').first().waitFor();
-  const contrast = await summary.evaluate(el => {
+  const contrast = await hubHeading.evaluate(el => {
     const lum = color => color.match(/\d+/g).map(Number).reduce((sum,x,i) =>
       sum+[.2126,.7152,.0722][i]*(x<=10 ? x/3294.6 : ((x/255+.055)/1.055)**2.4),0);
     const fg = lum(getComputedStyle(el).color);
@@ -639,7 +645,7 @@ if (mode === 'team') {
   assert(contrast >= 4.5, 'night directory contrast '+contrast);
   await screenshot('night-team-hub.png');
   console.log('PASS: delayed sync failure, successful retry and night team hub contrast',contrast);
-  await navigation.getByRole('button',{name:'设置',exact:true}).click();
+  await navigation.getByRole('button',{name:'团队设置',exact:true}).click();
   await settings.getByRole('switch',{name:/启用团队同步/}).uncheck();
   assert.equal(await advanced.getAttribute('open'),null);
   await settings.getByRole('button',{name:'保存团队设置'}).click();

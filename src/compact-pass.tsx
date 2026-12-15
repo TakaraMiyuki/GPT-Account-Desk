@@ -2,7 +2,7 @@ import { ProductMark } from './product-mark';
 import { LocalLoginBadge } from './local-login';
 import { ArrowUpRight, ChevronLeft, ChevronRight, GripHorizontal, LockKeyhole, RefreshCw } from 'lucide-react';
 import { PassLight, usePassDeck } from './access-pass';
-import { activeObservation, isManuallyUnavailable, planGroup, plans, quotaStale, type Account } from './domain';
+import { activeObservation, formatDate, isManuallyUnavailable, planGroup, plans, quotaStale, type Account } from './domain';
 import { QuotaMeter } from './quota-ui';
 import './compact-pass.css';
 
@@ -17,7 +17,9 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
   const verified = observation?.onlineVerifiedAt;
   const stale = observation && quotaStale(observation, now);
   const timestamp = verified && new Date(verified * 1000);
-  const time = timestamp ? timestamp.toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit', hour12:false}) : '';
+  const time = account?.teamQuotaSource
+    ? (verified ? formatDate(verified) : '')
+    : (timestamp ? timestamp.toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit', hour12:false}) : '');
   const status = observation?.state === 'reauth' ? '需重新登录' : refreshing ? '正在刷新' : stale && time ? '上次核验 ' + time : time ? time + ' 已核验' : '待核验';
   const usage = account?.teamUsage;
   const marks = [account?.teamMeta?.maintenance ? '维护中' : '',

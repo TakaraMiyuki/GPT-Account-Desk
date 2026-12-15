@@ -233,6 +233,8 @@ pub struct TeamSync {
     request: AtomicBool,
     manual_sync: Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
     storage_failed: AtomicBool,
+    // Keep a poll's snapshot read and cache commit on the same side of a workspace edit.
+    snapshot_lock: tokio::sync::Mutex<()>,
     usage_lock: tokio::sync::Mutex<()>,
     sent_observations: Mutex<HashMap<String, Vec<u8>>>,
 }
@@ -262,6 +264,7 @@ impl TeamSync {
             request: AtomicBool::new(false),
             manual_sync: Mutex::default(),
             storage_failed: AtomicBool::new(false),
+            snapshot_lock: tokio::sync::Mutex::new(()),
             usage_lock: tokio::sync::Mutex::new(()),
             sent_observations: Mutex::default(),
         }
@@ -757,6 +760,15 @@ impl TeamSync {
             } else {
                 cache.push(account);
             }
+        }
+    }
+
+    pub(crate) fn replace_accounts(&self, mut rows: Vec<AccountView>) {
+        for row in &mut rows {
+            row.secret = None;
+        }
+        if let Ok(mut cache) = self.accounts.lock() {
+            *cache = rows;
         }
     }
 
@@ -1551,7 +1563,7 @@ pub async fn delete_team_account(
         reqwest::StatusCode::UNAUTHORIZED => {
             return Err("团队访问令牌已失效，请在设置中重新填写。".into())
         }
-        reqwest::StatusCode::FORBIDDEN => return Err("只有共享账号的创建者可以从团队删除。".into()),
+        reqwest::StatusCode::FORBIDDEN => return Err("当前成员没有删除该共享账号的权限。".into()),
         status => return Err(format!("删除团队账号失败: HTTP {status}")),
     }
     let _guard = session.guard(&state)?;

@@ -185,7 +185,7 @@
 .team-usage {max-width:11em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .hub-team {display:flex;flex-wrap:wrap;align-items:center;gap:3px 5px;min-width:0;white-space:normal;line-height:1.45;}
 .hub-team .team-link-badge {margin:0;max-width:100%;}
-.hub-team .team-usage {background:#fff0ce;color:#784009;white-space:normal;overflow-wrap:anywhere;}
+.hub-team .team-usage {background:var(--warm-bg,#fff0ce);color:var(--warm,#784009);white-space:normal;overflow-wrap:anywhere;}
 .hub-source {font-size:10px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .team-share-panel > small {flex-basis:100%;overflow-wrap:anywhere;}
 .team-usage-warning {overflow-wrap:anywhere;color:var(--ink);}

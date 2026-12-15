@@ -283,6 +283,7 @@ pub async fn run(app: AppHandle) {
 }
 
 async fn sync_once(state: &AppState, session: &Session, cycle: Cycle) -> Result<bool, String> {
+    let _snapshot = state.team.snapshot_lock.lock().await;
     // Verify the destination and reconcile remote revisions before preparing writes.
     session.check(state)?;
     let info = match session.verify().await {
@@ -1425,6 +1426,22 @@ mod tests {
             .all(|r| !r.contains("test-field") && !r.contains(email)));
         state.team.stop();
         assert!(login.check(&state).is_err());
+    }
+
+    #[tokio::test]
+    async fn queued_poll_rechecks_its_session_after_a_workspace_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![]);
+        let session = test_session(&state, "127.0.0.1:1".parse().unwrap());
+        let editing = state.team.snapshot_lock.lock().await;
+        let poll = sync_once(&state, &session, Cycle::Usage);
+        tokio::pin!(poll);
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut poll)
+            .await
+            .is_err());
+        state.team.invalidate();
+        drop(editing);
+        assert!(poll.await.unwrap_err().contains("已变更"));
     }
 
     #[tokio::test]

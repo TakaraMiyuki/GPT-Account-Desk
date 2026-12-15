@@ -156,7 +156,7 @@ const team = {
   protocolVersion: 2,
   capabilities: ['memberUsageV1','secretBatchV1'],
   role:'member',
-  usage:[{userId:'44444444-4444-4444-8444-444444444444',userName:'小周',accountId:atlasId,markedAt:now-86400}],
+  usage:[{userId:'44444444-4444-4444-8444-444444444444',userName:'小周',accountId:atlasId,markedAt:now-30}],
 };
 
 function record(method, path, body) {

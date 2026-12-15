@@ -135,7 +135,7 @@ export interface UsageMark {
 
 export interface DirectoryEntry {
   number:number; author:string; assignee:string|null; version:number; level:number;
-  maintenance:boolean; claims:string[]; grants:Record<string,number>;
+  maintenance:boolean; tag?:string|null; claims:string[]; grants:Record<string,number>;
 }
 export interface Workspace {
   device:string; time:number; cursor:number;
@@ -144,6 +144,7 @@ export interface Workspace {
   devices: {id:string; userId:string; label:string; seen:number|null}[];
   activity: {userId:string; mine:boolean; accountId:string; at:number; seen:number|null; uncertain:boolean}[];
   audit: {id:number;action:string;actor:string;target:string;at:number}[];
+  auditTargets?: Record<string, {number:number|null; label:string}>;
 }
 export interface TeamView {
   workspace?:Workspace|null;

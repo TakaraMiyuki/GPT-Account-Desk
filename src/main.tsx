@@ -2,7 +2,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
-  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, ShieldCheck, Users, X, ListOrdered, PanelsTopLeft, Table2,
+  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Star, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
@@ -28,9 +28,10 @@ import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
 import { HubTeamInfo, UsageWarning, withTeamUsage } from './team-usage';
-import { WorkspacePanel, type TeamSwitch } from './team-workspace';
+import { TeamDangerZone, WorkspacePanel, type TeamSwitch } from './team-workspace';
 import { TeamPage, TeamSettingsCard, type TeamConfigInput, type TeamTestInput, type TeamTestResult } from './team-view';
 import { WindowFrame } from './window-frame';
+import { useFavorites } from './favorites';
 import { useTheme } from './theme';
 import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
@@ -69,7 +70,7 @@ function restoredFilters(filters: AccountFilters) {
     review: restoreDetailed(filters.reviewDetailed),
   };
 }
-type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'settings';
+type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
 const strings: Record<Page, {title: string; subtitle: string}> = {
@@ -80,13 +81,14 @@ const strings: Record<Page, {title: string; subtitle: string}> = {
   usage: {title: '用量统计', subtitle: '按时间、账号和模型查看 Codex 用量。'},
   prices: {title: '价格监控', subtitle: '追踪 PriceAI 的 ChatGPT Plus 报价和库存。'},
   team: {title: '团队', subtitle: '查看团队共享的账号状态与额度。'},
+  teamSettings: {title: '团队设置', subtitle: ''},
   settings: {title: '设置', subtitle: ''},
 };
 const sections = [
   {page: 'pool', icon: LayoutDashboard}, {page: 'accounts', icon: BookOpen},
   {page: 'value', icon: ListOrdered}, {page: 'review', icon: ClipboardCheck},
   {page: 'usage', icon: ChartNoAxesCombined}, {page: 'prices', icon: ChartCandlestick},
-  {page: 'team', icon: Users}, {page: 'settings', icon: Settings2},
+  {page: 'team', icon: Users}, {page: 'teamSettings', icon: SlidersHorizontal}, {page: 'settings', icon: Settings2},
 ] as const;
 
 const errText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
@@ -94,6 +96,11 @@ const errText = (reason: unknown) => reason instanceof Error ? reason.message : 
 function App() {
   const [book, setBook] = useState<Snapshot | null>(null);
   const [theme, setTheme] = useTheme();
+  const [hubSource, setHubSource] = useState<'all' | 'personal' | 'team'>('all');
+  const [hubFavOnly, setHubFavOnly] = useState(false);
+  const [hubGroupBy, setHubGroupBy] = useState<'plan' | 'mark'>('plan');
+  const [hubTeamShown, setHubTeamShown] = useState<number | null>(null);
+  const [collapsedMarks, setCollapsedMarks] = useState<Set<string>>(new Set());
   const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
   const [lane, setLane] = useState<ReviewLane>('all');
@@ -272,6 +279,7 @@ function App() {
     window.scrollTo(0, 0);
     setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
     setLane('all'); setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
+    if (preset) setHubSource('all');
   }
 
   async function perform<T>(key: string, action: () => Promise<T>): Promise<T | undefined> {
@@ -331,6 +339,7 @@ function App() {
   const usageKey = usageScope(localBook);
   const usageCache = useMemo(createUsageCache, [usageKey]);
   const accounts = current?.accounts ?? [];
+  const favorites = useFavorites(accounts);
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
   const active = accounts.find(account => account.id === activeId) ?? null;
   const editingAccount = accounts.find(account => account.id === editing) ?? null;
@@ -555,24 +564,74 @@ function App() {
       if (detailed.tags && !(row.tags.length ? row.tags.some(tag => detailed.tags?.includes(tag)) : detailed.tags.includes(''))) return false;
       if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
       return !needle || [row.number, row.email, row.previousEmail, row.notes, ...row.tags,
-        row.teamMeta ? 'GPT-'+String(row.teamMeta.number).padStart(3,'0') : '', row.team?.owner ?? '', row.teamUsage?.label ?? '', row.teamUsage?.detail ?? '', row.teamReport?.sourceUser ?? '']
+        row.teamMeta ? 'GPT-'+String(row.teamMeta.number).padStart(3,'0') : '', row.teamMeta?.tag ?? '', row.team?.owner ?? '', row.teamUsage?.label ?? '', row.teamUsage?.detail ?? '', row.teamReport?.sourceUser ?? '']
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
     if (current.manualOrder) return rows;
     return rows.sort((a, b) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true}) * (descending ? -1 : 1));
   }, [current, attention, page, query, plan, availability, rebind, detailed, descending, quotaNow]);
 
-  const displayRows = page === 'review' && lane !== 'all' ? matchingRows.filter(row => reviewLane(row) === lane) : matchingRows;
-  const rowGroups = page === 'accounts'
-    ? planOrder.map(plan => ({
-      plan, rows: displayRows.filter(row => planGroup(row) === plan), expanded: !collapsedPlans.has(plan),
-    })).filter(group => group.rows.length)
-    : [{plan: null, rows: displayRows, expanded: true}];
+  const displayRows = page === 'review' && lane !== 'all'
+    ? matchingRows.filter(row => reviewLane(row) === lane)
+    : page === 'accounts' && hubFavOnly
+      ? matchingRows.filter(row => favorites.isAccountFav(row))
+      : matchingRows;
+  const rowGroups: {key: string; label: string | null; pillClass: string; rows: Account[]; expanded: boolean; isMark: boolean}[] =
+    page === 'accounts'
+      ? hubGroupBy === 'mark'
+        ? [
+            {
+              key: 'fav',
+              label: '喜爱账号',
+              pillClass: 'mark-fav',
+              rows: displayRows.filter(row => favorites.isAccountFav(row)),
+              expanded: !collapsedMarks.has('fav'),
+              isMark: true,
+            },
+            {
+              key: 'unmarked',
+              label: '未标记账号',
+              pillClass: 'mark-unmarked',
+              rows: displayRows.filter(row => !favorites.isAccountFav(row) && !row.teamMeta?.tag?.trim()),
+              expanded: !collapsedMarks.has('unmarked'),
+              isMark: true,
+            },
+            {
+              key: 'tagged',
+              label: '团队标记账号',
+              pillClass: 'mark-tagged',
+              rows: displayRows.filter(row => !favorites.isAccountFav(row) && !!row.teamMeta?.tag?.trim()),
+              expanded: !collapsedMarks.has('tagged'),
+              isMark: true,
+            },
+          ].filter(group => group.rows.length)
+        : planOrder.map(plan => ({
+            key: plan,
+            label: plans[plan],
+            pillClass: `plan-${plan}`,
+            rows: displayRows.filter(row => planGroup(row) === plan),
+            expanded: !collapsedPlans.has(plan),
+            isMark: false,
+          })).filter(group => group.rows.length)
+      : [{key: 'review', label: null, pillClass: '', rows: displayRows, expanded: true, isMark: false}];
   const visibleRows = rowGroups.flatMap(({rows, expanded}) => expanded ? rows : []);
+  const visibleRowIdSet = useMemo(() => new Set(visibleRows.map(row => row.id)), [visibleRows]);
+  useEffect(() => {
+    setSelected(previous => {
+      if (!previous.size) return previous;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of previous) {
+        if (visibleRowIdSet.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : previous;
+    });
+  }, [visibleRowIdSet]);
   const receiptOpen = receiptId && visibleRows.some(row => row.id === receiptId);
   const selectedShown = visibleRows.filter(row => selected.has(row.id)).length;
   const allChecked = visibleRows.length > 0 && selectedShown === visibleRows.length;
-  useEffect(() => { if (selectAll.current) selectAll.current.indeterminate = selectedShown > 0 && !allChecked; }, [selectedShown, allChecked]);
+  useEffect(() => { if (selectAll.current) selectAll.current.indeterminate = selectedShown > 0 && !allChecked; }, [selectedShown, allChecked, hubSource, page]);
 
   function toggle(id: string) {
     setSelected(previous => {
@@ -602,9 +661,25 @@ function App() {
     }
   }
 
+  function toggleGroup(key: string, expanded: boolean, isMark: boolean) {
+    if (isMark) {
+      setCollapsedMarks(previous => {
+        const next = new Set(previous);
+        if (expanded) next.add(key); else next.delete(key);
+        return next;
+      });
+      if (expanded && selected.size) {
+        const groupIds = new Set(rowGroups.find(g => g.key === key && g.isMark)?.rows.map(row => row.id) ?? []);
+        setSelected(previous => new Set([...previous].filter(id => !groupIds.has(id))));
+      }
+      return;
+    }
+    togglePlan(key as Plan, expanded);
+  }
+
   const hasDetailedFilters = Object.values(detailed).some(values => values !== null);
-  const hasFilters = !!(query.trim() || plan || availability || rebind || hasDetailedFilters || (page === 'review' && lane !== 'all'));
-  const orderable = page === 'accounts' && !hasFilters && rowGroups.some(group => group.expanded && group.rows.length >= 2);
+  const hasFilters = !!(query.trim() || plan || availability || rebind || hasDetailedFilters || (page === 'review' && lane !== 'all') || (page === 'accounts' && hubFavOnly));
+  const orderable = page === 'accounts' && hubGroupBy === 'plan' && !hasFilters && rowGroups.some(group => group.expanded && group.rows.length >= 2);
   const canReorder = orderable && !busy;
   function reorder(id: string, target: {id: string; after: boolean}) {
     if (!canReorder || id === target.id || !rowGroups.some(({rows}) =>
@@ -845,7 +920,7 @@ function App() {
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
-        {Object.entries({监控:['pool'],账号管理:['accounts','review','value'],数据分析:['usage','prices'],系统:['team','settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
+        {Object.entries({监控:['pool'],账号管理:['accounts','review','value'],团队协作:['team','teamSettings'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
           <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
           aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
           <Icon size={16}/><span>{strings[destination].title}</span>
@@ -885,13 +960,23 @@ function App() {
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
         : page === 'team' ? <TeamPage switchAccount={switchTeamAccount} view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
-          test={testTeamConnection} openSettings={() => go('settings')} resolveConflict={resolveTeamConflict}
-          deleteAccount={deleteTeamAccount} changed={refreshSnapshot} joined={()=>{refreshSnapshot();setNotice({text:'已加入团队，正在同步团队状态。'});}}/>
+          test={testTeamConnection} openSettings={() => go('teamSettings')} resolveConflict={resolveTeamConflict}
+          deleteAccount={deleteTeamAccount} isFav={favorites.isTeamFav} toggleFav={favorites.toggleTeamFav}
+          changed={refreshSnapshot} joined={()=>{refreshSnapshot();setNotice({text:'已加入团队，正在同步团队状态。'});}}/>
+        : page === 'teamSettings' ? <div className="settings-view team-preferences">
+          <header className="crew-heading"><h1>团队设置</h1><Button onClick={() => go('team')}>返回团队</Button></header>
+          <div className="preferences-body">
+            {current.team.enabled && current.team.configured && current.team.workspace &&
+              <WorkspacePanel settings key={current.team.teamId} switchAccount={switchTeamAccount} switchBusy={!!busy}
+                team={current.team} accounts={accounts} now={quotaNow} changed={refreshSnapshot}/>}
+            <TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
+              save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}
+              setUsageLink={(id, remoteId) => void run<TeamView>('team-link', () => invoke('set_team_usage_link', {id, remoteId}), applyTeam)}
+              updateDisplayName={updateTeamDisplayName}/>
+            <TeamDangerZone team={current.team} changed={refreshSnapshot}/>
+          </div>
+        </div>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
-          teamCard={<TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
-            save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}
-            setUsageLink={(id, remoteId) => void run<TeamView>('team-link', () => invoke('set_team_usage_link', {id, remoteId}), applyTeam)}
-            updateDisplayName={updateTeamDisplayName}/>}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           theme={theme} setTheme={setTheme}
           onSave={settings => run<Unlocked>('settings', () => invoke('save_settings', {settings}),
@@ -904,31 +989,74 @@ function App() {
           exportBackup={() => void run('export', () => invoke<boolean>('export_backup'), result => {
             if (result) setNotice({text: `已导出加密备份。手动状态已校验 · ${manualStatusSummary(current.accounts)}`});
           })}
-          restore={() => setConfirmation('restore')}/> : <section className="table-card account-hub" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
-          <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{displayRows.length}</span></h2>
-            {page === 'accounts' && <p>{hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可在同一套餐内排序。'}</p>}</div>
+          restore={() => setConfirmation('restore')}/> : (() => {
+          const teamReady = !!(current.team.enabled && current.team.workspace);
+          const activeSource = page === 'accounts' && teamReady ? hubSource : 'personal';
+          const teamAll = teamReady ? current.team.accounts.filter(r => current.team.workspace?.directory[r.remoteId]) : [];
+          const teamNeedle = query.trim().toLowerCase();
+          const filteredTeamCount = teamAll.filter(r => {
+            if (hubFavOnly && !favorites.isTeamFav(r.remoteId)) return false;
+            if (!teamNeedle) return true;
+            const d = current.team.workspace?.directory[r.remoteId];
+            const numLabel = d ? 'gpt-' + String(d.number).padStart(3, '0') : '';
+            const ownerName = d?.assignee ? current.team.workspace?.members.find(m => m.id === d.assignee)?.name ?? '' : '';
+            return [r.owner, numLabel, r.label, r.plan, d?.tag ?? '', ownerName].some(s => s.toLowerCase().includes(teamNeedle));
+          }).length;
+          const activeTeamCount = hubTeamShown ?? filteredTeamCount;
+          const headingCount = page === 'accounts' && activeSource === 'team' ? activeTeamCount : displayRows.length;
+          return <section className="table-card account-hub" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
+          <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{headingCount}</span></h2>
+            {page === 'accounts' && <p>{activeSource === 'team' ? '仅显示团队同步账号（虚拟视图，不写入本地个人库）。' : hubGroupBy === 'mark' ? '当前按标记状态分组：喜爱账号 → 未标记账号 → 团队标记账号。' : hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可在同一套餐内排序。'}</p>}</div>
             <Button onClick={() => refresh()} disabled={(!totalLinked && !current.team.enabled) || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
               {refreshing ? '检查中…' : current.team.enabled ? '刷新团队' : '刷新 Codex'}</Button></header>
           <div className="toolbar account-toolbar">
-            {page === 'accounts' && <div className="view-switch" role="group" aria-label="账号布局">
+            {page === 'accounts' && activeSource !== 'team' && <div className="view-switch" role="group" aria-label="账号布局">
               <button type="button" aria-label="卡片视图" title="卡片视图" aria-pressed={cardView} onClick={() => setCardView(true)}><PanelsTopLeft size={16}/></button>
               <button type="button" aria-label="表格视图" title="表格视图" aria-pressed={!cardView} onClick={() => setCardView(false)}><Table2 size={16}/></button>
             </div>}
             <div className="search-box"><Search size={17}/><input ref={search} aria-label="搜索账号" placeholder="搜索邮箱、编号或标签" value={query}
               onChange={event => updateQuickFilters({query: event.target.value})}/>{query ? <button type="button" aria-label="清空搜索" onClick={() => updateQuickFilters({query: ''})}><X size={15}/></button>
                 : <kbd>Ctrl F</kbd>}</div>
-            <Filter label="套餐" value={plan} onChange={plan => updateQuickFilters({plan})} options={plans}/>
-            <Filter label="状态" value={availability} onChange={availability => updateQuickFilters({availability})} options={statusFilterLabels}/>
-            <Filter label="改绑" value={rebind} onChange={rebind => updateQuickFilters({rebind})} options={rebindLabels}/>
-            <DetailedFilterPanel key={page} filters={savedFilters[filterPage]} tags={tags} active={hasDetailedFilters}
-              onOpen={() => setAccountPreset(false)} onChange={changeDetailedFilters}/>
-            {page === 'accounts' && <label className="filter-select order-control"><span className="sr-only">排序方式</span>
-              <select aria-label="排序方式" disabled={!!busy} value={current.manualOrder ? 'manual' : 'number'} onChange={event => setOrder(event.target.value === 'manual')}>
-                <option value="number">按账号编号</option><option value="manual" disabled={!current.hasCustomOrder}>自定义顺序</option>
-              </select><ChevronDown size={13}/></label>}
+            {activeSource !== 'team' && <>
+              <Filter label="套餐" value={plan} onChange={plan => updateQuickFilters({plan})} options={plans}/>
+              <Filter label="状态" value={availability} onChange={availability => updateQuickFilters({availability})} options={statusFilterLabels}/>
+              <Filter label="改绑" value={rebind} onChange={rebind => updateQuickFilters({rebind})} options={rebindLabels}/>
+              <DetailedFilterPanel key={page} filters={savedFilters[filterPage]} tags={tags} active={hasDetailedFilters}
+                onOpen={() => setAccountPreset(false)} onChange={changeDetailedFilters}/>
+              {page === 'accounts' && <label className="filter-select order-control"><span className="sr-only">排序方式</span>
+                <select aria-label="排序方式" disabled={!!busy} value={current.manualOrder ? 'manual' : 'number'} onChange={event => setOrder(event.target.value === 'manual')}>
+                  <option value="number">按账号编号</option><option value="manual" disabled={!current.hasCustomOrder}>自定义顺序</option>
+                </select><ChevronDown size={13}/></label>}
+            </>}
           </div>
-          {page==='accounts' && current.team.enabled && current.team.workspace &&
-            <WorkspacePanel switchAccount={switchTeamAccount} switchBusy={!!busy} key={current.team.teamId} team={current.team} accounts={accounts} now={quotaNow} changed={refreshSnapshot} hub query={query}/>}
+          {page === 'accounts' && (() => {
+            const linkedIds = new Set(accounts.map(a => a.team?.remoteId ?? a.teamUsageId));
+            const teamFavCount = activeSource === 'personal'
+              ? 0
+              : teamAll.filter(r => (activeSource === 'team' || !linkedIds.has(r.remoteId)) && favorites.isTeamFav(r.remoteId)).length;
+            const localFavCount = activeSource === 'team' ? 0 : accounts.filter(row => favorites.isAccountFav(row)).length;
+            const totalFavCount = localFavCount + teamFavCount;
+            return <div className="hub-scope-bar">
+              <div className="hub-scope-group">
+                {teamReady && <div className="hub-seg" role="group" aria-label="账号来源">
+                  <button type="button" aria-pressed={hubSource === 'all'} onClick={() => setHubSource('all')}>全部</button>
+                  <button type="button" aria-pressed={hubSource === 'personal'} onClick={() => setHubSource('personal')}>仅个人库</button>
+                  <button type="button" aria-pressed={hubSource === 'team'} onClick={() => setHubSource('team')}>仅团队账号</button>
+                </div>}
+                <button type="button" className="crew-pill-btn fav-pill" aria-pressed={hubFavOnly}
+                  onClick={() => setHubFavOnly(prev => !prev)}>
+                  <Star size={12} fill={hubFavOnly ? 'currentColor' : 'none'}/> 仅喜爱 {totalFavCount}
+                </button>
+              </div>
+              <div className="hub-seg" role="group" aria-label="分类方式">
+                <button type="button" aria-pressed={hubGroupBy === 'plan'} onClick={() => setHubGroupBy('plan')}>按套餐分类</button>
+                <button type="button" aria-pressed={hubGroupBy === 'mark'} onClick={() => setHubGroupBy('mark')}>按标记状态</button>
+              </div>
+            </div>;
+          })()}
+          {page==='accounts' && current.team.enabled && current.team.workspace && hubSource !== 'personal' &&
+            <WorkspacePanel switchAccount={switchTeamAccount} switchBusy={!!busy} key={current.team.teamId} team={current.team} accounts={accounts} now={quotaNow} changed={refreshSnapshot} deleteAccount={deleteTeamAccount} syncTeam={syncTeam} syncing={busy === 'team-sync' || refreshing} isFav={favorites.isTeamFav} toggleFav={favorites.toggleTeamFav} favOnly={hubFavOnly} showAllTeam={hubSource === 'team'} groupByMark={hubGroupBy === 'mark'} onHubCountChange={setHubTeamShown} hub query={query}/>}
+          {(page !== 'accounts' || !(current.team.enabled && current.team.workspace && hubSource === 'team')) && <>
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
@@ -940,12 +1068,12 @@ function App() {
               <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th>
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
-            {rowGroups.map(({plan, rows, expanded}) => <tbody key={plan ?? 'review'} aria-label={plan ? plans[plan] : undefined}
+            {rowGroups.map(({key, label, pillClass, rows, expanded, isMark}) => <tbody key={key} aria-label={label ?? undefined}
               data-slots={expanded ? Math.min(3, rows.length) : 1}
               className={drag ? 'dragging-rows' : ''}>
-              {plan && <tr className="account-plan-heading"><th scope="rowgroup" colSpan={8}>
-                <button type="button" className="account-plan-toggle" aria-expanded={expanded} onClick={() => togglePlan(plan, expanded)}>
-                  <span className={`pill plan-${plan}`}>{plans[plan]}</span>
+              {label && <tr className="account-plan-heading"><th scope="rowgroup" colSpan={8}>
+                <button type="button" className="account-plan-toggle" aria-expanded={expanded} onClick={() => toggleGroup(key, expanded, isMark)}>
+                  <span className={`pill ${pillClass}`}>{label}</span>
                   <span className="account-plan-count">{rows.length} 个账号</span>
                   <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
                 </button>
@@ -962,6 +1090,13 @@ function App() {
                     const target = rows[index + offset];
                     if (offset && target) { event.preventDefault(); reorder(row.id, {id: target.id, after: offset > 0}); }
                   }}><GripVertical size={15}/></button>}
+                <button type="button" className={'fav-star-btn' + (favorites.isAccountFav(row) ? ' active' : '')}
+                  aria-label={(favorites.isAccountFav(row) ? '取消喜爱 ' : '标记喜爱 ') + row.number}
+                  aria-pressed={favorites.isAccountFav(row)}
+                  title={favorites.isAccountFav(row) ? '取消喜爱' : '标记喜爱'}
+                  onClick={() => favorites.toggleAccountFav(row)}>
+                  <Star size={14} fill={favorites.isAccountFav(row) ? 'currentColor' : 'none'}/>
+                </button>
                 <button type="button" className="identity-button" title={`查看 ${row.email} 的用量收据`} aria-haspopup="dialog"
                   onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
                 <AccountAvatar account={row}/>
@@ -983,9 +1118,13 @@ function App() {
             {!hasFilters && (page === 'accounts'
               ? <Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
               : <Button onClick={() => go('accounts', defaultQuickFilters)}>查看全部账号</Button>)}</div>}
-          <footer className="table-footer"><span>显示 {visibleRows.length} / {page === 'review' ? attention.length : accounts.length} 条</span>
-            <span><ShieldCheck size={14}/> 本地存储</span></footer>
-        </section>}
+          </>}
+          <footer className="table-footer">
+            {page === 'accounts' && activeSource === 'team'
+              ? <><span>显示 {activeTeamCount} / {teamAll.length} 条</span><span><Users size={14}/> 虚拟视图</span></>
+              : <><span>显示 {visibleRows.length} / {page === 'review' ? attention.length : accounts.length} 条</span><span><ShieldCheck size={14}/> 本地存储</span></>}
+          </footer>
+        </section>; })()}
       </main>
     </div>
 

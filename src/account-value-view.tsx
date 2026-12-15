@@ -107,7 +107,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
           <thead><tr><th>账号</th><th>原因</th><th>上次成功核验</th><th>剩余寿命</th><th><span className="sr-only">详情</span></th></tr></thead>
           <tbody>{rows.map(({account, reason}) => <tr key={account.id} onClick={event=>{if(!(event.target as Element).closest('button')) onOpen(account.id);}}>
             <td>{identity(account)}</td><td>{reason}</td>
-            <td>{formatDate(account.observed?.onlineVerifiedAt, true)}</td><td><Lifetime account={account} now={now}/></td><td>{openButton(account)}</td>
+            <td>{formatDate(account.observed?.onlineVerifiedAt, !account.teamQuotaSource)}</td><td><Lifetime account={account} now={now}/></td><td>{openButton(account)}</td>
           </tr>)}</tbody>
         </table></div>
       </section>;

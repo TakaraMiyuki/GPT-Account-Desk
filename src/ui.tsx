@@ -381,13 +381,13 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
             <Button disabled={busyAny} onClick={disconnect}><Unlink size={16}/> 清理本地关联</Button>
           </> : <>
           <div className="connection-title"><ConnectionPill account={account}/>
-            {observation && <span>{stationTime(observation.checkedAt)}</span>}</div>
+            {observation && <span>{account.teamQuotaSource ? formatDate(observation.checkedAt) : stationTime(observation.checkedAt)}</span>}</div>
           {unavailable ? <p className="connection-note">账号已手动标记为不可用。可在下方「确认可用」后恢复 Codex 连接和额度检查。</p>
             : !observation && <p>使用与本条记录相同的邮箱在浏览器登录 ChatGPT，授权后回到此页面。</p>}
           {observation && <dl>
             <div><dt>授权邮箱</dt><dd>{observation.email || '—'}</dd></div>
             <div><dt>检测到的套餐</dt><dd>{reported ? planName(reported) : '—'}</dd></div>
-            <div><dt>上次成功检查</dt><dd>{formatDate(observation.lastSuccessAt, true)}</dd></div>
+            <div><dt>上次成功检查</dt><dd>{formatDate(observation.lastSuccessAt, !account.teamQuotaSource)}</dd></div>
 
           </dl>}
           {!unavailable && observation?.detail && <p className="connection-note">{observation.detail}</p>}
@@ -520,8 +520,8 @@ function WindowSetting({busy}: {busy: boolean}) {
   </>;
 }
 
-export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, teamCard, updateCard, theme, setTheme}:
-  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; teamCard: ReactNode; updateCard: ReactNode;
+export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard, theme, setTheme}:
+  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
   const proxy = book.proxyReport;
@@ -638,7 +638,6 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         <Button disabled={!!busy} onClick={restore}><ArchiveRestore size={16}/> 恢复备份</Button>
       </div></div>
     </section>
-    {teamCard}
     {updateCard}</div>
   </div>;
 }
