@@ -1,0 +1,261 @@
+// No real profile, login URL, external model or Desktop switch is used.
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+function assertSynthetic(data) {
+  const qa = resolve(dirname(fileURLToPath(import.meta.url)), '../.qa');
+  assert(resolve(data).startsWith(qa + sep + 'desktop-'));
+  assert.equal(readFileSync(join(data,'codex-path.txt'),'utf8'),process.execPath);
+}
+export function prepare(data) {
+  assertSynthetic(data);
+  const profiles = join(data,'codex');
+  for (const name of readdirSync(profiles)) {
+    assert.match(name,/^[a-f0-9-]{36}$/);
+    const path = join(profiles,name,'app-server');
+    const original = readFileSync(path,'utf8');
+    const hook = String.raw`
+    const mode = fs.existsSync('case') ? fs.readFileSync('case','utf8') : '';
+    fs.appendFileSync('../../rpc.jsonl',JSON.stringify([scenario.index,method])+'\n');
+    if(method==='account/logout') {
+      if(mode==='slow') {
+        fs.writeFileSync('inside-logout','1');
+        const signal=new Int32Array(new SharedArrayBuffer(4));
+        for(let i=0;i<1200&&!fs.existsSync('release');i++) Atomics.wait(signal,0,0,25);
+      }
+      if(mode==='ambiguous') return console.log(JSON.stringify({id,error:{code:-32603,message:'unavailable'}}));
+    }
+    if(method==='account/read' && mode==='refresh-failure') {
+      console.error('Failed to refresh token status=503 Service Unavailable');
+      return console.log(JSON.stringify({id,error:{code:-32603,message:'workspace routing discovery unauthorized (401)'}}));
+    }
+    if(method==='account/read' && ['missing','other','multi','first-workspace','next-workspace','duplicate'].includes(mode)) {
+      const userId=mode==='missing'?undefined:mode==='other'?'synthetic_changed_id':mode==='duplicate'?'user_fixture_0':'user_fixture_'+scenario.index;
+      const workspaces=mode==='multi'?['first','next']:undefined;
+      const workspaceId=mode.endsWith('-workspace')?mode.split('-')[0]:undefined;
+      return console.log(JSON.stringify({id,result:{account:{type:'chatgpt',email:scenario.email},userId,workspaces,workspaceId}}));
+    }
+    if(method==='account/rateLimits/read' && mode==='quota') {
+      return console.log(JSON.stringify({id,error:{code:-32603,message:'401 Unauthorized'}}));
+    }
+    `;
+    assert(original.includes('let result = {};'));
+    writeFileSync(path,original.replace('let result = {};',hook+'\nlet result = {};'));
+  }
+}
+
+export async function verify(page,data,master) {
+  assertSynthetic(data);
+  const invoke = (cmd,args) => page.evaluate(([name,params])=>window.__TAURI_INTERNALS__.invoke(name,params),[cmd,args]);
+  const snap = () => invoke('snapshot');
+  const start = await snap();
+  assert.equal(start.codexPath,process.execPath);
+  assert.equal(start.accounts.length,5);
+  assert(start.accounts.every(row => row.email.endsWith('@example.com')));
+  const id = index => start.accounts[index].id;
+  const get = async index => (await snap()).accounts.find(row => row.id === id(index));
+  const folder = i => join(data,'codex',start.accounts[i].linkProfile);
+  const touch = (i,mode) => writeFileSync(join(folder(i),'case'),mode);
+  const rpc = join(data,'rpc.jsonl');
+  const events = method => !existsSync(rpc) ? [] : readFileSync(rpc,'utf8').trim().split(/\r?\n/).map(line=>JSON.parse(line))
+    .filter(([,call])=>call===method).map(([index])=>index);
+  const wait = async (fn,reason) => {
+    for(let i=0;i<180;i++) { if(await fn()) return; await page.waitForTimeout(80); }
+    throw Error(reason);
+  };
+  const button = (name,scope=page) => scope.getByRole('button',{name,exact:true});
+  const select = name => page.getByRole('combobox',{name,exact:true});
+  const detail = page.getByRole('dialog',{name:'账号详情',exact:true});
+  const refresh = (indexes,automatic=false) => invoke('refresh_accounts',{ids:indexes.map(id),automatic});
+  const check = async (i,mode) => {touch(i,mode);await refresh([i]);return (await get(i)).observed;};
+  const unlock = async () => {
+    await page.getByLabel('主密码',{exact:true}).fill(master);
+    await button('解锁').click();
+    await page.locator('.local-login-status').waitFor();
+  };
+  const lock = async () => {
+    await button('锁定账号库').click();
+    await page.getByLabel('主密码',{exact:true}).waitFor();
+  };
+  const stats = {};
+  await page.waitForTimeout(900);
+  assert.deepEqual(start.settings.autoRefreshAccounts,[]);
+  await refresh([0,1,2,3],true);
+  assert.deepEqual(events('initialize'),[]);
+  await button('设置').click();
+  await page.getByText(/未选择账号，后台检查为零/).waitFor();
+  const targets = page.getByRole('group',{name:'指定后台检查账号'});
+  await targets.getByRole('checkbox',{name:/GPT-001/}).check();
+  await button('保存设置').click();
+  await wait(async()=> (await get(0)).observed.state==='connected','only selected target should refresh');
+  assert.deepEqual(events('initialize'),[0]);
+  await refresh([0,1,2,3],true);
+  assert.deepEqual(events('initialize'),[0]);
+  await targets.getByRole('checkbox',{name:/GPT-001/}).uncheck();
+  await button('保存设置').click();
+  await wait(async()=>(await snap()).settings.autoRefreshAccounts?.length===0,'empty scope');
+  await select('Codex 代理变量').selectOption('off');
+  await button('保存所有设置').click();
+  await page.getByText(/当前来源 · 已关闭传递/).waitFor();
+  await page.locator('.proxy-report').scrollIntoViewIfNeeded();
+  await page.screenshot({path:join(data,'settings.png'),animations:'disabled'});
+  assert(await button('保存设置').isDisabled());
+  await lock();await unlock();
+  assert.deepEqual((await snap()).settings.autoRefreshAccounts,[]);
+  assert.equal((await snap()).settings.codexProxy,'off');
+  assert.deepEqual(events('initialize'),[0]);
+  await refresh([1,2,3]);
+  assert.equal((await get(3)).observed.state,'reauth');
+  await refresh([3]);
+  assert.deepEqual(events('initialize').sort(),[0,1,2,3]);
+  stats.selection = {empty:0,single:1,manual:[1,2,3],repeatedRejection:0};
+  console.log('PASS: empty and selected scopes, manual refresh, saved proxy mode and lock recovery');
+
+  await button('账号枢纽').click();
+  // The legacy fixture has a saved tag filter showing only the first account.
+  await page.locator('.detailed-filters summary').click();
+  await button('恢复默认',page.getByRole('region',{name:'详细筛选',exact:true})).click();
+  await page.keyboard.press('Escape');
+  await button('查看 GPT-005 详情').waitFor();
+  await button('查看 GPT-001 详情').click();
+  const toggle = button('自动切换 Codex 账号',detail);
+  const guard = {id:id(0),editVersion:(await get(0)).editVersion,vaultGeneration:(await snap()).vaultGeneration,tasksConfirmed:false};
+  const refused = async expected => {
+    const reason = await invoke('switch_desktop_account',guard).then(()=>'',e=>String(e));
+    assert.match(reason,expected);
+  };
+  await refused(/任务状态/);
+  await toggle.click();
+  const prompt = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
+  await prompt.waitFor();
+  assert(await button('取消',prompt).evaluate(b=>b===document.activeElement));
+  assert(await button('退出并自动登录',prompt).isDisabled());
+  await page.screenshot({path:join(data,'prompt.png'),animations:'disabled'});
+  await button('取消',prompt).click();
+  await button('标记不可用',detail).click();
+  await detail.getByText(/已手动标记为不可用/).waitFor();
+  assert(await toggle.isDisabled());
+  await refused(/已停用/);
+  await refresh([0]);
+  assert.deepEqual(events('initialize').sort(),[0,1,2,3]);
+  await button('确认可用',detail).click();
+  await wait(async()=>await toggle.isEnabled(),'restore availability');
+  await refused(/已更改/);
+  await page.keyboard.press('Escape');
+  assert.deepEqual(events('account/logout'),[]);
+  assert(!existsSync(join(data,'default-codex','local-launches.txt')));
+  stats.guards = ['unknown','disabled','stale','cancelled'];
+  console.log('PASS: disabled and stale target, cancel focus, no actual Desktop action');
+  await checks();
+  writeFileSync(join(data,'safety-results.json'),JSON.stringify(stats,null,2));
+  async function checks() {
+    const timestamp = new Date().toISOString();
+    for (const [name,creator,amount] of [['old','user_fixture_0',1111],['new','synthetic_changed_id',2222]]) {
+      const cases = [
+        {timestamp,type:'session_meta',payload:{id:'qa_'+name,account_scoped:true,creator_user_id:creator}},
+        {timestamp,type:'token_usage_record',payload:{response_id:'qa_output_'+name,model:'fixture-only',
+          usage:{input_tokens:amount,cached_input_tokens:0,output_tokens:0}}},
+      ];
+      writeFileSync(join(data,'fixture-sessions-mixed','rollout-qa-'+name+'.jsonl'),cases.map(item=>JSON.stringify(item)).join('\n')+'\n');
+    }
+    async function totals() {
+      const report = await invoke('local_usage',{mode:'force',query:{from:null,account:null,unassigned:false,model:null,hourly:false,page:0}});
+      return [report.files,report.totals.requests,report.totals.tokens,report.accounts[id(0)]?.tokens,
+        report.unassigned.tokens,report.accounts[id(2)]?.tokens];
+    }
+    stats.before = await totals();
+    assert.deepEqual(stats.before,[6,7,6833,2311,4442,80]);
+    for (const mode of ['other','missing','multi']) {
+      const before = events('account/rateLimits/read').length;
+      const observation = await check(0,mode);
+      assert.equal(observation.state,'identityMismatch');
+      assert.equal(observation.userId,'user_fixture_0');
+      assert.equal(events('account/rateLimits/read').length,before);
+      assert.deepEqual(await totals(),stats.before);
+    }
+    assert.equal((await check(0,'first-workspace')).state,'connected');
+    assert.equal((await check(0,'next-workspace')).state,'identityMismatch');
+    stats.after = await totals();
+    assert.deepEqual(stats.after,stats.before);
+    assert.equal((await check(0,'first-workspace')).state,'connected');
+    assert.equal((await check(1,'duplicate')).state,'identityMismatch');
+    assert.equal((await check(1,'')).state,'connected');
+    const previous = (await get(1)).observed;
+    const denied = await check(1,'quota');
+    assert.equal(denied.state,'unreachable');
+    assert.match(denied.detail,/额度请求被拒绝/);
+    assert.equal(denied.lastSuccessAt,previous.lastSuccessAt);
+    assert.deepEqual(denied.quota,previous.quota);
+    const mixed = await check(2,'refresh-failure');
+    assert.equal(mixed.state,'unreachable');
+    assert.match(mixed.detail,/刷新服务暂不可用|工作区路由/);
+    const prior = events('initialize').length;
+    await refresh([1,2,3],true);
+    assert.equal(events('initialize').length,prior);
+    assert.equal((await check(2,'')).state,'connected');
+    stats.usageCases = ['changed','missing','ambiguous','workspace','duplicate','recovered'];
+    console.log('PASS: stable 6-file/7-request accounting, quota-only rejection and temporary refresh');
+
+    const local = join(data,'default-codex');
+    const limits = {planType:'plus',primary:{usedPercent:19,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3600}};
+    const beforeLogin = {email:'haven@example.com',userId:'user_haven',limits};
+    const setLogin = value => writeFileSync(join(local,'login.json'),JSON.stringify(value));
+    setLogin({...beforeLogin,switchTo:{email:'other@example.com',userId:'user_other'}});
+    const status = page.locator('.local-login-status');
+    await status.click();
+    await status.getByText(/登录已变化/).waitFor();
+    assert.equal((await get(4)).observed,null);
+    assert.equal(await page.locator('.local-login-badge').count(),0);
+    setLogin(beforeLogin);
+    await status.click();
+    await status.getByText('GPT-005',{exact:true}).waitFor();
+    await page.locator('.local-login-badge').first().waitFor();
+    assert.equal((await get(4)).observed.userId,'user_haven');
+    assert.equal(readFileSync(join(local,'local-launches.txt'),'utf8'),'xx');
+    console.log('PASS: no stale identity persisted, badge only after explicit verified check');
+
+    // Lock the vault while the mock app-server is processing account/logout.
+    await button('查看 GPT-001 详情').click();
+    touch(0,'slow');
+    await button('断开 Codex',detail).click();
+    await button('断开连接',page.getByRole('dialog',{name:'断开 Codex'})).click();
+    await wait(()=>existsSync(join(folder(0),'inside-logout')),'pending logout');
+    const intent = await get(0);
+    assert(intent.pendingDisconnect && !intent.observed);
+    await page.keyboard.press('Escape');
+    await lock();
+    writeFileSync(join(folder(0),'release'),'1');
+    await wait(()=>!existsSync(folder(0)),'logout and cleanup');
+    await unlock();
+    const finished = await get(0);
+    assert(!finished.linkProfile && !finished.pendingDisconnect && !finished.observed);
+    assert.deepEqual(events('account/logout'),[0]);
+    assert(existsSync(folder(1)));
+    console.log('PASS: lock during logout, absent profile reconciled on unlock, neighbor preserved');
+
+    // A failed logout may have reached the server. Require local-only confirmation.
+    touch(1,'ambiguous');
+    const disconnect = recovery => invoke('disconnect_codex',{id:id(1),profile:start.accounts[1].linkProfile,recovery});
+    await assert.rejects(disconnect(null),/无法确认断开/);
+    await lock(); await unlock();
+    const pending = await get(1);
+    assert(pending.pendingDisconnect && !pending.observed && existsSync(folder(1)));
+    await assert.rejects(disconnect(null),/状态已变化/);
+    const launches = events('initialize').length;
+    await refresh([1]);
+    assert.equal(events('initialize').length,launches);
+    await button('账号枢纽').click();
+    await button('查看 GPT-002 详情').click();
+    await button('清理本地关联',detail).click();
+    await button('仅清理本地关联').click();
+    await wait(async()=>!(await get(1)).linkProfile,'manual cleanup');
+    assert(!existsSync(folder(1)) && existsSync(folder(2)) && existsSync(folder(3)));
+    assert.deepEqual(events('account/logout'),[0,1]);
+    stats.logoutTargets = events('account/logout');
+    assert.equal(readFileSync(join(local,'local-launches.txt'),'utf8'),'xx');
+    stats.localStarts = 2;
+    console.log('PASS: interrupted logout is never replayed, explicit cleanup leaves adjacent profiles intact');
+  }
+}

@@ -197,7 +197,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
       detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
-    settings:{lockMinutes:5,reviewDays:30,autoRefreshMinutes:0}}));
+    settings:{lockMinutes:5,reviewDays:30,autoRefreshMinutes:0,
+      ...(endpoint==='CodexSafety'?{codexRefreshMinutes:5,autoRefreshAccounts:[]}: {})}}));
   const nonce = randomBytes(12);
   const salt = randomBytes(16);
   const key = argon2Sync('argon2id', {message:Buffer.from(master),nonce:salt,parallelism:1,tagLength:32,memory:65536,passes:3});
@@ -337,7 +338,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 
 
 
-if (mode.endsWith('fixture')) { await fixture(); process.exit(0); }
+if (mode.endsWith('fixture')) {
+  await fixture();
+  if (endpoint === 'CodexSafety') await (await import('./codex-safety-smoke.mjs')).prepare(data);
+  process.exit(0);
+}
 const browser = await chromium.connectOverCDP(endpoint);
 const page = browser.contexts().flatMap(context => context.pages()).find(item => item.url().includes('tauri.localhost'));
 assert(page);
@@ -441,6 +446,11 @@ await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('ChatGPT 账号簿').waitFor();
+if (mode === 'safety') {
+  try { await (await import('./codex-safety-smoke.mjs')).verify(page, data, master); }
+  finally { await browser.close(); }
+  process.exit(0);
+}
 if (mode === 'team-live') {
   const navigation = page.getByRole('navigation',{name:'主要导航'});
   await navigation.getByRole('button',{name:'团队',exact:true}).click();

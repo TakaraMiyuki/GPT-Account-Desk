@@ -3,7 +3,7 @@ param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive','CodexSafety')]
     [string]$Scenario = 'Offline'
 )
 
@@ -36,6 +36,7 @@ try {
     $fixture = switch ($Scenario) {
         'Compact' { 'fixture' }
         'Offline' { 'fixture' }
+        'CodexSafety' { 'fixture' }
         'Team' { 'team-fixture' }
         'TeamLive' { 'team-live-fixture' }
         'Ranking' { 'ranking-fixture' }
@@ -66,7 +67,7 @@ try {
         }
         if (!$mockReady) { throw 'Timed out waiting for the team mock server.' }
     }
-    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $fixture $data
+    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $fixture $data $Scenario
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the synthetic test vault.' }
 
     $env:CODEX_HOME = Join-Path $data 'default-codex'
@@ -102,6 +103,7 @@ try {
     $mode = switch ($Scenario) {
         'Compact' { 'compact' }
         'Offline' { 'desktop' }
+        'CodexSafety' { 'safety' }
         'Team' { 'team' }
         'TeamLive' { 'team-live' }
         'DefaultLogs' { 'empty' }
