@@ -233,6 +233,8 @@ pub struct TeamSync {
     request: AtomicBool,
     manual_sync: Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
     storage_failed: AtomicBool,
+    // Keep a poll's snapshot read and cache commit on the same side of a workspace edit.
+    snapshot_lock: tokio::sync::Mutex<()>,
     usage_lock: tokio::sync::Mutex<()>,
     sent_observations: Mutex<HashMap<String, Vec<u8>>>,
 }
@@ -262,6 +264,7 @@ impl TeamSync {
             request: AtomicBool::new(false),
             manual_sync: Mutex::default(),
             storage_failed: AtomicBool::new(false),
+            snapshot_lock: tokio::sync::Mutex::new(()),
             usage_lock: tokio::sync::Mutex::new(()),
             sent_observations: Mutex::default(),
         }

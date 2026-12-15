@@ -522,10 +522,10 @@ if (mode === 'team') {
   await button('查看 GPT-001 详情').click();
   const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
   await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
-  await atlasDetail.getByText(/小周使用中/).waitFor();
+  await atlasDetail.getByText(/小周近期选择/).waitFor();
   await atlasDetail.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const warning = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
-  await warning.getByText(/其他成员正在使用此账号/).waitFor();
+  await warning.getByText(/其他成员近期选择或登录过此账号/).waitFor();
   assert(await warning.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   assert(await warning.getByRole('button',{name:'取消',exact:true}).evaluate(b=>document.activeElement===b));
   await warning.getByRole('checkbox',{name:/我已确认/}).check();
@@ -555,7 +555,7 @@ if (mode === 'team') {
   await cancelLogin.click();
   await atlasDetail.getByText('已取消 Codex 登录。',{exact:true}).waitFor();
   assert.equal(await snapshotBinding(),originalBinding);
-  await atlasDetail.getByText(/小周使用中/).waitFor();
+  await atlasDetail.getByText(/小周近期选择/).waitFor();
   console.log('PASS: cancelled switch and pending login preserve the original profile and prior selection');
   const selectionRequests = async () => (await readFile(process.env.TEAM_MOCK_LOG,'utf8')).trim().split('\n')
     .map(line=>JSON.parse(line)).filter(row=>row.path==='/v1/me/usage' && row.method==='PUT');

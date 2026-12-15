@@ -194,6 +194,9 @@ pub async fn workspace_action(
         return Ok(state.team.view());
     }
     let session = Session::start(&state)?;
+    // Capture the session before queueing. Locking or changing teams cancels queued work.
+    let _snapshot = state.team.snapshot_lock.lock().await;
+    session.check(&state)?;
     let info = session.verify().await?;
     session.check(&state)?;
     if !info.workspace.is_object() {
@@ -425,8 +428,7 @@ pub async fn workspace_action(
     } else {
         return Err("未知的团队操作类型。".into());
     }
-    // Synchronously refresh cached TeamInfo & updated AccountView and bump epoch
-    // so an in-flight background poll cannot overwrite fresh edits.
+    // Publish the fresh snapshot before releasing the shared poll/edit lock.
     if kind != "approve" && kind != "unpublish" {
         let fetched_accounts = if refresh_accounts_list {
             let base = session.config.server_url.trim_end_matches('/');
@@ -451,7 +453,8 @@ pub async fn workspace_action(
             None
         };
         let fresh_info = session.verify().await.ok();
-        if session.guard(&state).is_ok() {
+        {
+            let _guard = session.guard(&state)?;
             if let Some(view) = refreshed_account {
                 state.team.cache_account(view);
             }

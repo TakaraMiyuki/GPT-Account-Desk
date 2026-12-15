@@ -79,7 +79,7 @@ export function QuotaBarsMini({ quota, now }: { quota: TeamQuota | null | undefi
             <span className="crew-qbar-track">
               <span
                 className={`crew-qbar-fill ${tone}`}
-                style={{ width: `${m.expired ? 100 : m.remaining}%` }}
+                style={{ width: `${m.expired ? 0 : m.remaining}%` }}
               />
             </span>
             <span className={`crew-qbar-val ${m.expired ? 'stale' : ''}`}>

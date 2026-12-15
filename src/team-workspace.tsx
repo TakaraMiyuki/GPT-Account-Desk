@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Activity,
@@ -137,18 +137,10 @@ export function WorkspacePanel({
   const [hubOpen, setHubOpen] = useState(true);
   const [hubFilter, setHubFilter] = useState<'all' | 'mine' | 'free'>('all');
   const [hubSort, setHubSort] = useState<'quota' | 'number' | 'mark'>('quota');
-  const [tagDraft, setTagDraft] = useState('');
-  const tagDirtyRef = useRef(false);
-
+  // Preserve the revision that was visible when the user started typing.
+  const [tagEdit, setTagEdit] = useState<{id: string; version: number; text: string} | null>(null);
   const ws = team.workspace;
-  const activeTag = ws && selected ? ws.directory[selected]?.tag ?? '' : '';
-  useEffect(() => {
-    setTagDraft(activeTag);
-    tagDirtyRef.current = false;
-  }, [selected]);
-  useEffect(() => {
-    if (!tagDirtyRef.current) setTagDraft(activeTag);
-  }, [activeTag]);
+  useEffect(() => { setTagEdit(null); }, [selected]);
   const shownCount = hub && ws ? (() => {
     const d = ws.directory;
     const allRows = team.accounts.filter((row) => d[row.remoteId]);
@@ -665,7 +657,7 @@ export function WorkspacePanel({
                         </p>
                       )}
                     </div>
-                    <p>为保护成员隐私，团队页不显示成员实时在线状态与精确活跃时间，仅在账号卡片上标注当前使用中的成员以防撞号。</p>
+                    <p>为保护成员隐私，团队页不显示成员实时在线状态与精确活跃时间，账号卡片只显示近期选择或登录记录，无法判断当前任务状态。</p>
                     {ws.members.map((m) => {
                       const owned = all.filter((a) => effectiveOwner(a.remoteId) === m.id);
                       const provided = all.filter((a) => dir[a.remoteId].author === m.id);
@@ -1060,7 +1052,7 @@ export function WorkspacePanel({
                           <span className="crew-qbar-track">
                             <span
                               className={`crew-qbar-fill ${tone}`}
-                              style={{ width: `${m.expired ? 100 : m.remaining}%` }}
+                              style={{ width: `${m.expired ? 0 : m.remaining}%` }}
                             />
                           </span>
                           <span className="crew-qcard-reset">
@@ -1127,7 +1119,7 @@ export function WorkspacePanel({
             <section className="crew-rel-card" aria-label="归属与协作关系">
               <div className="crew-rel-row">
                 <span className="crew-rel-label">当前使用</span>
-                <span className="crew-rel-val">{activeUsage ? activeUsage.detail : '当前空闲'}</span>
+                <span className="crew-rel-val">{activeUsage ? activeUsage.detail : team.connected ? '暂无近期记录' : '离线，状态未知'}</span>
               </div>
               <div className="crew-rel-row">
                 <span className="crew-rel-label">归属人</span>
@@ -1212,6 +1204,9 @@ export function WorkspacePanel({
                     )}
                   </div>
                   {entry.level >= 2 ? (() => {
+                    const edit = tagEdit?.id === selected ? tagEdit : null;
+                    const changedRemotely = !!edit && edit.version !== entry.version;
+                    const tagDraft = edit?.text ?? entry.tag ?? '';
                     const trimmed = tagDraft.trim();
                     const chars = Array.from(trimmed).length;
                     const currentTag = entry.tag ?? '';
@@ -1225,37 +1220,37 @@ export function WorkspacePanel({
                             value={tagDraft}
                             disabled={disabled}
                             onChange={(e) => {
-                              setTagDraft(e.target.value);
-                              tagDirtyRef.current = true;
+                              setTagEdit({id: selected, version: edit?.version ?? entry.version, text: e.target.value});
                             }}
                           />
                           <small className={chars > 5 ? 'over' : ''}>{chars}/5</small>
                         </span>
                         <Button
                           kind="primary"
-                          disabled={disabled || !trimmed || chars > 5 || trimmed === currentTag}
+                          disabled={disabled || changedRemotely || !trimmed || chars > 5 || trimmed === currentTag}
                           onClick={async () => {
                             const ok = await execute(
-                              [action('tag', '', trimmed)],
+                              [{...action('tag', '', trimmed), version: edit?.version ?? entry.version}],
                               '已同步团队标记「' + trimmed + '」给所有成员。',
                             );
-                            if (ok) tagDirtyRef.current = false;
+                            if (ok) setTagEdit(null);
                           }}
                         >
                           保存标记
                         </Button>
+                        {changedRemotely && <>
+                          <span role="alert">记录已变更，请核对最新标记后重新编辑。</span>
+                          <Button disabled={disabled} onClick={() => setTagEdit(null)}>载入最新标记</Button>
+                        </>}
                         {currentTag && (
                           <Button
-                            disabled={disabled}
+                            disabled={disabled || changedRemotely}
                             onClick={async () => {
                               const ok = await execute(
                                 [action('tag', '', '')],
                                 '已撤销团队标记并同步给所有成员。',
                               );
-                              if (ok) {
-                                setTagDraft('');
-                                tagDirtyRef.current = false;
-                              }
+                              if (ok) setTagEdit(null);
                             }}
                           >
                             撤销标记

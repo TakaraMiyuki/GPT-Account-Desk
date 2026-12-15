@@ -60,13 +60,9 @@ export function accountQuickState(
   team: TeamView,
   now: number,
 ): {label: string; tone: 'live' | 'good' | 'warn' | 'bad' | 'neutral'; usable: boolean; score: number} {
-  const mark = usageSummary(team, row.remoteId);
+  const mark = usageSummary(team, row.remoteId, false, now);
   const obs = row.latest;
   const {short, week} = quotaWindowMetrics(obs?.quota, now);
-  const sRem = short ? (short.expired ? 100 : short.remaining) : 50;
-  const wRem = week ? (week.expired ? 100 : week.remaining) : 50;
-  const baseScore = obs?.quota ? sRem * 100 + wRem : 1;
-
   if (entry?.maintenance) {
     return {label: '暂缓使用', tone: 'warn', usable: false, score: -200};
   }
@@ -79,19 +75,28 @@ export function accountQuickState(
   if (obs?.state === 'unreachable') {
     return {label: '检查失败', tone: 'bad', usable: false, score: -350};
   }
-  if (obs?.quota?.status === 'limitReached' || obs?.quota?.status === 'workspaceLimited') {
-    return {label: '额度用尽', tone: 'bad', usable: false, score: -100};
+  if (obs?.state === 'identityMismatch') {
+    return {label: '账号待确认', tone: 'warn', usable: false, score: -375};
   }
-  if (mark && mark.label.includes('使用中')) {
-    return {label: mark.label, tone: 'live', usable: !mark.others, score: baseScore - 10};
+  if (!team.connected) {
+    return {label: '离线缓存', tone: 'neutral', usable: false, score: -150};
   }
+  if (!obs || obs.state !== 'connected' || obs.availability !== 'available' ||
+      !obs.onlineVerifiedAt || !obs.quota?.windows.length || obs.quota.status === 'unknown' ||
+      obs.quota.windows.some(w => !w.resetsAt || w.resetsAt <= now)) {
+    return {label: '待核验', tone: 'neutral', usable: false, score: -150};
+  }
+  if (obs.quota.status === 'limitReached' || obs.quota.status === 'workspaceLimited' ||
+      obs.quota.windows.some(w => w.usedPercent >= 100)) {
+    return {label: obs.quota.status === 'workspaceLimited' ? '工作区受限' : '额度用尽',
+      tone: 'bad', usable: false, score: -100};
+  }
+  // Compare only observed windows. Missing and expired windows never imply a full quota.
+  const baseScore = (short?.remaining ?? week?.remaining ?? 0) * 101 + (week?.remaining ?? 0);
   if (mark) {
-    return {label: mark.label, tone: 'warn', usable: !mark.others, score: baseScore - 5};
+    return {label: mark.label, tone: 'warn', usable: false, score: baseScore};
   }
-  if (obs?.availability === 'unchecked') {
-    return {label: '待核验', tone: 'neutral', usable: true, score: baseScore};
-  }
-  return {label: '空闲', tone: 'good', usable: true, score: baseScore + 10000};
+  return {label: '空闲', tone: 'good', usable: true, score: baseScore + 11000};
 }
 
 export function observationStatus(observation: TeamObservation | null): {label: string; tone: string} {
@@ -105,11 +110,10 @@ export function observationStatus(observation: TeamObservation | null): {label: 
   return observation.quota ? {label: 'Codex 可用', tone: 'good'} : {label: '已连接', tone: 'good'};
 }
 
-export function usageSummary(team: TeamView, remoteId?: string, hideLocal=false): Account['teamUsage'] {
-  if (!remoteId || !team.enabled || !team.usageSupported) return;
+export function usageSummary(team: TeamView, remoteId?: string, hideLocal=false, nowSec=Math.floor(Date.now()/1000)): Account['teamUsage'] {
+  if (!remoteId || !team.enabled || !team.usageSupported || !team.connected) return;
   const ws = team.workspace;
   if (ws) {
-    if (!team.connected) return;
     const people = new Map<string, {name:string; status:string; at:number; rank:number}>();
     function add(userId:string,status:string,at:number,rank:number) {
       const member = ws?.members.find(m=>m.id===userId);
@@ -118,17 +122,16 @@ export function usageSummary(team: TeamView, remoteId?: string, hideLocal=false)
       const prev=people.get(userId);
       if (!prev || prev.rank<rank || (prev.rank===rank && prev.at<at)) people.set(userId,{name,status,at,rank});
     }
-    const nowSec = Math.floor(Date.now()/1000);
     for(const row of ws.activity) {
       if(row.accountId!==remoteId || (hideLocal && row.mine))continue;
-      const stale = !team.connected || (row.seen != null && nowSec - row.seen > 150) || ws.time - row.at > 180 || nowSec - ws.time > 180;
+      const stale = (row.seen != null && nowSec - row.seen > 150) || ws.time - row.at > 180 || nowSec - ws.time > 180;
       if (stale) continue;
-      add(row.userId, row.uncertain ? '可能使用中' : row.userId===team.userId && !row.mine ? '在其他设备使用中' : '使用中', row.at, 2);
+      add(row.userId, row.uncertain ? '登录待确认' : row.userId===team.userId && !row.mine ? '近期在其他设备登录' : '近期登录', row.at, 2);
     }
     for (const mark of team.usage) {
       if (mark.accountId !== remoteId || (hideLocal && mark.userId === team.userId)) continue;
       if (mark.markedAt && nowSec - mark.markedAt > 300) continue;
-      add(mark.userId, '使用中', mark.markedAt, 1);
+      add(mark.userId, '近期选择', mark.markedAt, 1);
     }
     const all=[...people.values()].sort((a,b)=>b.rank-a.rank);
     if(!all.length)return;
@@ -137,17 +140,15 @@ export function usageSummary(team: TeamView, remoteId?: string, hideLocal=false)
       detail:all.map(p=>p.name+p.status).join('，'),
       others:[...people].filter(([id])=>id!==team.userId).map(([,p])=>p.name).join('、')};
   }
-  if (!team.connected) return;
-  const nowSec = Math.floor(Date.now()/1000);
   const rows = team.usage.filter(mark => mark.accountId === remoteId && !(hideLocal && mark.userId === team.userId) && (!mark.markedAt || nowSec - mark.markedAt <= 300));
   if (!rows.length) return;
   const names = rows.map(row => row.userId === team.userId ? '我' :
     row.userName + (team.usage.some(other => other.userId !== row.userId && other.userName === row.userName)
       || row.userName === team.userName ? ' · ' + row.userId.slice(0, 6) : ''));
   const others = names.filter((_, i) => rows[i].userId !== team.userId).join('、');
-  const detail = names.map(who => who + '使用中').join('，');
+  const detail = names.map(who => who + '近期选择').join('，');
   return {
-    label: (rows.length === 1 ? names[0] : rows.length + ' 人') + '使用中',
+    label: (rows.length === 1 ? names[0] : rows.length + ' 人') + '近期选择',
     detail,
     others,
   };
@@ -169,8 +170,9 @@ export function withTeamUsage(accounts: Account[], team: TeamView): Account[] {
     const row: Account = {...account, teamUsage, team: record, teamOffline: !team.connected,
       teamMeta: id ? team.workspace?.directory[id] : undefined,
       teamConflict: conflict, teamReport: report ?? undefined};
-    if (!report || !report.quota || !report.onlineVerifiedAt ||
-        report.state === 'identityMismatch' || account.observed?.state === 'identityMismatch' ||
+    if (account.availability === 'unavailable' || !report || !report.quota || !report.onlineVerifiedAt ||
+        report.availability === 'unavailable' || report.state !== 'connected' ||
+        account.observed?.state === 'identityMismatch' ||
         (account.linkedEmail && account.linkedEmail.toLowerCase() !== account.email.toLowerCase()) ||
         conflict ||
         (account.observed?.onlineVerifiedAt ?? 0) >= report.onlineVerifiedAt) return row;
@@ -224,6 +226,6 @@ export function UsageBadge({usage}: {usage?: Account['teamUsage']}) {
 export function UsageWarning({account}: {account: Pick<Account, 'teamUsage'>}) {
   const usage = account.teamUsage;
   return usage?.others ? <p className="team-usage-warning" role="status">
-    其他成员正在使用此账号，请核对后再继续。<br/><small>{usage.detail}</small>
+    其他成员近期选择或登录过此账号，当前任务状态未知，请核对后再继续。<br/><small>{usage.detail}</small>
   </p> : null;
 }

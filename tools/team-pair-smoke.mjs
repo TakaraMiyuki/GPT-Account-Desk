@@ -323,7 +323,7 @@ try {
   await b.page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
   for (const layout of ['表格视图','卡片视图']) {
     await b.page.getByRole('button',{name:layout}).click();
-    await b.page.locator('.hub-team .team-usage').filter({hasText:'Lin使用中'}).first().waitFor();
+    await b.page.locator('.hub-team .team-usage').filter({hasText:'Lin近期选择'}).first().waitFor();
     await b.page.locator('.hub-team .hub-source').filter({hasText:'Lin'}).first().waitFor();
   }
   await b.page.getByRole('button',{name:'查看 GPT-005 详情'}).click();
@@ -340,7 +340,7 @@ try {
   await b.page.getByRole('button',{name:'查看 GPT-001 详情'}).click();
   await b.page.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const dialog=b.page.getByRole('dialog',{name:'自动切换 Codex 账号'});
-  await dialog.getByText(/其他成员正在使用此账号/).waitFor();
+  await dialog.getByText(/其他成员近期选择或登录过此账号/).waitFor();
   assert(await dialog.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   await dialog.getByRole('checkbox',{name:/我已确认/}).check();
   assert(await dialog.getByRole('button',{name:'退出并自动登录'}).isEnabled());
@@ -365,6 +365,25 @@ try {
   assert(directoryOnly?.hasSecret);
   const sharedId=directoryOnly.remoteId;
   await until(async()=> (await workspace(a)).directory[sharedId],'published team ID');
+  // A dirty draft must not silently borrow the newer revision from another device.
+  await b.page.locator('.ws-hub .ws-tile-info').first().click();
+  const tagInput=remoteDetail.getByRole('textbox',{name:'团队标记内容'});
+  await tagInput.fill('本地草稿');
+  const setRemoteTag=async value=>command(a,'tag',{
+    accountId:sharedId,version:(await workspace(a)).directory[sharedId].version,value,
+  });
+  await setRemoteTag('远端标记');
+  const reloadTag=remoteDetail.getByRole('button',{name:'载入最新标记'});
+  await reloadTag.waitFor();
+  assert.equal(await tagInput.inputValue(),'本地草稿');
+  for(const name of ['保存标记','撤销标记']) assert(await remoteDetail.getByRole('button',{name}).isDisabled());
+  await reloadTag.click();
+  assert.equal(await tagInput.inputValue(),'远端标记');
+  await tagInput.fill('双方确认');
+  await remoteDetail.getByRole('button',{name:'保存标记'}).click();
+  await until(async()=> (await workspace(a)).directory[sharedId]?.tag==='双方确认','saved reconciled tag');
+  await b.page.keyboard.press('Escape');
+  console.log('PASS: concurrent tag editing preserves the draft, rejects stale writes and reconciles');
   const allow=async value=>command(a,'access',{accountId:sharedId,version:(await workspace(a)).directory[sharedId].version,value,target:b.user});
   await allow('3');
   await invoke(a.page,'mark_team_usage',{id:personal.id});
@@ -372,7 +391,7 @@ try {
   const tile=b.page.locator('.ws-hub .ws-tile').first();
   await tile.getByRole('button',{name:/一键登录 GPT-/}).click();
   const teamLogin=b.page.getByRole('dialog',{name:'一键登录团队账号'});
-  await teamLogin.getByText(/其他成员正在使用此账号/).waitFor();
+  await teamLogin.getByText(/其他成员近期选择或登录过此账号/).waitFor();
   const proceed=teamLogin.getByRole('button',{name:'退出并自动登录'});
   assert(await proceed.isDisabled());
   assert(await teamLogin.getByRole('button',{name:'取消'}).evaluate(button=>button===document.activeElement));
