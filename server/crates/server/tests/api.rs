@@ -182,6 +182,76 @@ async fn revoked_expired_or_demoted_invitations_cannot_add_members() {
 }
 
 #[tokio::test]
+async fn merged_ids_redirect_only_status_and_usage() {
+    let s = spawn().await;
+    let (old, target) = (remote_id(), remote_id());
+    create_account(&s, &old).await;
+    create_account(&s, &target).await;
+    let merge = || {
+        sqlx::query("UPDATE accounts SET deleted_at=1,merged_into=? WHERE remote_id=?")
+            .bind(&target)
+            .bind(&old)
+            .execute(&s.pool)
+    };
+    assert!(merge().await.is_err());
+    sqlx::query("UPDATE accounts SET secret_nonce='a',secret_ciphertext='b',identity_key='c',revision=1,key_version=1 WHERE remote_id=?")
+        .bind(&target).execute(&s.pool).await.unwrap();
+    merge().await.unwrap();
+    db::retention(&s.pool, 7).await.unwrap();
+    let http = client();
+    let url = format!("http://{}/v1", s.addr);
+    http.put(format!("{url}/me/usage"))
+        .bearer_auth(&s.token)
+        .json(&json!({"accountId":old}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let time = account_desk_protocol::now_seconds();
+    for (id, accepted) in [(&old, 1), (&target, 0)] {
+        let reply = observations(
+            &s,
+            json!({"observations":[{"accountId":id,"observedAt":time,
+            "plan":"plus","availability":"available","state":"connected"}]}),
+        )
+        .await;
+        assert_eq!(reply.json::<Value>().await.unwrap()["accepted"], accepted);
+    }
+    for (modern, expected) in [(false, &old), (true, &target)] {
+        let get = |path: &str| {
+            let req = http
+                .get(format!("{url}/{path}"))
+                .bearer_auth(&s.token)
+                .header("user-agent", "AccountDesk/2.0.0");
+            if modern {
+                req.header("x-account-desk-aliases", "1")
+            } else {
+                req
+            }
+        };
+        let list: Value = get("accounts").send().await.unwrap().json().await.unwrap();
+        let info: Value = get("team").send().await.unwrap().json().await.unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["remoteId"], *expected);
+        assert_eq!(list[0]["hasSecret"], modern);
+        assert_eq!(list[0]["latest"]["availability"], "available");
+        assert_eq!(info["usage"][0]["accountId"], *expected);
+        if modern {
+            assert_eq!(list[0]["previousIds"], json!([old]));
+        }
+    }
+    assert!(!http
+        .delete(format!("{url}/accounts/{old}"))
+        .bearer_auth(&s.token)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+}
+
+#[tokio::test]
 async fn usage_is_private_to_team_and_one_per_member_without_exclusion() {
     let s = spawn().await;
     let (a, b) = (remote_id(), remote_id());
@@ -279,7 +349,7 @@ async fn old_schema_upgrades_and_devices_revoke_independently() {
             .id,
         "u"
     );
-    sqlx::raw_sql("INSERT INTO devices VALUES ('d','u','QA','new','xxx',NULL,1); UPDATE devices SET revoked_at=2 WHERE id='u'").execute(&pool).await.unwrap();
+    sqlx::raw_sql("INSERT INTO devices(id,user_id,label,token_hash,token_prefix,revoked_at,created_at) VALUES ('d','u','QA','new','xxx',NULL,1); UPDATE devices SET revoked_at=2 WHERE id='u'").execute(&pool).await.unwrap();
     assert!(db::find_user_by_hash(&pool, "old").await.unwrap().is_none());
     assert_eq!(
         db::find_user_by_hash(&pool, "new")
@@ -305,9 +375,20 @@ async fn dedup_retains_newest_observation_even_if_received_first() {
         quota: None,
         online_verified_at: None,
     };
+    let writer = auth::AuthUser {
+        id: s.user_id.clone(),
+        team_id: s.team_id.clone(),
+        name: "Alice".into(),
+        device_id: sqlx::query_scalar("SELECT id FROM devices WHERE user_id=?")
+            .bind(&s.user_id)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap(),
+        role: "member".into(),
+    };
     let batch = [sample(200, "plus"), sample(200, "pro"), sample(100, "free")];
     for expected in [3, 0] {
-        let rows = db::insert_observations(&s.pool, &s.team_id, &s.user_id, "Alice", &batch, 300)
+        let rows = db::insert_observations(&s.pool, &writer, &batch, 300)
             .await
             .unwrap();
         assert_eq!(rows.len(), expected);
@@ -316,16 +397,9 @@ async fn dedup_retains_newest_observation_even_if_received_first() {
         state: "unreachable".into(),
         ..sample(400, "free")
     };
-    let ignored = db::insert_observations(
-        &s.pool,
-        &s.team_id,
-        &s.user_id,
-        "Alice",
-        &[placeholder],
-        400,
-    )
-    .await
-    .unwrap();
+    let ignored = db::insert_observations(&s.pool, &writer, &[placeholder], 400)
+        .await
+        .unwrap();
     assert!(ignored.is_empty());
     // Simulate a placeholder already stored by an older version.
     sqlx::query("INSERT INTO observations (team_id, account_id, user_id, observed_at, plan, availability, state, received_at)
@@ -388,6 +462,138 @@ async fn same_timestamp_status_can_return_to_an_earlier_value() {
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn workspace_access_claims_devices_and_leave() {
+    let s = spawn().await;
+    sqlx::query("UPDATE users SET role='owner'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let id = remote_id();
+    create_account(&s, &id).await;
+    sqlx::query(
+        "UPDATE accounts SET secret_nonce='a',secret_ciphertext='b',key_version=1,revision=1",
+    )
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let token = auth::generate_token();
+    let bob = db::create_user(
+        &s.pool,
+        &s.team_id,
+        "Bob",
+        &auth::hash_token(&[0xab; 32], &token),
+        &token[..12],
+    )
+    .await
+    .unwrap();
+    let http = client();
+    let base = format!("http://{}/v1", s.addr);
+    let act = |key: &str, body: Value| {
+        http.post(format!("{base}/workspace"))
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+    };
+    let list = || {
+        http.get(format!("{base}/accounts?include=secret"))
+            .bearer_auth(&token)
+            .send()
+    };
+    let info = || {
+        http.get(format!("{base}/team"))
+            .bearer_auth(&s.token)
+            .send()
+    };
+    let read = || {
+        http.post(format!("{base}/accounts/secrets"))
+            .bearer_auth(&token)
+            .json(&json!([id]))
+            .send()
+    };
+    let op = |kind: &str, version: i64, value: &str| json!({"kind":kind,"version":version,"target":bob,"accountId":id,"value":value});
+    assert_eq!(
+        act(&s.token, json!({"kind":"leave"}))
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(act(&token, op("claim", 0, "")).await.unwrap().status(), 204);
+    assert_eq!(
+        act(&s.token, op("assign", 0, "")).await.unwrap().status(),
+        409
+    );
+    assert_eq!(
+        act(&s.token, op("assign", 1, "")).await.unwrap().status(),
+        204
+    );
+    assert_eq!(
+        act(&token, op("access", 2, "5")).await.unwrap().status(),
+        403
+    );
+    assert!(read().await.unwrap().json::<Value>().await.unwrap()[0]["secret"].is_null());
+    assert!(list().await.unwrap().json::<Value>().await.unwrap()[0]["secret"].is_null());
+    assert_eq!(
+        act(&s.token, op("access", 2, "3")).await.unwrap().status(),
+        204
+    );
+    assert_eq!(
+        read().await.unwrap().json::<Value>().await.unwrap()[0]["secret"]["nonce"],
+        "a"
+    );
+    assert_eq!(
+        act(
+            &token,
+            json!({"kind":"intent","accountId":id,"attempt":"first"})
+        )
+        .await
+        .unwrap()
+        .status(),
+        204
+    );
+    assert_eq!(
+        act(&token, json!({"kind":"login","accountId":id}))
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let view = info().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(view["usage"], json!([]));
+    assert_eq!(view["workspace"]["activity"][0]["accountId"], id);
+    assert_eq!(view["workspace"]["directory"][&id]["assignee"], bob);
+    assert_eq!(view["workspace"]["members"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        act(&s.token, op("access", 3, "0")).await.unwrap().status(),
+        204
+    );
+    assert_eq!(
+        list().await.unwrap().json::<Value>().await.unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        read().await.unwrap().json::<Value>().await.unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        act(&token, json!({"kind":"login","accountId":id}))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        act(&token, json!({"kind":"leave"})).await.unwrap().status(),
+        204
+    );
+    assert_eq!(list().await.unwrap().status(), 401);
+    let view = info().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(view["workspace"]["activity"], json!([]));
+    assert!(view["workspace"]["directory"][&id]["assignee"].is_null());
+    assert_eq!(view["workspace"]["directory"][&id]["number"], 1);
 }
 
 #[tokio::test]
@@ -563,7 +769,7 @@ async fn team_info_and_account_observation_flow() {
     assert_eq!(latest["sourceUser"], "Alice");
     assert_eq!(latest["quota"]["windows"][0]["usedPercent"], 42.0);
 
-    // A newer observation wins; an older one must not replace the latest view.
+    // A newer empty reading or failure cannot replace verified quota.
     let newer = observed_at + 60;
     let response = observations(
         &server,
@@ -608,7 +814,11 @@ async fn team_info_and_account_observation_flow() {
         .json()
         .await
         .unwrap();
-    assert_eq!(accounts[0]["latest"]["observedAt"], newer);
+    assert_eq!(accounts[0]["latest"]["observedAt"], observed_at);
+    assert_eq!(
+        accounts[0]["latest"]["quota"]["windows"][0]["usedPercent"],
+        42.0
+    );
     assert_eq!(accounts[0]["latest"]["state"], "connected");
 
     let events: Vec<Value> = client()
@@ -1096,6 +1306,19 @@ async fn stores_encrypted_secrets_identity_and_revision_conflicts() {
     assert_eq!(member_list[0]["canDelete"], false);
     let third_ciphertext =
         base64::engine::general_purpose::STANDARD.encode(b"opaque-ciphertext-v3");
+    let denied = client()
+        .patch(format!("http://{}/v1/accounts/{id}", server.addr))
+        .bearer_auth(&member_token)
+        .json(&json!({"plan":"free"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    sqlx::query("INSERT INTO account_access SELECT ?,id,4 FROM users WHERE name='Bob'")
+        .bind(&id)
+        .execute(&server.pool)
+        .await
+        .unwrap();
     let member_update = client()
         .patch(format!("http://{}/v1/accounts/{id}", server.addr))
         .bearer_auth(&member_token)

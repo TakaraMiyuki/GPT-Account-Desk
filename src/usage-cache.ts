@@ -17,7 +17,9 @@ export function usageScope(book: Unlocked | null) {
     && !row.pendingDisconnect).map(row => [row.id, row.linkProfile, row.observed?.userId, row.observed?.workspaceId]).sort();
   const desktop = book.accounts.filter(row => !row.linkProfile && row.observed?.userId)
     .map(row => [row.id, row.observed?.userId]).sort();
-  return book.usageSources.length || profiles.length ? JSON.stringify([book.vaultGeneration, book.usageSources, profiles, desktop]) : '';
+  const windows = book.accounts.filter(row => row.observed?.quota).map(row =>
+    [row.id, row.observed?.quota?.windows.map(win => win.resetsAt)]).sort();
+  return book.usageSources.length || profiles.length ? JSON.stringify([book.vaultGeneration, book.usageSources, profiles, desktop, windows]) : '';
 }
 
 export const createUsageCache = () => ({reports: new Map<string, LocalUsage>(), receipts: new Map<string, Record<string, Totals>>()});

@@ -1,4 +1,5 @@
 import { ProductMark } from './product-mark';
+import { teamDetail } from './team-usage';
 import { LocalAccount, LocalLoginBadge } from './local-login';
 import { presentDossier } from './dossier-motion';
 import {
@@ -434,6 +435,7 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
             <small>{account.team
               ? `${account.team.label} · 由 ${account.team.owner || '未知成员'} 共享${account.team.hasSecret ? ' · 凭据已加密' : ''}${teamExcluded ? '（当前已排除）' : ''}`
               : '此账号当前已从团队同步中排除。'}</small></div>
+          {account.teamReport && !teamExcluded && <small className="team-share-copy">{teamDetail(account)}</small>}
           <Button disabled={busyAny} onClick={() => setTeamExclusion(!teamExcluded)}>
             {teamExcluded ? <Users size={15}/> : <Unlink size={15}/>}
             {teamExcluded ? '恢复共享' : '从团队同步中排除'}</Button>
@@ -553,6 +555,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
     </section>
     <section id="pref-1" className="settings-card" aria-label="锁定与刷新"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><h3>锁定与刷新</h3></div>
       {select('闲置后自动锁定', 'lockMinutes', [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [30, '30 分钟'], [0, '永不']])}
+      {book.team.enabled && <p role="status">团队同步期间暂停托管账号的后台检查。可在详情逐个手动刷新。关闭团队同步后恢复下方个人设置。</p>}
       {select('Codex 自动刷新', 'autoRefreshMinutes', [[5, '每 5 分钟'], [10, '每 10 分钟'], [0, '关闭']])}
       <label className="settings-row">
         <span className="path-info"><strong>后台检查范围</strong><small>仅限已连接的本机托管账号。手动刷新不受范围限制。</small></span>

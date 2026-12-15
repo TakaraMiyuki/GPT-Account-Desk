@@ -133,7 +133,21 @@ export interface UsageMark {
   markedAt: number;
 }
 
+export interface DirectoryEntry {
+  number:number; author:string; assignee:string|null; version:number; level:number;
+  maintenance:boolean; claims:string[]; grants:Record<string,number>;
+}
+export interface Workspace {
+  device:string; time:number; cursor:number;
+  directory: Record<string, DirectoryEntry>;
+  members: {id:string; name:string; role:string; seen:number|null; devices:number}[];
+  devices: {id:string; userId:string; label:string; seen:number|null}[];
+  activity: {userId:string; mine:boolean; accountId:string; at:number; seen:number|null; uncertain:boolean}[];
+  audit: {id:number;action:string;actor:string;target:string;at:number}[];
+}
 export interface TeamView {
+  workspace?:Workspace|null;
+  diagnostics?:{today:number;quotaErrors:number;authorization:number;connectivity:number;desktop:number;profiles:number;failures:number;syncs:number;snapshots:number;reports:number};
   userId: string | null;
   role: string;
   usage: UsageMark[];
@@ -166,6 +180,8 @@ export interface TeamView {
 }
 
 export interface Account {
+  teamReviewed?:boolean;
+  teamMeta?:DirectoryEntry;
   id: string;
   editVersion?: string;
   number: string;
@@ -178,7 +194,10 @@ export interface Account {
   team?: TeamLink;
   teamUsageId?: string;
   teamQuotaSource?: string;
-  teamUsage?: {label: string; detail: string; others: string};
+  teamReport?: TeamObservation;
+  teamOffline?: boolean;
+  teamConflict?: boolean;
+  teamUsage?: {count?:number; label: string; detail: string; others: string};
   rebind: Rebind;
   rebindDate: string;
   subscriptionPurchaseDate?: string;

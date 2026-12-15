@@ -33,7 +33,7 @@ url = "2"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 zeroize = { version = "1", features = ["derive", "serde"] }
 winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [profile.release]
