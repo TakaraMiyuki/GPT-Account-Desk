@@ -716,6 +716,9 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
             return Err("请先恢复 Codex CLI 路径，以便移除此账号的本地授权。".into());
         }
         book.accounts.retain(|row| row.info.id != id);
+        if let Some(ids) = &mut book.settings.auto_refresh_accounts {
+            ids.remove(&id);
+        }
         for source in &mut book.usage_sources {
             if source.account_id == Some(id) {
                 source.account_id = None;
@@ -741,11 +744,16 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
 }
 
 #[tauri::command]
-fn save_settings(state: State<AppState>, settings: Settings) -> Result<Value, String> {
+fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<Value, String> {
     settings.validate()?;
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
+    if let Some(ids) = &mut settings.auto_refresh_accounts {
+        let known: std::collections::HashSet<_> =
+            book.accounts.iter().map(|row| row.info.id).collect();
+        ids.retain(|id| known.contains(id));
+    }
     book.settings = settings;
     vault.commit(&state.path, book)?;
     vault.activity();
@@ -1192,6 +1200,7 @@ async fn refresh_accounts(
     ids: Option<Vec<Uuid>>,
     automatic: Option<bool>,
 ) -> Result<Value, String> {
+    let automatic = automatic.unwrap_or(false);
     let _job = state
         .codex_jobs
         .try_lock()
@@ -1199,11 +1208,7 @@ async fn refresh_accounts(
     let (exe, connections, generation, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
-        let exe = inner
-            .codex_exe
-            .clone()
-            .filter(|path| path.is_file())
-            .ok_or("请先在设置中选择 Codex CLI。")?;
+        let exe = inner.codex_exe.clone();
         let generation = inner.generation;
         let vault = inner.vault()?;
         let requested = ids.map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>());
@@ -1212,6 +1217,7 @@ async fn refresh_accounts(
             .book
             .accounts
             .iter()
+            .filter(|row| !automatic || vault.book.settings.refresh_selected(row.info.id))
             .filter(|row| !row.is_manually_unavailable())
             .filter_map(|row| {
                 let link = row.link.as_ref()?;
@@ -1226,7 +1232,7 @@ async fn refresh_accounts(
                 }
                 if !codex::refresh_allowed(
                     &link.observation,
-                    automatic.unwrap_or(false),
+                    automatic,
                     time,
                     vault.book.settings.auto_refresh_minutes,
                 ) {
@@ -1235,6 +1241,12 @@ async fn refresh_accounts(
                 Some((row.info.id, row.info.email.clone(), link.clone()))
             })
             .collect::<Vec<_>>();
+        if connections.is_empty() {
+            return Ok(state.view(&inner));
+        }
+        let exe = exe
+            .filter(|path| path.is_file())
+            .ok_or("请先在设置中选择 Codex CLI。")?;
         (
             exe,
             connections,
@@ -1251,6 +1263,40 @@ async fn refresh_accounts(
             let Some((id, email, link)) = connections.next() else {
                 break;
             };
+            // Do not launch an excluded or changed profile from an older queue.
+            {
+                let mut inner = state.guard()?;
+                inner.expire();
+                if inner.generation != generation {
+                    return Err(LOCKED.into());
+                }
+                let book = &inner.vault()?.book;
+                let settings = &book.settings;
+                if settings.codex_proxy != proxy
+                    || (automatic
+                        && (!settings.refresh_selected(id)
+                            || !codex::refresh_allowed(
+                                &link.observation,
+                                true,
+                                now(),
+                                settings.auto_refresh_minutes,
+                            )))
+                {
+                    continue;
+                }
+                if !book.accounts.iter().any(|row| {
+                    row.info.id == id
+                        && !row.is_manually_unavailable()
+                        && row.info.email.eq_ignore_ascii_case(&email)
+                        && row.pending_disconnect().is_none()
+                        && row
+                            .link
+                            .as_ref()
+                            .is_some_and(|current| current.profile == link.profile)
+                }) {
+                    continue;
+                }
+            }
             let exe = exe.clone();
             let profile_home = state.profile(link.profile);
             tasks.spawn(async move {

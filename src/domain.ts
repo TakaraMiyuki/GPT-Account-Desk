@@ -207,6 +207,7 @@ export interface Settings {
   lockMinutes: number;
   reviewDays: number;
   autoRefreshMinutes: 0 | 5 | 10;
+  autoRefreshAccounts: string[] | null;
   codexProxy: 'auto' | 'process' | 'user' | 'off';
   browser: string;
 }

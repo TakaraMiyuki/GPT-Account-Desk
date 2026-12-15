@@ -524,8 +524,10 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
   const proxy = book.proxyReport;
   const proxySource = {process: '启动环境', user: 'Windows 用户环境', off: '已关闭传递'}[proxy.source];
   const variables = (names: string[] | null) => names === null ? '无法读取' : names.join('、') || '未设置';
-  const changed = Object.keys(settings).some(key => settings[key as keyof Settings] !== book.settings[key as keyof Settings]);
-  const select = (label: string, field: keyof Settings, choices: [number, string][]) => (
+  const changed = Object.keys(settings).some(key => JSON.stringify(settings[key as keyof Settings]) !== JSON.stringify(book.settings[key as keyof Settings]));
+  const selection = settings.autoRefreshAccounts;
+  const selectable = book.accounts.filter(row => row.linkProfile || selection?.includes(row.id));
+  const select = (label: string, field: 'lockMinutes' | 'autoRefreshMinutes' | 'reviewDays', choices: [number, string][]) => (
     <label className="settings-row"><span>{label}</span><span className="select-wrap">
       <select aria-label={label} value={settings[field]} onChange={event => setSettings({...settings, [field]: Number(event.target.value)})}>
         {choices.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
@@ -551,6 +553,29 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
     <section id="pref-1" className="settings-card" aria-label="锁定与刷新"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><h3>锁定与刷新</h3></div>
       {select('闲置后自动锁定', 'lockMinutes', [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [30, '30 分钟'], [0, '永不']])}
       {select('Codex 自动刷新', 'autoRefreshMinutes', [[5, '每 5 分钟'], [10, '每 10 分钟'], [0, '关闭']])}
+      <label className="settings-row">
+        <span className="path-info"><strong>后台检查范围</strong><small>仅限已连接的本机托管账号。手动刷新不受范围限制。</small></span>
+        <span className="select-wrap"><select aria-label="后台检查范围" disabled={!!busy}
+          value={selection === null ? 'all' : 'selected'}
+          onChange={event => setSettings({...settings, autoRefreshAccounts: event.target.value === 'all' ? null : book.settings.autoRefreshAccounts ?? []})}>
+          <option value="all">全部已连接账号</option><option value="selected">仅指定账号</option>
+        </select><ChevronDown size={14}/></span>
+      </label>
+      {selection !== null && <div className="refresh-scope">
+        <small role="status">{selection.length ? `已选择 ${selection.length} 个账号` : '未选择账号，后台检查为零。'}
+          {!settings.autoRefreshMinutes && ' 当前已关闭自动刷新。'}</small>
+        {selectable.length > 0 && <div role="group" aria-label="指定后台检查账号">
+          {selectable.map(row => <label key={row.id}>
+            <input type="checkbox" disabled={!!busy} checked={selection.includes(row.id)}
+              onChange={e => setSettings({...settings, autoRefreshAccounts: e.target.checked ?
+                [...selection, row.id].sort() : selection.filter(id => id !== row.id)})}/>
+            <span title={row.email}>{row.number} · {row.email}</span>
+            <small>{row.pendingDisconnect ? '断开待核对' : isManuallyUnavailable(row) ? '已停用' :
+              row.observed?.state === 'reauth' || row.observed?.state === 'identityMismatch' ? '已暂停' :
+              row.linkProfile ? '' : '未连接'}</small>
+          </label>)}
+        </div>}
+      </div>}
       <div className="settings-row"><span className="path-info"><strong>信任此设备，记住主密码</strong>
         <small>同一 Windows 用户重新打开应用时自动解锁。</small></span>
         <Button disabled={!!busy} onClick={() => trust(!book.deviceTrusted)}>{book.deviceTrusted ? '撤销信任' : '信任此设备'}</Button></div>

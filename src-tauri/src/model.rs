@@ -157,6 +157,9 @@ pub struct Settings {
     pub lock_minutes: u16,
     pub review_days: u16,
     pub auto_refresh_minutes: u16,
+    // Missing/null preserves prior behavior. An empty set means no targets.
+    #[serde(default)]
+    pub auto_refresh_accounts: Option<std::collections::BTreeSet<Uuid>>,
     #[serde(default)]
     pub codex_proxy: crate::codex_proxy::Mode,
     #[serde(default = "default_browser_setting")]
@@ -173,6 +176,7 @@ impl Default for Settings {
             lock_minutes: 5,
             review_days: 30,
             auto_refresh_minutes: 5,
+            auto_refresh_accounts: None,
             codex_proxy: Default::default(),
             browser: default_browser_setting(),
         }
@@ -601,6 +605,14 @@ impl AccountInput {
 }
 
 impl Settings {
+    pub fn refresh_selected(&self, id: Uuid) -> bool {
+        self.auto_refresh_minutes > 0
+            && self
+                .auto_refresh_accounts
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&id))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if ![0, 1, 5, 15, 30].contains(&self.lock_minutes)
             || ![7, 14, 30, 60, 90].contains(&self.review_days)

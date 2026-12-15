@@ -21,7 +21,7 @@ export function TeamAdvanced({value,change,disabled,hasKey,children}:{
   }
   return <details className="team-advanced">
     <summary><ChevronRight size={14} aria-hidden="true"/>高级设置</summary>
-    {option('shareUsage','同步我的登录标记','确认登录后，团队成员可以看到你的选择。关闭后停止上报，已有标记保留。')}
+    {option('shareUsage','同步我的登录标记','绑定成功或桌面邮箱核对完成后才上报。取消或关闭同步会保留上次标记。')}
     {option('shareAll','共享全部账号','共享未排除账号的掩码标签、套餐、状态和额度。关闭后已共享的记录仍会保留。')}
     {option('uploadSecrets','发送加密凭据',!value.shareAll
       ? '共享全部账号已关闭，暂停发送凭据。'

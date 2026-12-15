@@ -409,6 +409,8 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(book.settings.auto_refresh_minutes, new);
+            assert!(book.settings.refresh_selected(uuid::Uuid::new_v4()));
+            assert_eq!(book.settings.codex_proxy, crate::codex_proxy::Mode::Auto);
             book.settings.validate().unwrap();
         }
         for minutes in [0, 5, 10] {
@@ -423,6 +425,28 @@ mod tests {
         for invalid in [1, 15, 30, 60] {
             vault.book.settings.auto_refresh_minutes = invalid;
             assert!(vault.book.settings.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn selected_refresh_preserves_empty_and_never_expands_on_reopen() {
+        let mut vault = Vault::new("synthetic-refresh-scope").unwrap();
+        let id = uuid::Uuid::new_v4();
+        for active in [true, false] {
+            for chosen in [true, false] {
+                let settings = &mut vault.book.settings;
+                settings.auto_refresh_minutes = if active { 5 } else { 0 };
+                settings.auto_refresh_accounts = Some(chosen.then_some(id).into_iter().collect());
+                settings.codex_proxy = crate::codex_proxy::Mode::Off;
+                let bytes = vault.encrypt(&vault.book).unwrap();
+                let settings = Vault::decrypt(&bytes, vault.key.clone())
+                    .unwrap()
+                    .book
+                    .settings;
+                assert_eq!(settings.refresh_selected(id), active && chosen);
+                assert!(!settings.refresh_selected(uuid::Uuid::new_v4()));
+                assert_eq!(settings.codex_proxy, crate::codex_proxy::Mode::Off);
+            }
         }
     }
 

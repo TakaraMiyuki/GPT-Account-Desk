@@ -134,7 +134,7 @@ function JoinTeam({team,close,joined}:{team:TeamView;close:()=>void;joined:()=>v
             <p>请先与邀请人核对服务器和团队 ID，确认后才会连接。</p></div>
           <label className="field"><span>团队显示名</span><input autoFocus required maxLength={40} placeholder="其他成员看到的名字" value={name} onChange={e=>setName(e.target.value)}/></label>
           <p>{preferences.shareAll ? '确认加入后，将按权限共享未排除账号的掩码标签、套餐、状态和额度。' : '本机账号不会上传。'}
-            {preferences.shareUsage && '确认登录时会同步登录标记。'}邀请码不含团队密钥，加入时不会收发完整凭据。</p>
+            {preferences.shareUsage && '绑定成功或桌面邮箱核对完成后同步登录标记。'}邀请码不含团队密钥，加入时不会收发完整凭据。</p>
           <TeamAdvanced value={preferences} change={setPreferences} hasKey={false} disabled={working}/>
         </>}
         {error && <div role="alert" className="form-error">{error}</div>}

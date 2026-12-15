@@ -360,6 +360,8 @@ function App() {
     return () => clearInterval(timer);
   }, [!!current]);
   const refreshMinutes = current?.settings.autoRefreshMinutes ?? 0;
+  const refreshAccounts = current?.settings.autoRefreshAccounts;
+  const refreshScope = refreshAccounts?.join(',') ?? 'all';
   const installReady = Boolean(current?.codexPath);
   const tags = Array.from(new Set([...accounts.flatMap(row => row.tags), ...(savedFilters[filterPage].tags ?? []).filter(Boolean)]))
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
@@ -390,11 +392,14 @@ function App() {
           !isManuallyUnavailable(row) && row.observed?.state === 'reauth').length;
         const failed = result.accounts.filter(row => (!ids || ids.includes(row.id)) && row.linkProfile &&
           !isManuallyUnavailable(row) && row.observed?.state === 'unreachable').length;
+        const review = result.accounts.filter(row => (!ids || ids.includes(row.id)) && row.linkProfile &&
+          !isManuallyUnavailable(row) && row.observed?.state === 'identityMismatch').length;
         const message = [
+          review ? `${review} 个账号的身份待核对，已保留原归属。` : '',
           failed ? `${failed} 个账号检查失败，请在详情查看原因。` : '',
           paused ? `有 ${paused} 个账号需重新登录，已暂停刷新。请在详情中重新连接。` : '',
         ].join('');
-        setNotice({text: message || 'Codex 刷新完成，可在详情查看结果。', error: failed > 0});
+        setNotice({text: message || 'Codex 刷新完成，可在详情查看结果。', error: failed + review > 0});
       }
     } catch (reason) {
       if (!automatic && started === epoch.current) setNotice({text: errText(reason), error: true});
@@ -486,6 +491,7 @@ function App() {
     if (!refreshMinutes) return;
     const now = seconds();
     const due = (localBook?.accounts ?? []).filter(row => {
+      if (refreshAccounts && !refreshAccounts.includes(row.id)) return false;
       if (!row.linkProfile || row.pendingDisconnect || isManuallyUnavailable(row)) return false;
       const observation = row.observed;
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
@@ -497,7 +503,7 @@ function App() {
   };
 
   useEffect(() => {
-    if (!refreshMinutes || !totalLinked || !installReady) return;
+    if (!refreshMinutes || !totalLinked || !installReady || !refreshScope) return;
     const check = () => refreshDue.current();
     const initial = window.setTimeout(check, 350);
     const timer = window.setInterval(check, 15_000);
@@ -512,7 +518,7 @@ function App() {
       window.removeEventListener('online', check);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [refreshMinutes, !!totalLinked, installReady]);
+  }, [refreshMinutes, refreshScope, !!totalLinked, installReady]);
 
   const matchingRows = useMemo(() => {
     if (!current || (page !== 'accounts' && page !== 'review')) return [];
@@ -678,12 +684,17 @@ function App() {
       setConfirmation(automatic ? 'connect-auto' : 'connect-manual');
       return;
     }
-    reportSelection(account);
     const attempt = crypto.randomUUID();
     setLogin({attempt, account: account.id, automatic, stage: null});
     void run('connect', () => invoke<Changed & {cancelled: boolean}>('connect_codex', {
       id: account.id, attempt, privateWindow: automatic ? true : privateWindow, automatic,
     }), result => {
+      if (!result.cancelled && result.snapshot.phase === 'unlocked') {
+        const bound = result.snapshot.accounts.find(row => row.id === account.id);
+        if (bound?.linkProfile && bound.observed?.state !== 'reauth' && bound.observed?.state !== 'identityMismatch') {
+          reportSelection(bound);
+        }
+      }
       setQuotaNow(seconds());
       updateChanged(result, result.cancelled ? '已取消 Codex 登录。' : '已绑定 Codex 账号，请查看额度与连接状态。');
     }).finally(() => setLogin(current => current?.attempt === attempt ? null : current));
@@ -948,7 +959,7 @@ function App() {
       <strong>{accounts.find(row=>row.id===drag.from)?.number}</strong></div>}
     {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
       cache={usageCache.receipts} connected={!!usageKey}/>}
-    {active && editing === null && !confirmation && <Detail key={active.id} account={active} autoRefresh={refreshMinutes > 0} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
+    {active && editing === null && !confirmation && <Detail key={active.id} account={active} autoRefresh={refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
       remove={() => setConfirmation('remove')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}

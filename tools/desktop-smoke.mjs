@@ -378,6 +378,7 @@ async function avatarTexture(scope) {
 function checkTopmost(expected) {
 assert.match(appPid,/^\d+$/);
 const pinCheck = `
+$ProgressPreference = 'SilentlyContinue'
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -504,15 +505,41 @@ if (mode === 'team') {
   await button('查看 GPT-001 详情').click();
   const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
   await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
-  await atlasDetail.getByText(/小周使用中/).waitFor();
+  await atlasDetail.getByText(/小周上次选择/).waitFor();
   await atlasDetail.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const warning = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
-  await warning.getByText(/该账号可能正在被使用，是否切换/).waitFor();
+  await warning.getByText(/其他成员曾选择此账号/).waitFor();
   assert(await warning.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   assert(await warning.getByRole('button',{name:'取消',exact:true}).evaluate(b=>document.activeElement===b));
   await warning.getByRole('checkbox',{name:/我已确认/}).check();
   assert(await warning.getByRole('button',{name:'退出并自动登录'}).isEnabled());
   await warning.getByRole('button',{name:'取消'}).click();
+  // The pending mock sends no OAuth URL and opens no browser. Cancellation
+  // must not change either the original binding or the team marker.
+  const snapshotBinding = () => page.evaluate(async () => {
+    const book = await window.__TAURI_INTERNALS__.invoke('snapshot');
+    return book.accounts.find(row => row.email === 'atlas@example.com')?.linkProfile;
+  });
+  const originalBinding = await snapshotBinding();
+  assert(originalBinding);
+  await atlasDetail.getByRole('button',{name:'重新连接',exact:true}).click();
+  await page.getByRole('dialog',{name:'确认登录'}).getByRole('button',{name:'继续登录'}).click();
+  const cancelLogin = atlasDetail.getByRole('button',{name:'取消登录',exact:true});
+  await cancelLogin.waitFor();
+  const pendingRoot = join(data,'codex');
+  const sawStart = async () => {
+    for (const profile of await readdir(pendingRoot)) {
+      if ((await readdir(join(pendingRoot,profile)).catch(()=>[])).includes('request-received.txt')) return true;
+    }
+    return false;
+  };
+  for (let attempt=0; attempt<80 && !(await sawStart()); attempt++) await page.waitForTimeout(75);
+  assert(await sawStart());
+  await cancelLogin.click();
+  await atlasDetail.getByText('已取消 Codex 登录。',{exact:true}).waitFor();
+  assert.equal(await snapshotBinding(),originalBinding);
+  await atlasDetail.getByText(/小周上次选择/).waitFor();
+  console.log('PASS: cancelled switch and pending login preserve the original profile and prior selection');
   await atlasDetail.getByRole('button',{name:'显示密码'}).click();
   await atlasDetail.getByText('team-conflict-password',{exact:true}).waitFor();
   await atlasDetail.getByRole('button',{name:'关闭',exact:true}).click();

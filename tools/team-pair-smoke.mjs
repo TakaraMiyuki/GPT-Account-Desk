@@ -234,7 +234,7 @@ try {
   await b.page.getByRole('button',{name:'查看 GPT-001 详情'}).click();
   await b.page.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const dialog=b.page.getByRole('dialog',{name:'自动切换 Codex 账号'});
-  await dialog.getByText(/该账号可能正在被使用/).waitFor();
+  await dialog.getByText(/其他成员曾选择此账号/).waitFor();
   assert(await dialog.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   await dialog.getByRole('checkbox',{name:/我已确认/}).check();
   assert(await dialog.getByRole('button',{name:'退出并自动登录'}).isEnabled());

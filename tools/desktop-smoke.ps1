@@ -19,6 +19,7 @@ $previousCodexHome = $env:CODEX_HOME
 $previousTeamUrl = $env:TEAM_SERVER_URL
 $previousNoProxy = $env:NO_PROXY
 $previousMockLog = $env:TEAM_MOCK_LOG
+$previousNodeOptions = $env:NODE_OPTIONS
 $app = $null
 $mock = $null
 
@@ -77,7 +78,13 @@ try {
 
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $run 'webview'
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1"
+    if ($Scenario -eq 'Team') {
+        node (Join-Path $PSScriptRoot 'codex-login-smoke.mjs') preload $data
+        if ($LASTEXITCODE) { throw 'Could not prepare mock login for team cancellation.' }
+        $env:NODE_OPTIONS = '--require "' + (Join-Path $data 'qa-login-preload.cjs').Replace('\','/') + '"'
+    }
     $app = Start-Process -FilePath $program -ArgumentList '--data-dir', ('"' + $data + '"') -WindowStyle Hidden -PassThru
+    $env:NODE_OPTIONS = $previousNodeOptions
     $connected = $false
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         if ($app.HasExited) { throw "App exited with code $($app.ExitCode)." }
@@ -110,6 +117,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Desktop verification failed in scenario $Scenario." }
     Write-Output $run
 } finally {
+    $env:NODE_OPTIONS = $previousNodeOptions
     if ($null -ne $app -and !$app.HasExited) {
         [void]$app.CloseMainWindow()
         if (!$app.WaitForExit(3000)) { Stop-Process -Id $app.Id -Force }
