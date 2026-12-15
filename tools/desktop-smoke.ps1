@@ -3,8 +3,9 @@ param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive')]
-    [string]$Scenario = 'Offline'
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive','CodexSafety')]
+    [string]$Scenario = 'Offline',
+    [switch]$SkipClipboard
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,6 +20,7 @@ $previousCodexHome = $env:CODEX_HOME
 $previousTeamUrl = $env:TEAM_SERVER_URL
 $previousNoProxy = $env:NO_PROXY
 $previousMockLog = $env:TEAM_MOCK_LOG
+$previousNodeOptions = $env:NODE_OPTIONS
 $app = $null
 $mock = $null
 
@@ -35,6 +37,7 @@ try {
     $fixture = switch ($Scenario) {
         'Compact' { 'fixture' }
         'Offline' { 'fixture' }
+        'CodexSafety' { 'fixture' }
         'Team' { 'team-fixture' }
         'TeamLive' { 'team-live-fixture' }
         'Ranking' { 'ranking-fixture' }
@@ -65,7 +68,7 @@ try {
         }
         if (!$mockReady) { throw 'Timed out waiting for the team mock server.' }
     }
-    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $fixture $data
+    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $fixture $data $Scenario
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the synthetic test vault.' }
 
     $env:CODEX_HOME = Join-Path $data 'default-codex'
@@ -77,7 +80,13 @@ try {
 
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $run 'webview'
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1"
+    if ($Scenario -eq 'Team') {
+        node (Join-Path $PSScriptRoot 'codex-login-smoke.mjs') preload $data
+        if ($LASTEXITCODE) { throw 'Could not prepare mock login for team cancellation.' }
+        $env:NODE_OPTIONS = '--require "' + (Join-Path $data 'qa-login-preload.cjs').Replace('\','/') + '"'
+    }
     $app = Start-Process -FilePath $program -ArgumentList '--data-dir', ('"' + $data + '"') -WindowStyle Hidden -PassThru
+    $env:NODE_OPTIONS = $previousNodeOptions
     $connected = $false
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         if ($app.HasExited) { throw "App exited with code $($app.ExitCode)." }
@@ -95,6 +104,7 @@ try {
     $mode = switch ($Scenario) {
         'Compact' { 'compact' }
         'Offline' { 'desktop' }
+        'CodexSafety' { 'safety' }
         'Team' { 'team' }
         'TeamLive' { 'team-live' }
         'DefaultLogs' { 'empty' }
@@ -106,10 +116,12 @@ try {
         'Update' { 'update' }
         'UpdateLive' { 'update-live' }
     }
-    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $mode $data $endpoint $run $app.Id
+    $clipboardMode = if ($SkipClipboard) { 'skip-clipboard' } else { 'check-clipboard' }
+    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $mode $data $endpoint $run $app.Id $clipboardMode
     if ($LASTEXITCODE -ne 0) { throw "Desktop verification failed in scenario $Scenario." }
     Write-Output $run
 } finally {
+    $env:NODE_OPTIONS = $previousNodeOptions
     if ($null -ne $app -and !$app.HasExited) {
         [void]$app.CloseMainWindow()
         if (!$app.WaitForExit(3000)) { Stop-Process -Id $app.Id -Force }

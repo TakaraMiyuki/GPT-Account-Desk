@@ -4,13 +4,16 @@ mod autostart;
 mod browser;
 mod clipboard;
 mod codex;
+mod codex_proxy;
 mod compact_window;
 mod credential_window;
 mod desktop_switch;
 mod device;
+mod disconnect;
 mod import;
 mod login;
 mod model;
+mod ownership;
 mod prices;
 mod quota;
 mod radar;
@@ -119,11 +122,15 @@ impl AppState {
             .or_else(codex::executable_from_path);
         let path = directory.join("accounts.vault");
         let device_token = directory.join("trusted-device.dat");
-        let current = if path.is_file() && device_token.is_file() {
+        let mut current = if path.is_file() && device_token.is_file() {
             Vault::from_device(&path, &device_token).ok()
         } else {
             None
         };
+        if let Some(vault) = current.as_mut() {
+            // A read-only book still exposes the pending marker for review.
+            let _ = disconnect::recover(vault, &path, &directory.join("codex"));
+        }
         Ok(Self {
             path,
             profiles: directory.join("codex"),
@@ -188,6 +195,7 @@ impl AppState {
                 json!({
                     "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": accounts,
                     "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
+                    "proxyReport": vault.book.settings.codex_proxy.report(),
                     "usageSources": vault.book.usage_sources, "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
                     "team": self.team.view()
                 })
@@ -284,13 +292,27 @@ fn snapshot(state: State<AppState>) -> Result<Value, String> {
     Ok(state.view(&inner))
 }
 
-fn desktop_account<'a>(accounts: &'a [Account], id: &codex::Identity) -> Option<&'a Account> {
+fn desktop_account<'a>(
+    accounts: &'a [Account],
+    id: &codex::Identity,
+) -> Result<Option<&'a Account>, &'static str> {
     let mut matches = accounts
         .iter()
         .filter(|row| row.info.email.eq_ignore_ascii_case(&id.email));
-    let row = matches.next()?;
-    if matches.next().is_some()
-        || row.is_manually_unavailable()
+    let Some(row) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err("邮箱匹配多条记录，请核对后再检测。");
+    }
+    ownership::validate(
+        accounts,
+        row.info.id,
+        id.user_id.as_deref(),
+        id.workspace_id.as_deref(),
+    )?;
+    if row.is_manually_unavailable()
+        || row.pending_disconnect().is_some()
         || row.link.as_ref().is_some_and(|link| {
             !link.email.eq_ignore_ascii_case(&id.email)
                 || matches!(
@@ -299,20 +321,9 @@ fn desktop_account<'a>(accounts: &'a [Account], id: &codex::Identity) -> Option<
                 )
         })
     {
-        return None;
+        return Err("台账中的授权待核对，请先检查账号详情。");
     }
-    for observation in row
-        .desktop
-        .iter()
-        .chain(row.link.iter().map(|link| &link.observation))
-    {
-        if let (Some(known), Some(actual)) = (&observation.user_id, &id.user_id) {
-            if known != actual {
-                return None;
-            }
-        }
-    }
-    Some(row)
+    Ok(Some(row))
 }
 
 #[tauri::command]
@@ -322,33 +333,48 @@ async fn local_codex_identity(
     force: Option<bool>,
 ) -> Result<Option<Value>, String> {
     let _desktop = state.reserve_desktop()?;
-    let (executable, generation) = {
+    let (executable, generation, proxy) = {
         let mut inner = state.guard()?;
-        inner.vault()?;
+        let proxy = inner.vault()?.book.settings.codex_proxy;
         let exe = inner
             .codex_exe
             .clone()
             .ok_or("请先在设置中选择 Codex CLI。")?;
-        (exe, inner.generation)
+        (exe, inner.generation, proxy)
     };
-    let session = codex::local_session(&executable)
-        .await
-        .map_err(|error| error.message())?;
+    let session = codex::local_session(&executable, proxy).await;
     let validate = |inner: &mut Inner| -> Result<(), String> {
-        inner.vault()?;
-        if inner.generation != generation || inner.codex_exe.as_ref() != Some(&executable) {
+        let current_proxy = inner.vault()?.book.settings.codex_proxy;
+        if current_proxy != proxy
+            || inner.generation != generation
+            || inner.codex_exe.as_ref() != Some(&executable)
+        {
             return Err("账号库或 Codex 配置已更改。".into());
         }
         Ok(())
     };
-    let Some((server, identity)) = session else {
-        validate(&mut *state.guard()?)?;
-        return Ok(None);
+    let (server, identity) = match session {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            validate(&mut *state.guard()?)?;
+            return Ok(None);
+        }
+        Err(reason) => {
+            validate(&mut *state.guard()?)?;
+            return Ok(Some(
+                json!({"status": reason.status(), "message": reason.message()}),
+            ));
+        }
     };
+    let mut error = None;
     let target = {
         let mut inner = state.guard()?;
         validate(&mut inner)?;
         desktop_account(&inner.vault()?.book.accounts, &identity)
+            .unwrap_or_else(|reason| {
+                error = Some(reason);
+                None
+            })
             .filter(|row| {
                 force.unwrap_or(false)
                     || row
@@ -358,47 +384,52 @@ async fn local_codex_identity(
             })
             .map(|row| row.info.id)
     };
-    let mut error = None;
+    let mut verified = None;
     if let Some(id) = target {
         let result = codex::desktop_quota(server, &identity).await;
         let mut inner = state.guard()?;
         validate(&mut inner)?;
         let vault = inner.vault()?;
         match result {
-            Ok(mut observation) => {
-                if let Some(current) =
-                    desktop_account(&vault.book.accounts, &identity).filter(|row| {
-                        row.info.id == id
-                            && row.observation().is_none_or(|old| {
-                                old.online_verified_at <= observation.online_verified_at
-                            })
-                    })
-                {
-                    if observation.user_id.is_none() {
-                        observation.user_id =
-                            current.observation().and_then(|old| old.user_id.clone());
-                    }
+            Ok(observation) => {
+                if desktop_account(&vault.book.accounts, &identity)?.is_some_and(|row| {
+                    row.info.id == id
+                        && row.observation().is_none_or(|old| {
+                            old.online_verified_at <= observation.online_verified_at
+                        })
+                }) {
                     let mut book = vault.book.clone();
                     let row = get_account_mut(&mut book.accounts, id)?;
+                    ownership::pin(row, &observation);
                     row.track_observation(&observation);
                     row.desktop = Some(observation);
                     vault.commit(&state.path, book)?;
+                    if identity.user_id.is_some() {
+                        verified = Some(id);
+                    } else {
+                        error = Some(ownership::NO_ID);
+                    }
                     state.team.account_changed();
                     let _ = app.emit("team-changed", ());
                 }
             }
-            Err(codex::Failure::IdentityChanged | codex::Failure::Auth) => {
+            Err(codex::Failure::IdentityChanged) => {
                 // Do not return the initial identity as a verified desktop login.
                 return Ok(Some(json!({
                     "identityChanged": true,
                     "quotaError": codex::Failure::IdentityChanged.message()
                 })));
             }
-            Err(reason) => error = Some(reason.message()),
+            Err(reason) => {
+                return Ok(Some(
+                    json!({"status":reason.status(),"message":reason.message(),
+                    "email":identity.email,"userId":identity.user_id,"quotaError":reason.message(),"verifiedAccount":null}),
+                ));
+            }
         }
     }
     Ok(Some(
-        json!({"email": identity.email, "userId": identity.user_id, "quotaError": error}),
+        json!({"email": identity.email, "userId": identity.user_id, "quotaError": error, "verifiedAccount": verified}),
     ))
 }
 
@@ -416,7 +447,7 @@ async fn unlock(
         if inner.current.is_some() {
             return Ok(json!({"snapshot": state.view(&inner), "warning": null}));
         }
-        let vault = if create && !state.path.exists() {
+        let mut vault = if create && !state.path.exists() {
             let vault = Vault::new(&password)?;
             vault.write(&state.path, &vault.book)?;
             vault
@@ -425,10 +456,15 @@ async fn unlock(
         } else {
             return Err("账号库的状态已变化，请重新打开此窗口。".into());
         };
-        let warning = match remember {
+        let recovery = disconnect::recover(&mut vault, &state.path, &state.profiles).err();
+        let device_warning = match remember {
             Some(true) => vault.remember_device(&state.device_token).err(),
             Some(false) => device::forget(&state.device_token).err(),
             None => None,
+        };
+        let warning = match (recovery, device_warning) {
+            (Some(a), Some(b)) => Some(a + &b),
+            (a, b) => a.or(b),
         };
         inner.current = Some(vault);
         inner.notify_lock = false;
@@ -446,10 +482,10 @@ async fn unlock_device(app: AppHandle) -> Result<Value, String> {
         let mut inner = state.guard()?;
         inner.expire();
         if inner.current.is_none() {
-            inner.current = Some(
-                Vault::from_device(&state.path, &state.device_token)
-                    .map_err(|_| "本机解锁凭据不可用，请输入主密码。")?,
-            );
+            let mut vault = Vault::from_device(&state.path, &state.device_token)
+                .map_err(|_| "本机解锁凭据不可用，请输入主密码。")?;
+            let _ = disconnect::recover(&mut vault, &state.path, &state.profiles);
+            inner.current = Some(vault);
             inner.notify_lock = false;
             inner.generation += 1;
         }
@@ -646,27 +682,26 @@ fn mark_accounts(
     Ok(state.view(&inner))
 }
 
-async fn release_profile(state: &AppState, exe: Option<&Path>, profile: Uuid) -> bool {
+async fn release_profile(
+    state: &AppState,
+    exe: Option<&Path>,
+    profile: Uuid,
+    proxy: codex_proxy::Mode,
+) -> bool {
     let home = state.profile(profile);
-    if !home.is_dir() {
+    if disconnect::absent(&home) {
         return true;
     }
     let Some(exe) = exe else {
         return false;
     };
-    if !fs::canonicalize(&home)
-        .ok()
-        .zip(fs::canonicalize(&state.profiles).ok())
-        .is_some_and(|(resolved, root)| {
-            resolved.parent() == Some(&root) && resolved.file_name() == home.file_name()
-        })
-    {
+    if !disconnect::owned_directory(&state.profiles, &home) {
         return false;
     }
-    if codex::logout(exe, &home).await.is_err() {
+    if codex::logout(exe, &home, proxy).await.is_err() {
         return false;
     }
-    fs::remove_dir_all(home).is_ok()
+    disconnect::clear_local(&state.profiles, &home)
 }
 
 #[tauri::command]
@@ -675,19 +710,26 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         .codex_jobs
         .try_lock()
         .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
-    let (profile, exe) = {
+    let (profile, exe, proxy) = {
         let mut inner = state.guard()?;
         let exe = inner.codex_exe.clone();
         let vault = inner.vault()?;
         let mut book = vault.book.clone();
+        get_account(&book.accounts, id)?.require_stable_link()?;
         let profile = get_account(&book.accounts, id)?
             .link
             .as_ref()
             .map(|link| link.profile);
+        if let Some(profile) = profile {
+            disconnect::ensure_exclusive(&book.accounts, id, profile)?;
+        }
         if profile.is_some() && exe.as_ref().is_none_or(|path| !path.is_file()) {
             return Err("请先恢复 Codex CLI 路径，以便移除此账号的本地授权。".into());
         }
         book.accounts.retain(|row| row.info.id != id);
+        if let Some(ids) = &mut book.settings.auto_refresh_accounts {
+            ids.remove(&id);
+        }
         for source in &mut book.usage_sources {
             if source.account_id == Some(id) {
                 source.account_id = None;
@@ -700,10 +742,10 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         }
         state.team.clear_conflict(id);
         state.team.invalidate();
-        (profile, exe)
+        (profile, exe, vault.book.settings.codex_proxy)
     };
     let warning = match profile {
-        Some(profile) if !release_profile(&state, exe.as_deref(), profile).await => {
+        Some(profile) if !release_profile(&state, exe.as_deref(), profile, proxy).await => {
             Some("记录已删除，但 Codex 本地授权清理失败。")
         }
         _ => None,
@@ -713,11 +755,16 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
 }
 
 #[tauri::command]
-fn save_settings(state: State<AppState>, settings: Settings) -> Result<Value, String> {
+fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<Value, String> {
     settings.validate()?;
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
+    if let Some(ids) = &mut settings.auto_refresh_accounts {
+        let known: std::collections::HashSet<_> =
+            book.accounts.iter().map(|row| row.info.id).collect();
+        ids.retain(|id| known.contains(id));
+    }
     book.settings = settings;
     vault.commit(&state.path, book)?;
     vault.activity();
@@ -1010,7 +1057,7 @@ async fn connect_codex(
         .try_lock()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let pending = Arc::new(login::Attempt::new());
-    let (exe, expected_email, generation, old_profile, browser) = {
+    let (exe, expected_email, generation, old_profile, browser, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
         let exe = inner
@@ -1022,6 +1069,10 @@ async fn connect_codex(
         let vault = inner.vault()?;
         vault.activity();
         let row = get_account(&vault.book.accounts, id)?;
+        row.require_stable_link()?;
+        if let Some(link) = &row.link {
+            disconnect::ensure_exclusive(&vault.book.accounts, id, link.profile)?;
+        }
         if row.is_manually_unavailable() {
             return Err(CODEX_ACCOUNT_UNAVAILABLE.into());
         }
@@ -1042,6 +1093,7 @@ async fn connect_codex(
             generation,
             row.link.as_ref().map(|link| link.profile),
             vault.book.settings.browser.clone(),
+            vault.book.settings.codex_proxy,
         )
     };
     let profile = Uuid::new_v4();
@@ -1050,6 +1102,7 @@ async fn connect_codex(
     let browser = browser.as_str();
     let authorized = codex::authorize(
         &exe,
+        proxy,
         &state.profile(profile),
         &expected_email,
         &pending,
@@ -1063,7 +1116,7 @@ async fn connect_codex(
                 email,
                 generation,
                 browser,
-                Some(url.as_str()),
+                desktop_switch::LoginTarget::Managed(url.as_str()),
             )
             .await;
         }),
@@ -1077,6 +1130,12 @@ async fn connect_codex(
             return Err(LOCKED.into());
         }
         let vault = inner.vault()?;
+        ownership::validate(
+            &vault.book.accounts,
+            id,
+            observation.user_id.as_deref(),
+            observation.workspace_id.as_deref(),
+        )?;
         let mut book = vault.book.clone();
         let row = get_account_mut(&mut book.accounts, id)?;
         if row.is_manually_unavailable() {
@@ -1085,14 +1144,24 @@ async fn connect_codex(
         if !row.info.email.eq_ignore_ascii_case(&expected_email) {
             return Err("授权期间账号邮箱发生变化，请重新连接。".into());
         }
+        if (row.link.is_some() || row.desktop.is_some())
+            && (!matches!(observation.state, ConnectionState::Connected)
+                || observation.identity_unverified)
+        {
+            return Err(
+                "新授权尚未完成身份和额度核验，已保留原连接。请核对工作区和网络后再试。".into(),
+            );
+        }
         if !pending.begin_commit() {
             return Err(login::Error::Cancelled);
         }
+        ownership::pin(row, &observation);
         row.info.review_confirmed = false;
         row.info.tracked_quota = row.tracked_quota();
         row.desktop = None;
         row.link = Some(Link {
             profile,
+            pending_disconnect: None,
             email: expected_email.clone(),
             quota_history: quota::sample(&observation).into_iter().collect(),
             observation,
@@ -1107,7 +1176,7 @@ async fn connect_codex(
     let response = match result {
         Ok(()) => {
             let warning = match old_profile {
-                Some(previous) if !release_profile(&state, Some(&exe), previous).await => {
+                Some(previous) if !release_profile(&state, Some(&exe), previous, proxy).await => {
                     Some("新连接已建立，但旧的本地授权清理失败。")
                 }
                 _ => None,
@@ -1123,7 +1192,7 @@ async fn connect_codex(
             }
             let cleanup = tokio::time::timeout(
                 Duration::from_secs(5),
-                release_profile(&state, Some(&exe), profile),
+                release_profile(&state, Some(&exe), profile, proxy),
             )
             .await
             .unwrap_or(false);
@@ -1148,59 +1217,20 @@ async fn connect_codex(
 }
 
 #[tauri::command]
-async fn disconnect_codex(state: State<'_, AppState>, id: Uuid) -> Result<Value, String> {
-    let _job = state
-        .codex_jobs
-        .try_lock()
-        .map_err(|_| "已有 Codex 操作，请稍候。")?;
-    let (exe, profile, generation) = {
-        let mut inner = state.guard()?;
-        let exe = inner.codex_exe.clone();
-        let generation = inner.generation;
-        let vault = inner.vault()?;
-        let row = get_account(&vault.book.accounts, id)?;
-        let profile = row.link.as_ref().ok_or("这个账号尚未连接。")?.profile;
-        (exe, profile, generation)
-    };
-    if !release_profile(&state, exe.as_deref(), profile).await {
-        return Err("未能清除本地授权，请确认 Codex CLI 可用后重试。".into());
-    }
-    let mut inner = state.guard()?;
-    inner.expire();
-    if inner.generation != generation {
-        return Err(LOCKED.into());
-    }
-    let vault = inner.vault()?;
-    let mut book = vault.book.clone();
-    let row = get_account_mut(&mut book.accounts, id)?;
-    row.info.tracked_quota = row.tracked_quota();
-    row.link = None;
-    row.desktop = None;
-    row.info.review_confirmed = false;
-    vault.commit(&state.path, book)?;
-    state.team.account_changed();
-    vault.activity();
-    Ok(state.view(&inner))
-}
-
-#[tauri::command]
 async fn refresh_accounts(
     state: State<'_, AppState>,
     ids: Option<Vec<Uuid>>,
     automatic: Option<bool>,
 ) -> Result<Value, String> {
+    let automatic = automatic.unwrap_or(false);
     let _job = state
         .codex_jobs
         .try_lock()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
-    let (exe, connections, generation) = {
+    let (exe, connections, generation, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
-        let exe = inner
-            .codex_exe
-            .clone()
-            .filter(|path| path.is_file())
-            .ok_or("请先在设置中选择 Codex CLI。")?;
+        let exe = inner.codex_exe.clone();
         let generation = inner.generation;
         let vault = inner.vault()?;
         let requested = ids.map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>());
@@ -1209,9 +1239,13 @@ async fn refresh_accounts(
             .book
             .accounts
             .iter()
+            .filter(|row| !automatic || vault.book.settings.refresh_selected(row.info.id))
             .filter(|row| !row.is_manually_unavailable())
             .filter_map(|row| {
                 let link = row.link.as_ref()?;
+                if link.pending_disconnect.is_some() {
+                    return None;
+                }
                 if requested
                     .as_ref()
                     .is_some_and(|ids| !ids.contains(&row.info.id))
@@ -1220,7 +1254,7 @@ async fn refresh_accounts(
                 }
                 if !codex::refresh_allowed(
                     &link.observation,
-                    automatic.unwrap_or(false),
+                    automatic,
                     time,
                     vault.book.settings.auto_refresh_minutes,
                 ) {
@@ -1229,7 +1263,18 @@ async fn refresh_accounts(
                 Some((row.info.id, row.info.email.clone(), link.clone()))
             })
             .collect::<Vec<_>>();
-        (exe, connections, generation)
+        if connections.is_empty() {
+            return Ok(state.view(&inner));
+        }
+        let exe = exe
+            .filter(|path| path.is_file())
+            .ok_or("请先在设置中选择 Codex CLI。")?;
+        (
+            exe,
+            connections,
+            generation,
+            vault.book.settings.codex_proxy,
+        )
     };
     let mut connections = connections.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
@@ -1240,11 +1285,46 @@ async fn refresh_accounts(
             let Some((id, email, link)) = connections.next() else {
                 break;
             };
+            // Do not launch an excluded or changed profile from an older queue.
+            {
+                let mut inner = state.guard()?;
+                inner.expire();
+                if inner.generation != generation {
+                    return Err(LOCKED.into());
+                }
+                let book = &inner.vault()?.book;
+                let settings = &book.settings;
+                if settings.codex_proxy != proxy
+                    || (automatic
+                        && (!settings.refresh_selected(id)
+                            || !codex::refresh_allowed(
+                                &link.observation,
+                                true,
+                                now(),
+                                settings.auto_refresh_minutes,
+                            )))
+                {
+                    continue;
+                }
+                if !book.accounts.iter().any(|row| {
+                    row.info.id == id
+                        && !row.is_manually_unavailable()
+                        && row.info.email.eq_ignore_ascii_case(&email)
+                        && row.pending_disconnect().is_none()
+                        && row
+                            .link
+                            .as_ref()
+                            .is_some_and(|current| current.profile == link.profile)
+                }) {
+                    continue;
+                }
+            }
             let exe = exe.clone();
             let profile_home = state.profile(link.profile);
             tasks.spawn(async move {
                 let observation = codex::check(
                     &exe,
+                    proxy,
                     &profile_home,
                     &link.email,
                     &link.observation,
@@ -1259,7 +1339,6 @@ async fn refresh_accounts(
         };
         let (id, email, profile, observation) = result.map_err(|_| "Codex 检查进程中断。")?;
         let rejected = matches!(observation.state, ConnectionState::Reauth);
-        results.insert(id, (email, profile, observation));
         let mut inner = state.guard()?;
         inner.expire();
         if inner.generation != generation {
@@ -1268,7 +1347,15 @@ async fn refresh_accounts(
         // A later lock discards the rest of this batch. Persist a confirmed
         // rejection now, while the original vault session is still valid.
         if rejected {
-            commit_refresh_results(&state, inner.vault()?, std::mem::take(&mut results))?;
+            // Keep other successes in one batch so a rejection cannot split
+            // simultaneous observations of a duplicate, previously unknown ID.
+            commit_refresh_results(
+                &state,
+                inner.vault()?,
+                HashMap::from([(id, (email, profile, observation))]),
+            )?;
+        } else {
+            results.insert(id, (email, profile, observation));
         }
     }
     let mut inner = state.guard()?;
@@ -1287,6 +1374,14 @@ fn commit_refresh_results(
 ) -> Result<(), String> {
     if !results.is_empty() {
         let mut book = vault.book.clone();
+        let mut counts = HashMap::<String, usize>::new();
+        for (_, _, observation) in results.values() {
+            if matches!(observation.state, ConnectionState::Connected) {
+                if let Some(user) = &observation.user_id {
+                    *counts.entry(user.clone()).or_default() += 1;
+                }
+            }
+        }
         for row in &mut book.accounts {
             let Some((email, profile, observation)) = results.remove(&row.info.id) else {
                 continue;
@@ -1294,10 +1389,36 @@ fn commit_refresh_results(
             if row.is_manually_unavailable() || !row.info.email.eq_ignore_ascii_case(&email) {
                 continue;
             }
-            if row.link.as_ref().is_none_or(|link| link.profile != profile) {
+            if row
+                .link
+                .as_ref()
+                .is_none_or(|link| link.profile != profile || link.pending_disconnect.is_some())
+            {
                 continue;
             }
-            row.track_observation(&observation);
+            if matches!(observation.state, ConnectionState::Connected) {
+                let user = observation.user_id.as_deref();
+                let validation = if user.is_some_and(|id| counts.get(id).copied().unwrap_or(0) > 1)
+                {
+                    Err(ownership::DUPLICATE)
+                } else {
+                    ownership::validate(
+                        &vault.book.accounts,
+                        row.info.id,
+                        user,
+                        observation.workspace_id.as_deref(),
+                    )
+                };
+                if let Err(reason) = validation {
+                    let old = &mut row.link.as_mut().unwrap().observation;
+                    old.checked_at = observation.checked_at;
+                    old.detail = Some(reason.into());
+                    old.state = ConnectionState::IdentityMismatch;
+                    continue;
+                }
+                ownership::pin(row, &observation);
+                row.track_observation(&observation);
+            }
             if let Some(link) = row.link.as_mut() {
                 if let Some(sample) = quota::sample(&observation) {
                     if link
@@ -1447,7 +1568,7 @@ fn main() {
             updater::open_update_page,
             usage_commands::local_usage,
             usage_commands::account_usage_totals,
-            disconnect_codex,
+            disconnect::disconnect_codex,
             refresh_accounts,
             team::usage::mark_team_usage,
             team::invites::create_team_invite,

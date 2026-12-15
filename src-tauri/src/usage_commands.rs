@@ -1,6 +1,6 @@
 use crate::{
     get_account,
-    model::{Account, Book, ConnectionState, Link},
+    model::{Account, Book, Link},
     usage, AppState, LOCKED,
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,8 @@ pub struct Cache {
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Sources {
+    // Invalidate caches that used the last observed identity or folder fallback.
+    ownership_version: u8,
     selected: Vec<usage::Source>,
     profiles: Vec<(Uuid, Uuid)>,
     identities: usage::Identities,
@@ -31,6 +33,7 @@ impl Sources {
             .collect::<Vec<_>>();
         profiles.sort_unstable();
         Self {
+            ownership_version: 2,
             selected: book.usage_sources.clone(),
             profiles,
             identities: known_identities(&book.accounts),
@@ -47,8 +50,7 @@ struct StoredUsage {
 
 fn linked_account(row: &Account) -> Option<&Link> {
     row.link.as_ref().filter(|link| {
-        row.info.email.eq_ignore_ascii_case(&link.email)
-            && !matches!(link.observation.state, ConnectionState::IdentityMismatch)
+        link.pending_disconnect.is_none() && row.info.email.eq_ignore_ascii_case(&link.email)
     })
 }
 
@@ -193,17 +195,54 @@ pub fn remove_usage_source(state: State<AppState>, id: Uuid) -> Result<Value, St
 fn known_identities(accounts: &[Account]) -> usage::Identities {
     let mut result = usage::Identities::new();
     for row in accounts {
-        if row.link.is_some() && linked_account(row).is_none() {
-            continue;
-        }
-        if let Some(user_id) = row.observation().and_then(|value| value.user_id.as_ref()) {
+        if let Some(owner) = &row.owner {
             result
-                .entry(user_id.clone())
+                .entry(owner.user_id.clone())
                 .and_modify(|current| *current = None)
-                .or_insert(Some(row.info.id));
+                .or_insert(Some((row.info.id, owner.workspace_id.clone())));
         }
     }
     result
+}
+
+#[test]
+fn encrypted_owner_survives_quarantine_and_duplicate_owners_are_ambiguous() {
+    let (mut rows, _) = crate::import::plan(
+        "one@example.com----example----\ntwo@example.com----example----",
+        &[],
+        &Default::default(),
+    )
+    .unwrap();
+    let id = rows[0].info.id;
+    let observation = serde_json::from_value(serde_json::json!({
+        "state":"connected","email":rows[0].info.email,"checkedAt":1,"onlineVerifiedAt":1,"userId":"first","workspaceId":"one"
+    })).unwrap();
+    crate::ownership::pin(&mut rows[0], &observation);
+    assert!(
+        crate::ownership::validate(&rows, rows[1].info.id, Some("first"), Some("one")).is_err()
+    );
+    let mut changed = observation;
+    changed.user_id = Some("other".into());
+    crate::ownership::pin(&mut rows[0], &changed);
+    assert_eq!(
+        known_identities(&rows)["first"],
+        Some((id, Some("one".to_owned())))
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let mut vault = crate::Vault::new("synthetic-owner").unwrap();
+    vault.book.accounts = rows;
+    let path = directory.path().join("vault");
+    vault.write(&path, &vault.book).unwrap();
+    let mut rows = crate::Vault::from_file(&path, "synthetic-owner")
+        .unwrap()
+        .book
+        .accounts;
+    assert_eq!(
+        known_identities(&rows)["first"],
+        Some((id, Some("one".to_owned())))
+    );
+    rows[1].owner = rows[0].owner.clone();
+    assert_eq!(known_identities(&rows)["first"], None);
 }
 
 #[derive(Clone, Copy, Deserialize)]

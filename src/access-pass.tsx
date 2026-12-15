@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { ArrowUpRight, ChevronLeft, ChevronRight, Fingerprint, PictureInPicture2, RotateCw } from 'lucide-react';
 import { accountValue } from './account-value';
 import { QuotaMeter } from './quota-ui';
-import { planGroup, plans, type Account } from './domain';
+import { desktopSwitchBlock, planGroup, plans, type Account } from './domain';
 
 type Gesture = {pointer: number; startX: number; startY: number; moved: boolean};
 function atDropZone(x: number, y: number) {
@@ -194,8 +194,8 @@ export function AccessPass({accounts = [], now = 0, onOpen, onSwitch, switchBusy
             </span>
           </span>
         </button>
-        {flipped && account && onSwitch && <button className="pass-switch" type="button" disabled={switchBusy || !account.hasPassword}
-          title={account.hasPassword?'自动切换 Codex 账号':'请先保存登录密码'} onClick={()=>onSwitch(account.id)}>快捷切换账号 <ArrowUpRight size={13}/></button>}
+        {flipped && account && onSwitch && <button className="pass-switch" type="button" disabled={switchBusy || !!desktopSwitchBlock(account)}
+          title={desktopSwitchBlock(account) ?? '自动切换 Codex 账号'} onClick={()=>onSwitch(account.id)}>快捷切换账号 <ArrowUpRight size={13}/></button>}
       </div>
     </div>
     <div className="exhibit-controls">

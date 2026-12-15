@@ -10,8 +10,8 @@ export function usageSummary(team: TeamView, remoteId?: string): Account['teamUs
   const others = names.filter((_, i) => rows[i].userId !== team.userId).join('、');
   const detail = rows.map((row, i) => names[i] + ' · ' + formatDate(row.markedAt, true)).join('，');
   return {
-    label: (rows.length === 1 ? names[0] : rows.length + ' 人') + (team.connected ? '使用中' : '曾标记使用'),
-    detail: (team.connected ? '登录意向' : '离线缓存') + ' · ' + detail,
+    label: (rows.length === 1 ? names[0] : rows.length + ' 人') + (team.connected ? ' · 上次选择' : ' · 曾选择'),
+    detail: (team.connected ? '登录标记' : '离线缓存') + ' · ' + detail + '。当前在线和任务状态未知。',
     others,
   };
 }
@@ -28,7 +28,7 @@ export function withTeamUsage(accounts: Account[], team: TeamView): Account[] {
     // Manual usage links coordinate switches only. Never derive a quota from one.
     const id = account.team?.remoteId ?? account.teamUsageId;
     const report = id && reports.get(id);
-    if (!report || !report.quota || !report.onlineVerifiedAt ||
+    if (account.pendingDisconnect || !report || !report.quota || !report.onlineVerifiedAt ||
         report.state === 'identityMismatch' || account.observed?.state === 'identityMismatch' ||
         (account.linkedEmail && account.linkedEmail.toLowerCase() !== account.email.toLowerCase()) ||
         team.conflicts.some(item => item.localId === account.id) ||
@@ -58,6 +58,6 @@ export function UsageBadge({usage}: {usage?: Account['teamUsage']}) {
 export function UsageWarning({account}: {account: Account}) {
   const usage = account.teamUsage;
   return usage?.others ? <p className="team-usage-warning" role="status">
-    该账号可能正在被使用，是否切换？<br/><small>{usage.detail}</small>
+    其他成员曾选择此账号，请核对后再继续。<br/><small>{usage.detail}</small>
   </p> : null;
 }

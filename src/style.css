@@ -227,6 +227,14 @@ tbody tr:last-child td { border-bottom: none; }
 .update-notes p { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; }
 .update-progress { display: flex; align-items: center; gap: 9px; padding: 18px; }
 .path-info { display: grid; gap: 5px; min-width: 0; }
+.proxy-report { margin: 8px 0; padding: 12px; border-radius: 10px; background: color-mix(in srgb, currentColor 4%, transparent); font-size: 12px; line-height: 1.5; }
+.proxy-report .settings-help { padding-top: 0; }
+.refresh-scope { font-size: 13px; padding: 4px 0 10px; }
+.refresh-scope small { color: var(--muted); }
+.refresh-scope [role=group] { margin-top: 8px; max-height: 190px; overflow: auto; padding: 4px 8px; background: color-mix(in srgb, currentColor 4%, transparent); border-radius: 10px; }
+.refresh-scope label { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; cursor: pointer; min-height: 32px; font-size: 12px; }
+.refresh-scope label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.refresh-scope input { accent-color: var(--accent); }
 .path-info small { font-size: 11px; overflow-wrap: anywhere; color: #66796e; }
 
 .gate { display: grid; grid-template-columns: minmax(225px, .86fr) minmax(410px, 1fr); min-height: 100vh; background: #fafbf6; }

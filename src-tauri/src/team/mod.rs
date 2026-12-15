@@ -1136,7 +1136,11 @@ impl TeamSync {
                         .as_ref()
                         .is_none_or(|link| link.email.eq_ignore_ascii_case(&account.info.email))
                 })
-                .filter(|value| value.checked_at > 0)
+                .filter(|value| {
+                    value.checked_at > 0
+                        && !value.identity_unverified
+                        && !matches!(value.state, model::ConnectionState::IdentityMismatch)
+                })
                 .map(|value| ObservationUpload {
                     account_id: remote_id.clone(),
                     observed_at: value.checked_at as i64,

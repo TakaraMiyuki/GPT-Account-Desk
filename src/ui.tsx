@@ -10,7 +10,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage,
-  manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
+  desktopSwitchBlock, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
 import { AccessPass } from './access-pass';
@@ -49,7 +49,9 @@ export function RebindPill({account}: {account: Account}) {
 }
 
 export function ConnectionPill({account}: {account: Account}) {
+  if (account.pendingDisconnect) return <Pill tone="warm">断开待核对</Pill>;
   const status = connectionState(account);
+  if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm">身份待核对</Pill>;
   if (status !== 'reauth' && (account.teamQuotaSource || (!account.linkProfile && status))) {
     return <span className="plain-indicator"><i />{account.teamQuotaSource ? '团队额度' : '本机额度'}</span>;
   }
@@ -360,8 +362,8 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
         {account.teamUsage && <p className="login-progress">{account.teamUsage.label} · {account.teamUsage.detail}</p>}
         {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
         <div className="connection-actions">
-          <Button kind="primary" disabled={busyAny || !account.hasPassword} onClick={switchDesktop}
-            title={account.hasPassword ? '切换已打开的 Windows Codex 客户端账号' : '请先保存登录密码'}>
+          <Button kind="primary" disabled={busyAny || !!desktopSwitchBlock(account)} onClick={switchDesktop}
+            title={desktopSwitchBlock(account) ?? '切换已打开的 Windows Codex 客户端账号'}>
             <Code2 size={15}/> 自动切换 Codex 账号
           </Button>
         </div>
@@ -371,6 +373,12 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
       <article className="dossier-record">
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
         <div className="connection-panel">
+          {account.pendingDisconnect ? <>
+            <ConnectionPill account={account}/>
+            <p className="connection-note">{busy === 'disconnect' ? '正在断开，已暂停检查。' :
+              '尚未确认注销结果，已暂停检查。请先核对授权状态，再清理这个账号的本地关联。'}</p>
+            <Button disabled={busyAny} onClick={disconnect}><Unlink size={16}/> 清理本地关联</Button>
+          </> : <>
           <div className="connection-title"><ConnectionPill account={account}/>
             {observation && <span>{stationTime(observation.checkedAt)}</span>}</div>
           {unavailable ? <p className="connection-note">账号已手动标记为不可用。可在下方「确认可用」后恢复 Codex 连接和额度检查。</p>
@@ -405,6 +413,7 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
             {account.linkProfile && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>
+          </>}
         </div>
       </div>
       <ResetCard account={account} now={quotaNow}/>
@@ -513,8 +522,13 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
   {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; teamCard: ReactNode; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
-  const changed = Object.keys(settings).some(key => settings[key as keyof Settings] !== book.settings[key as keyof Settings]);
-  const select = (label: string, field: keyof Settings, choices: [number, string][]) => (
+  const proxy = book.proxyReport;
+  const proxySource = {process: '启动环境', user: 'Windows 用户环境', off: '已关闭传递'}[proxy.source];
+  const variables = (names: string[] | null) => names === null ? '无法读取' : names.join('、') || '未设置';
+  const changed = Object.keys(settings).some(key => JSON.stringify(settings[key as keyof Settings]) !== JSON.stringify(book.settings[key as keyof Settings]));
+  const selection = settings.autoRefreshAccounts;
+  const selectable = book.accounts.filter(row => row.linkProfile || selection?.includes(row.id));
+  const select = (label: string, field: 'lockMinutes' | 'autoRefreshMinutes' | 'reviewDays', choices: [number, string][]) => (
     <label className="settings-row"><span>{label}</span><span className="select-wrap">
       <select aria-label={label} value={settings[field]} onChange={event => setSettings({...settings, [field]: Number(event.target.value)})}>
         {choices.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
@@ -540,6 +554,29 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
     <section id="pref-1" className="settings-card" aria-label="锁定与刷新"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><h3>锁定与刷新</h3></div>
       {select('闲置后自动锁定', 'lockMinutes', [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [30, '30 分钟'], [0, '永不']])}
       {select('Codex 自动刷新', 'autoRefreshMinutes', [[5, '每 5 分钟'], [10, '每 10 分钟'], [0, '关闭']])}
+      <label className="settings-row">
+        <span className="path-info"><strong>后台检查范围</strong><small>仅限已连接的本机托管账号。手动刷新不受范围限制。</small></span>
+        <span className="select-wrap"><select aria-label="后台检查范围" disabled={!!busy}
+          value={selection === null ? 'all' : 'selected'}
+          onChange={event => setSettings({...settings, autoRefreshAccounts: event.target.value === 'all' ? null : book.settings.autoRefreshAccounts ?? []})}>
+          <option value="all">全部已连接账号</option><option value="selected">仅指定账号</option>
+        </select><ChevronDown size={14}/></span>
+      </label>
+      {selection !== null && <div className="refresh-scope">
+        <small role="status">{selection.length ? `已选择 ${selection.length} 个账号` : '未选择账号，后台检查为零。'}
+          {!settings.autoRefreshMinutes && ' 当前已关闭自动刷新。'}</small>
+        {selectable.length > 0 && <div role="group" aria-label="指定后台检查账号">
+          {selectable.map(row => <label key={row.id}>
+            <input type="checkbox" disabled={!!busy} checked={selection.includes(row.id)}
+              onChange={e => setSettings({...settings, autoRefreshAccounts: e.target.checked ?
+                [...selection, row.id].sort() : selection.filter(id => id !== row.id)})}/>
+            <span title={row.email}>{row.number} · {row.email}</span>
+            <small>{row.pendingDisconnect ? '断开待核对' : isManuallyUnavailable(row) ? '已停用' :
+              row.observed?.state === 'reauth' || row.observed?.state === 'identityMismatch' ? '已暂停' :
+              row.linkProfile ? '' : '未连接'}</small>
+          </label>)}
+        </div>}
+      </div>}
       <div className="settings-row"><span className="path-info"><strong>信任此设备，记住主密码</strong>
         <small>同一 Windows 用户重新打开应用时自动解锁。</small></span>
         <Button disabled={!!busy} onClick={() => trust(!book.deviceTrusted)}>{book.deviceTrusted ? '撤销信任' : '信任此设备'}</Button></div>
@@ -560,7 +597,30 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
           <option value="chrome">Google Chrome</option>
           <option value="brave">Brave</option>
         </select><ChevronDown size={14}/></span></label>
-      {settings.browser !== book.settings.browser && <div className="settings-actions">
+      <label className="settings-row">
+        <span className="path-info"><strong>Codex 代理变量</strong>
+          <small>仅影响本应用下次启动的 Codex CLI。自动模式在启动环境整组缺失时读取 Windows 用户设置。</small>
+        </span>
+        <span className="select-wrap"><select aria-label="Codex 代理变量" value={settings.codexProxy} disabled={!!busy}
+          onChange={event => setSettings({...settings, codexProxy: event.target.value as Settings['codexProxy']})}>
+          <option value="auto">自动补齐</option>
+          <option value="process">仅启动环境</option>
+          <option value="user">仅用户环境</option>
+          <option value="off">不传代理变量</option>
+        </select><ChevronDown size={14}/></span>
+      </label>
+      <div className="proxy-report path-info">
+        <strong>当前来源 · {proxySource}</strong>
+        <small>{variables(proxy.effective)}</small>
+        <small>{proxy.matchesUser === null ? '无法核对 Windows 用户环境。' :
+          proxy.matchesUser ? '启动环境与用户环境一致。' : proxy.source === 'user' ? '启动环境与用户环境不同，已整组采用用户设置。' :
+          proxy.source === 'off' ? '已关闭代理变量传递。' : '启动环境与用户环境不同。请核对启动参数，环境更新后可重新打开应用。'}</small>
+        <details className="settings-help"><summary>查看变量来源</summary>
+          <p>启动环境 · {variables(proxy.process)}<br/>用户环境 · {variables(proxy.user)}</p>
+          <p>仅列出非空变量名。代理与绕行规则来自同一组设置。实际网络路径还取决于 CLI 自身配置和系统代理。</p>
+        </details>
+      </div>
+      {(settings.browser !== book.settings.browser || settings.codexProxy !== book.settings.codexProxy) && <div className="settings-actions">
         <Button kind="primary" disabled={!!busy} onClick={() => void onSave(settings)}><Check size={16}/> 保存所有设置</Button>
       </div>}
       <details className="settings-help"><summary>如何连接账号</summary><p>找到 Codex CLI 后，在账号详情中点「连接 Codex」，再使用该账号的邮箱完成浏览器授权。</p></details>

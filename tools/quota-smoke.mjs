@@ -30,7 +30,7 @@ async function fixture() {
       const root = join(data, 'codex', profile);
       await mkdir(root, {recursive:true});
       await writeFile(join(root,'package.json'), JSON.stringify({type:'commonjs'}));
-      await writeFile(join(root,'fixture.json'), JSON.stringify({...settings,
+      await writeFile(join(root,'fixture.json'), JSON.stringify({...settings, index,
         resetsAt: now + 2 * 3600 + 900, resetsWeek: now + 3 * 86400, expires: now + 4 * 86400}));
       await writeFile(join(root,'app-server'), String.raw`
 const fs = require('node:fs');
@@ -39,7 +39,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const {id, method} = JSON.parse(line);
   if (!id) return;
   let result = {};
-  if (method === 'account/read') result = {account: {type:'chatgpt',email:scenario.email,planType:scenario.manualPlan}};
+  if (method === 'account/read') result = {account: {type:'chatgpt',email:scenario.email,planType:scenario.manualPlan},
+    userId:'user_fixture_'+scenario.index};
   if (method === 'account/rateLimits/read') {
     const network = fs.existsSync('simulate-offline') ? '503 Service Unavailable' : scenario.network;
     if (network) {

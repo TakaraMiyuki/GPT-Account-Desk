@@ -31,9 +31,15 @@ import('node:fs').then(async fs => {
     if (method === 'account/login/cancel') clearInterval(loginTimer);
     let result = {};
     if (method === 'account/read') {
-      result = {account:{type:'chatgpt',email:fs.readFileSync('complete-login.txt','utf8'),planType:'plus'}};
+      const email=fs.readFileSync('complete-login.txt','utf8');
+      result = {account:{type:'chatgpt',email,planType:'plus'},userId:email==='atlas@example.com'?'user_fixture_0':email.split('@')[0]};
     }
     if (method === 'account/rateLimits/read') {
+      if(fs.existsSync('reject-replacement')) {
+        console.log(JSON.stringify({id,error:{code:-32603,message:'refresh_token_invalidated'}}));
+        return;
+      }
+      if(fs.existsSync('switch-after-quota')) fs.writeFileSync('complete-login.txt','other@example.com');
       result = {rateLimits:{limitId:'codex',planType:'plus',primary:{usedPercent:10,windowDurationMins:300}}};
     }
     console.log(JSON.stringify({id,result}));
@@ -181,6 +187,21 @@ const linkedProfile = await waitForRequest();
 await writeFile(join(linkedProfile,'complete-login.txt'),'haven@example.com');
 await details.getByText('已绑定 Codex 账号，请查看额度与连接状态。',{exact:true}).waitFor();
 await details.getByText('已连接',{exact:true}).waitFor();
+
+// Keep the successful fixture out of the list of new attempts.
+accounts.push((await readdir(profileRoot)).find(name=>join(profileRoot,name)===linkedProfile));
+for (const [flag,notice] of [['reject-replacement',/拒绝刷新授权/],['switch-after-quota',/登录已变化/]]) {
+  await automatic.click();
+  const attempt = await waitForRequest();
+  await writeFile(join(attempt,flag),'1');
+  await writeFile(join(attempt,'complete-login.txt'),'haven@example.com');
+  await details.getByText(notice).waitFor();
+  const current = await page.evaluate(async id=>
+    (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.id===id).linkProfile, havenId);
+  assert.equal(join(profileRoot,current),linkedProfile);
+  assert.deepEqual((await readdir(profileRoot)).filter(name=>name!=='simulate-automatic-login').sort(),accounts.sort());
+}
+console.log('PASS: rejected and changed replacement authorizations preserve the original profile');
 
 console.log('PASS: unavailable accounts reject CLI login and cancel pending authorization, manual and automatic login cancellation, identity checks');
 process.exit(0);

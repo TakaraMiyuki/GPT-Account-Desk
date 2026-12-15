@@ -312,7 +312,7 @@ export function TeamPage({view, accounts = [], now, busy, refresh, test, openSet
     {ready && <div className="team-board">
       <section className="team-panel team-shared" aria-label="共享账号">
         <div className="team-panel-heading"><div><h2>共享账号 <span>{team.accounts.length}</span></h2>
-          <p>{team.usageSupported ? '登录标记保留到成员下次切换，实际使用情况可能已变化。' : '查看套餐、连接状态和额度。'}</p></div></div>
+          <p>{team.usageSupported ? '登录标记只记录上一次上报的选择，无法判断成员现在是否在线或正在运行任务。' : '查看套餐、连接状态和额度。'}</p></div></div>
         {team.accounts.length
           ? <ul className="team-account-list">{team.accounts.map(account =>
             <TeamAccountRow key={account.remoteId} team={team} account={account} numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}
@@ -477,7 +477,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
 
     {consentRequired && <div className="team-consent">
       <p role="alert">{shareAll ? '将共享未排除账号的掩码标签、套餐、状态和额度。' : '本机账号不会上传。'}
-        {shareUsage && '确认登录时会同步登录标记。'}{sending ? '完整凭据将加密上传。' : '不会发送完整凭据。'}</p>
+        {shareUsage && '绑定成功或桌面邮箱核对完成后同步登录标记。'}{sending ? '完整凭据将加密上传。' : '不会发送完整凭据。'}</p>
       <label className="checkbox-text"><input type="checkbox" checked={consent} disabled={working}
         onChange={event => setConsent(event.target.checked)}/>我已阅读并同意上述共享范围</label>
     </div>}

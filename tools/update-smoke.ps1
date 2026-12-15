@@ -2,7 +2,8 @@
 param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)][int]$Port = 19751,
-    [switch]$SimulateFailure
+    [switch]$SimulateFailure,
+    [ValidateSet('Inherited','Missing','Override','Empty')][string]$ProxyCase
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,8 +36,24 @@ $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --re
 $env:CODEX_HOME = Join-Path $run 'codex'
 $env:ACCOUNT_DESK_UPDATE_STAGE = $stage
 $helper = $null
+$proxyBefore = @{}
 
 try {
+    if ($ProxyCase) {
+        foreach ($name in 'HTTPS_PROXY','ALL_PROXY','NO_PROXY','HTTP_PROXY') {
+            $proxyBefore[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($ProxyCase -ne 'Inherited') {
+                [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
+            }
+        }
+        if ($ProxyCase -eq 'Override') {
+            $env:HTTPS_PROXY = 'http://127.0.0.1:1'
+            $env:NO_PROXY = 'localhost,127.0.0.1'
+        } elseif ($ProxyCase -eq 'Empty') {
+            [Environment]::SetEnvironmentVariable('HTTPS_PROXY', '', 'Process')
+            if ($null -eq [Environment]::GetEnvironmentVariable('HTTPS_PROXY','Process')) { throw 'Empty tests require .NET 9 or newer.' }
+        }
+    }
     $old = Start-Process -FilePath $clientPath -ArgumentList '--data-dir', ('"' + $data + '"') -WindowStyle Hidden -PassThru
     $ready = $false
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
@@ -80,6 +97,10 @@ try {
         Start-Sleep -Milliseconds 250
     }
     if (!$ready) { throw 'The restarted WebView was not found.' }
+    if ($ProxyCase) {
+        node (Join-Path $PSScriptRoot 'update-proxy-smoke.mjs') $data $Port $ProxyCase
+        if ($LASTEXITCODE) { throw 'Proxy verification failed on the replacement client.' }
+    }
     if ($SimulateFailure) {
         if ((Get-FileHash -LiteralPath $clientPath).Hash -ne (Get-FileHash -LiteralPath $source).Hash -or
             (Get-FileHash -LiteralPath (Join-Path $install 'WebView2Loader.dll')).Hash -ne (Get-FileHash -LiteralPath $dllSource).Hash) {
@@ -91,6 +112,13 @@ try {
     }
     Write-Output $run
 } finally {
+    foreach ($name in $proxyBefore.Keys) {
+        if ($null -eq $proxyBefore[$name]) {
+            [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $proxyBefore[$name], 'Process')
+        }
+    }
     if ($helper -and !$helper.HasExited) { Stop-Process -Id $helper.Id -Force }
     Get-Process -Name 'Existing Account Desk' -ErrorAction SilentlyContinue |
         Where-Object Path -eq $clientPath | Stop-Process -Force

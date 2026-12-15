@@ -65,6 +65,10 @@ pub struct Observation {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub identity_unverified: bool,
     pub plan: Option<String>,
     pub detail: Option<String>,
     #[serde(default)]
@@ -76,6 +80,9 @@ pub struct Observation {
 pub struct Link {
     pub profile: Uuid,
     pub email: String,
+    // Paired with the owning account ID and profile in the encrypted book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_disconnect: Option<Uuid>,
     pub observation: Observation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::usage::AccountUsage>,
@@ -123,6 +130,9 @@ pub struct Account {
     pub link: Option<Link>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<Observation>,
+    // Local-only anchor for historical usage. Never inferred from team marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::ownership::Owner>,
 }
 
 impl Availability {
@@ -149,6 +159,11 @@ pub struct Settings {
     pub lock_minutes: u16,
     pub review_days: u16,
     pub auto_refresh_minutes: u16,
+    // Missing/null preserves prior behavior. An empty set means no targets.
+    #[serde(default)]
+    pub auto_refresh_accounts: Option<std::collections::BTreeSet<Uuid>>,
+    #[serde(default)]
+    pub codex_proxy: crate::codex_proxy::Mode,
     #[serde(default = "default_browser_setting")]
     pub browser: String,
 }
@@ -163,6 +178,8 @@ impl Default for Settings {
             lock_minutes: 5,
             review_days: 30,
             auto_refresh_minutes: 5,
+            auto_refresh_accounts: None,
+            codex_proxy: Default::default(),
             browser: default_browser_setting(),
         }
     }
@@ -267,16 +284,31 @@ pub struct AccountView<'a> {
     pub observed: Option<&'a Observation>,
     pub linked_email: Option<&'a str>,
     pub link_profile: Option<Uuid>,
+    pub pending_disconnect: Option<Uuid>,
     pub quota_history: &'a [crate::quota::QuotaSample],
     pub quota_consumption: Option<crate::quota::QuotaConsumption>,
 }
 
 impl Account {
+    pub fn pending_disconnect(&self) -> Option<Uuid> {
+        self.link.as_ref()?.pending_disconnect
+    }
+
+    pub fn require_stable_link(&self) -> Result<(), String> {
+        if self.pending_disconnect().is_some() {
+            return Err("此账号的断开操作尚未完成，请先在详情中核对。".into());
+        }
+        Ok(())
+    }
+
     pub fn is_manually_unavailable(&self) -> bool {
         matches!(self.info.availability, Availability::Unavailable)
     }
 
     pub fn observation(&self) -> Option<&Observation> {
+        if self.pending_disconnect().is_some() {
+            return None;
+        }
         let managed = self.link.as_ref().map(|link| &link.observation);
         let desktop = self.desktop.as_ref().filter(|value| {
             value
@@ -289,7 +321,8 @@ impl Account {
                 if !matches!(
                     link.state,
                     ConnectionState::IdentityMismatch | ConnectionState::Reauth
-                ) && local.online_verified_at > link.online_verified_at =>
+                ) && local.online_verified_at > link.online_verified_at
+                    && local.checked_at >= link.checked_at =>
             {
                 Some(local)
             }
@@ -338,6 +371,7 @@ impl Account {
             observed: self.observation(),
             linked_email: self.link.as_ref().map(|link| link.email.as_str()),
             link_profile: self.link.as_ref().map(|link| link.profile),
+            pending_disconnect: self.pending_disconnect(),
             quota_history: self
                 .link
                 .as_ref()
@@ -539,6 +573,7 @@ impl AccountInput {
             .filter(|account| account.info.email.eq_ignore_ascii_case(&email))
             .and_then(Account::tracked_quota);
         Ok(Account {
+            owner: existing.and_then(|e| e.owner.clone()),
             desktop: existing
                 .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
                 .and_then(|e| e.desktop.clone()),
@@ -573,6 +608,14 @@ impl AccountInput {
 }
 
 impl Settings {
+    pub fn refresh_selected(&self, id: Uuid) -> bool {
+        self.auto_refresh_minutes > 0
+            && self
+                .auto_refresh_accounts
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&id))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if ![0, 1, 5, 15, 30].contains(&self.lock_minutes)
             || ![7, 14, 30, 60, 90].contains(&self.review_days)

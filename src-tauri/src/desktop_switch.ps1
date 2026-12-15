@@ -14,6 +14,24 @@ public static class SwitchClipboard {
 '@
 
 function Send-Step([string]$step) { [Console]::WriteLine($step) }
+# An enabled stop button is positive evidence. A missing one never proves all
+# threads idle, so Rust also requires the user's separate acknowledgement.
+function Assert-NoVisibleTask {
+    $page = Get-CodexPage
+    if (!$page) { Send-Step 'window'; exit }
+    $active = '^(Stop( generating| response| task| turn| streaming| running task)?|Interrupt( turn| task)?|停止(生成|响应|回應|任务|任務|运行|執行|回答|輸出|输出)?|中断(任务|响应)?|中斷(任務|回應)?)(\s*[\(（].*[\)）])?$'
+    foreach ($control in @(Find-Controls $page $button)) {
+        if (([string]$control.Current.Name).Trim() -match $active) {
+            Send-Step 'active-task'
+            exit
+        }
+    }
+}
+function Confirm-SwitchTarget {
+    Assert-NoVisibleTask
+    Send-Step 'before-logout'
+    if ([Console]::ReadLine() -cne 'continue') { exit }
+}
 function New-Condition($property, $value) {
     [System.Windows.Automation.PropertyCondition]::new($property, $value)
 }
@@ -325,8 +343,10 @@ try {
 
         $root = Get-CodexPage
         if (!(Get-SignInButton $root)) {
+            Assert-NoVisibleTask
             if (!(Open-ProfileMenu $root)) { Send-Step 'profile'; exit }
             $logout = Wait-For 6 { Find-Control (Get-CodexPage) $logoutName @($menuItem, $button) }
+            Confirm-SwitchTarget
             if (!(Invoke-Control $logout)) { Send-Step 'menu'; exit }
             $next = Wait-For 15 {
                 $root = Get-CodexPage
@@ -336,7 +356,10 @@ try {
                 if ($confirm) { return @{ Confirm = $confirm } }
             }
             if (!$next) { Send-Step 'signout'; exit }
-            if ($next.Confirm -and !(Invoke-Control $next.Confirm)) { Send-Step 'signout'; exit }
+            if ($next.Confirm) {
+                Confirm-SwitchTarget
+                if (!(Invoke-Control $next.Confirm)) { Send-Step 'signout'; exit }
+            }
         }
         $start = Wait-For 25 { Get-SignInButton (Get-CodexPage) }
         if (!(Invoke-Control $start)) { Send-Step 'signout'; exit }

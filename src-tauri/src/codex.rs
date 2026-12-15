@@ -1,5 +1,6 @@
+use crate::codex_proxy::Mode as ProxyMode;
 use crate::model::{now, ConnectionState, Observation};
-use crate::{browser, login, quota};
+use crate::{browser, login, ownership, quota};
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -16,7 +17,12 @@ use zeroize::Zeroizing;
 
 pub enum Failure {
     Auth,
+    SignedOut,
+    RefreshTemporary,
+    QuotaDenied,
+    WorkspaceUnavailable,
     IdentityChanged,
+    IdentityUnclear(&'static str),
     Network,
     WorkspaceTimeout,
     Request(&'static str),
@@ -26,12 +32,38 @@ pub enum Failure {
 impl Failure {
     pub fn message(&self) -> &'static str {
         match self {
-            Self::Auth => "Codex 授权不可用，已暂停刷新。请重新连接此账号。",
-            Self::IdentityChanged => "检测期间本机 Codex 登录已变化，请重新检测。",
+            Self::Auth => {
+                "Codex 拒绝刷新授权，已暂停检查。请在对应客户端重新登录或重新连接托管账号。"
+            }
+            Self::SignedOut => "当前没有 ChatGPT 登录，请确认后重新连接此账号。",
+            Self::RefreshTemporary => {
+                "授权刷新服务暂不可用，请稍后手动复核。尚无法判断授权是否失效。"
+            }
+            Self::QuotaDenied => "身份可读，但额度请求被拒绝。请核对工作区权限后手动复查。",
+            Self::WorkspaceUnavailable => {
+                "工作区路由或访问权限暂不可用，请先核对工作区与网络再检查。"
+            }
+            Self::IdentityChanged => {
+                "检测期间 Codex 登录已变化，已丢弃本次额度。请重新核对身份和工作区。"
+            }
+            Self::IdentityUnclear(reason) => reason,
             Self::WorkspaceTimeout => "Codex 工作区查询超时，请检查网络和系统代理后重试。",
             Self::Request(reason) => reason,
             Self::Network => "暂时无法完成 Codex 检查，请稍后重试。",
             Self::Unsupported => "无法通过该 Codex CLI 读取账号，请检查版本或重新选择程序。",
+        }
+    }
+
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Auth => "reauth",
+            Self::SignedOut => "signedOut",
+            Self::RefreshTemporary => "temporary",
+            Self::QuotaDenied => "quotaDenied",
+            Self::WorkspaceUnavailable | Self::WorkspaceTimeout => "workspace",
+            Self::IdentityChanged => "changed",
+            Self::IdentityUnclear(_) => "review",
+            _ => "unavailable",
         }
     }
 }
@@ -41,7 +73,51 @@ pub type RpcResult<T> = Result<T, Failure>;
 pub struct Identity {
     pub email: String,
     pub user_id: Option<String>,
+    pub workspace_id: Option<String>,
     pub plan: Option<String>,
+}
+
+fn identity_field(result: &Value, name: &str) -> RpcResult<Option<String>> {
+    let mut field = None;
+    for value in [&result[name], &result["account"][name]] {
+        if value.is_null() {
+            continue;
+        }
+        let id =
+            crate::usage::valid_id(value).ok_or(Failure::IdentityUnclear(ownership::AMBIGUOUS))?;
+        if field.is_some_and(|known| known != id) {
+            return Err(Failure::IdentityUnclear(ownership::AMBIGUOUS));
+        }
+        field = Some(id);
+    }
+    Ok(field.map(str::to_owned))
+}
+
+fn workspace_field(result: &Value) -> RpcResult<Option<String>> {
+    let mut workspace =
+        identity_field(result, "workspaceId")?.or(identity_field(result, "accountId")?);
+    for list in [&result["workspaces"], &result["account"]["workspaces"]] {
+        if list.is_null() {
+            continue;
+        }
+        let ambiguous = || Failure::IdentityUnclear(ownership::AMBIGUOUS);
+        let values = list.as_array().ok_or_else(ambiguous)?;
+        let ids = values
+            .iter()
+            .map(|item| {
+                crate::usage::valid_id(item)
+                    .or_else(|| crate::usage::valid_id(&item["id"]))
+                    .or_else(|| crate::usage::valid_id(&item["workspaceId"]))
+                    .ok_or_else(ambiguous)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        match &workspace {
+            Some(id) if ids.contains(&id.as_str()) => (),
+            None if ids.len() == 1 => workspace = Some(ids[0].to_owned()),
+            _ => return Err(ambiguous()),
+        }
+    }
+    Ok(workspace)
 }
 
 #[derive(Clone, Copy)]
@@ -56,12 +132,19 @@ pub(crate) struct Connection {
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
     diagnostics: Option<Lines<BufReader<ChildStderr>>>,
+    refresh_temporary: bool,
     next_id: u32,
 }
 
 impl Connection {
-    async fn start(executable: &Path, home: &Path, purpose: Purpose) -> RpcResult<Self> {
+    async fn start(
+        executable: &Path,
+        home: &Path,
+        purpose: Purpose,
+        proxy: ProxyMode,
+    ) -> RpcResult<Self> {
         let mut command = Command::new(executable);
+        proxy.apply(&mut command).map_err(Failure::Request)?;
         command.args(["app-server", "--listen", "stdio://"]);
         // Only isolated Account Desk profiles require a keyring override.
         if !matches!(purpose, Purpose::CheckLocal) {
@@ -97,6 +180,7 @@ impl Connection {
             input,
             output,
             diagnostics,
+            refresh_temporary: false,
             next_id: 1,
         };
         server.request("initialize", json!({
@@ -121,7 +205,7 @@ impl Connection {
             // Observe only this check's child, without saving or forwarding its logs.
             let line = tokio::select! {
                 biased;
-                _ = wait_for_auth_failure(&mut self.diagnostics) => return Err(Failure::Auth),
+                _ = wait_for_auth_failure(&mut self.diagnostics, &mut self.refresh_temporary) => return Err(Failure::Auth),
                 line = self.output.next_line() => line,
             }
             .map_err(|_| Failure::Network)?
@@ -155,21 +239,25 @@ impl Connection {
                     continue;
                 }
                 if let Some(error) = response.get("error") {
-                    return Err(match (map_error(error), method) {
-                        (Failure::Network, "account/read")
-                            if error["message"] == "workspace routing discovery timed out" =>
-                        {
-                            Failure::WorkspaceTimeout
-                        }
-                        (Failure::Network, "account/read") => Failure::Request(
-                            "Codex 未能读取账号身份，请检查网络、系统代理和工作区状态。",
-                        ),
-                        (Failure::Network, "account/rateLimits/read") => {
-                            Failure::Request("身份已确认，Codex 暂时无法读取额度，请稍后重试。")
-                        }
-                        (reason, _) => reason,
-                    });
+                    return Err(
+                        match (map_error(error, method, self.refresh_temporary), method) {
+                            (Failure::Network, "account/read") => Failure::Request(
+                                "Codex 未能读取账号身份，请检查网络、系统代理和工作区状态。",
+                            ),
+                            (Failure::Network, "account/rateLimits/read") => {
+                                Failure::Request("身份已确认，Codex 暂时无法读取额度，请稍后重试。")
+                            }
+                            (reason, _) => reason,
+                        },
+                    );
                 }
+                if method == "account/read"
+                    && self.refresh_temporary
+                    && response["result"]["account"].is_null()
+                {
+                    return Err(Failure::RefreshTemporary);
+                }
+                self.refresh_temporary = false;
                 return response.get("result").cloned().ok_or(Failure::Unsupported);
             }
         })
@@ -182,8 +270,11 @@ impl Connection {
             .request("account/read", json!({"refreshToken": false}))
             .await?;
         let account = &result["account"];
+        if result.get("account").is_some_and(Value::is_null) {
+            return Err(Failure::SignedOut);
+        }
         if account["type"].as_str() != Some("chatgpt") {
-            return Err(Failure::Auth);
+            return Err(Failure::Unsupported);
         }
         let email = account["email"]
             .as_str()
@@ -191,9 +282,8 @@ impl Connection {
             .ok_or(Failure::Unsupported)?;
         Ok(Identity {
             email: email.into(),
-            user_id: crate::usage::valid_id(&result["userId"])
-                .or_else(|| crate::usage::valid_id(&account["userId"]))
-                .map(str::to_owned),
+            user_id: identity_field(&result, "userId")?,
+            workspace_id: workspace_field(&result)?,
             plan: quota::reported_plan(&account["planType"]),
         })
     }
@@ -288,11 +378,13 @@ fn revoked(message: &str) -> bool {
         "token_revoked",
         "refresh_token_reused",
         "refresh_token_expired",
+        "refresh_token_invalidated",
         "refresh token was revoked",
         "refresh token has been revoked",
         "refresh token has already been used",
         "refresh token has expired",
         "invalidated oauth token",
+        "invalid_grant",
     ]
     .iter()
     .any(|word| message.contains(word))
@@ -318,15 +410,26 @@ fn http_401(message: &str) -> bool {
     false
 }
 
-async fn wait_for_auth_failure(diagnostics: &mut Option<Lines<BufReader<ChildStderr>>>) {
+fn refresh_denied(line: &str) -> bool {
+    (line.contains("failed to refresh token") || line.contains("token refresh failed"))
+        && (http_401(line) || line.contains("401 unauthorized"))
+        && !line.contains("503")
+        && !line.contains("temporarily_unavailable")
+}
+
+async fn wait_for_auth_failure(
+    diagnostics: &mut Option<Lines<BufReader<ChildStderr>>>,
+    temporary: &mut bool,
+) {
     if let Some(lines) = diagnostics {
         while let Ok(Some(mut line)) = lines.next_line().await {
             line.make_ascii_lowercase();
-            if revoked(&line)
-                || (line.contains("failed to refresh token")
-                    && (http_401(&line) || line.contains("401 unauthorized")))
-            {
+            if revoked(&line) || refresh_denied(&line) {
                 return;
+            }
+            // Do not abort the CLI's own recovery. Keep only this classification.
+            if line.contains("failed to refresh token") || line.contains("token refresh failed") {
+                *temporary = true;
             }
         }
         *diagnostics = None;
@@ -334,10 +437,18 @@ async fn wait_for_auth_failure(diagnostics: &mut Option<Lines<BufReader<ChildStd
     std::future::pending().await
 }
 
-fn auth_error(value: &Value) -> bool {
+#[derive(Default)]
+struct Signals {
+    permanent: bool,
+    unauthorized: bool,
+    temporary: bool,
+    routing: bool,
+}
+
+fn signals(value: &Value, found: &mut Signals) {
     if let Some(fields) = value.as_object() {
-        return fields.iter().any(|(key, val)| {
-            matches!(
+        for (key, val) in fields {
+            if matches!(
                 key.as_str(),
                 "code"
                     | "message"
@@ -348,15 +459,25 @@ fn auth_error(value: &Value) -> bool {
                     | "httpStatusCode"
                     | "error_description"
                     | "cause"
-            ) && auth_error(val)
-        });
+            ) {
+                signals(val, found);
+            }
+        }
+        return;
     }
     let Some(text) = value.as_str() else {
-        return value.as_u64() == Some(401);
+        found.unauthorized |= value.as_u64() == Some(401);
+        found.temporary |= matches!(value.as_u64(), Some(429 | 500..=599));
+        return;
     };
     let message = text.to_ascii_lowercase();
-    revoked(&message)
-        || message.trim() == "401"
+    found.permanent |= revoked(&message) || refresh_denied(&message);
+    found.temporary |= message.contains("temporarily_unavailable")
+        || message.contains("service unavailable")
+        || message.contains("status=503")
+        || message == "503";
+    found.routing |= message.contains("workspace routing") || message.contains("routing discovery");
+    found.unauthorized |= message.trim() == "401"
         || http_401(&message)
         || [
             "unauthorized",
@@ -369,15 +490,35 @@ fn auth_error(value: &Value) -> bool {
             "requires chatgpt authentication",
         ]
         .iter()
-        .any(|word| message.contains(word))
+        .any(|word| message.contains(word));
 }
 
-fn map_error(error: &Value) -> Failure {
+fn map_error(error: &Value, method: &str, refresh_temporary: bool) -> Failure {
     if error["code"].as_i64() == Some(-32601) {
         return Failure::Unsupported;
     }
-    if auth_error(error) {
+    let mut found = Signals::default();
+    signals(error, &mut found);
+    if found.permanent {
         return Failure::Auth;
+    }
+    if refresh_temporary || (found.temporary && found.unauthorized) {
+        return Failure::RefreshTemporary;
+    }
+    if error["message"] == "account changed during workspace routing discovery" {
+        return Failure::IdentityChanged;
+    }
+    if found.unauthorized && method == "account/rateLimits/read" {
+        return Failure::QuotaDenied;
+    }
+    if !found.unauthorized
+        && method == "account/read"
+        && error["message"] == "workspace routing discovery timed out"
+    {
+        return Failure::WorkspaceTimeout;
+    }
+    if found.routing || (found.unauthorized && method == "account/read") {
+        return Failure::WorkspaceUnavailable;
     }
     Failure::Network
 }
@@ -399,15 +540,18 @@ pub fn local_home() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-pub async fn local_session(executable: &Path) -> RpcResult<Option<(Connection, Identity)>> {
+pub async fn local_session(
+    executable: &Path,
+    proxy: ProxyMode,
+) -> RpcResult<Option<(Connection, Identity)>> {
     let home = local_home().ok_or(Failure::Unsupported)?;
     if !home.try_exists().map_err(|_| Failure::Unsupported)? {
         return Ok(None);
     }
-    let mut server = Connection::start(executable, &home, Purpose::CheckLocal).await?;
+    let mut server = Connection::start(executable, &home, Purpose::CheckLocal, proxy).await?;
     match server.identity().await {
         Ok(identity) => Ok(Some((server, identity))),
-        Err(Failure::Auth) => Ok(None),
+        Err(Failure::SignedOut) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -415,16 +559,25 @@ pub async fn local_session(executable: &Path) -> RpcResult<Option<(Connection, I
 pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcResult<Observation> {
     let mut observation = initial_observation(expected);
     refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
-    // The user can switch the desktop login while the request is in flight.
-    let current = server.identity().await.map_err(|error| match error {
-        Failure::Auth => Failure::IdentityChanged,
-        other => other,
-    })?;
-    if !expected.email.eq_ignore_ascii_case(&current.email) || expected.user_id != current.user_id {
-        return Err(Failure::IdentityChanged);
-    }
+    confirm_identity(&mut server, expected).await?;
     observation.checked_at = observation.online_verified_at.unwrap_or_else(now);
     Ok(observation)
+}
+
+// A login can change while quota is in flight. Verify it again before
+// storing a local badge, replacing an authorization or attributing a new quota.
+async fn confirm_identity(server: &mut Connection, expected: &Identity) -> RpcResult<()> {
+    let current = server.identity().await.map_err(|error| match error {
+        Failure::SignedOut => Failure::IdentityChanged,
+        other => other,
+    })?;
+    if !expected.email.eq_ignore_ascii_case(&current.email)
+        || expected.user_id != current.user_id
+        || expected.workspace_id != current.workspace_id
+    {
+        return Err(Failure::IdentityChanged);
+    }
+    Ok(())
 }
 
 pub async fn discover_executable() -> Option<PathBuf> {
@@ -453,6 +606,7 @@ pub async fn discover_executable() -> Option<PathBuf> {
 
 pub async fn authorize<F: Future<Output = ()>>(
     executable: &Path,
+    proxy: ProxyMode,
     home: &Path,
     expected_email: &str,
     attempt: &login::Attempt,
@@ -464,7 +618,7 @@ pub async fn authorize<F: Future<Output = ()>>(
     let mut server = tokio::select! {
         biased;
         _ = login::cancelled(&mut signal) => return Err(login::Error::Cancelled),
-        result = Connection::start(executable, home, Purpose::ManageProfile) => result.map_err(|error| error.message())?,
+        result = Connection::start(executable, home, Purpose::ManageProfile, proxy) => result.map_err(|error| error.message())?,
     };
     server
         .login(
@@ -494,8 +648,17 @@ async fn observe_authorized(
         .into());
     }
     let mut observation = initial_observation(&identity);
-    if let Err(error) = refresh_quota(server, &mut observation, identity.plan).await {
-        record_failure(&mut observation, error);
+    match refresh_quota(server, &mut observation, identity.plan.clone()).await {
+        Ok(()) => confirm_identity(server, &identity)
+            .await
+            .map_err(|error| error.message())?,
+        Err(
+            error @ (Failure::Auth
+            | Failure::SignedOut
+            | Failure::IdentityChanged
+            | Failure::IdentityUnclear(_)),
+        ) => return Err(error.message().into()),
+        Err(error) => record_failure(&mut observation, error),
     }
     Ok(observation)
 }
@@ -508,6 +671,8 @@ fn initial_observation(identity: &Identity) -> Observation {
         online_verified_at: None,
         email: Some(identity.email.clone()),
         user_id: identity.user_id.clone(),
+        workspace_id: identity.workspace_id.clone(),
+        identity_unverified: identity.user_id.is_none(),
         plan: identity.plan.clone(),
         detail: None,
         quota: None,
@@ -526,6 +691,11 @@ async fn refresh_quota(
     let verified = now();
     outcome.checked_at = verified;
     outcome.state = ConnectionState::Connected;
+    outcome.identity_unverified = outcome.user_id.is_none();
+    outcome.detail = outcome
+        .user_id
+        .is_none()
+        .then(|| ownership::NO_ID.to_owned());
     outcome.last_success_at = Some(verified);
     outcome.online_verified_at = Some(verified);
     outcome.plan = report.plan.or(plan);
@@ -534,10 +704,10 @@ async fn refresh_quota(
 }
 
 fn record_failure(outcome: &mut Observation, error: Failure) {
-    outcome.state = if matches!(error, Failure::Auth) {
-        ConnectionState::Reauth
-    } else {
-        ConnectionState::Unreachable
+    outcome.state = match error {
+        Failure::Auth | Failure::SignedOut => ConnectionState::Reauth,
+        Failure::IdentityUnclear(_) | Failure::IdentityChanged => ConnectionState::IdentityMismatch,
+        _ => ConnectionState::Unreachable,
     };
     outcome.detail = Some(error.message().into());
 }
@@ -568,16 +738,15 @@ pub fn refresh_allowed(
 
 pub async fn check(
     executable: &Path,
+    proxy: ProxyMode,
     home: &Path,
     linked_email: &str,
     previous: &Observation,
     published_identity: Option<&str>,
 ) -> Observation {
     let mut outcome = previous.clone();
-    outcome.checked_at = now();
-    outcome.detail = None;
     let result: RpcResult<()> = async {
-        let mut server = Connection::start(executable, home, Purpose::CheckProfile).await?;
+        let mut server = Connection::start(executable, home, Purpose::CheckProfile, proxy).await?;
         // Only the isolated profile may retry an explicit routing timeout.
         // Never restart the CLI or repeat a rejected authorization.
         let identity = match server.identity().await {
@@ -589,36 +758,50 @@ pub async fn check(
         };
         let matches = identity.email.eq_ignore_ascii_case(linked_email)
             && published_identity.is_none_or(|email| email.eq_ignore_ascii_case(&identity.email));
-        outcome.email = Some(identity.email);
         if !matches {
-            outcome.state = ConnectionState::IdentityMismatch;
-            outcome.detail = Some("当前授权邮箱与台账或绑定邮箱不同，请确认后重新连接。".into());
-            outcome.user_id = None;
-            outcome.plan = None;
-            outcome.quota = None;
-            return Ok(());
+            return Err(Failure::IdentityUnclear(
+                "当前授权邮箱与台账或绑定邮箱不同，请确认后重新连接。",
+            ));
         }
+        ownership::compare(
+            previous.user_id.as_deref(),
+            previous.workspace_id.as_deref(),
+            identity.user_id.as_deref(),
+            identity.workspace_id.as_deref(),
+        )
+        .map_err(Failure::IdentityUnclear)?;
+        // A legacy row may lack its display email. It already matched the
+        // ledger and link above, independently of permission to read quota.
+        if previous.user_id.is_none() && previous.email.is_none() {
+            outcome.email = Some(identity.email.clone());
+        }
+        // Stage the complete observation. Even the successful quota and its
+        // timestamp must be discarded if the second read sees another user.
+        let mut candidate = initial_observation(&identity);
+        refresh_quota(&mut server, &mut candidate, identity.plan.clone()).await?;
         if identity.user_id.is_some() {
-            outcome.user_id = identity.user_id;
+            confirm_identity(&mut server, &identity).await?;
         }
-        if outcome
-            .plan
-            .as_ref()
-            .is_none_or(|plan| plan.eq_ignore_ascii_case("unknown"))
-        {
-            outcome.plan = identity.plan.clone();
-        }
-        refresh_quota(&mut server, &mut outcome, identity.plan).await
+        outcome = candidate;
+        Ok(())
     }
     .await;
     if let Err(error) = result {
+        outcome.checked_at = now();
         record_failure(&mut outcome, error);
+        if matches!(previous.state, ConnectionState::IdentityMismatch)
+            && matches!(outcome.state, ConnectionState::Unreachable)
+        {
+            // A failed manual review must not silently resume background checks.
+            outcome.state = ConnectionState::IdentityMismatch;
+            outcome.detail = Some("身份仍待核对，本次复核未成功。已保留旧归属和暂停状态。".into());
+        }
     }
     outcome
 }
 
-pub async fn logout(executable: &Path, home: &Path) -> Result<(), String> {
-    let mut server = Connection::start(executable, home, Purpose::ManageProfile)
+pub async fn logout(executable: &Path, home: &Path, proxy: ProxyMode) -> Result<(), String> {
+    let mut server = Connection::start(executable, home, Purpose::ManageProfile, proxy)
         .await
         .map_err(|err| err.message())?;
     let result = server.request("account/logout", Value::Null).await;
@@ -632,21 +815,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ambiguous_or_mismatched_identity_requires_review() {
+        assert!(identity_field(&json!({"account":{"userId":"a"},"userId":"b"}), "userId").is_err());
+        assert!(workspace_field(&json!({"workspaces":["one","two"]})).is_err());
+        assert!(workspace_field(&json!({"workspaces":["one"],"workspaceId":"other"})).is_err());
+        assert_eq!(
+            workspace_field(&json!({"workspaces":["one","two"],"workspaceId":"two"}))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("two")
+        );
+        for (user, scope) in [
+            (None, Some("one")),
+            (Some("b"), Some("one")),
+            (Some("a"), None),
+            (Some("a"), Some("two")),
+        ] {
+            assert!(ownership::compare(Some("a"), Some("one"), user, scope).is_err());
+        }
+        assert!(ownership::compare(Some("a"), Some("one"), Some("a"), Some("one")).is_ok());
+    }
+
+    #[test]
     fn distinguishes_auth_rejections_from_transient_failures() {
         for error in [
-            json!({"code": 401}),
-            json!({"code": -32603, "message": "Your access token could not be refreshed. Please log out and sign in again."}),
             json!({"message": "Encountered invalidated oauth token for user, failing request"}),
             json!({"message": "token_revoked"}),
             json!({"data": {"error": {"code": "refresh_token_revoked"}}}),
-            json!({"data": {"httpStatusCode": 401}}),
             json!({"message": "Failed to refresh token status=401 Unauthorized"}),
+            json!({"data":{"error":"invalid_grant"}}),
+        ] {
+            assert!(matches!(
+                map_error(&error, "account/read", false),
+                Failure::Auth
+            ));
+        }
+        for error in [
+            json!({"code":401}),
+            json!({"data": {"httpStatusCode": 401}}),
             json!({"message": "HTTP/1.1 401"}),
             json!({"message": "response status: 401"}),
             json!({"data":{"statusCode":"401"}}),
         ] {
-            assert!(matches!(map_error(&error), Failure::Auth));
+            assert!(matches!(
+                map_error(&error, "account/read", false),
+                Failure::WorkspaceUnavailable
+            ));
+            assert!(matches!(
+                map_error(&error, "account/rateLimits/read", false),
+                Failure::QuotaDenied
+            ));
+            assert!(matches!(
+                map_error(&error, "account/read", true),
+                Failure::RefreshTemporary
+            ));
         }
+        let mixed = json!({"message":"workspace routing discovery unauthorized (401)", "cause":{"status":503}});
+        assert!(matches!(
+            map_error(&mixed, "account/read", false),
+            Failure::RefreshTemporary
+        ));
+        assert!(matches!(
+            map_error(
+                &json!({"message":"workspace routing discovery missing backend origin"}),
+                "account/read",
+                false
+            ),
+            Failure::WorkspaceUnavailable
+        ));
         for error in [
             json!({"message": "request 4010 timed out"}),
             json!({"message": "workspace timed out after 401 ms"}),
@@ -656,7 +893,10 @@ mod tests {
             json!({"message": "Your workspace is out of credits."}),
             json!({"data": {"requestId": 401}}),
         ] {
-            assert!(matches!(map_error(&error), Failure::Network));
+            assert!(matches!(
+                map_error(&error, "account/read", false),
+                Failure::Network
+            ));
         }
     }
 
@@ -689,7 +929,14 @@ mod tests {
         assert!(refresh_allowed(&prior, false, 101, 0));
         let rejected = timeout(
             Duration::from_secs(5),
-            check(&node, home.path(), "test@example.com", &prior, None),
+            check(
+                &node,
+                ProxyMode::Process,
+                home.path(),
+                "test@example.com",
+                &prior,
+                None,
+            ),
         )
         .await
         .unwrap();
@@ -745,7 +992,15 @@ mod tests {
         for mode in ["recover", "offline", "auth"] {
             std::fs::write(home.path().join("mode"), mode).unwrap();
             std::fs::write(home.path().join("reads"), "").unwrap();
-            let result = check(&node, home.path(), "test@example.com", &prior, None).await;
+            let result = check(
+                &node,
+                ProxyMode::Process,
+                home.path(),
+                "test@example.com",
+                &prior,
+                None,
+            )
+            .await;
             let count = std::fs::read(home.path().join("reads")).unwrap().len();
             match mode {
                 "recover" => {
@@ -759,9 +1014,58 @@ mod tests {
                     );
                     assert_eq!(result.online_verified_at, Some(1));
                 }
-                _ => assert!(count == 1 && matches!(result.state, ConnectionState::Reauth)),
+                _ => assert!(count == 1 && matches!(result.state, ConnectionState::Unreachable)),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn managed_change_during_quota_does_not_commit_partial_success() {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("node.exe"))
+            .find(|file| file.is_file())
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
+        std::fs::write(home.path().join("app-server"), r#"
+            let after=false;
+            require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+                const {id,method,params}=JSON.parse(line);
+                if(!id) return;
+                let result={};
+                if(method==='account/read') {
+                    if(params.refreshToken!==false) process.exit(1);
+                    result={account:{type:'chatgpt',email:'one@example.com'},userId:'one',workspaceId:after?'other':'original'};
+                }
+                if(method==='account/rateLimits/read') {
+                    after=true;
+                    result={rateLimits:{planType:'pro',primary:{usedPercent:99}}};
+                }
+                console.log(JSON.stringify({id,result}));
+            });
+        "#).unwrap();
+        let prior: Observation = serde_json::from_value(json!({
+            "state":"connected","checkedAt":10,"onlineVerifiedAt":10,"lastSuccessAt":10,
+            "userId":"one","workspaceId":"original","plan":"plus","email":"one@example.com"
+        }))
+        .unwrap();
+        let changed = check(
+            &node,
+            ProxyMode::Process,
+            home.path(),
+            "one@example.com",
+            &prior,
+            None,
+        )
+        .await;
+        assert!(matches!(changed.state, ConnectionState::IdentityMismatch));
+        assert_eq!(changed.workspace_id, prior.workspace_id);
+        assert_eq!(changed.online_verified_at, prior.online_verified_at);
+        assert_eq!(changed.last_success_at, prior.last_success_at);
+        assert_eq!(changed.plan, prior.plan);
+        assert!(changed.quota.is_none());
+        assert!(!refresh_allowed(&changed, true, u64::MAX, 5));
+        assert!(refresh_allowed(&changed, false, u64::MAX, 5));
     }
 
     #[tokio::test]
@@ -789,7 +1093,15 @@ mod tests {
             "state":"unreachable","checkedAt":1
         }))
         .unwrap();
-        let result = check(&node, home.path(), "slow@example.com", &prior, None).await;
+        let result = check(
+            &node,
+            ProxyMode::Process,
+            home.path(),
+            "slow@example.com",
+            &prior,
+            None,
+        )
+        .await;
         assert!(matches!(result.state, ConnectionState::Connected));
         assert!(result.online_verified_at.is_some() && result.quota.is_some());
     }
@@ -822,9 +1134,14 @@ mod tests {
             r#"{"type":"commonjs"}"#,
         )
         .unwrap();
-        let mut server = Connection::start(&node, directory.path(), Purpose::ManageProfile)
-            .await
-            .unwrap_or_else(|error| panic!("{}", error.message()));
+        let mut server = Connection::start(
+            &node,
+            directory.path(),
+            Purpose::ManageProfile,
+            ProxyMode::Process,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message()));
         let attempt = login::Attempt::new();
         let mut signal = attempt.subscribe();
         let (result, _) = tokio::join!(
@@ -898,6 +1215,8 @@ mod tests {
         }
         let prior = Observation {
             user_id: None,
+            workspace_id: None,
+            identity_unverified: false,
             state: ConnectionState::Connected,
             checked_at: 500,
             last_success_at: Some(500),
@@ -915,6 +1234,7 @@ mod tests {
         };
         let first = check(
             &node,
+            ProxyMode::Process,
             &directory.path().join("first"),
             "first@example.com",
             &prior,
@@ -922,19 +1242,28 @@ mod tests {
         )
         .await;
         assert!(matches!(first.state, ConnectionState::Connected));
+        assert!(first.identity_unverified);
         assert_eq!(first.email.as_deref(), Some("first@example.com"));
         assert_eq!(first.plan.as_deref(), Some("pro"));
         assert_eq!(first.online_verified_at, first.last_success_at);
         assert_eq!(first.quota.unwrap().reset_cards, Some(2));
         let second = check(
             &node,
+            ProxyMode::Process,
             &directory.path().join("second"),
             "second@example.com",
             &prior,
             None,
         )
         .await;
-        assert!(matches!(second.state, ConnectionState::Reauth));
+        assert!(matches!(second.state, ConnectionState::Unreachable));
+        assert_eq!(
+            second.detail.as_deref(),
+            Some(Failure::QuotaDenied.message())
+        );
+        assert!(refresh_allowed(&second, false, second.checked_at, 5));
+        assert!(!refresh_allowed(&second, true, second.checked_at + 899, 5));
+        assert!(refresh_allowed(&second, true, second.checked_at + 900, 5));
         assert_eq!(second.email.as_deref(), Some("second@example.com"));
         assert_eq!(second.plan.as_deref(), Some("go"));
         assert_eq!(second.last_success_at, Some(500));
@@ -942,6 +1271,7 @@ mod tests {
         assert_eq!(second.quota.unwrap().reset_cards, Some(7));
         let mismatch = check(
             &node,
+            ProxyMode::Process,
             &directory.path().join("first"),
             "first@example.com",
             &prior,
@@ -949,6 +1279,6 @@ mod tests {
         )
         .await;
         assert!(matches!(mismatch.state, ConnectionState::IdentityMismatch));
-        assert!(mismatch.quota.is_none());
+        assert_eq!(mismatch.quota.unwrap().reset_cards, Some(7));
     }
 }

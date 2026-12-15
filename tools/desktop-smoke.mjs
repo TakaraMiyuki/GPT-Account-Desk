@@ -5,7 +5,9 @@ import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
-const [mode, dataDir, endpoint, output, appPid] = process.argv.slice(2);
+const [mode, dataDir, endpoint, output, appPid, clipboardMode] = process.argv.slice(2);
+const skipClipboard = clipboardMode === 'skip-clipboard';
+if (skipClipboard) console.log('SKIP: real system clipboard reads and writes');
 const data = resolve(dataDir);
 const localHome = join(data, 'default-codex');
 const localLoginFile = join(localHome, 'login.json');
@@ -197,7 +199,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
       detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
-    settings:{lockMinutes:5,reviewDays:30,autoRefreshMinutes:0}}));
+    settings:{lockMinutes:5,reviewDays:30,autoRefreshMinutes:0,
+      ...(endpoint==='CodexSafety'?{codexRefreshMinutes:5,autoRefreshAccounts:[]}: {})}}));
   const nonce = randomBytes(12);
   const salt = randomBytes(16);
   const key = argon2Sync('argon2id', {message:Buffer.from(master),nonce:salt,parallelism:1,tagLength:32,memory:65536,passes:3});
@@ -229,7 +232,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   } else if (method === 'account/rateLimits/read') {
     const login = JSON.parse(fs.readFileSync('login.json','utf8'));
     if (!login?.limits) process.exit(1);
-    result = {rateLimits:login.limits};
+    result = {rateLimits:login.limits,rateLimitResetCredits:login.resetCredits ?? null};
     if (login.switchTo) fs.writeFileSync('login.json',JSON.stringify(login.switchTo));
   } else if (method !== 'initialize') process.exit(1);
   console.log(JSON.stringify({id,result}));
@@ -238,7 +241,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const desktop = {email:'haven@example.com',userId:'user_haven',limits:{planType:'plus',
       primary:{usedPercent:17,windowDurationMins:300,resetsAt:now+3600},
       secondary:{usedPercent:38,windowDurationMins:10080,resetsAt:now+86400}}};
-    await writeFile(localLoginFile,JSON.stringify(mode === 'fixture' ? {email:'ATLAS@example.com',userId:'user_fixture_0'}
+    await writeFile(localLoginFile,JSON.stringify(mode === 'fixture' ? {email:'ATLAS@example.com',userId:'user_fixture_0',
+      limits:{planType:'pro',primary:{usedPercent:32,windowDurationMins:300,resetsAt:now+135*60},
+        secondary:{usedPercent:53,windowDurationMins:10080,resetsAt:now+3*86400}},
+      resetCredits:{availableCount:2,credits:[{status:'available',expiresAt:now+4*86400}]}}
       : process.env.TEAM_JOIN_FIXTURE === '1' ? null : desktop));
     if (mode === 'team-live-fixture') {
       const scoped = event('session_meta',{id:'desktop_scoped',account_scoped:true,creator_user_id:desktop.userId},0);
@@ -335,7 +341,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 
 
 
-if (mode.endsWith('fixture')) { await fixture(); process.exit(0); }
+if (mode.endsWith('fixture')) {
+  await fixture();
+  if (endpoint === 'CodexSafety') await (await import('./codex-safety-smoke.mjs')).prepare(data);
+  process.exit(0);
+}
 const browser = await chromium.connectOverCDP(endpoint);
 const page = browser.contexts().flatMap(context => context.pages()).find(item => item.url().includes('tauri.localhost'));
 assert(page);
@@ -376,6 +386,7 @@ async function avatarTexture(scope) {
 function checkTopmost(expected) {
 assert.match(appPid,/^\d+$/);
 const pinCheck = `
+$ProgressPreference = 'SilentlyContinue'
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -438,6 +449,11 @@ await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('ChatGPT 账号簿').waitFor();
+if (mode === 'safety') {
+  try { await (await import('./codex-safety-smoke.mjs')).verify(page, data, master); }
+  finally { await browser.close(); }
+  process.exit(0);
+}
 if (mode === 'team-live') {
   const navigation = page.getByRole('navigation',{name:'主要导航'});
   await navigation.getByRole('button',{name:'团队',exact:true}).click();
@@ -502,12 +518,64 @@ if (mode === 'team') {
   await button('查看 GPT-001 详情').click();
   const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
   await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
-  await atlasDetail.getByText(/小周使用中/).waitFor();
+  await atlasDetail.getByText(/小周 · 上次选择/).waitFor();
   await atlasDetail.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const warning = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
-  await warning.getByText(/该账号可能正在被使用，是否切换/).waitFor();
+  await warning.getByText(/其他成员曾选择此账号/).waitFor();
+  assert(await warning.getByRole('button',{name:'退出并自动登录'}).isDisabled());
+  assert(await warning.getByRole('button',{name:'取消',exact:true}).evaluate(b=>document.activeElement===b));
+  await warning.getByRole('checkbox',{name:/我已确认/}).check();
   assert(await warning.getByRole('button',{name:'退出并自动登录'}).isEnabled());
   await warning.getByRole('button',{name:'取消'}).click();
+  // The pending mock sends no OAuth URL and opens no browser. Cancellation
+  // must not change either the original binding or the team marker.
+  const snapshotBinding = () => page.evaluate(async () => {
+    const book = await window.__TAURI_INTERNALS__.invoke('snapshot');
+    return book.accounts.find(row => row.email === 'atlas@example.com')?.linkProfile;
+  });
+  const originalBinding = await snapshotBinding();
+  assert(originalBinding);
+  await atlasDetail.getByRole('button',{name:'重新连接',exact:true}).click();
+  await page.getByRole('dialog',{name:'确认登录'}).getByRole('button',{name:'继续登录'}).click();
+  const cancelLogin = atlasDetail.getByRole('button',{name:'取消登录',exact:true});
+  await cancelLogin.waitFor();
+  const pendingRoot = join(data,'codex');
+  const sawStart = async () => {
+    for (const profile of await readdir(pendingRoot)) {
+      if ((await readdir(join(pendingRoot,profile)).catch(()=>[])).includes('request-received.txt')) return true;
+    }
+    return false;
+  };
+  for (let attempt=0; attempt<80 && !(await sawStart()); attempt++) await page.waitForTimeout(75);
+  assert(await sawStart());
+  await cancelLogin.click();
+  await atlasDetail.getByText('已取消 Codex 登录。',{exact:true}).waitFor();
+  assert.equal(await snapshotBinding(),originalBinding);
+  await atlasDetail.getByText(/小周 · 上次选择/).waitFor();
+  console.log('PASS: cancelled switch and pending login preserve the original profile and prior selection');
+  const selectionRequests = async () => (await readFile(process.env.TEAM_MOCK_LOG,'utf8')).trim().split('\n')
+    .map(line=>JSON.parse(line)).filter(row=>row.path==='/v1/me/usage' && row.method==='PUT');
+  assert.equal((await selectionRequests()).length,0);
+  // The inert /fixture URL is rejected by the real browser helper. Only the
+  // fake app-server may signal success in this private test directory.
+  await writeFile(join(pendingRoot,'simulate-automatic-login'),'1');
+  await atlasDetail.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).click();
+  await page.getByRole('dialog',{name:'确认登录'}).getByRole('button',{name:'继续登录'}).click();
+  await cancelLogin.waitFor();
+  for (let attempt=0; attempt<80 && !(await sawStart()); attempt++) await page.waitForTimeout(75);
+  assert(await sawStart());
+  const logins=[];
+  for(const name of await readdir(pendingRoot)) {
+    if ((await readdir(join(pendingRoot,name)).catch(()=>[])).includes('request-received.txt')) logins.push(name);
+  }
+  assert.equal(logins.length,1);
+  assert.equal((await selectionRequests()).length,0);
+  await writeFile(join(pendingRoot,logins[0],'complete-login.txt'),'atlas@example.com');
+  await atlasDetail.getByText('已绑定 Codex 账号，请查看额度与连接状态。',{exact:true}).waitFor();
+  assert.equal(await snapshotBinding(),logins[0]);
+  for (let attempt=0; attempt<80 && !(await selectionRequests()).length; attempt++) await page.waitForTimeout(75);
+  assert.equal((await selectionRequests()).length,1);
+  console.log('PASS: only the completed synthetic binding publishes a single team selection');
   await atlasDetail.getByRole('button',{name:'显示密码'}).click();
   await atlasDetail.getByText('team-conflict-password',{exact:true}).waitFor();
   await atlasDetail.getByRole('button',{name:'关闭',exact:true}).click();
@@ -575,7 +643,7 @@ if (mode === 'team') {
   assert.equal(requests.includes('/v1/observations'), true);
   assert.equal(requests.includes('include=secret'), false);
   assert(requests.includes('/v1/accounts/secrets'));
-  assert(!requests.includes('/v1/me/usage'), 'cancelling a confirmation must not publish a selection');
+  assert.equal((await selectionRequests()).length,1,'only a successful binding publishes a selection');
   assert.equal(requests.includes('ciphertext'), true);
   const records = requests.trim().split('\n').map(line => JSON.parse(line)).filter(row => row.path.startsWith('/v1/'));
   assert.equal(records[0].path, '/v1/team');
@@ -730,6 +798,7 @@ if (mode === 'desktop') {
   await page.keyboard.press('Space');
   await button('快捷切换账号').click();
   const confirmation = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
+  assert(await confirmation.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   assert.equal(await confirmation.locator('.confirm-email').textContent(),'atlas@example.com');
   await confirmation.getByRole('button',{name:'取消',exact:true}).click();
   await confirmation.waitFor({state:'hidden'});
@@ -1269,7 +1338,11 @@ async function changeLocalLogin(login, label) {
   await localStatus.click();
   await localStatus.getByText(label,{exact:true}).waitFor();
 }
-await changeLocalLogin({email:'lumen@example.com'},'GPT-002');
+const atlasLogin = JSON.parse(await readFile(localLoginFile,'utf8'));
+await changeLocalLogin({email:'lumen@example.com'},'lumen@example.com');
+assert.equal(await marked.count(),0);
+await changeLocalLogin({email:'lumen@example.com',userId:'user_fixture_1',limits:{planType:'plus',
+  primary:{usedPercent:100,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3600}}},'GPT-002');
 await lumenRow.getByText('本机登录',{exact:true}).waitFor();
 assert.equal(await cardFill(lumenRow),loginFill);
 assert.equal(await cardFill(atlasRow),normalFill);
@@ -1280,7 +1353,7 @@ await changeLocalLogin({email:'outside@example.com'},'outside@example.com');
 assert.equal(await marked.count(),0);
 await changeLocalLogin(null,'未登录 ChatGPT');
 assert.equal(await marked.count(),0);
-await changeLocalLogin({email:'atlas@example.com',userId:'user_fixture_0'},'GPT-001');
+await changeLocalLogin({...atlasLogin,email:'atlas@example.com'},'GPT-001');
 await atlasRow.getByText('本机登录',{exact:true}).waitFor();
 await screenshot('local-login.png');
 console.log('PASS: local login badge follows the default profile, rejects conflicting identities and clears on sign-out');
@@ -1299,6 +1372,7 @@ assert.equal(await dialog.isVisible(),false);
 assert.equal(await receipt.getByRole('button').count(),1);
 const shareReceipt = receipt.getByRole('button',{name:'复制收据图片',exact:true});
 assert.equal(await shareReceipt.locator('svg[fill="currentColor"] path').count(),1);
+if (!skipClipboard) {
 await shareReceipt.click();
 const shareStatus = receipt.getByRole('status');
 await shareStatus.waitFor();
@@ -1329,6 +1403,7 @@ const png = await page.evaluate(async base64 => {
 },pngData);
 assert(png && png.width === 656 && png.height === 784 && png.body === 255 && png.corner === 0);
 await writeFile(join(output,'account-receipt-shared.png'),pngBytes);
+}
 assert.equal(await receipt.locator('.receipt-back').count(),4);
 const receiptBack = await receiptPreview.elementHandle();
 assert.equal(await receiptPreview.locator('h2').textContent(),'lumen@example.com');
@@ -1509,7 +1584,7 @@ await pinned.screenshot({path:join(output,'pinned-credentials.png')});
 const pinnedLayout = await pinned.evaluate(() => ({height:innerHeight, content:document.documentElement.scrollHeight, inner:document.querySelector('main').getBoundingClientRect().height}));
 assert(pinnedLayout.content <= pinnedLayout.height, JSON.stringify(pinnedLayout));
 checkTopmost(true);
-for (const target of ['邮箱','密码','2FA 验证码']) {
+for (const target of skipClipboard ? [] : ['邮箱','密码','2FA 验证码']) {
   await pinned.getByRole('button',{name:'复制'+target,exact:true}).click();
   await pinned.getByRole('status').filter({hasText:'已复制'+target}).waitFor();
 }
@@ -1520,6 +1595,8 @@ await credentialSection.getByRole('button',{name:'自动切换 Codex 账号',exa
 const switchConfirm = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
 await switchConfirm.getByText('atlas@example.com',{exact:true}).waitFor();
 await switchConfirm.getByText(/无痕窗口/).waitFor();
+assert(await switchConfirm.getByRole('button',{name:'退出并自动登录',exact:true}).isDisabled());
+await switchConfirm.getByRole('checkbox',{name:/我已确认/}).check();
 assert(await switchConfirm.getByRole('button',{name:'退出并自动登录',exact:true}).isEnabled());
 await switchConfirm.getByRole('button',{name:'取消',exact:true}).click();
 await dialog.waitFor();
@@ -1546,6 +1623,7 @@ const atlasTexture = await avatarTexture(dialog);
 assert.equal(await dialog.locator('.avatar.plan-pro200').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
 await button('标记不可用').click();
 await dialog.getByText('不可用',{exact:true}).waitFor();
+assert(await dialog.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).isDisabled());
 assert.equal((await avatarTexture(dialog)).shape,atlasTexture.shape);
 assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isDisabled());
 assert(await connectionSection.getByRole('button',{name:'重新连接',exact:true}).isDisabled());
