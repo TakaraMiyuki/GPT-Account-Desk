@@ -8,6 +8,7 @@ mod compact_window;
 mod credential_window;
 mod desktop_switch;
 mod device;
+mod disconnect;
 mod import;
 mod login;
 mod model;
@@ -119,11 +120,14 @@ impl AppState {
             .or_else(codex::executable_from_path);
         let path = directory.join("accounts.vault");
         let device_token = directory.join("trusted-device.dat");
-        let current = if path.is_file() && device_token.is_file() {
+        let mut current = if path.is_file() && device_token.is_file() {
             Vault::from_device(&path, &device_token).ok()
         } else {
             None
         };
+        if let Some(vault) = current.as_mut() {
+            disconnect::recover(vault, &path, &directory.join("codex"))?;
+        }
         Ok(Self {
             path,
             profiles: directory.join("codex"),
@@ -291,6 +295,7 @@ fn desktop_account<'a>(accounts: &'a [Account], id: &codex::Identity) -> Option<
     let row = matches.next()?;
     if matches.next().is_some()
         || row.is_manually_unavailable()
+        || row.pending_disconnect().is_some()
         || row.link.as_ref().is_some_and(|link| {
             !link.email.eq_ignore_ascii_case(&id.email)
                 || matches!(
@@ -418,7 +423,7 @@ async fn unlock(
         if inner.current.is_some() {
             return Ok(json!({"snapshot": state.view(&inner), "warning": null}));
         }
-        let vault = if create && !state.path.exists() {
+        let mut vault = if create && !state.path.exists() {
             let vault = Vault::new(&password)?;
             vault.write(&state.path, &vault.book)?;
             vault
@@ -427,6 +432,7 @@ async fn unlock(
         } else {
             return Err("账号库的状态已变化，请重新打开此窗口。".into());
         };
+        disconnect::recover(&mut vault, &state.path, &state.profiles)?;
         let warning = match remember {
             Some(true) => vault.remember_device(&state.device_token).err(),
             Some(false) => device::forget(&state.device_token).err(),
@@ -448,10 +454,10 @@ async fn unlock_device(app: AppHandle) -> Result<Value, String> {
         let mut inner = state.guard()?;
         inner.expire();
         if inner.current.is_none() {
-            inner.current = Some(
-                Vault::from_device(&state.path, &state.device_token)
-                    .map_err(|_| "本机解锁凭据不可用，请输入主密码。")?,
-            );
+            let mut vault = Vault::from_device(&state.path, &state.device_token)
+                .map_err(|_| "本机解锁凭据不可用，请输入主密码。")?;
+            disconnect::recover(&mut vault, &state.path, &state.profiles)?;
+            inner.current = Some(vault);
             inner.notify_lock = false;
             inner.generation += 1;
         }
@@ -650,25 +656,19 @@ fn mark_accounts(
 
 async fn release_profile(state: &AppState, exe: Option<&Path>, profile: Uuid) -> bool {
     let home = state.profile(profile);
-    if !home.is_dir() {
+    if disconnect::absent(&home) {
         return true;
     }
     let Some(exe) = exe else {
         return false;
     };
-    if !fs::canonicalize(&home)
-        .ok()
-        .zip(fs::canonicalize(&state.profiles).ok())
-        .is_some_and(|(resolved, root)| {
-            resolved.parent() == Some(&root) && resolved.file_name() == home.file_name()
-        })
-    {
+    if !disconnect::owned_directory(&state.profiles, &home) {
         return false;
     }
     if codex::logout(exe, &home).await.is_err() {
         return false;
     }
-    fs::remove_dir_all(home).is_ok()
+    disconnect::clear_local(&state.profiles, &home)
 }
 
 #[tauri::command]
@@ -682,6 +682,7 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         let exe = inner.codex_exe.clone();
         let vault = inner.vault()?;
         let mut book = vault.book.clone();
+        get_account(&book.accounts, id)?.require_stable_link()?;
         let profile = get_account(&book.accounts, id)?
             .link
             .as_ref()
@@ -1024,6 +1025,7 @@ async fn connect_codex(
         let vault = inner.vault()?;
         vault.activity();
         let row = get_account(&vault.book.accounts, id)?;
+        row.require_stable_link()?;
         if row.is_manually_unavailable() {
             return Err(CODEX_ACCOUNT_UNAVAILABLE.into());
         }
@@ -1095,6 +1097,7 @@ async fn connect_codex(
         row.desktop = None;
         row.link = Some(Link {
             profile,
+            pending_disconnect: None,
             email: expected_email.clone(),
             quota_history: quota::sample(&observation).into_iter().collect(),
             observation,
@@ -1150,42 +1153,6 @@ async fn connect_codex(
 }
 
 #[tauri::command]
-async fn disconnect_codex(state: State<'_, AppState>, id: Uuid) -> Result<Value, String> {
-    let _job = state
-        .codex_jobs
-        .try_lock()
-        .map_err(|_| "已有 Codex 操作，请稍候。")?;
-    let (exe, profile, generation) = {
-        let mut inner = state.guard()?;
-        let exe = inner.codex_exe.clone();
-        let generation = inner.generation;
-        let vault = inner.vault()?;
-        let row = get_account(&vault.book.accounts, id)?;
-        let profile = row.link.as_ref().ok_or("这个账号尚未连接。")?.profile;
-        (exe, profile, generation)
-    };
-    if !release_profile(&state, exe.as_deref(), profile).await {
-        return Err("未能清除本地授权，请确认 Codex CLI 可用后重试。".into());
-    }
-    let mut inner = state.guard()?;
-    inner.expire();
-    if inner.generation != generation {
-        return Err(LOCKED.into());
-    }
-    let vault = inner.vault()?;
-    let mut book = vault.book.clone();
-    let row = get_account_mut(&mut book.accounts, id)?;
-    row.info.tracked_quota = row.tracked_quota();
-    row.link = None;
-    row.desktop = None;
-    row.info.review_confirmed = false;
-    vault.commit(&state.path, book)?;
-    state.team.account_changed();
-    vault.activity();
-    Ok(state.view(&inner))
-}
-
-#[tauri::command]
 async fn refresh_accounts(
     state: State<'_, AppState>,
     ids: Option<Vec<Uuid>>,
@@ -1214,6 +1181,9 @@ async fn refresh_accounts(
             .filter(|row| !row.is_manually_unavailable())
             .filter_map(|row| {
                 let link = row.link.as_ref()?;
+                if link.pending_disconnect.is_some() {
+                    return None;
+                }
                 if requested
                     .as_ref()
                     .is_some_and(|ids| !ids.contains(&row.info.id))
@@ -1296,7 +1266,11 @@ fn commit_refresh_results(
             if row.is_manually_unavailable() || !row.info.email.eq_ignore_ascii_case(&email) {
                 continue;
             }
-            if row.link.as_ref().is_none_or(|link| link.profile != profile) {
+            if row
+                .link
+                .as_ref()
+                .is_none_or(|link| link.profile != profile || link.pending_disconnect.is_some())
+            {
                 continue;
             }
             row.track_observation(&observation);
@@ -1449,7 +1423,7 @@ fn main() {
             updater::open_update_page,
             usage_commands::local_usage,
             usage_commands::account_usage_totals,
-            disconnect_codex,
+            disconnect::disconnect_codex,
             refresh_accounts,
             team::usage::mark_team_usage,
             team::invites::create_team_invite,

@@ -49,6 +49,7 @@ export function RebindPill({account}: {account: Account}) {
 }
 
 export function ConnectionPill({account}: {account: Account}) {
+  if (account.pendingDisconnect) return <Pill tone="warm">断开待核对</Pill>;
   const status = connectionState(account);
   if (status !== 'reauth' && (account.teamQuotaSource || (!account.linkProfile && status))) {
     return <span className="plain-indicator"><i />{account.teamQuotaSource ? '团队额度' : '本机额度'}</span>;
@@ -371,6 +372,12 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
       <article className="dossier-record">
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
         <div className="connection-panel">
+          {account.pendingDisconnect ? <>
+            <ConnectionPill account={account}/>
+            <p className="connection-note">{busy === 'disconnect' ? '正在断开，已暂停检查。' :
+              '尚未确认注销结果，已暂停检查。请先核对授权状态，再清理这个账号的本地关联。'}</p>
+            <Button disabled={busyAny} onClick={disconnect}><Unlink size={16}/> 清理本地关联</Button>
+          </> : <>
           <div className="connection-title"><ConnectionPill account={account}/>
             {observation && <span>{stationTime(observation.checkedAt)}</span>}</div>
           {unavailable ? <p className="connection-note">账号已手动标记为不可用。可在下方「确认可用」后恢复 Codex 连接和额度检查。</p>
@@ -405,6 +412,7 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
             {account.linkProfile && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>
+          </>}
         </div>
       </div>
       <ResetCard account={account} now={quotaNow}/>

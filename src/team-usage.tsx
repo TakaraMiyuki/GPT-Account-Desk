@@ -28,7 +28,7 @@ export function withTeamUsage(accounts: Account[], team: TeamView): Account[] {
     // Manual usage links coordinate switches only. Never derive a quota from one.
     const id = account.team?.remoteId ?? account.teamUsageId;
     const report = id && reports.get(id);
-    if (!report || !report.quota || !report.onlineVerifiedAt ||
+    if (account.pendingDisconnect || !report || !report.quota || !report.onlineVerifiedAt ||
         report.state === 'identityMismatch' || account.observed?.state === 'identityMismatch' ||
         (account.linkedEmail && account.linkedEmail.toLowerCase() !== account.email.toLowerCase()) ||
         team.conflicts.some(item => item.localId === account.id) ||

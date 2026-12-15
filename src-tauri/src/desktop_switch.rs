@@ -25,6 +25,7 @@ fn switch_target<'a>(
     let generation = inner.generation;
     let vault = inner.vault()?;
     let account = get_account(&vault.book.accounts, id)?;
+    account.require_stable_link()?;
     if account.is_manually_unavailable() {
         return Err("目标账号已停用。请先确认可用，再切换 Codex。".into());
     }

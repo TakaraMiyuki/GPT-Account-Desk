@@ -76,6 +76,9 @@ pub struct Observation {
 pub struct Link {
     pub profile: Uuid,
     pub email: String,
+    // Paired with the owning account ID and profile in the encrypted book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_disconnect: Option<Uuid>,
     pub observation: Observation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::usage::AccountUsage>,
@@ -267,16 +270,31 @@ pub struct AccountView<'a> {
     pub observed: Option<&'a Observation>,
     pub linked_email: Option<&'a str>,
     pub link_profile: Option<Uuid>,
+    pub pending_disconnect: Option<Uuid>,
     pub quota_history: &'a [crate::quota::QuotaSample],
     pub quota_consumption: Option<crate::quota::QuotaConsumption>,
 }
 
 impl Account {
+    pub fn pending_disconnect(&self) -> Option<Uuid> {
+        self.link.as_ref()?.pending_disconnect
+    }
+
+    pub fn require_stable_link(&self) -> Result<(), String> {
+        if self.pending_disconnect().is_some() {
+            return Err("此账号的断开操作尚未完成，请先在详情中核对。".into());
+        }
+        Ok(())
+    }
+
     pub fn is_manually_unavailable(&self) -> bool {
         matches!(self.info.availability, Availability::Unavailable)
     }
 
     pub fn observation(&self) -> Option<&Observation> {
+        if self.pending_disconnect().is_some() {
+            return None;
+        }
         let managed = self.link.as_ref().map(|link| &link.observation);
         let desktop = self.desktop.as_ref().filter(|value| {
             value
@@ -338,6 +356,7 @@ impl Account {
             observed: self.observation(),
             linked_email: self.link.as_ref().map(|link| link.email.as_str()),
             link_profile: self.link.as_ref().map(|link| link.profile),
+            pending_disconnect: self.pending_disconnect(),
             quota_history: self
                 .link
                 .as_ref()

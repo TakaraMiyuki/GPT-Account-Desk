@@ -47,7 +47,8 @@ struct StoredUsage {
 
 fn linked_account(row: &Account) -> Option<&Link> {
     row.link.as_ref().filter(|link| {
-        row.info.email.eq_ignore_ascii_case(&link.email)
+        link.pending_disconnect.is_none()
+            && row.info.email.eq_ignore_ascii_case(&link.email)
             && !matches!(link.observation.state, ConnectionState::IdentityMismatch)
     })
 }

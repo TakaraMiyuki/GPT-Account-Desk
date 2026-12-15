@@ -193,6 +193,7 @@ export interface Account {
   observed: Observation | null;
   linkedEmail: string | null;
   linkProfile: string | null;
+  pendingDisconnect?: string | null;
 }
 
 export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'team'> & {
@@ -313,6 +314,7 @@ export function connectionState(account: Account): ConnectionState | undefined {
 
 export const isManuallyUnavailable = (account: Account) => account.availability === 'unavailable';
 export function desktopSwitchBlock(account: Account) {
+  if (account.pendingDisconnect) return '请先核对未完成的断开操作';
   if (isManuallyUnavailable(account)) return '账号已停用，请先确认可用';
   if (!account.hasPassword) return '请先保存登录密码';
   if (!account.editVersion) return '账号状态待更新，请重新打开详情';
@@ -373,6 +375,7 @@ export function positiveResetCards(account: Account) {
 export type AccountStatus = {label: string; kind: StatusFilter; tone: 'good' | 'bad' | 'warm'};
 
 export function effectiveStatus(account: Account, time: number): AccountStatus {
+  if (account.pendingDisconnect) return {label: '断开待核对', kind: 'unchecked', tone: 'warm'};
   const connection = connectionState(account);
   if (isManuallyUnavailable(account) || !connection) {
     const value = account.availability;

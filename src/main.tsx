@@ -486,7 +486,7 @@ function App() {
     if (!refreshMinutes) return;
     const now = seconds();
     const due = (localBook?.accounts ?? []).filter(row => {
-      if (!row.linkProfile || isManuallyUnavailable(row)) return false;
+      if (!row.linkProfile || row.pendingDisconnect || isManuallyUnavailable(row)) return false;
       const observation = row.observed;
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
       const age = now - observation.checkedAt;
@@ -737,9 +737,11 @@ function App() {
       });
     }
     if (action === 'disconnect') {
-      void run('disconnect', () => invoke<Snapshot>('disconnect_codex', {id: account.id}), result => {
-        applySnapshot(result); setNotice({text: 'Codex 连接已断开。'});
-      });
+      void run('disconnect', () => invoke<Snapshot>('disconnect_codex', {
+        id: account.id, profile: account.linkProfile, recovery: account.pendingDisconnect,
+      }), result => {
+        applySnapshot(result); setNotice({text: account.pendingDisconnect ? '本地关联已清理。远端授权状态仍需自行核对。' : 'Codex 连接已断开。'});
+      }).finally(refreshSnapshot);
     }
     if (action === 'switch-desktop') {
       setQuickSwitchId(null);
@@ -965,10 +967,11 @@ function App() {
     {editing !== null && <Editor key={editing} account={editingAccount} vaultGeneration={current.vaultGeneration}
       suggested={suggested} onSave={save} onClose={() => setEditing(null)} busy={!!busy}/>}
     {(confirmation === 'remove' || confirmation === 'disconnect') && active && <Modal title={confirmation === 'remove' ? '删除账号' : '断开 Codex'} close={() => setConfirmation(null)}>
-      <div className="modal-body small-modal-body"><p>{confirmation === 'remove' ? '将永久删除以下账号记录及已保存的凭据。' : '断开后，此账号将停止 Codex 状态检查。'}</p>
+      <div className="modal-body small-modal-body"><p>{confirmation === 'remove' ? '将永久删除以下账号记录及已保存的凭据。' :
+        active.pendingDisconnect ? '将删除此账号的本地托管授权目录和关联记录。不会再次注销，远端授权和系统钥匙串状态仍需自行核对。' : '断开后，此账号将停止 Codex 状态检查。'}</p>
         <strong className="confirm-email">{active.email}</strong></div>
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
-        <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : '断开连接'}</Button></div>
+        <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : active.pendingDisconnect ? '仅清理本地关联' : '断开连接'}</Button></div>
     </Modal>}
     {(confirmation === 'connect-auto' || confirmation === 'connect-manual') && active &&
       <Modal title="确认登录" close={() => setConfirmation(null)}>
