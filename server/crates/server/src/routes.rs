@@ -259,6 +259,7 @@ async fn create_account(
     };
     let (view, _) = db::create_account(&state.pool, &user, &request, now_seconds()).await?;
     state.publish(&user.team_id, Change::Events);
+    state.publish(&user.team_id, Change::Profile);
     Ok((StatusCode::CREATED, Json(view)))
 }
 
@@ -306,6 +307,7 @@ async fn update_account(
     let (view, _) =
         db::update_account(&state.pool, &user, &remote_id, &request, now_seconds()).await?;
     state.publish(&user.team_id, Change::Events);
+    state.publish(&user.team_id, Change::Profile);
     Ok(Json(view))
 }
 
@@ -325,6 +327,7 @@ async fn delete_account(
     )
     .await?;
     state.publish(&user.team_id, Change::Events);
+    state.publish(&user.team_id, Change::Profile);
     Ok(StatusCode::NO_CONTENT)
 }
 

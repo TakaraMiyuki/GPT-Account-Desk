@@ -109,7 +109,7 @@ export function AccountReceipt({rows, accountId, close, select, cache, connected
           {totals ? `按本地日志估算 · ${totals.pricedRequests}/${totals.requests} 条可计价${error ? ' · 上次统计' : ''}`
             : error ? '暂无法读取本地用量' : pending && !usage ? '正在统计本地用量…' : !connected ? '请在用量统计中接入本机日志' : '暂无归属到该账号的本地日志'}
           <br/>{quotas?.since ? `额度统计自 ${formatDate(quotas.since)} · 已核验消耗`
-            : report ? `团队${quotaStale(report, Date.now() / 1000) ? '上次记录' : '当前窗口'} · ${formatDate(report.onlineVerifiedAt, true)}`
+            : report ? `团队${quotaStale(report, Date.now() / 1000) ? '上次记录' : '当前窗口'} · ${formatDate(report.onlineVerifiedAt)}`
             : '暂无可累计的额度记录'}
         </p>
       </section>

@@ -99,6 +99,8 @@ async function start(name,teamId,publisher,code) {
   const browser=await chromium.connectOverCDP(endpoint);
   browsers.push(browser);
   const page=await until(()=>browser.contexts().flatMap(c=>c.pages()).find(p=>p.url().includes('tauri.localhost')),name+' ready page');
+  const upgrade = page.getByRole('dialog',{name:/^发现新版本 v/});
+  await page.addLocatorHandler(upgrade,()=>click(upgrade,'稍后再说'));
   await page.getByLabel('主密码',{exact:true}).fill('Synthetic quota regression vault!42');
   await page.getByRole('button',{name:'解锁',exact:true}).click();
   await page.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
@@ -130,7 +132,7 @@ async function start(name,teamId,publisher,code) {
     await advanced.getByText('高级设置',{exact:true}).click();
     await click(modal,'确认加入');
     await modal.waitFor({state:'hidden'});
-    await page.getByText('成员 '+name,{exact:true}).waitFor();
+    await page.getByRole('region',{name:'团队成员',exact:true}).getByRole('button',{name:new RegExp(name+'（我）')}).waitFor();
     const view=await invoke(page,'read_team');
     assert(view.teamId===teamId && view.role==='member' && !view.credentialsConfigured);
     assert(view.autoImport && !view.shareAll && !view.uploadSecrets && view.shareUsage);
@@ -196,7 +198,19 @@ try {
      assert.equal((await invoke(client.page,'read_team')).diagnostics.profiles,0);
      assert.equal(new Set(client.accounts.map(x=>x.team.remoteId)).size,21);
    }
-   await a.page.getByRole('button',{name:'共享账号',exact:true}).click();
+   for (const client of [a,b,c]) {
+     await teamPage(client.page);
+     const roster=client.page.getByRole('region',{name:'团队成员',exact:true});
+     await roster.getByRole('button',{name:/Third/}).waitFor();
+     for(const name of ['Lin','Zhou','Third']) assert.equal(await roster.getByRole('button',{name:new RegExp(name)}).count(),1);
+     const cards=client.page.getByRole('region',{name:'共享账号',exact:true}).getByRole('button',{name:/^团队账号 GPT-/});
+     await cards.nth(20).waitFor();
+     assert.equal(await cards.count(),21);
+     const groupBy=client.page.getByLabel('分组方式');
+     await groupBy.selectOption('author');
+     assert.equal(await cards.count(),21);
+     await groupBy.selectOption('assignee');
+   }
    await a.page.screenshot({path:join(dir,'directory.png'),scale:'css'});
    const status=a.page.getByRole('region',{name:'团队同步状态'});
    const toggle=status.getByRole('button',{name:'连接详情'});
@@ -217,7 +231,11 @@ try {
    await toggle.click();
    assert.equal(await facts.isVisible(),false);
    await a.page.getByRole('button',{name:'成员与设备'}).click();
+   const members=a.page.getByRole('dialog',{name:'成员与设备'});
+   await members.waitFor();
+   assert.equal(await members.locator('.ws-row').count(),3);
    await a.page.screenshot({path:join(dir,'members.png')});
+   await click(members,'关闭');
    await a.page.evaluate(async()=>{
      const call=window.__TAURI_INTERNALS__.invoke;
      const ids=(await call('snapshot')).accounts.map(a=>a.id);
@@ -305,7 +323,7 @@ try {
   await b.page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
   for (const layout of ['表格视图','卡片视图']) {
     await b.page.getByRole('button',{name:layout}).click();
-    await b.page.locator('.hub-team .team-usage').filter({hasText:'Lin上次选择'}).first().waitFor();
+    await b.page.locator('.hub-team .team-usage').filter({hasText:'Lin使用中'}).first().waitFor();
     await b.page.locator('.hub-team .hub-source').filter({hasText:'Lin'}).first().waitFor();
   }
   await b.page.getByRole('button',{name:'查看 GPT-005 详情'}).click();
@@ -322,7 +340,7 @@ try {
   await b.page.getByRole('button',{name:'查看 GPT-001 详情'}).click();
   await b.page.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const dialog=b.page.getByRole('dialog',{name:'自动切换 Codex 账号'});
-  await dialog.getByText(/其他成员曾选择此账号/).waitFor();
+  await dialog.getByText(/其他成员正在使用此账号/).waitFor();
   assert(await dialog.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   await dialog.getByRole('checkbox',{name:/我已确认/}).check();
   assert(await dialog.getByRole('button',{name:'退出并自动登录'}).isEnabled());
@@ -335,7 +353,8 @@ try {
   await command(a,'approve',{ids:[personal.id],versions:{[personal.id]:personal.editVersion}});
   await until(async()=> (await invoke(b.page,'read_team')).accounts.length===6,'directory-only addition');
   assert(!(await invoke(b.page,'snapshot')).accounts.some(row=>row.email===added));
-  await b.page.locator('.ws-hub summary').click();
+  const hubSummary=b.page.locator('.ws-hub summary');
+  if(await hubSummary.count()) await hubSummary.click();
   await b.page.locator('.ws-hub .ws-tile button').first().click();
   const remoteDetail=b.page.getByRole('dialog',{name:/团队详情/});
   await remoteDetail.waitFor();
@@ -353,7 +372,7 @@ try {
   const tile=b.page.locator('.ws-hub .ws-tile').first();
   await tile.getByRole('button',{name:/一键登录 GPT-/}).click();
   const teamLogin=b.page.getByRole('dialog',{name:'一键登录团队账号'});
-  await teamLogin.getByText(/其他成员曾选择此账号/).waitFor();
+  await teamLogin.getByText(/其他成员正在使用此账号/).waitFor();
   const proceed=teamLogin.getByRole('button',{name:'退出并自动登录'});
   assert(await proceed.isDisabled());
   assert(await teamLogin.getByRole('button',{name:'取消'}).evaluate(button=>button===document.activeElement));

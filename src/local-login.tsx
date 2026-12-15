@@ -3,7 +3,7 @@ import { CircleAlert, LoaderCircle, Monitor } from 'lucide-react';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { Account, Unlocked } from './domain';
 
-type Identity = {email: string; userId: string | null; quotaError?: string | null; verifiedAccount: string | null};
+type Identity = {email: string; userId: string | null; quotaError?: string | null; verifiedAccount: string | null; verifiedTeamAccount?: string | null};
 const issues = {reauth:'需重新授权', signedOut:'未登录 ChatGPT', temporary:'刷新暂不可用', quotaDenied:'额度被拒绝',
   workspace:'工作区不可用', changed:'登录已变化，请重新检测', review:'身份待核对', unavailable:'读取失败'};
 type Issue = {status: keyof typeof issues; message: string};
@@ -61,21 +61,24 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const issue = typeof login === 'object' && 'status' in login ? login : null;
   const identity = book && executable && !switching && !checking && typeof login === 'object' && !('status' in login) ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
-  const verified = account && identity?.verifiedAccount === account.id && !account.pendingDisconnect &&
+  const teamEntry = book && identity?.verifiedTeamAccount ? book.team.workspace?.directory[identity.verifiedTeamAccount] : undefined;
+  const teamNumber = teamEntry ? 'GPT-' + String(teamEntry.number).padStart(3, '0') : undefined;
+  const localVerified = !!(account && identity?.verifiedAccount === account.id && !account.pendingDisconnect &&
     account.availability !== 'unavailable' && account.observed?.state === 'connected' &&
-    !!identity.userId && identity.userId === account.observed.userId;
-  const label = switching ? '正在切换账号' : checking ? '检测中…' : issue ? issues[issue.status] : identity ? account?.number ?? identity.email
+    !!identity.userId && identity.userId === account.observed.userId);
+  const verified = localVerified || !!identity?.verifiedTeamAccount;
+  const label = switching ? '正在切换账号' : checking ? '检测中…' : issue ? issues[issue.status] : identity ? account?.number ?? teamNumber ?? identity.email
     : login === 'idle' ? switched ? '邮箱已核对 · 待检测' : '点击检测' : login === 'signed-out' ? '未登录 ChatGPT'
     : login === 'changed' ? '登录已变化，请重新检测' : '读取失败';
   const title = issue ? issue.message : identity ? identity.email + (verified ? ' · 上次检查时额度可读' : ' · 授权未核验')
-    + (account ? '' : ' · 未匹配台账账号') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
+    + (account ? '' : teamNumber ? ' · 团队账号 ' + teamNumber : ' · 未匹配台账账号') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
   const status = book && executable && <button type="button" className="local-login-status"
     title={`本机 Codex · ${title}。点击检测登录账号及额度，Codex 可能会刷新授权。`} onClick={() => refresh.current()} disabled={switching || checking}>
     {checking ? <LoaderCircle className="spin" size={15}/> : issue || (identity && !verified)
       ? <CircleAlert size={15} aria-label={issue?.message ?? identity?.quotaError ?? '授权未核验'}/> : <Monitor size={15}/>}
     本机 Codex <span>{label}</span>
   </button>;
-  return {accountId: verified ? account.id : undefined, status, markSwitched: () => setSwitched(true)};
+  return {accountId: localVerified && account ? account.id : undefined, status, markSwitched: () => setSwitched(true)};
 }
 
 export function LocalLoginBadge({account}: {account: Account}) {

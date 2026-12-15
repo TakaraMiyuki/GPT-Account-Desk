@@ -760,6 +760,15 @@ impl TeamSync {
         }
     }
 
+    pub(crate) fn replace_accounts(&self, mut rows: Vec<AccountView>) {
+        for row in &mut rows {
+            row.secret = None;
+        }
+        if let Ok(mut cache) = self.accounts.lock() {
+            *cache = rows;
+        }
+    }
+
     pub(crate) fn apply_poll(
         &self,
         events: Vec<EventView>,
@@ -1551,7 +1560,7 @@ pub async fn delete_team_account(
         reqwest::StatusCode::UNAUTHORIZED => {
             return Err("团队访问令牌已失效，请在设置中重新填写。".into())
         }
-        reqwest::StatusCode::FORBIDDEN => return Err("只有共享账号的创建者可以从团队删除。".into()),
+        reqwest::StatusCode::FORBIDDEN => return Err("当前成员没有删除该共享账号的权限。".into()),
         status => return Err(format!("删除团队账号失败: HTTP {status}")),
     }
     let _guard = session.guard(&state)?;

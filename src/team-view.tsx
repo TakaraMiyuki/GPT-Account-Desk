@@ -80,15 +80,6 @@ function untilLabel(at: number | null, now: number) {
   return minutes + 'm';
 }
 
-function relativeTime(at: number, now: number) {
-  const delta = Math.max(0, now - at);
-  if (delta < 60) return '刚刚';
-  if (delta < 3600) return Math.floor(delta / 60) + ' 分钟前';
-  if (delta < 86400) return Math.floor(delta / 3600) + ' 小时前';
-  if (delta < 86400 * 7) return Math.floor(delta / 86400) + ' 天前';
-  return formatDate(at, true);
-}
-
 function eventAccount(event: TeamEvent): {label?: string; owner?: string} {
   if (!event.payload || typeof event.payload !== 'object') return {};
   const payload = event.payload as Record<string, unknown>;
@@ -120,7 +111,7 @@ function TeamQuotaBars({quota, now, stale}: {quota: TeamQuota | null; now: numbe
   </div>;
 }
 
-function TeamAccountRow({account, team, linked, numbers, now, onDelete}: {account: TeamAccount; team: TeamView; numbers: string[]; linked: boolean; now: number; onDelete: () => void}) {
+function TeamAccountRow({account, team, linked, numbers, now, onDelete}: {account: TeamAccount; team: TeamView; numbers: string[]; linked: boolean; now: number; onDelete?: () => void}) {
   const usage = usageSummary(team, account.remoteId);
   const observation = account.latest;
   const status = observationStatus(observation);
@@ -141,16 +132,16 @@ function TeamAccountRow({account, team, linked, numbers, now, onDelete}: {accoun
     <div className="team-account-meta">
       <Pill dot tone={status.tone}>{status.label}</Pill>
       <span>{observation
-        ? `观测 ${formatDate(observation.observedAt, true)} · 来源 ${observation.sourceUser || '未知成员'}`
+        ? `观测 ${formatDate(observation.observedAt)} · 来源 ${observation.sourceUser || '未知成员'}`
         : '暂无观测记录'}</span>
-      {account.canDelete && <Button kind="ghost" className="team-delete-button" onClick={onDelete}>
+      {account.canDelete && onDelete && <Button kind="ghost" className="team-delete-button" onClick={onDelete}>
         <Trash2 size={14}/> 从团队删除</Button>}
     </div>
     <TeamQuotaBars quota={observation?.quota ?? null} now={now} stale={stale}/>
   </li>;
 }
 
-function TeamFeed({events, accounts, now}: {events: TeamEvent[]; accounts: TeamAccount[]; now: number}) {
+function TeamFeed({events, accounts}: {events: TeamEvent[]; accounts: TeamAccount[]; now?: number}) {
   const created = events.filter(event => event.kind === 'account.created')
     .sort((a, b) => b.createdAt - a.createdAt).slice(0, 8);
   if (!created.length) return <p className="team-feed-empty">暂无新账号动态。</p>;
@@ -163,8 +154,7 @@ function TeamFeed({events, accounts, now}: {events: TeamEvent[]; accounts: TeamA
       return <li key={event.id}>
         <span className="team-feed-icon"><UserRoundPlus size={15}/></span>
         <div><strong>{label}</strong><span>{owner ? owner + ' · ' : ''}
-          <time dateTime={new Date(event.createdAt * 1000).toISOString()}
-            title={formatDate(event.createdAt, true)}>{relativeTime(event.createdAt, now)}</time>
+          <time dateTime={new Date(event.createdAt * 1000).toISOString()}>{formatDate(event.createdAt)}</time>
         </span></div>
       </li>;
     })}
@@ -220,7 +210,7 @@ function SetupCard({view, busy, test, openSettings}: {
   </section>;
 }
 
-export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined, changed}: {
+export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined, changed, isFav, toggleFav}: {
   switchAccount:(selection:TeamSwitch)=>void;
   changed:()=>void;
   joined: () => void;
@@ -228,6 +218,8 @@ export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh
   refresh: () => void; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
   resolveConflict: (conflict: TeamConflict, choice: 'team' | 'local') => void;
   deleteAccount: (remoteId: string) => void;
+  isFav?: (remoteId: string) => boolean;
+  toggleFav?: (remoteId: string) => void;
 }) {
   const team = view ?? emptyTeam;
   const usageNumbers = new Map<string,string[]>();
@@ -246,34 +238,36 @@ export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh
   const [clearAccess,setClearAccess]=useState(false);
   const [clearError,setClearError]=useState('');
   const ready = team.enabled && team.configured;
+  const modern = ready && !!team.workspace;
+  const controls = <>
+    <TeamInvites key={team.teamId} team={team} joined={joined}/>
+    {!modern && <Button onClick={openSettings}><Settings2 size={16}/> 团队设置</Button>}
+    <Button kind="primary" disabled={!!busy || !ready} onClick={refresh}>
+      <RefreshCw size={16} className={busy === 'team-sync' ? 'spin' : ''}/>
+      {busy === 'team-sync' ? '同步中…' : '立即同步'}</Button>
+  </>;
   const status = !team.enabled ? {label: '未启用', tone: 'neutral'}
     : !team.configured ? {label: '待配置', tone: 'warm'}
     : team.connected ? {label: '已连接', tone: 'good'} : {label: '未连接', tone: 'bad'};
   return <div className="team-view">
-    <header className="page-heading team-page-heading"><div className="page-emblem"><Users size={22}/></div>
-      <div><h1>团队</h1><p>管理成员、认领和共享范围。团队目录与个人账号库分开保存。</p></div>
-      <div className="page-actions">
-        <TeamInvites key={team.teamId} team={team} joined={joined}/>
-        <Button onClick={openSettings}><Settings2 size={16}/> 团队设置</Button>
-        <Button kind="primary" disabled={!!busy || !ready} onClick={refresh}>
-          <RefreshCw size={16} className={busy === 'team-sync' ? 'spin' : ''}/>
-          {busy === 'team-sync' ? '同步中…' : '立即同步'}</Button>
-      </div>
-    </header>
-
-    <section className="team-status" aria-label="团队同步状态">
+    {!modern && <header className="page-heading team-page-heading"><div className="page-emblem"><Users size={22}/></div>
+      <div><h1>团队</h1><p>加入团队，共享账号和登录状态。</p></div>
+      <div className="page-actions">{controls}</div>
+    </header>}
+    <section className={modern ? 'team-status crew-header' : 'team-status'} aria-label="团队同步状态">
       <div className="team-status-bar">
         <div className="team-status-lead">
           <div>
+            {modern && <h1>团队</h1>}
             <strong title={team.teamName || undefined}>{team.teamName || '团队未命名'}</strong>
             <Pill dot tone={status.tone}>{status.label}</Pill>
           </div>
-          <div className="team-status-member">
+          {!modern && <div className="team-status-member">
             <span title={team.userName || undefined}>{team.userName ? `成员 ${team.userName}` : '尚未获取成员身份'}</span>
             {team.userName && roles[team.role] && <span className="team-status-role">
               <ShieldCheck size={13} aria-hidden="true"/>{roles[team.role]}
             </span>}
-          </div>
+          </div>}
         </div>
         <div className="team-status-sync">
           {team.connected && <span><Radio size={15} aria-hidden="true"/>{team.streaming ? '实时通知' : '定时轮询'}</span>}
@@ -281,10 +275,10 @@ export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh
             {team.lastSyncAt && '最近同步'}<b>{lastSync}</b>
           </span>
         </div>
-        <button type="button" className="team-connection-toggle" aria-expanded={showConnection}
+        <div className="crew-tools"><button type="button" className="team-connection-toggle" aria-expanded={showConnection}
           aria-controls="team-connection-info" onClick={()=>setShowConnection(open=>!open)}>
           连接详情 <ChevronDown size={15} aria-hidden="true"/>
-        </button>
+        </button>{modern && controls}</div>
       </div>
       <dl className="team-status-facts" id="team-connection-info" hidden={!showConnection}>
         <div><dt><Server size={14}/>服务器</dt><dd>{team.serverUrl || '—'}</dd></div>
@@ -326,7 +320,7 @@ export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh
             <small>{local ? `${local.number} · ` : ''}团队版本修订 {conflict.remoteRevision}</small>
             {updateKey && <span role="alert">团队密钥已更新至 v{conflict.remoteKeyVersion}，本机为 v{team.keyVersion}。请在设置中更新团队密钥和版本后重试。</span>}</div>
           <div className="team-conflict-actions">
-            <Button disabled={!!busy || pending || updateKey || !team.autoImport} title={team.autoImport ? undefined : '请先启用按需访问团队凭据'} onClick={() => resolveConflict(conflict, 'team')}>
+            <Button disabled={!!busy || pending || updateKey || !team.autoImport || !!team.workspace} title={team.workspace ? '目录模式下请在团队页按需访问凭据' : team.autoImport ? undefined : '请先启用按需访问团队凭据'} onClick={() => resolveConflict(conflict, 'team')}>
               采用团队版本</Button>
             <Button kind="primary" disabled={!!busy || pending || updateKey || !team.shareAll || !team.uploadSecrets}
               title={team.shareAll && team.uploadSecrets ? undefined : '请先启用共享全部账号和发送加密凭据'}
@@ -338,9 +332,10 @@ export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh
     </section>}
 
     {ready && team.workspace && <WorkspacePanel switchAccount={switchAccount} switchBusy={!!busy} key={team.teamId} team={team} accounts={accounts} now={now} changed={changed}
+      deleteAccount={deleteAccount} isFav={isFav} toggleFav={toggleFav}
       detail={account=><ul className="team-account-list"><TeamAccountRow account={account} team={team}
-        numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}
-        onDelete={()=>setDeleting(account)}/></ul>}/>}
+        numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}/></ul>}/>}
+    {ready && !team.workspace && team.connected && <p className="usage-note" role="status">当前连接未返回完整成员名单，请检查客户端和服务端版本。</p>}
     {ready && !team.workspace && <div className="team-board">
       <section className="team-panel team-shared" aria-label="共享账号">
         <div className="team-panel-heading"><div><h2>共享账号 <span>{team.accounts.length}</span></h2>
@@ -514,6 +509,8 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
         onChange={event => setConsent(event.target.checked)}/>我已阅读并同意上述共享范围</label>
     </div>}
 
+    <details className="crew-connection" open={!team.configured || !team.credentialsConfigured}>
+    <summary>连接与团队密钥</summary>
     <div className="team-settings-fields">
       <label className="field"><span>服务器地址</span><input type="url" value={serverUrl} maxLength={512}
         placeholder="https://team.example.com" autoComplete="off" disabled={working}
@@ -545,6 +542,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
         onChange={event => setKeyConfirm(event.target.checked)}/>我已复制并安全保存团队密钥，并已准备好分发给团队成员</label>
     </div>}
 
+    </details>
     <div className="team-display-name">
       <label className="field"><span>团队显示名</span><input value={displayName} maxLength={40}
         placeholder="例如 小明" disabled={working || !canRename}

@@ -2,7 +2,7 @@ use super::{http_client, model, secrets, sync::Session, SecretBundle, Share, Tea
 use crate::AppState;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -131,6 +131,13 @@ impl TeamSync {
                 share.plan.clone_from(&row.plan);
                 share.secret = None;
                 share.identity_key = None;
+            } else if share.secret.is_none() {
+                let sends_secrets = self.config().sends_secrets() && self.team_key().is_some();
+                if sends_secrets || (account.info.updated_at as i64) <= row.updated_at {
+                    // Do not let periodic metadata upload revert a team-side admin plan edit
+                    // when the local vault account itself has no newer pending edit.
+                    share.plan.clone_from(&row.plan);
+                }
             }
             true
         });
@@ -175,6 +182,7 @@ pub(super) async fn post(session: &Session, action: &Value) -> Result<(), String
 
 #[tauri::command]
 pub async fn workspace_action(
+    app: AppHandle,
     state: State<'_, AppState>,
     action: Value,
 ) -> Result<TeamView, String> {
@@ -182,6 +190,7 @@ pub async fn workspace_action(
     if kind == "detach" {
         let mut inner = state.guard()?;
         state.team.detach(inner.vault()?)?;
+        let _ = app.emit("team-changed", ());
         return Ok(state.team.view());
     }
     let session = Session::start(&state)?;
@@ -190,6 +199,8 @@ pub async fn workspace_action(
     if !info.workspace.is_object() {
         return Err("团队服务端尚未支持目录管理。".into());
     }
+    let mut refreshed_account: Option<super::AccountView> = None;
+    let mut refresh_accounts_list = false;
     if kind == "approve" || kind == "unpublish" {
         let mut inner = session.guard(&state)?;
         let vault = inner.vault()?;
@@ -228,16 +239,230 @@ pub async fn workspace_action(
         )?;
         *state.team.state.lock().map_err(|_| "团队记录不可用")? = next;
         state.team.invalidate();
-    } else {
-        if matches!(kind, "intent" | "login" | "logout" | "uncertain" | "cancel") {
-            return Err("请通过本机登录核验更新状态。".into());
+    } else if kind == "tag" {
+        let raw_id = action["accountId"].as_str().ok_or("缺少团队账号编号。")?;
+        let account_id = Uuid::parse_str(raw_id.trim())
+            .map_err(|_| "团队账号编号格式无效。")?
+            .to_string();
+        let value = action["value"].as_str().map(str::trim).unwrap_or("");
+        if value.chars().count() > 5 || value.chars().any(char::is_control) {
+            return Err("团队标记最多 5 个字，且不能包含控制字符。".into());
         }
-        post(&session, &action).await?;
+        let mut payload = action.clone();
+        payload["accountId"] = json!(account_id);
+        payload["value"] = json!(value);
+        post(&session, &payload).await.map_err(|err| {
+            if err.contains("未接受操作") {
+                "团队标记需要升级团队服务端后生效。".into()
+            } else {
+                err
+            }
+        })?;
+        let _guard = session.guard(&state)?;
+    } else if kind == "plan" || kind == "status" {
+        if !matches!(info.role.as_str(), "owner" | "admin") {
+            return Err("当前成员没有该操作权限。".into());
+        }
+        let raw_id = action["accountId"].as_str().ok_or("缺少团队账号编号。")?;
+        let account_id = Uuid::parse_str(raw_id.trim())
+            .map_err(|_| "团队账号编号格式无效。")?
+            .to_string();
+        let value = action["value"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or("缺少目标状态。")?;
+        let base = session.config.server_url.trim_end_matches('/');
+        if kind == "plan" {
+            if value.chars().count() > 60 || value.chars().any(char::is_control) {
+                return Err("套餐名称格式无效。".into());
+            }
+            let response = http_client()?
+                .patch(format!("{base}/v1/accounts/{account_id}"))
+                .bearer_auth(session.token.as_str())
+                .header("Content-Type", "application/json")
+                .timeout(std::time::Duration::from_secs(6))
+                .body(json!({ "plan": value }).to_string())
+                .send()
+                .await
+                .map_err(|_| "团队服务不可用，操作尚未确认。")?;
+            match response.status().as_u16() {
+                200..=299 => {
+                    if let Ok(bytes) = response.bytes().await {
+                        if let Ok(view) = serde_json::from_slice::<super::AccountView>(&bytes) {
+                            refreshed_account = Some(view);
+                        }
+                    }
+                }
+                401 => return Err("设备授权已失效。".into()),
+                403 => return Err("当前成员没有该操作权限。".into()),
+                404 => return Err("该团队账号不存在或已被删除。".into()),
+                409 => return Err("账号记录已被其他成员更新，请刷新后重试。".into()),
+                _ => return Err("团队服务未接受套餐变更。".into()),
+            }
+        } else {
+            if action["version"].as_i64().is_none() {
+                return Err("缺少记录版本，请刷新后重试。".into());
+            }
+            let mut payload = action.clone();
+            payload["accountId"] = json!(account_id);
+            payload["value"] = json!(value);
+            // Prefer /v1/workspace so upgraded servers record the edit in team audit log.
+            let ws_response = http_client()?
+                .post(format!("{base}/v1/workspace"))
+                .bearer_auth(session.token.as_str())
+                .header("Content-Type", "application/json")
+                .timeout(std::time::Duration::from_secs(6))
+                .body(payload.to_string())
+                .send()
+                .await
+                .map_err(|_| "团队服务不可用，操作尚未确认。")?;
+            match ws_response.status().as_u16() {
+                200..=299 => {
+                    refresh_accounts_list = true;
+                }
+                401 => return Err("设备授权已失效。".into()),
+                403 => return Err("当前成员没有该操作权限。".into()),
+                409 => return Err("记录已变更，请刷新后重试。".into()),
+                400 => {
+                    let body = ws_response.text().await.unwrap_or_default();
+                    if !body.contains("未知操作") {
+                        return Err("团队服务未接受状态变更。".into());
+                    }
+                    // Fallback for older servers without workspace status action.
+                    let existing = state
+                        .team
+                        .accounts_snapshot()
+                        .into_iter()
+                        .find(|row| row.remote_id == account_id);
+                    let plan = existing
+                        .as_ref()
+                        .map(|row| row.plan.clone())
+                        .filter(|p| !p.trim().is_empty())
+                        .unwrap_or_else(|| "unknown".into());
+                    let prev_obs = existing.as_ref().and_then(|row| row.latest.as_ref());
+                    let prev_state = prev_obs
+                        .map(|o| o.state.as_str())
+                        .filter(|s| {
+                            matches!(
+                                *s,
+                                "connected" | "reauth" | "unreachable" | "identityMismatch"
+                            )
+                        })
+                        .unwrap_or("connected");
+                    let (availability, obs_state) = match value {
+                        "available" => ("available", "connected"),
+                        "reauth" => ("available", "reauth"),
+                        "unavailable" => ("unavailable", prev_state),
+                        "unchecked" => ("unchecked", "connected"),
+                        _ => return Err("不支持的团队状态。".into()),
+                    };
+                    let obs = json!({
+                        "observations": [{
+                            "accountId": account_id,
+                            "observedAt": model::now() as i64,
+                            "plan": plan,
+                            "availability": availability,
+                            "state": obs_state,
+                            "quota": prev_obs.and_then(|o| o.quota.as_ref()),
+                            "onlineVerifiedAt": prev_obs.and_then(|o| o.online_verified_at),
+                        }]
+                    });
+                    let response = http_client()?
+                        .post(format!("{base}/v1/observations"))
+                        .bearer_auth(session.token.as_str())
+                        .header("Content-Type", "application/json")
+                        .timeout(std::time::Duration::from_secs(6))
+                        .body(obs.to_string())
+                        .send()
+                        .await
+                        .map_err(|_| "团队服务不可用，操作尚未确认。")?;
+                    match response.status().as_u16() {
+                        200..=299 => {
+                            refresh_accounts_list = true;
+                        }
+                        401 => return Err("设备授权已失效。".into()),
+                        403 => return Err("当前成员没有该操作权限。".into()),
+                        _ => return Err("团队服务未接受状态变更。".into()),
+                    }
+                }
+                _ => return Err("团队服务未接受状态变更。".into()),
+            }
+        }
+        let _guard = session.guard(&state)?;
+    } else if matches!(
+        kind,
+        "claim"
+            | "withdraw"
+            | "assign"
+            | "access"
+            | "maintenance"
+            | "role"
+            | "remove"
+            | "leave"
+            | "revoke"
+    ) {
+        let mut payload = action.clone();
+        if matches!(
+            kind,
+            "claim" | "withdraw" | "assign" | "access" | "maintenance"
+        ) {
+            let raw_id = action["accountId"].as_str().ok_or("缺少团队账号编号。")?;
+            let account_id = Uuid::parse_str(raw_id.trim())
+                .map_err(|_| "团队账号编号格式无效。")?
+                .to_string();
+            payload["accountId"] = json!(account_id);
+        }
+        post(&session, &payload).await?;
         let mut inner = session.guard(&state)?;
         if kind == "leave" {
             state.team.detach(inner.vault()?)?;
+            let _ = app.emit("team-changed", ());
             return Ok(state.team.view());
         }
+    } else if matches!(kind, "intent" | "login" | "logout" | "uncertain" | "cancel") {
+        return Err("请通过本机登录核验更新状态。".into());
+    } else {
+        return Err("未知的团队操作类型。".into());
+    }
+    // Synchronously refresh cached TeamInfo & updated AccountView and bump epoch
+    // so an in-flight background poll cannot overwrite fresh edits.
+    if kind != "approve" && kind != "unpublish" {
+        let fetched_accounts = if refresh_accounts_list {
+            let base = session.config.server_url.trim_end_matches('/');
+            match http_client() {
+                Ok(client) => match client
+                    .get(format!("{base}/v1/accounts"))
+                    .bearer_auth(session.token.as_str())
+                    .timeout(std::time::Duration::from_secs(6))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.bytes().await.ok().and_then(|bytes| {
+                            serde_json::from_slice::<Vec<super::AccountView>>(&bytes).ok()
+                        })
+                    }
+                    _ => None,
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let fresh_info = session.verify().await.ok();
+        if session.guard(&state).is_ok() {
+            if let Some(view) = refreshed_account {
+                state.team.cache_account(view);
+            }
+            if let Some(rows) = fetched_accounts {
+                state.team.replace_accounts(rows);
+            }
+            if let Some(fresh) = fresh_info {
+                state.team.set_team_info(&fresh);
+            }
+        }
+        let _ = app.emit("team-changed", ());
     }
     state.team.request_sync();
     Ok(state.team.view())
