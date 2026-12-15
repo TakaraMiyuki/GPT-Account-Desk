@@ -3,7 +3,7 @@ param(
     [string]$Executable = 'src-tauri/target/release/account-desk.exe',
     [ValidateRange(1024,65535)][int]$Port = 19751,
     [switch]$SimulateFailure,
-    [ValidateSet('Inherited','Missing','Override')][string]$ProxyCase
+    [ValidateSet('Inherited','Missing','Override','Empty')][string]$ProxyCase
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,12 +43,15 @@ try {
         foreach ($name in 'HTTPS_PROXY','ALL_PROXY','NO_PROXY','HTTP_PROXY') {
             $proxyBefore[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
             if ($ProxyCase -ne 'Inherited') {
-                [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+                [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
             }
         }
         if ($ProxyCase -eq 'Override') {
             $env:HTTPS_PROXY = 'http://127.0.0.1:1'
             $env:NO_PROXY = 'localhost,127.0.0.1'
+        } elseif ($ProxyCase -eq 'Empty') {
+            [Environment]::SetEnvironmentVariable('HTTPS_PROXY', '', 'Process')
+            if ($null -eq [Environment]::GetEnvironmentVariable('HTTPS_PROXY','Process')) { throw 'Empty tests require .NET 9 or newer.' }
         }
     }
     $old = Start-Process -FilePath $clientPath -ArgumentList '--data-dir', ('"' + $data + '"') -WindowStyle Hidden -PassThru
@@ -110,7 +113,11 @@ try {
     Write-Output $run
 } finally {
     foreach ($name in $proxyBefore.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $proxyBefore[$name], 'Process')
+        if ($null -eq $proxyBefore[$name]) {
+            [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $proxyBefore[$name], 'Process')
+        }
     }
     if ($helper -and !$helper.HasExited) { Stop-Process -Id $helper.Id -Force }
     Get-Process -Name 'Existing Account Desk' -ErrorAction SilentlyContinue |

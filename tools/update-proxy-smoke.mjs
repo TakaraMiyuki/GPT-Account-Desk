@@ -61,6 +61,10 @@ try {
       assert.deepEqual(child.present,report.process);
       if (report.matchesUser) assert(child.matches.every(Boolean));
     }
+    if (codexProxy === 'auto' && variant === 'Empty') {
+      assert.equal(report.source,'process');
+      assert.deepEqual(child.present,[]);
+    }
     console.log('PASS replacement CLI',variant,codexProxy,report.source,'keys',child.present.length,'matches user',child.matches.every(Boolean));
   }
 } finally { await browser.close(); }
