@@ -51,6 +51,7 @@ pub async fn switch_desktop_account(
     id: Uuid,
     vault_generation: Option<u64>,
     edit_version: Option<String>,
+    tasks_confirmed: Option<bool>,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("请在账号详情中发起换号。".into());
@@ -62,6 +63,9 @@ pub async fn switch_desktop_account(
             .info
             .email
             .clone();
+        if tasks_confirmed != Some(true) {
+            return Err("无法确认全部任务状态。请先检查 Codex 中的任务，再确认换号。".into());
+        }
         let vault = inner.vault()?;
         vault.activity();
         (email, vault.book.settings.browser.clone(), inner.generation)
@@ -282,6 +286,9 @@ pub async fn fill_browser_login(
                         .map_err(|_| "登录程序已结束。")?;
                 }
                 Some("ok") => return Ok(()),
+                Some("active-task") => {
+                    return Err("检测到 Codex 正在运行任务，已停止换号。请等待任务结束。".into())
+                }
                 Some("window") => {
                     return Err("请保持一个已打开的 Codex 桌面主窗口，再重试。".into())
                 }

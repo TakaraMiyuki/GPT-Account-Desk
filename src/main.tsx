@@ -724,7 +724,7 @@ function App() {
 
   const switchTarget = quickSwitchId ? accounts.find(row=>row.id===quickSwitchId) : active;
   function dismissSwitch() {setQuickSwitchId(null);setConfirmation(null);}
-  function confirmAction() {
+  function confirmAction(tasksConfirmed = false) {
     const action = confirmation;
     const account = action === 'switch-desktop' ? switchTarget : active;
     const data = current;
@@ -743,14 +743,16 @@ function App() {
     }
     if (action === 'switch-desktop') {
       setQuickSwitchId(null);
+      if (!tasksConfirmed) return;
       const blocked = desktopSwitchBlock(account);
       if (blocked) { setNotice({text: blocked, error: true}); return; }
       setNotice(null);
       void run('switch-desktop', () => invoke('switch_desktop_account', {
-        id: account.id, vaultGeneration: data.vaultGeneration, editVersion: account.editVersion,
+        id: account.id, vaultGeneration: data.vaultGeneration, editVersion: account.editVersion, tasksConfirmed,
       }), () => {
         reportSelection(account);
-        setNotice({text: '已核对 Codex 桌面客户端的目标账号。'});
+        localLogin.markSwitched();
+        setNotice({text: '桌面邮箱已核对。工作区授权待手动检测，旧会话能否继续尚未确认。'});
       });
     }
   }
@@ -966,7 +968,7 @@ function App() {
       <div className="modal-body small-modal-body"><p>{confirmation === 'remove' ? '将永久删除以下账号记录及已保存的凭据。' : '断开后，此账号将停止 Codex 状态检查。'}</p>
         <strong className="confirm-email">{active.email}</strong></div>
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
-        <Button kind="danger" onClick={confirmAction}>{confirmation === 'remove' ? '删除账号' : '断开连接'}</Button></div>
+        <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : '断开连接'}</Button></div>
     </Modal>}
     {(confirmation === 'connect-auto' || confirmation === 'connect-manual') && active &&
       <Modal title="确认登录" close={() => setConfirmation(null)}>
@@ -975,17 +977,32 @@ function App() {
         <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
           <Button kind="primary" onClick={() => {setConfirmation(null); connect(active, confirmation === 'connect-auto', true);}}>继续登录</Button></div>
       </Modal>}
-    {confirmation === 'switch-desktop' && switchTarget && <Modal title="自动切换 Codex 账号" close={dismissSwitch}>
-      <div className="modal-body small-modal-body"><p>将退出当前 Windows Codex 客户端，随后用无痕窗口和已保存的凭据登录下方账号。请先结束 Codex 中正在运行的任务。</p>
-        <UsageWarning account={switchTarget}/>
-        <strong className="confirm-email">{switchTarget.email}</strong></div>
-      <div className="modal-footer"><Button onClick={dismissSwitch}>取消</Button>
-        <Button kind="danger" disabled={!!desktopSwitchBlock(switchTarget)} onClick={confirmAction}>退出并自动登录</Button></div>
-    </Modal>}
+    {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id + switchTarget.editVersion}
+      target={switchTarget} dismiss={dismissSwitch} confirm={confirmAction}/>}
     {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
     {!update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
       <UpdateReminder update={update} view={() => go('settings')}/>}
   </div></NoticeContext.Provider></LocalAccount.Provider>;
+}
+
+function SwitchPrompt({target, dismiss, confirm}: {target: Account; dismiss: () => void; confirm: (acknowledged: boolean) => void}) {
+  const [checked, setChecked] = useState(false);
+  const blocked = desktopSwitchBlock(target);
+  return <Modal title="自动切换 Codex 账号" close={dismiss}
+    onPresent={dialog => { dialog.querySelector<HTMLButtonElement>('[data-cancel]')?.focus(); return undefined; }}>
+    <div className="modal-body small-modal-body">
+      <p>将退出当前桌面账号，并用无痕窗口登录下方账号。换号可能中断任务，旧会话也可能需要重新核验授权。</p>
+      <strong className="confirm-email">{target.email}</strong>
+      <UsageWarning account={target}/>
+      {blocked ? <p role="alert">{blocked}</p> : <>
+        <p role="status">无法确认全部任务状态。请检查 Codex 的其他会话与后台任务。</p>
+        <label className="checkbox-text"><input type="checkbox" checked={checked} onChange={e => setChecked(e.target.checked)}/>
+          我已确认没有需要继续运行的任务</label>
+      </>}
+    </div>
+    <div className="modal-footer"><Button data-cancel="true" onClick={dismiss}>取消</Button>
+      <Button kind="danger" disabled={!!blocked || !checked} onClick={() => confirm(checked)}>退出并自动登录</Button></div>
+  </Modal>;
 }
 
 function Filter({label, value, options, onChange}: {label: string; value: string; options: Record<string, string>; onChange: (value: string) => void}) {

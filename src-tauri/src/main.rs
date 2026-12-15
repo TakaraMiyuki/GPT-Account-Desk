@@ -359,6 +359,7 @@ async fn local_codex_identity(
             .map(|row| row.info.id)
     };
     let mut error = None;
+    let mut verified = None;
     if let Some(id) = target {
         let result = codex::desktop_quota(server, &identity).await;
         let mut inner = state.guard()?;
@@ -383,6 +384,7 @@ async fn local_codex_identity(
                     row.track_observation(&observation);
                     row.desktop = Some(observation);
                     vault.commit(&state.path, book)?;
+                    verified = Some(id);
                     state.team.account_changed();
                     let _ = app.emit("team-changed", ());
                 }
@@ -398,7 +400,7 @@ async fn local_codex_identity(
         }
     }
     Ok(Some(
-        json!({"email": identity.email, "userId": identity.user_id, "quotaError": error}),
+        json!({"email": identity.email, "userId": identity.user_id, "quotaError": error, "verifiedAccount": verified}),
     ))
 }
 

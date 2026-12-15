@@ -506,6 +506,9 @@ if (mode === 'team') {
   await atlasDetail.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const warning = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
   await warning.getByText(/该账号可能正在被使用，是否切换/).waitFor();
+  assert(await warning.getByRole('button',{name:'退出并自动登录'}).isDisabled());
+  assert(await warning.getByRole('button',{name:'取消',exact:true}).evaluate(b=>document.activeElement===b));
+  await warning.getByRole('checkbox',{name:/我已确认/}).check();
   assert(await warning.getByRole('button',{name:'退出并自动登录'}).isEnabled());
   await warning.getByRole('button',{name:'取消'}).click();
   await atlasDetail.getByRole('button',{name:'显示密码'}).click();
@@ -730,6 +733,7 @@ if (mode === 'desktop') {
   await page.keyboard.press('Space');
   await button('快捷切换账号').click();
   const confirmation = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
+  assert(await confirmation.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   assert.equal(await confirmation.locator('.confirm-email').textContent(),'atlas@example.com');
   await confirmation.getByRole('button',{name:'取消',exact:true}).click();
   await confirmation.waitFor({state:'hidden'});
@@ -1520,6 +1524,8 @@ await credentialSection.getByRole('button',{name:'自动切换 Codex 账号',exa
 const switchConfirm = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
 await switchConfirm.getByText('atlas@example.com',{exact:true}).waitFor();
 await switchConfirm.getByText(/无痕窗口/).waitFor();
+assert(await switchConfirm.getByRole('button',{name:'退出并自动登录',exact:true}).isDisabled());
+await switchConfirm.getByRole('checkbox',{name:/我已确认/}).check();
 assert(await switchConfirm.getByRole('button',{name:'退出并自动登录',exact:true}).isEnabled());
 await switchConfirm.getByRole('button',{name:'取消',exact:true}).click();
 await dialog.waitFor();
