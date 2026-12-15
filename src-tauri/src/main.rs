@@ -1063,7 +1063,7 @@ async fn connect_codex(
                 email,
                 generation,
                 browser,
-                Some(url.as_str()),
+                desktop_switch::LoginTarget::Managed(url.as_str()),
             )
             .await;
         }),

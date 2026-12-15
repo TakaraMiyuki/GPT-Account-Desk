@@ -14,6 +14,10 @@ public static class SwitchClipboard {
 '@
 
 function Send-Step([string]$step) { [Console]::WriteLine($step) }
+function Confirm-SwitchTarget {
+    Send-Step 'before-logout'
+    if ([Console]::ReadLine() -cne 'continue') { exit }
+}
 function New-Condition($property, $value) {
     [System.Windows.Automation.PropertyCondition]::new($property, $value)
 }
@@ -327,6 +331,7 @@ try {
         if (!(Get-SignInButton $root)) {
             if (!(Open-ProfileMenu $root)) { Send-Step 'profile'; exit }
             $logout = Wait-For 6 { Find-Control (Get-CodexPage) $logoutName @($menuItem, $button) }
+            Confirm-SwitchTarget
             if (!(Invoke-Control $logout)) { Send-Step 'menu'; exit }
             $next = Wait-For 15 {
                 $root = Get-CodexPage
@@ -336,7 +341,10 @@ try {
                 if ($confirm) { return @{ Confirm = $confirm } }
             }
             if (!$next) { Send-Step 'signout'; exit }
-            if ($next.Confirm -and !(Invoke-Control $next.Confirm)) { Send-Step 'signout'; exit }
+            if ($next.Confirm) {
+                Confirm-SwitchTarget
+                if (!(Invoke-Control $next.Confirm)) { Send-Step 'signout'; exit }
+            }
         }
         $start = Wait-For 25 { Get-SignInButton (Get-CodexPage) }
         if (!(Invoke-Control $start)) { Send-Step 'signout'; exit }

@@ -1546,6 +1546,7 @@ const atlasTexture = await avatarTexture(dialog);
 assert.equal(await dialog.locator('.avatar.plan-pro200').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
 await button('标记不可用').click();
 await dialog.getByText('不可用',{exact:true}).waitFor();
+assert(await dialog.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).isDisabled());
 assert.equal((await avatarTexture(dialog)).shape,atlasTexture.shape);
 assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isDisabled());
 assert(await connectionSection.getByRole('button',{name:'重新连接',exact:true}).isDisabled());

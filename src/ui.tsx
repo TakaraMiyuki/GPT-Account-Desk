@@ -10,7 +10,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage,
-  manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
+  desktopSwitchBlock, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
 import { AccessPass } from './access-pass';
@@ -360,8 +360,8 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
         {account.teamUsage && <p className="login-progress">{account.teamUsage.label} · {account.teamUsage.detail}</p>}
         {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
         <div className="connection-actions">
-          <Button kind="primary" disabled={busyAny || !account.hasPassword} onClick={switchDesktop}
-            title={account.hasPassword ? '切换已打开的 Windows Codex 客户端账号' : '请先保存登录密码'}>
+          <Button kind="primary" disabled={busyAny || !!desktopSwitchBlock(account)} onClick={switchDesktop}
+            title={desktopSwitchBlock(account) ?? '切换已打开的 Windows Codex 客户端账号'}>
             <Code2 size={15}/> 自动切换 Codex 账号
           </Button>
         </div>

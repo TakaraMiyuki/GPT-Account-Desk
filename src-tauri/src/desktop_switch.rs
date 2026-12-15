@@ -15,11 +15,42 @@ use zeroize::Zeroizing;
 
 static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
 
+fn switch_target<'a>(
+    inner: &'a mut crate::Inner,
+    id: Uuid,
+    expected_generation: Option<u64>,
+    version: Option<&str>,
+) -> Result<&'a model::Account, String> {
+    inner.expire();
+    let generation = inner.generation;
+    let vault = inner.vault()?;
+    let account = get_account(&vault.book.accounts, id)?;
+    if account.is_manually_unavailable() {
+        return Err("目标账号已停用。请先确认可用，再切换 Codex。".into());
+    }
+    if account.password.is_empty() {
+        return Err("请先保存目标账号的登录密码。".into());
+    }
+    if expected_generation != Some(generation)
+        || vault.check_edit_version(account, version).is_err()
+    {
+        return Err("账号库或目标账号已更改，请重新确认换号。".into());
+    }
+    Ok(account)
+}
+
+pub enum LoginTarget<'a> {
+    Desktop(&'a str),
+    Managed(&'a str),
+}
+
 #[tauri::command]
 pub async fn switch_desktop_account(
     window: WebviewWindow,
     state: State<'_, AppState>,
     id: Uuid,
+    vault_generation: Option<u64>,
+    edit_version: Option<String>,
 ) -> Result<(), String> {
     if window.label() != "main" {
         return Err("请在账号详情中发起换号。".into());
@@ -27,16 +58,24 @@ pub async fn switch_desktop_account(
     let _desktop = state.reserve_desktop()?;
     let (email, browser, generation) = {
         let mut inner = state.guard()?;
+        let email = switch_target(&mut inner, id, vault_generation, edit_version.as_deref())?
+            .info
+            .email
+            .clone();
         let vault = inner.vault()?;
-        let account = get_account(&vault.book.accounts, id)?;
-        if account.password.is_empty() {
-            return Err("请先保存目标账号的登录密码。".into());
-        }
-        let email = account.info.email.clone();
         vault.activity();
         (email, vault.book.settings.browser.clone(), inner.generation)
     };
-    fill_browser_login(&state, id, &email, generation, &browser, None).await
+    let version = edit_version.as_deref().ok_or("请重新确认目标账号。")?;
+    fill_browser_login(
+        &state,
+        id,
+        &email,
+        generation,
+        &browser,
+        LoginTarget::Desktop(version),
+    )
+    .await
 }
 
 pub async fn fill_browser_login(
@@ -45,8 +84,28 @@ pub async fn fill_browser_login(
     email: &str,
     generation: u64,
     browser: &str,
-    authorization_url: Option<&str>,
+    target: LoginTarget<'_>,
 ) -> Result<(), String> {
+    let authorization_url = match target {
+        LoginTarget::Desktop(_) => None,
+        LoginTarget::Managed(url) => Some(url),
+    };
+    let validate = || -> Result<(), String> {
+        let mut inner = state.guard()?;
+        if let LoginTarget::Desktop(version) = target {
+            switch_target(&mut inner, id, Some(generation), Some(version))?;
+        } else {
+            if inner.generation != generation {
+                return Err(crate::LOCKED.into());
+            }
+            let row = get_account(&inner.vault()?.book.accounts, id)?;
+            if row.is_manually_unavailable() || !row.info.email.eq_ignore_ascii_case(email) {
+                return Err("账号已停用或更改，自动登录已停止。".into());
+            }
+        }
+        Ok(())
+    };
+    validate()?;
     let _browser = BROWSER_LOGIN
         .try_lock()
         .map_err(|_| "已有一个 Codex 自动登录正在进行。")?;
@@ -122,13 +181,22 @@ pub async fn fill_browser_login(
             let line = tokio::select! {
                 line = output.next_line() => line.map_err(|_| "无法读取换号状态。")?,
                 _ = timer.tick() => {
-                    let mut inner = state.guard()?;
-                    if inner.generation != generation || inner.vault().is_err() {
-                        return Err("账号库已锁定，自动登录已停止。".into());
-                    }
+                    validate()?;
                     continue;
                 }
             };
+            validate()?;
+            // The helper must ask again immediately before each destructive UI action.
+            if line.as_deref() == Some("before-logout") {
+                if !matches!(target, LoginTarget::Desktop(_)) {
+                    return Err("当前操作不允许退出桌面账号。".into());
+                }
+                input
+                    .write_all(b"continue\n")
+                    .await
+                    .map_err(|_| "换号程序已结束。")?;
+                continue;
+            }
             if let Some(url) = line
                 .as_deref()
                 .and_then(|line| line.strip_prefix("authorize "))
@@ -185,8 +253,8 @@ pub async fn fill_browser_login(
                             return Err("账号库已锁定，自动登录已停止。".into());
                         }
                         let account = get_account(&inner.vault()?.book.accounts, id)?;
-                        if !account.info.email.eq_ignore_ascii_case(email) {
-                            return Err("账号邮箱已更改，自动登录已停止。".into());
+                        if account.is_manually_unavailable() || !account.info.email.eq_ignore_ascii_case(email) {
+                            return Err("账号已停用或更改，自动登录已停止。".into());
                         }
                         if is_password {
                             if account.password.is_empty() {
@@ -307,7 +375,40 @@ fn is_oauth_issuer_url(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_authorization_link;
+    use super::*;
+
+    #[test]
+    fn revalidates_the_confirmed_target_and_vault_before_each_logout() {
+        let mut vault = crate::Vault::new("synthetic-switch-test").unwrap();
+        let (accounts, _) = crate::import::plan(
+            "sample@example.com----example----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let id = accounts[0].info.id;
+        let version = vault.edit_version(&accounts[0]).unwrap();
+        vault.book.accounts = accounts;
+        let mut inner = crate::Inner {
+            current: Some(vault),
+            generation: 2,
+            notify_lock: false,
+            codex_exe: None,
+        };
+        let check =
+            |i: &mut crate::Inner| switch_target(i, id, Some(2), Some(&version)).map(|_| ());
+        check(&mut inner).unwrap();
+        assert!(switch_target(&mut inner, id, Some(1), Some(&version)).is_err());
+        assert!(switch_target(&mut inner, id, Some(2), None).is_err());
+        inner.vault().unwrap().book.accounts[0].info.availability =
+            model::Availability::Unavailable;
+        assert!(check(&mut inner).unwrap_err().contains("停用"));
+        inner.vault().unwrap().book.accounts[0].info.availability = model::Availability::Unchecked;
+        inner.vault().unwrap().book.accounts[0].info.email = "other@example.com".into();
+        assert!(check(&mut inner).is_err());
+        inner.lock();
+        assert!(check(&mut inner).is_err());
+    }
 
     #[test]
     fn checks_the_desktop_handoff_and_its_nested_oauth_origin() {

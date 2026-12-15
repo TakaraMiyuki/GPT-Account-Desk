@@ -312,6 +312,12 @@ export function connectionState(account: Account): ConnectionState | undefined {
 }
 
 export const isManuallyUnavailable = (account: Account) => account.availability === 'unavailable';
+export function desktopSwitchBlock(account: Account) {
+  if (isManuallyUnavailable(account)) return '账号已停用，请先确认可用';
+  if (!account.hasPassword) return '请先保存登录密码';
+  if (!account.editVersion) return '账号状态待更新，请重新打开详情';
+  return null;
+}
 export function manualStatusSummary(accounts: Account[]) {
   const counts = {available: 0, unavailable: 0, unchecked: 0};
   for (const account of accounts) counts[account.availability]++;

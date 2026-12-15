@@ -7,7 +7,7 @@ import {
 import { createRoot } from 'react-dom/client';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, DetailedFilters, effectiveStatus, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
+  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, type TeamConflict, type TeamView, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
@@ -743,12 +743,15 @@ function App() {
     }
     if (action === 'switch-desktop') {
       setQuickSwitchId(null);
+      const blocked = desktopSwitchBlock(account);
+      if (blocked) { setNotice({text: blocked, error: true}); return; }
       setNotice(null);
-      void run('switch-desktop', () => {
+      void run('switch-desktop', () => invoke('switch_desktop_account', {
+        id: account.id, vaultGeneration: data.vaultGeneration, editVersion: account.editVersion,
+      }), () => {
         reportSelection(account);
-        return invoke('switch_desktop_account', {id: account.id});
-      },
-        () => setNotice({text: '已核对 Codex 桌面客户端的目标账号。'}));
+        setNotice({text: '已核对 Codex 桌面客户端的目标账号。'});
+      });
     }
   }
 
@@ -977,7 +980,7 @@ function App() {
         <UsageWarning account={switchTarget}/>
         <strong className="confirm-email">{switchTarget.email}</strong></div>
       <div className="modal-footer"><Button onClick={dismissSwitch}>取消</Button>
-        <Button kind="danger" onClick={confirmAction}>退出并自动登录</Button></div>
+        <Button kind="danger" disabled={!!desktopSwitchBlock(switchTarget)} onClick={confirmAction}>退出并自动登录</Button></div>
     </Modal>}
     {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
     {!update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
