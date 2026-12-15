@@ -339,9 +339,7 @@ async fn local_codex_identity(
             .ok_or("请先在设置中选择 Codex CLI。")?;
         (exe, inner.generation)
     };
-    let session = codex::local_session(&executable)
-        .await
-        .map_err(|error| error.message())?;
+    let session = codex::local_session(&executable).await;
     let validate = |inner: &mut Inner| -> Result<(), String> {
         inner.vault()?;
         if inner.generation != generation || inner.codex_exe.as_ref() != Some(&executable) {
@@ -349,9 +347,18 @@ async fn local_codex_identity(
         }
         Ok(())
     };
-    let Some((server, identity)) = session else {
-        validate(&mut *state.guard()?)?;
-        return Ok(None);
+    let (server, identity) = match session {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            validate(&mut *state.guard()?)?;
+            return Ok(None);
+        }
+        Err(reason) => {
+            validate(&mut *state.guard()?)?;
+            return Ok(Some(
+                json!({"status": reason.status(), "message": reason.message()}),
+            ));
+        }
     };
     let mut error = None;
     let target = {
@@ -400,14 +407,19 @@ async fn local_codex_identity(
                     let _ = app.emit("team-changed", ());
                 }
             }
-            Err(codex::Failure::IdentityChanged | codex::Failure::Auth) => {
+            Err(codex::Failure::IdentityChanged) => {
                 // Do not return the initial identity as a verified desktop login.
                 return Ok(Some(json!({
                     "identityChanged": true,
                     "quotaError": codex::Failure::IdentityChanged.message()
                 })));
             }
-            Err(reason) => error = Some(reason.message()),
+            Err(reason) => {
+                return Ok(Some(
+                    json!({"status":reason.status(),"message":reason.message(),
+                    "email":identity.email,"userId":identity.user_id,"quotaError":reason.message(),"verifiedAccount":null}),
+                ));
+            }
         }
     }
     Ok(Some(

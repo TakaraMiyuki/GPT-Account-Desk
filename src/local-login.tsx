@@ -4,7 +4,10 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { Account, Unlocked } from './domain';
 
 type Identity = {email: string; userId: string | null; quotaError?: string | null; verifiedAccount: string | null};
-type Login = Identity | 'idle' | 'signed-out' | 'unavailable' | 'changed';
+const issues = {reauth:'需重新授权', signedOut:'未登录 ChatGPT', temporary:'刷新暂不可用', quotaDenied:'额度被拒绝',
+  workspace:'工作区不可用', changed:'登录已变化，请重新检测', review:'身份待核对', unavailable:'读取失败'};
+type Issue = {status: keyof typeof issues; message: string};
+type Login = Identity | Issue | 'idle' | 'signed-out' | 'unavailable' | 'changed';
 export const LocalAccount = createContext<string | undefined>(undefined);
 
 function matchAccount(accounts: Account[], identity: Identity) {
@@ -37,7 +40,7 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
       pending.current = true;
       setChecking(true);
       try {
-        const result = await invoke<Identity | {identityChanged: true} | null>('local_codex_identity', {force: true});
+        const result = await invoke<Identity | Issue | {identityChanged: true} | null>('local_codex_identity', {force: true});
         if (active) setLogin(result && 'identityChanged' in result ? 'changed' : result ?? 'signed-out');
       } catch {
         if (active) setLogin('unavailable');
@@ -55,19 +58,20 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
     };
   }, [generation, executable, switching]);
 
-  const identity = book && executable && !switching && !checking && typeof login === 'object' ? login : null;
+  const issue = typeof login === 'object' && 'status' in login ? login : null;
+  const identity = book && executable && !switching && !checking && typeof login === 'object' && !('status' in login) ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
   const verified = account && identity?.verifiedAccount === account.id && !account.pendingDisconnect &&
     account.observed?.state !== 'identityMismatch' && account.observed?.state !== 'reauth';
-  const label = switching ? '正在切换账号' : checking ? '检测中…' : identity ? account?.number ?? identity.email
+  const label = switching ? '正在切换账号' : checking ? '检测中…' : issue ? issues[issue.status] : identity ? account?.number ?? identity.email
     : login === 'idle' ? switched ? '邮箱已核对 · 待检测' : '点击检测' : login === 'signed-out' ? '未登录 ChatGPT'
     : login === 'changed' ? '登录已变化，请重新检测' : '读取失败';
-  const title = identity ? identity.email + (verified ? ' · 上次检查时额度可读' : ' · 授权未核验')
+  const title = issue ? issue.message : identity ? identity.email + (verified ? ' · 上次检查时额度可读' : ' · 授权未核验')
     + (account ? '' : ' · 未匹配台账账号') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
   const status = book && executable && <button type="button" className="local-login-status"
     title={`本机 Codex · ${title}。点击检测登录账号及额度，Codex 可能会刷新授权。`} onClick={() => refresh.current()} disabled={switching || checking}>
-    {checking ? <LoaderCircle className="spin" size={15}/> : identity && !verified
-      ? <CircleAlert size={15} aria-label={identity.quotaError ? '本机额度读取失败' : '授权未核验'}/> : <Monitor size={15}/>}
+    {checking ? <LoaderCircle className="spin" size={15}/> : issue || (identity && !verified)
+      ? <CircleAlert size={15} aria-label={issue?.message ?? identity?.quotaError ?? '授权未核验'}/> : <Monitor size={15}/>}
     本机 Codex <span>{label}</span>
   </button>;
   return {accountId: verified ? account.id : undefined, status, markSwitched: () => setSwitched(true)};

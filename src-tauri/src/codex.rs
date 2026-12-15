@@ -16,6 +16,10 @@ use zeroize::Zeroizing;
 
 pub enum Failure {
     Auth,
+    SignedOut,
+    RefreshTemporary,
+    QuotaDenied,
+    WorkspaceUnavailable,
     IdentityChanged,
     IdentityUnclear(&'static str),
     Network,
@@ -27,13 +31,36 @@ pub enum Failure {
 impl Failure {
     pub fn message(&self) -> &'static str {
         match self {
-            Self::Auth => "Codex 授权不可用，已暂停刷新。请重新连接此账号。",
+            Self::Auth => {
+                "Codex 拒绝刷新授权，已暂停检查。请在对应客户端重新登录或重新连接托管账号。"
+            }
+            Self::SignedOut => "当前没有 ChatGPT 登录，请确认后重新连接此账号。",
+            Self::RefreshTemporary => {
+                "授权刷新服务暂不可用，请稍后手动复核。尚无法判断授权是否失效。"
+            }
+            Self::QuotaDenied => "身份可读，但额度请求被拒绝。请核对工作区权限后手动复查。",
+            Self::WorkspaceUnavailable => {
+                "工作区路由或访问权限暂不可用，请先核对工作区与网络再检查。"
+            }
             Self::IdentityChanged => "检测期间本机 Codex 登录已变化，请重新检测。",
             Self::IdentityUnclear(reason) => reason,
             Self::WorkspaceTimeout => "Codex 工作区查询超时，请检查网络和系统代理后重试。",
             Self::Request(reason) => reason,
             Self::Network => "暂时无法完成 Codex 检查，请稍后重试。",
             Self::Unsupported => "无法通过该 Codex CLI 读取账号，请检查版本或重新选择程序。",
+        }
+    }
+
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Auth => "reauth",
+            Self::SignedOut => "signedOut",
+            Self::RefreshTemporary => "temporary",
+            Self::QuotaDenied => "quotaDenied",
+            Self::WorkspaceUnavailable | Self::WorkspaceTimeout => "workspace",
+            Self::IdentityChanged => "changed",
+            Self::IdentityUnclear(_) => "review",
+            _ => "unavailable",
         }
     }
 }
@@ -102,6 +129,7 @@ pub(crate) struct Connection {
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
     diagnostics: Option<Lines<BufReader<ChildStderr>>>,
+    refresh_temporary: bool,
     next_id: u32,
 }
 
@@ -143,6 +171,7 @@ impl Connection {
             input,
             output,
             diagnostics,
+            refresh_temporary: false,
             next_id: 1,
         };
         server.request("initialize", json!({
@@ -167,7 +196,7 @@ impl Connection {
             // Observe only this check's child, without saving or forwarding its logs.
             let line = tokio::select! {
                 biased;
-                _ = wait_for_auth_failure(&mut self.diagnostics) => return Err(Failure::Auth),
+                _ = wait_for_auth_failure(&mut self.diagnostics, &mut self.refresh_temporary) => return Err(Failure::Auth),
                 line = self.output.next_line() => line,
             }
             .map_err(|_| Failure::Network)?
@@ -201,21 +230,25 @@ impl Connection {
                     continue;
                 }
                 if let Some(error) = response.get("error") {
-                    return Err(match (map_error(error), method) {
-                        (Failure::Network, "account/read")
-                            if error["message"] == "workspace routing discovery timed out" =>
-                        {
-                            Failure::WorkspaceTimeout
-                        }
-                        (Failure::Network, "account/read") => Failure::Request(
-                            "Codex 未能读取账号身份，请检查网络、系统代理和工作区状态。",
-                        ),
-                        (Failure::Network, "account/rateLimits/read") => {
-                            Failure::Request("身份已确认，Codex 暂时无法读取额度，请稍后重试。")
-                        }
-                        (reason, _) => reason,
-                    });
+                    return Err(
+                        match (map_error(error, method, self.refresh_temporary), method) {
+                            (Failure::Network, "account/read") => Failure::Request(
+                                "Codex 未能读取账号身份，请检查网络、系统代理和工作区状态。",
+                            ),
+                            (Failure::Network, "account/rateLimits/read") => {
+                                Failure::Request("身份已确认，Codex 暂时无法读取额度，请稍后重试。")
+                            }
+                            (reason, _) => reason,
+                        },
+                    );
                 }
+                if method == "account/read"
+                    && self.refresh_temporary
+                    && response["result"]["account"].is_null()
+                {
+                    return Err(Failure::RefreshTemporary);
+                }
+                self.refresh_temporary = false;
                 return response.get("result").cloned().ok_or(Failure::Unsupported);
             }
         })
@@ -228,8 +261,11 @@ impl Connection {
             .request("account/read", json!({"refreshToken": false}))
             .await?;
         let account = &result["account"];
+        if result.get("account").is_some_and(Value::is_null) {
+            return Err(Failure::SignedOut);
+        }
         if account["type"].as_str() != Some("chatgpt") {
-            return Err(Failure::Auth);
+            return Err(Failure::Unsupported);
         }
         let email = account["email"]
             .as_str()
@@ -338,6 +374,7 @@ fn revoked(message: &str) -> bool {
         "refresh token has already been used",
         "refresh token has expired",
         "invalidated oauth token",
+        "invalid_grant",
     ]
     .iter()
     .any(|word| message.contains(word))
@@ -363,15 +400,26 @@ fn http_401(message: &str) -> bool {
     false
 }
 
-async fn wait_for_auth_failure(diagnostics: &mut Option<Lines<BufReader<ChildStderr>>>) {
+fn refresh_denied(line: &str) -> bool {
+    (line.contains("failed to refresh token") || line.contains("token refresh failed"))
+        && (http_401(line) || line.contains("401 unauthorized"))
+        && !line.contains("503")
+        && !line.contains("temporarily_unavailable")
+}
+
+async fn wait_for_auth_failure(
+    diagnostics: &mut Option<Lines<BufReader<ChildStderr>>>,
+    temporary: &mut bool,
+) {
     if let Some(lines) = diagnostics {
         while let Ok(Some(mut line)) = lines.next_line().await {
             line.make_ascii_lowercase();
-            if revoked(&line)
-                || (line.contains("failed to refresh token")
-                    && (http_401(&line) || line.contains("401 unauthorized")))
-            {
+            if revoked(&line) || refresh_denied(&line) {
                 return;
+            }
+            // Do not abort the CLI's own recovery. Keep only this classification.
+            if line.contains("failed to refresh token") || line.contains("token refresh failed") {
+                *temporary = true;
             }
         }
         *diagnostics = None;
@@ -379,10 +427,18 @@ async fn wait_for_auth_failure(diagnostics: &mut Option<Lines<BufReader<ChildStd
     std::future::pending().await
 }
 
-fn auth_error(value: &Value) -> bool {
+#[derive(Default)]
+struct Signals {
+    permanent: bool,
+    unauthorized: bool,
+    temporary: bool,
+    routing: bool,
+}
+
+fn signals(value: &Value, found: &mut Signals) {
     if let Some(fields) = value.as_object() {
-        return fields.iter().any(|(key, val)| {
-            matches!(
+        for (key, val) in fields {
+            if matches!(
                 key.as_str(),
                 "code"
                     | "message"
@@ -393,15 +449,25 @@ fn auth_error(value: &Value) -> bool {
                     | "httpStatusCode"
                     | "error_description"
                     | "cause"
-            ) && auth_error(val)
-        });
+            ) {
+                signals(val, found);
+            }
+        }
+        return;
     }
     let Some(text) = value.as_str() else {
-        return value.as_u64() == Some(401);
+        found.unauthorized |= value.as_u64() == Some(401);
+        found.temporary |= matches!(value.as_u64(), Some(429 | 500..=599));
+        return;
     };
     let message = text.to_ascii_lowercase();
-    revoked(&message)
-        || message.trim() == "401"
+    found.permanent |= revoked(&message) || refresh_denied(&message);
+    found.temporary |= message.contains("temporarily_unavailable")
+        || message.contains("service unavailable")
+        || message.contains("status=503")
+        || message == "503";
+    found.routing |= message.contains("workspace routing") || message.contains("routing discovery");
+    found.unauthorized |= message.trim() == "401"
         || http_401(&message)
         || [
             "unauthorized",
@@ -414,15 +480,32 @@ fn auth_error(value: &Value) -> bool {
             "requires chatgpt authentication",
         ]
         .iter()
-        .any(|word| message.contains(word))
+        .any(|word| message.contains(word));
 }
 
-fn map_error(error: &Value) -> Failure {
+fn map_error(error: &Value, method: &str, refresh_temporary: bool) -> Failure {
     if error["code"].as_i64() == Some(-32601) {
         return Failure::Unsupported;
     }
-    if auth_error(error) {
+    let mut found = Signals::default();
+    signals(error, &mut found);
+    if found.permanent {
         return Failure::Auth;
+    }
+    if refresh_temporary || (found.temporary && found.unauthorized) {
+        return Failure::RefreshTemporary;
+    }
+    if found.unauthorized && method == "account/rateLimits/read" {
+        return Failure::QuotaDenied;
+    }
+    if !found.unauthorized
+        && method == "account/read"
+        && error["message"] == "workspace routing discovery timed out"
+    {
+        return Failure::WorkspaceTimeout;
+    }
+    if found.routing || (found.unauthorized && method == "account/read") {
+        return Failure::WorkspaceUnavailable;
     }
     Failure::Network
 }
@@ -452,7 +535,7 @@ pub async fn local_session(executable: &Path) -> RpcResult<Option<(Connection, I
     let mut server = Connection::start(executable, &home, Purpose::CheckLocal).await?;
     match server.identity().await {
         Ok(identity) => Ok(Some((server, identity))),
-        Err(Failure::Auth) => Ok(None),
+        Err(Failure::SignedOut) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -462,7 +545,7 @@ pub async fn desktop_quota(mut server: Connection, expected: &Identity) -> RpcRe
     refresh_quota(&mut server, &mut observation, expected.plan.clone()).await?;
     // The user can switch the desktop login while the request is in flight.
     let current = server.identity().await.map_err(|error| match error {
-        Failure::Auth => Failure::IdentityChanged,
+        Failure::SignedOut => Failure::IdentityChanged,
         other => other,
     })?;
     if !expected.email.eq_ignore_ascii_case(&current.email)
@@ -588,7 +671,7 @@ async fn refresh_quota(
 
 fn record_failure(outcome: &mut Observation, error: Failure) {
     outcome.state = match error {
-        Failure::Auth => ConnectionState::Reauth,
+        Failure::Auth | Failure::SignedOut => ConnectionState::Reauth,
         Failure::IdentityUnclear(_) => ConnectionState::IdentityMismatch,
         _ => ConnectionState::Unreachable,
     };
@@ -717,19 +800,50 @@ mod tests {
     #[test]
     fn distinguishes_auth_rejections_from_transient_failures() {
         for error in [
-            json!({"code": 401}),
-            json!({"code": -32603, "message": "Your access token could not be refreshed. Please log out and sign in again."}),
             json!({"message": "Encountered invalidated oauth token for user, failing request"}),
             json!({"message": "token_revoked"}),
             json!({"data": {"error": {"code": "refresh_token_revoked"}}}),
-            json!({"data": {"httpStatusCode": 401}}),
             json!({"message": "Failed to refresh token status=401 Unauthorized"}),
+            json!({"data":{"error":"invalid_grant"}}),
+        ] {
+            assert!(matches!(
+                map_error(&error, "account/read", false),
+                Failure::Auth
+            ));
+        }
+        for error in [
+            json!({"code":401}),
+            json!({"data": {"httpStatusCode": 401}}),
             json!({"message": "HTTP/1.1 401"}),
             json!({"message": "response status: 401"}),
             json!({"data":{"statusCode":"401"}}),
         ] {
-            assert!(matches!(map_error(&error), Failure::Auth));
+            assert!(matches!(
+                map_error(&error, "account/read", false),
+                Failure::WorkspaceUnavailable
+            ));
+            assert!(matches!(
+                map_error(&error, "account/rateLimits/read", false),
+                Failure::QuotaDenied
+            ));
+            assert!(matches!(
+                map_error(&error, "account/read", true),
+                Failure::RefreshTemporary
+            ));
         }
+        let mixed = json!({"message":"workspace routing discovery unauthorized (401)", "cause":{"status":503}});
+        assert!(matches!(
+            map_error(&mixed, "account/read", false),
+            Failure::RefreshTemporary
+        ));
+        assert!(matches!(
+            map_error(
+                &json!({"message":"workspace routing discovery missing backend origin"}),
+                "account/read",
+                false
+            ),
+            Failure::WorkspaceUnavailable
+        ));
         for error in [
             json!({"message": "request 4010 timed out"}),
             json!({"message": "workspace timed out after 401 ms"}),
@@ -739,7 +853,10 @@ mod tests {
             json!({"message": "Your workspace is out of credits."}),
             json!({"data": {"requestId": 401}}),
         ] {
-            assert!(matches!(map_error(&error), Failure::Network));
+            assert!(matches!(
+                map_error(&error, "account/read", false),
+                Failure::Network
+            ));
         }
     }
 
@@ -842,7 +959,7 @@ mod tests {
                     );
                     assert_eq!(result.online_verified_at, Some(1));
                 }
-                _ => assert!(count == 1 && matches!(result.state, ConnectionState::Reauth)),
+                _ => assert!(count == 1 && matches!(result.state, ConnectionState::Unreachable)),
             }
         }
     }
@@ -1018,7 +1135,14 @@ mod tests {
             None,
         )
         .await;
-        assert!(matches!(second.state, ConnectionState::Reauth));
+        assert!(matches!(second.state, ConnectionState::Unreachable));
+        assert_eq!(
+            second.detail.as_deref(),
+            Some(Failure::QuotaDenied.message())
+        );
+        assert!(refresh_allowed(&second, false, second.checked_at, 5));
+        assert!(!refresh_allowed(&second, true, second.checked_at + 899, 5));
+        assert!(refresh_allowed(&second, true, second.checked_at + 900, 5));
         assert_eq!(second.email.as_deref(), Some("second@example.com"));
         assert_eq!(second.plan.as_deref(), Some("go"));
         assert_eq!(second.last_success_at, Some(500));
