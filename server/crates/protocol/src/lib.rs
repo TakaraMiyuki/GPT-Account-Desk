@@ -13,6 +13,8 @@ pub const MAX_TIMESTAMP: i64 = 253_402_300_799;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamInfo {
+    #[serde(default)]
+    pub workspace: Value,
     pub team_id: String,
     pub team_name: String,
     pub user_id: String,
@@ -79,6 +81,8 @@ pub struct SecretEnvelope {
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
     pub remote_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_ids: Vec<String>,
     pub label: String,
     pub plan: String,
     pub owner: String,

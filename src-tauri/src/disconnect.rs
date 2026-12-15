@@ -93,6 +93,7 @@ fn finish(row: &mut Account, intent: Intent) -> bool {
     }
     row.link = None;
     row.desktop = None;
+    row.desktop_windows.clear();
     true
 }
 

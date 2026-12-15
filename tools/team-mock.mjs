@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { createCipheriv, createHash, createHmac, hkdfSync, randomBytes } from 'node:crypto';
 
 const port = Number(process.argv[2] ?? 19762);
@@ -138,7 +138,10 @@ const atlas = {
   latest: null,
 };
 const deleted = new Set();
-const accounts = new Map([[shared.remoteId, shared], [imported.remoteId, imported], [atlas.remoteId, atlas]]);
+// The remote quota must already exist. Team mode never bulk-publishes the fixture.
+const miraIdentity = identityFor('mira@example.com');
+const mira = {...shared, label:'m***@example.com', remoteId:remoteIdFor(miraIdentity),identityKey:miraIdentity};
+const accounts = new Map([[shared.remoteId, shared],[mira.remoteId,mira], [imported.remoteId, imported], [atlas.remoteId, atlas]]);
 const events = [
   {id: 1, kind: 'account.created', accountId: shared.remoteId, payload: {remoteId: shared.remoteId, label: shared.label, plan: shared.plan, owner: shared.owner}, createdAt: shared.createdAt},
   {id: 2, kind: 'account.created', accountId: imported.remoteId, payload: {remoteId: imported.remoteId, label: imported.label, plan: imported.plan, owner: imported.owner}, createdAt: imported.createdAt},
@@ -193,6 +196,21 @@ const server = http.createServer((req, res) => {
       return;
     }
     if (url.pathname === '/v1/team') {
+      const scenario = logPath && existsSync(logPath + '.mode') ? readFileSync(logPath + '.mode','utf8') : '';
+      if (scenario === 'delayed-error') {
+        setTimeout(() => res.writeHead(503).end('{}'), 1200);
+        return;
+      }
+      if (scenario === 'directory') {
+        const directory = Object.fromEntries([...accounts.keys()].map((id,index) => [id, {
+          number:index+1, author:team.userId, assignee:null, version:0, level:1,
+          maintenance:false, claims:[], grants:{},
+        }]));
+        res.end(JSON.stringify({...team,role:'viewer',workspace:{
+          device:'qa',time:now,cursor:3,directory,members:[],devices:[],activity:[],audit:[],
+        }}));
+        return;
+      }
       res.end(JSON.stringify(team));
       return;
     }

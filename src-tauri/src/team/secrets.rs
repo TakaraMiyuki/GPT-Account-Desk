@@ -62,6 +62,8 @@ pub struct RemoteLinkState {
 #[serde(rename_all = "camelCase")]
 pub struct TeamState {
     #[serde(default)]
+    pub approved: std::collections::HashMap<Uuid, String>,
+    #[serde(default)]
     pub last_event_id: i64,
     #[serde(default)]
     pub usage_links: std::collections::HashMap<Uuid, String>,
@@ -286,6 +288,7 @@ mod tests {
 
         let state_path = dir.path().join("team-state.cache");
         let state = TeamState {
+            approved: Default::default(),
             usage_links: Default::default(),
             last_event_id: 42,
             last_sync_at: Some(100),

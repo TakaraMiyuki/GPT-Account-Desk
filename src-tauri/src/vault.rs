@@ -232,6 +232,7 @@ impl Vault {
             row.owner = None;
             row.link = None;
             row.desktop = None;
+            row.desktop_windows.clear();
         }
         let bytes = self.encrypt(&backup)?;
         drop(backup);
@@ -290,6 +291,7 @@ impl Vault {
             });
             row.link = None;
             row.desktop = None;
+            row.desktop_windows.clear();
             if let Some((email, link)) = linked.get(&row.info.id) {
                 if email.eq_ignore_ascii_case(&row.info.email) {
                     row.link = Some((*link).clone());

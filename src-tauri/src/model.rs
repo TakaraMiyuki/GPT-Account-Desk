@@ -133,6 +133,8 @@ pub struct Account {
     // Local-only anchor for historical usage. Never inferred from team marks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<crate::ownership::Owner>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desktop_windows: Vec<(u64, u64)>,
 }
 
 impl Availability {
@@ -272,6 +274,8 @@ pub struct Book {
     pub account_filters: AccountFilters,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_sources: Vec<crate::usage::Source>,
+    #[serde(default)]
+    pub default_usage_disabled: bool,
 }
 
 #[derive(Serialize)]
@@ -339,6 +343,18 @@ impl Account {
             tracked.fill_missing(&sample);
             self.info.tracked_quota = Some(tracked);
         }
+    }
+
+    pub fn record_desktop(&mut self, observation: Observation) {
+        self.track_observation(&observation);
+        // Only keep the reset times needed to match earlier requests after a rollover.
+        if let Some(pair) = crate::usage::reset_pair(&observation) {
+            let cutoff = now().saturating_sub(90 * 86_400);
+            self.desktop_windows
+                .retain(|old| old.0 >= cutoff && *old != pair);
+            self.desktop_windows.push(pair);
+        }
+        self.desktop = Some(observation);
     }
 
     pub fn tracked_quota(&self) -> Option<crate::quota::QuotaConsumption> {
@@ -574,6 +590,10 @@ impl AccountInput {
             .and_then(Account::tracked_quota);
         Ok(Account {
             owner: existing.and_then(|e| e.owner.clone()),
+            desktop_windows: existing
+                .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
+                .map(|e| e.desktop_windows.clone())
+                .unwrap_or_default(),
             desktop: existing
                 .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
                 .and_then(|e| e.desktop.clone()),

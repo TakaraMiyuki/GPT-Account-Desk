@@ -45,7 +45,12 @@ const endpoint='http://127.0.0.1:'+port;
 await wait(async()=>{try{return (await (await fetch(endpoint+'/json/list')).json()).some(t=>t.url.includes('tauri.localhost'));}catch{return false;}},'isolated WebView');
 const browser=await chromium.connectOverCDP(endpoint);
 try {
-  const page=browser.contexts().flatMap(c=>c.pages()).find(tab=>tab.url().includes('tauri.localhost'));
+  // The debugging endpoint can report the target before Playwright sees its page.
+  let page;
+  await wait(()=>{
+    page=browser.contexts().flatMap(c=>c.pages()).find(tab=>tab.url().includes('tauri.localhost'));
+    return !!page;
+  },'isolated Tauri page');
   const invoke=(cmd,args)=>page.evaluate(([name,a])=>window.__TAURI_INTERNALS__.invoke(name,a),[cmd,args]);
   const events=()=>flag('events')?readFileSync(join(data,'events'),'utf8').trim().split(/\r?\n/):[];
   const expected=stage==='before-logout'?['initialize']:['initialize','account/logout'];
