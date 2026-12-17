@@ -20,6 +20,57 @@ fn record(id: &str, input: u64, output: u64) -> String {
 }
 
 #[test]
+fn compressed_rollouts_keep_event_ids_and_reject_partial_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = source(&dir);
+    let ids = Identities::default();
+    let scan = |prev| Index::scan_with_cache(prev, &sources, &[], &ids);
+    let plain = dir.path().join("rollout-test.jsonl");
+    let packed = dir.path().join("rollout-test.jsonl.zst");
+    let encode = |s: &str| zstd::stream::encode_all(s.as_bytes(), 1).unwrap();
+    let counter = serde_json::json!({
+        "timestamp":"2026-12-01T02:00:00Z","type":"event_msg","payload":{
+            "type":"token_count","info":{"last_token_usage":{"input_tokens":70,"output_tokens":3}}
+        }
+    })
+    .to_string()
+        + "\n";
+    let body = record("compressed", 100, 1) + &counter;
+    fs::write(&plain, &body).unwrap();
+    let before = scan(None);
+    let mut ledger = Ledger::default();
+    assert!(ledger.ingest(&before));
+    let mut frames = encode(&body);
+    fs::write(&packed, &frames).unwrap();
+    let both = scan(Some(&before));
+    assert_eq!((both.files, both.requests.len()), (2, 2));
+    assert!(!ledger.ingest(&both));
+    fs::remove_file(plain).unwrap();
+    let archived = scan(Some(&both));
+    assert_eq!((archived.files, archived.requests.len()), (1, 2));
+    assert!(!ledger.ingest(&archived));
+    frames.extend(encode(&record("another", 300, 2)));
+    fs::write(&packed, &frames).unwrap();
+    let extended = scan(Some(&archived));
+    assert_eq!(extended.requests.len(), 3);
+    assert_eq!(
+        extended
+            .requests
+            .iter()
+            .map(|r| r.input + r.output)
+            .sum::<u64>(),
+        476
+    );
+    assert!(ledger.ingest(&extended));
+    fs::write(&packed, &frames[..frames.len() - 1]).unwrap();
+    let partial = scan(Some(&extended));
+    assert_eq!(
+        (partial.files, partial.inaccessible, partial.requests.len()),
+        (0, 1, 0)
+    );
+}
+
+#[test]
 fn assigned_directory_requires_consistent_scoped_identity_on_full_and_incremental_scans() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rollout-assigned.jsonl");

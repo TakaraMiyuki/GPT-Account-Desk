@@ -187,7 +187,6 @@ fn read_matching_line(
     reader: &mut impl BufRead,
     line: &mut Vec<u8>,
     ended_with_newline: &mut bool,
-    bytes_consumed: &mut u64,
 ) -> io::Result<Option<bool>> {
     line.clear();
     let mut head_buf = [0u8; HEAD_LIMIT];
@@ -214,7 +213,7 @@ fn read_matching_line(
             return Ok(None);
         }
         saw_any = true;
-        let end = buffer.iter().position(|&b| b == b'\n').map(|idx| idx + 1);
+        let end = memchr::memchr(b'\n', buffer).map(|idx| idx + 1);
         let consumed = end.unwrap_or(buffer.len());
         let chunk = &buffer[..consumed];
 
@@ -253,7 +252,6 @@ fn read_matching_line(
         }
 
         reader.consume(consumed);
-        *bytes_consumed = bytes_consumed.saturating_add(consumed as u64);
         if end.is_some() {
             *ended_with_newline = true;
             if over_limit || !matched {
@@ -1111,11 +1109,8 @@ fn read_rollout_stream(
     requests: &mut HashMap<String, Request>,
     line: &mut Vec<u8>,
     ended_with_newline: &mut bool,
-    bytes_consumed: &mut u64,
 ) -> io::Result<()> {
-    while let Some(has_candidate) =
-        read_matching_line(reader, line, ended_with_newline, bytes_consumed)?
-    {
+    while let Some(has_candidate) = read_matching_line(reader, line, ended_with_newline)? {
         if !has_candidate || line.is_empty() {
             continue;
         }
@@ -1287,13 +1282,15 @@ fn scan_single_file(
 ) -> io::Result<CachedFile> {
     let mut file = File::open(&path)?;
     let stamp = FileStamp::read(&file)?;
+    let compressed = path.extension().is_some_and(|ext| ext == "zst");
     let mut hash = Sha256::new();
     let mut start = 0;
     // A rewritten file can have the same last record at the old boundary.
     // Reuse parser/identity state only after verifying the entire prefix.
     let mut resume = None;
     if let Some(prev) = prior_cache.filter(|prev| {
-        prev.ended_with_newline
+        !compressed
+            && prev.ended_with_newline
             && prev.account == folder_account
             && prev.mixed_desktop == mixed_desktop
             && stamp.len > prev.stamp.len
@@ -1313,11 +1310,16 @@ fn scan_single_file(
             RolloutState {
                 account: folder_account,
                 model: String::new(),
+                // Keep fallback event IDs stable across compression and archival.
                 thread: path
-                    .file_stem()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| {
+                        n.strip_suffix(".jsonl.zst")
+                            .or_else(|| n.strip_suffix(".jsonl"))
+                    })
                     .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
+                    .to_owned(),
                 prior: None,
                 counted_since_total: Tokens::default(),
                 pending: None,
@@ -1326,27 +1328,35 @@ fn scan_single_file(
         ),
     };
     let mut ended_with_newline = true;
-    let mut bytes_consumed = 0;
-    let mut reader = BufReader::with_capacity(
-        128 * 1024,
-        HashReader {
-            inner: (&mut file).take(stamp.len - start),
-            hash,
-        },
-    );
-    read_rollout_stream(
-        &mut reader,
-        folder_account,
-        mixed_desktop,
-        identities,
-        &mut state,
-        &mut requests,
-        line,
-        &mut ended_with_newline,
-        &mut bytes_consumed,
-    )?;
-    let digest = reader.into_inner().hash.finalize().into();
-    stamp.validate_read(&mut file, start + bytes_consumed, &digest)?;
+    // Hash and validate the on-disk bytes. A changed compressed file must
+    // restart at the first frame, even when the old byte prefix is intact.
+    let mut raw = HashReader {
+        inner: (&mut file).take(stamp.len - start),
+        hash,
+    };
+    {
+        let mut decoder;
+        let input: &mut dyn Read = if compressed {
+            decoder = zstd::stream::read::Decoder::new(&mut raw)?;
+            &mut decoder
+        } else {
+            &mut raw
+        };
+        let mut reader = BufReader::with_capacity(128 * 1024, input);
+        read_rollout_stream(
+            &mut reader,
+            folder_account,
+            mixed_desktop,
+            identities,
+            &mut state,
+            &mut requests,
+            line,
+            &mut ended_with_newline,
+        )?;
+    }
+    let consumed = stamp.len - raw.inner.limit();
+    let digest = raw.hash.finalize().into();
+    stamp.validate_read(&mut file, consumed, &digest)?;
     Ok(CachedFile {
         path,
         stamp,
@@ -1763,7 +1773,7 @@ impl DailyRollup {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub struct Index {
     #[serde(with = "arc_vec")]
     requests: Arc<Vec<Request>>,
@@ -1913,7 +1923,8 @@ impl Index {
                         }
                     } else if kind.is_file()
                         && entry.file_name().to_str().is_some_and(|name| {
-                            name.starts_with("rollout-") && name.ends_with(".jsonl")
+                            name.starts_with("rollout-")
+                                && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
                         })
                     {
                         let path = directory.join(entry.file_name());
@@ -2055,16 +2066,7 @@ impl Index {
                 request
             })
             .collect();
-        requests.sort_unstable_by(|a, b| {
-            b.time
-                .cmp(&a.time)
-                .then(a.model.cmp(&b.model))
-                .then(a.input.cmp(&b.input))
-                .then(a.account_id.cmp(&b.account_id))
-                .then(a.output.cmp(&b.output))
-                .then(a.cached_input.cmp(&b.cached_input))
-                .then(a.cache_write.cmp(&b.cache_write))
-        });
+        Self::sort_requests(&mut requests);
 
         let daily_rollup = OnceLock::new();
         let _ = daily_rollup.set(DailyRollup::build(&requests).map(Arc::new));
@@ -2078,6 +2080,24 @@ impl Index {
             file_cache: Arc::new(next_cache),
             daily_rollup,
         })
+    }
+
+    fn sort_requests(requests: &mut [Request]) {
+        requests.sort_unstable_by(|a, b| {
+            b.time
+                .cmp(&a.time)
+                .then(a.model.cmp(&b.model))
+                .then(a.input.cmp(&b.input))
+                .then(a.account_id.cmp(&b.account_id))
+                .then(a.output.cmp(&b.output))
+                .then(a.cached_input.cmp(&b.cached_input))
+                .then(a.cache_write.cmp(&b.cache_write))
+                .then_with(|| {
+                    a.estimated_cost
+                        .partial_cmp(&b.estimated_cost)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
     }
 
     pub fn query(&self, query: &Query) -> LocalUsage {

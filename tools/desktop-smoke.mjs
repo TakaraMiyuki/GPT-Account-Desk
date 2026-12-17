@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { argon2Sync, createCipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import { chromium } from 'playwright-core';
 
 const [mode, dataDir, endpoint, output, appPid, clipboardMode] = process.argv.slice(2);
@@ -217,6 +218,20 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     c,counter(usage(80,0,20),usage(3080,1000,340),-15)];
   await writeFile(join(linked,'rollout-synthetic-a.jsonl'),rows.map(x=>JSON.stringify(x)).join('\n')+'\n');
   await writeFile(join(mixed,'rollout-synthetic-b.jsonl'),[b].map(x=>JSON.stringify(x)).join('\n')+'\n');
+  if (endpoint === 'DefaultLogs') {
+    const archive = join(localHome,'archived_sessions');
+    const sessions = join(localHome,'sessions');
+    await mkdir(archive,{recursive:true});
+    await mkdir(sessions,{recursive:true});
+    const archived = [a,record('resp_archived',400,100,20,-3)];
+    await writeFile(join(archive,'rollout-archived.jsonl.zst'),
+      zstdCompressSync(Buffer.from(archived.map(x=>JSON.stringify(x)).join('\n')+'\n')));
+    // Exercise a full-history total above u32::MAX without changing the week.
+    const older = Array.from({length:22000}, (_,i) =>
+      JSON.stringify(record('resp_old_'+i,199500,195000,500,-45)));
+    await writeFile(join(sessions,'rollout-older.jsonl.zst'),
+      zstdCompressSync(Buffer.from(older.join('\n')+'\n')));
+  }
   const usageSources = mode === 'empty-fixture' || mode === 'store-fixture' ? [] : [
     {id:randomUUID(),accountId:accounts[0].id,folder:linked},
     {id:randomUUID(),accountId:null,folder:mixed}
@@ -1575,17 +1590,33 @@ if (mode === 'empty' || mode === 'store') {
     console.log('PASS: rediscovered the packaged CLI without PATH or a valid saved executable, using isolated CODEX_HOME');
   }
   await button('用量统计').click();
-  await page.getByText(/已扫描 1 个会话日志/).waitFor();
+  await page.getByText(/已扫描 3 个会话日志/).waitFor();
   assert.equal(await button('接入默认 Codex 日志').count(),0);
-  assert.equal(await card('Token 消耗').textContent(),'3,320');
-  assert.equal(await logs.count(),2);
-  assert.equal(await logs.filter({hasText:'未归属'}).count(),2);
+  assert.equal(await card('Token 消耗').textContent(),'3,740');
+  assert.equal(await logs.count(),3);
+  assert.equal(await logs.filter({hasText:'未归属'}).count(),3);
   await button('日志设置').first().click();
   await page.getByRole('button',{name:/移除日志来源/}).click();
   await button('完成').click();
+  await page.getByText(/已扫描 0 个会话日志/).waitFor();
+  assert.equal(await logs.count(),3);
+  assert.equal(await card('Token 消耗').textContent(),'3,740');
   await button('接入默认 Codex 日志').click();
-  await page.getByText(/已扫描 1 个会话日志/).waitFor();
-  console.log('PASS: automatic default sessions, explicit opt-out and reconnect on an old vault');
+  await page.getByText(/已扫描 3 个会话日志/).waitFor();
+  assert.equal(await card('Token 消耗').textContent(),'3,740');
+  await button('全部').click();
+  await card('Token 消耗').filter({hasText:'4,400,003,840'}).waitFor();
+  assert.equal(await card('请求数').textContent(),'22,004');
+  const packed = join(localHome,'sessions','rollout-older.jsonl.zst');
+  await rename(packed, packed+'.offline');
+  await button('刷新用量').click();
+  await page.getByText(/已扫描 2 个会话日志/).waitFor();
+  assert.equal(await card('Token 消耗').textContent(),'4,400,003,840');
+  await rename(packed+'.offline',packed);
+  await button('刷新用量').click();
+  await page.getByText(/已扫描 3 个会话日志/).waitFor();
+  assert.equal(await card('请求数').textContent(),'22,004');
+  console.log('PASS: ledger retains compressed and archived usage through opt-out, log loss and restoration without duplicates');
   await browser.close();
   process.exit(0);
 }
@@ -2196,11 +2227,13 @@ assert.equal(await logs.count(),5);
 await button('全部').click();
 await page.getByLabel('筛选账号').selectOption({label:'GPT-003 · poppy@example.com'});
 await logs.filter({hasText:'poppy@example.com'}).first().waitFor();
-// The 35-token scoped session follows the manual directory assignment to GPT-001.
-// Only the 45 tokens from GPT-003's managed profile should remain here.
-assert.equal(await card('Token 消耗').textContent(),'45');
-assert.equal(await logs.count(),1);
+// A directory reassignment fills unknown owners but cannot move the 35 tokens
+// already posted to GPT-003. Its managed profile contributes another 45.
+assert.equal(await card('Token 消耗').textContent(),'80');
+assert.equal(await logs.count(),2);
 await page.getByLabel('筛选账号').selectOption('');
+await card('请求数').filter({hasText:'57'}).waitFor();
+assert.equal(await card('Token 消耗').textContent(),'4,280');
 await button('近 30 天').click();
 await card('请求数').filter({hasText:'55'}).waitFor();
 const cachedIndex = await readFile(join(data,'usage-index.cache'));
