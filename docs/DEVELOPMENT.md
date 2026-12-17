@@ -102,7 +102,7 @@ cargo build --manifest-path server/Cargo.toml --locked
 node ./tools/team-pair-smoke.mjs
 ```
 
-`Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，使用当前用户已登录的 gh 验证真实的后台版本检查，不执行安装。实际请求调用已登录的 `gh.exe api --hostname github.com`，仅访问固定仓库的最新正式版和附件。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理。如果 Windows 手动代理指向回环地址，遇到临时网络错误时，第一次重试仅让 api.github.com 直连，附件重定向仍走代理。最后一次重试恢复原路由。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。
+`Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，使用当前用户已登录的 gh 验证真实的后台版本检查，不执行安装。实际请求调用已登录的 `gh.exe api --hostname github.com`，只访问固定仓库的版本信息和附件。正式版使用最新正式发布，Beta 客户端从最近 50 条发布中按 SemVer 选择更高的正式版或标记为预发布的 `vX.Y.Z-beta.N`，忽略草稿、服务端标签和其他预发布类型。安装时重新检查版本并校验附件 SHA-256。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理。如果 Windows 手动代理指向回环地址，遇到临时网络错误时，第一次重试仅让 api.github.com 直连，附件重定向仍走代理。最后一次重试恢复原路由。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。
 
 通过 `gh auth login --hostname github.com` 登录有私有仓库访问权限的账号后，可运行以下真实网络测试。它们读取最新版本、下载附件，并在临时目录校验解压，不会安装或重启客户端。
 

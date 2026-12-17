@@ -1029,7 +1029,7 @@ if (mode === 'update') {
   await button('设置').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
   await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
-  await panel.getByText('已通过 GitHub CLI 验证私有仓库访问权限。',{exact:true}).waitFor();
+  await panel.getByText('已通过 GitHub CLI 检查发布版本。',{exact:true}).waitFor();
   assert.equal(await panel.locator('code').count(),0);
   await page.evaluate(() => { window.fixtureCheckFails = true; });
   await panel.getByRole('button',{name:'检查更新'}).click();

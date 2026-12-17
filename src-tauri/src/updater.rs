@@ -9,7 +9,7 @@ use std::{
 };
 use tauri::State;
 
-const RELEASES: &str = "https://github.com/TakaraMiyuki/GPT-Account-Desk/releases/latest";
+const RELEASES: &str = "https://github.com/TakaraMiyuki/GPT-Account-Desk/releases";
 const API: &str = "repos/TakaraMiyuki/GPT-Account-Desk/releases";
 const MISSING_CLI: &str =
     "未找到 GitHub CLI。请安装 gh 并运行 gh auth login --hostname github.com，然后重新检查更新。";
@@ -62,13 +62,30 @@ struct Available {
     can_install: bool,
 }
 
+fn beta(version: &Version) -> bool {
+    version
+        .pre
+        .as_str()
+        .strip_prefix("beta.")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn published_version(release: &Release, current: &Version) -> Option<Version> {
     let version = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
-    (!release.draft
-        && !release.prerelease
-        && version.pre.is_empty()
-        && version.cmp_precedence(current).is_gt())
-    .then_some(version)
+    let eligible = if release.prerelease {
+        beta(current) && beta(&version)
+    } else {
+        version.pre.is_empty()
+    };
+    (!release.draft && eligible && version.cmp_precedence(current).is_gt()).then_some(version)
+}
+
+// The first item is not necessarily the highest version (backports, server tags).
+fn newest(releases: Vec<Release>, current: &Version) -> Option<(Version, Release)> {
+    releases
+        .into_iter()
+        .filter_map(|r| published_version(&r, current).map(|v| (v, r)))
+        .max_by(|a, b| a.0.cmp_precedence(&b.0))
 }
 
 fn update_asset(release: &Release) -> Option<(&Asset, &str)> {
@@ -298,6 +315,22 @@ async fn latest() -> Result<Release, String> {
     serde_json::from_slice(&body).map_err(|_| "无法识别 GitHub 发布信息。".into())
 }
 
+async fn candidate(current: &Version) -> Result<Option<(Version, Release)>, String> {
+    let releases = if beta(current) {
+        let body = gh_get(
+            &format!("{API}?per_page=50"),
+            "Accept: application/vnd.github+json",
+            4 * 1024 * 1024,
+            15,
+        )
+        .await?;
+        serde_json::from_slice(&body).map_err(|_| "无法识别 GitHub 发布信息。")?
+    } else {
+        vec![latest().await?]
+    };
+    Ok(newest(releases, current))
+}
+
 async fn download_package(asset: &Asset, digest: &str) -> Result<Vec<u8>, String> {
     let data = gh_get(
         &format!("{API}/assets/{}", asset.id),
@@ -316,19 +349,20 @@ async fn download_package(asset: &Asset, digest: &str) -> Result<Vec<u8>, String
 
 #[tauri::command]
 pub async fn check_update() -> Result<UpdateInfo, String> {
-    let release = latest().await?;
     let current = Version::parse(CURRENT).expect("Cargo version is valid");
-    let available = published_version(&release, &current).map(|version| Available {
-        version: version.to_string(),
-        notes: release
-            .body
-            .as_deref()
-            .unwrap_or_default()
-            .chars()
-            .take(10_000)
-            .collect(),
-        can_install: update_asset(&release).is_some(),
-    });
+    let available = candidate(&current)
+        .await?
+        .map(|(version, release)| Available {
+            version: version.to_string(),
+            notes: release
+                .body
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .take(10_000)
+                .collect(),
+            can_install: update_asset(&release).is_some(),
+        });
     Ok(UpdateInfo {
         current_version: CURRENT,
         available,
@@ -336,8 +370,14 @@ pub async fn check_update() -> Result<UpdateInfo, String> {
 }
 
 #[tauri::command]
-pub fn open_update_page() -> Result<(), String> {
-    open::that(RELEASES).map_err(|_| "无法打开 GitHub 发布页。".into())
+pub fn open_update_page(version: Option<String>) -> Result<(), String> {
+    let current = Version::parse(CURRENT).expect("Cargo version is valid");
+    let url = match version.and_then(|v| Version::parse(&v).ok()) {
+        Some(v) => format!("{RELEASES}/tag/v{v}"),
+        None if beta(&current) => RELEASES.to_owned(),
+        None => format!("{RELEASES}/latest"),
+    };
+    open::that(url).map_err(|_| "无法打开 GitHub 发布页。".into())
 }
 
 #[tauri::command]
@@ -358,9 +398,11 @@ pub async fn install_update(
         .tempdir_in(directory)
         .map_err(|_| "安装目录不可写，请从 GitHub 发布页手动升级。")?;
 
-    let release = latest().await?;
     let current = Version::parse(CURRENT).expect("Cargo version is valid");
-    if published_version(&release, &current).is_none_or(|latest| latest.to_string() != version) {
+    let Some((latest_version, release)) = candidate(&current).await? else {
+        return Err("版本信息已变化，请重新检查更新。".into());
+    };
+    if latest_version.to_string() != version {
         return Err("最新版本已变化，请重新检查更新。".into());
     }
     let (asset, digest) =
@@ -556,6 +598,41 @@ mod tests {
     }
 
     #[test]
+    fn beta_updates_follow_semver_and_return_to_stable() {
+        let release = |tag: &str, prerelease, draft| Release {
+            tag_name: tag.into(),
+            prerelease,
+            draft,
+            body: None,
+            assets: vec![],
+        };
+        let current = Version::parse("2.2.0-beta.2").unwrap();
+        let stable = Version::parse("2.1.1").unwrap();
+        let list = || {
+            vec![
+                release("v2.2.0-beta.1", true, false),
+                release("v2.2.0-beta.2", true, false),
+                release("v2.2.0-beta.3", true, false),
+                release("v2.2.0-beta.10", true, false),
+                release("v2.2.0-beta.11", true, true),
+                release("v2.2.0-beta.12", false, false),
+                release("v2.2.0-rc.1", true, false),
+                release("server-v3.0.0", false, false),
+                release("v3.0.0", true, false),
+            ]
+        };
+        assert!(newest(list(), &stable).is_none());
+        assert!(newest(vec![release("v2.2.0-beta.2", true, false)], &current).is_none());
+        assert_eq!(
+            newest(list(), &current).unwrap().0.to_string(),
+            "2.2.0-beta.10"
+        );
+        let mut all = list();
+        all.push(release("v2.2.0", false, false));
+        assert_eq!(newest(all, &current).unwrap().0.to_string(), "2.2.0");
+    }
+
+    #[test]
     fn extracts_only_the_expected_x64_program_files() {
         use zip::write::SimpleFileOptions;
         let make_zip = |second, machine: [u8; 2]| {
@@ -583,6 +660,18 @@ mod tests {
         .is_err());
         let wrong_machine = tempfile::tempdir().unwrap();
         assert!(stage_package(make_zip(DLL, [0x4c, 0x01]), wrong_machine.path()).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "checks published beta upgrade via GitHub CLI"]
+    async fn published_beta_reaches_earlier_beta_and_verifies_package() {
+        let earlier = Version::parse("2.2.0-beta.1").unwrap();
+        let (v, r) = candidate(&earlier).await.unwrap().expect("published beta");
+        assert_eq!(v.to_string(), CURRENT);
+        assert!(r.prerelease);
+        let (asset, digest) = update_asset(&r).unwrap();
+        let data = download_package(asset, digest).await.unwrap();
+        stage_package(data, tempfile::tempdir().unwrap().path()).unwrap();
     }
 
     #[tokio::test]
