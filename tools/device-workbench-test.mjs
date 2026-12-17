@@ -1,0 +1,234 @@
+import {build} from "esbuild";
+import {chromium} from "playwright-core";
+import assert from 'node:assert/strict';
+import {mkdir} from 'node:fs/promises';
+const dir='.qa/workbench-test';
+await mkdir(dir,{recursive:true});
+const bundle=await build({stdin:{contents:`
+import {createRoot} from "react-dom/client";
+import {DeviceDesk} from "./src/device-desk";
+import "./src/style.css";
+import "./src/fluent.css";
+import "./src/workspace.css";
+import "./src/inner-pages.css";
+import "./src/account-files.css";
+import "./src/monitor.css";
+import "./src/night.css";
+import "./src/page-layout.css";
+const now=Math.floor(Date.now()/1000);
+const devices=['主机','办公笔记本','临时设备'].map((name,i)=>({id:'d'+i,name,primary:!i,badge:i+1,end:i===2?now+86400:null,seen:now,joined:now}));
+devices[2].performance={micros:345670000,priced:64,unpriced:1,
+ days:[10248,30642,12650,28784,72616,17476,39900].map((tokens,i)=>({tokens,date:'2026-12-'+(11+i),micros:1500000,priced:1,unpriced:i===6?1:0}))};
+const local=devices[8-window.grade];
+const accounts=Array.from({length:grade===8?25:10},(_,i)=>({id:'a'+i,number:'GPT-'+String(i).padStart(3,'0'),email:(i<2?'atlas':'sample'+i)+'@example.com'}));
+const space={protocol:2,devicePass:true,retainManager:true,enabled:true,primaryAccountControl:local.primary,primary:local.primary,devices,device:local.id,end:local.end,version:42,server:'https://sync.example.com',last:now,accounts:Object.fromEntries(accounts.map(({id},i)=>[id,{origin:'d'+i%3,manager:'d'+i%3,canManage:i>1&&(grade===8||grade===7&&i%3===1),claim:i<2?{steward:null,pending:window.grade===6?[]:['d2']}:null}]))};
+delete space.accounts.a3;
+space.accounts.a2.claim={introduced:now-4200,steward:'d1',pending:[],history:[
+  {kind:'publish',actor:'d2',at:now-4200},
+  {kind:'request',actor:'d1',at:now-1800},
+  {kind:'claim',actor:'d1',target:'d1',at:now-1700}
+]};
+space.accounts.a2.manager='d1';
+space.accounts.a2.canManage=grade!==6;
+space.accounts.a2.activity={d1:now-120};
+accounts.reverse();
+if(grade===6){
+  devices[1].name='办公笔记本 · '+'长设备名'.repeat(7);
+  accounts.find(a=>a.id==='a4').email='long'.repeat(20)+'@example.com';
+}
+accounts.find(a=>a.id==='a3').editVersion='qa-version';
+window.mockClaims=()=>{
+  space.accounts.a0.claim.pending=[];
+  accounts.find(a=>a.id==='a1').email='other@example.com';
+  for(const id of ['a4','a5']){
+    const candidate='private-'+id;
+    accounts.push({...accounts.find(a=>a.id===id),id:candidate,number:'L-'+id});
+    Object.assign(space.accounts[id],{candidate,manager:'d0',claim:{steward:'d0',pending:[local.id]}});
+  }
+  space.accounts.a4.origin='removed';
+  render();
+};
+window.calls=[];
+const sync={busy:false,error:'',run:async action=>{
+  calls.push(action);
+  if(action.op==='resolve'&&space.accounts[action.decision.account].candidate){
+    space.version++;
+    space.accounts[action.decision.account].claim.pending=[];
+    delete space.accounts[action.decision.account].candidate;
+  }
+  if(action.op==='pair')return {code:'qa-only',expires:now+300};
+  if(action.op==='rename')local.name=action.name;
+  if(action.op==='renumber')accounts.find(a=>a.id===action.account).number=action.number;
+  render();
+  return space;
+}};
+const root=createRoot(document.getElementById("root"));
+let settings=true;
+window.largeUsage=()=>{
+  const report=devices[2].performance;
+  report.micros=1245123456789;
+  report.days[0].tokens=123456789012;
+  report.days[0].micros=report.micros-9000000;
+  render();
+};
+window.openBadges=()=>{settings=false;render()};
+function render(){root.render(<div className="shell"><header className="studio-bar"/><div className="workspace"><main className="main-content" data-page={settings?'teamSettings':'team'}>
+<DeviceDesk key={String(settings)} settings={settings} book={{devices:space,accounts}} sync={sync} open={page=>{settings=page==='teamSettings';render()}}/>
+</main></div></div>)}
+render();
+`,loader:'tsx',resolveDir:process.cwd()},bundle:true,jsx:'automatic',define:{'process.env.NODE_ENV':'"production"'},loader:{'.png':'dataurl','.svg':'dataurl'},write:false,outdir:dir});
+const browser=await chromium.launch({channel:'msedge',headless:true});
+try{
+for(const grade of [8,7,6]){
+ const errors=[];
+ const page=await browser.newPage({viewport:grade===8?{width:1220,height:860}:{width:840,height:620},reducedMotion:'reduce'});
+ page.setDefaultTimeout(12000);
+ page.on('pageerror',e=>errors.push(e.message));
+ await page.setContent('<!doctype html><html lang="zh-CN"><body><div id="root"></div></body></html>');
+ await page.evaluate(v=>window.grade=v,grade);
+ for(const f of bundle.outputFiles)await (f.path.endsWith('.css')?page.addStyleTag({content:f.text}):page.addScriptTag({content:f.text}));
+ await page.evaluate(()=>document.documentElement.dataset.theme=grade===7?'night':grade===6?'green':'fluent');
+ const btn=name=>page.getByRole('button',{name,exact:typeof name==='string'});
+ const call=()=>page.evaluate(()=>calls.at(-1));
+ const shot=async name=>{await page.waitForTimeout(240);await page.screenshot({path:dir+'/'+grade+'-'+name+'.png'});assert.deepEqual(await page.locator('.wb, .wb-panel, .wb-item, .wb-modes, .wb-machine, .wb-fleet, .wb-profile, .wb-dialog, .wb-tools').evaluateAll(nodes=>nodes.filter(n=>n.scrollWidth>n.clientWidth+1).map(n=>n.className)),[])};
+ const close=()=>page.keyboard.press('Escape');
+ await btn('设备工作台').waitFor();
+ assert.deepEqual(await page.locator('.wb-modes button').allTextContents(),['设备工作台','服务器连接']);
+ const machine=text=>page.locator('.wb-machine').filter({hasText:text});
+ const all=()=>machine('全部设备').click();
+ if(grade===8){
+   await btn('下一页').click();
+   assert.equal(await page.locator('.wb-item').count(),12);
+   assert(await btn('下一页').isDisabled());
+ }
+ await page.getByLabel('工作台搜索').fill('GPT-005');
+ assert.equal(await page.locator('.wb-item').count(),1);
+ await page.getByLabel('工作台搜索').fill('');
+ await page.getByLabel('工作台搜索').blur();
+ await shot('accounts');
+ await page.getByRole('heading',{name:'同步管理',exact:true}).waitFor();
+ assert.equal(await btn('配对新设备').count(),grade===8?1:0);
+ await machine('办公笔记本').click();
+ assert.equal(await btn('管理权限').count(),grade===8?1:0);
+ if(grade===8){
+   await page.getByLabel('工作台搜索').fill('GPT-004');
+   await btn('管理权限').click();
+   await page.getByRole('dialog').filter({hasText:'办公笔记本'}).waitFor();
+   await btn('取消').click();
+   assert.equal(await page.getByLabel('工作台搜索').inputValue(),'GPT-004');
+   assert.equal(await page.locator('.wb-item').count(),1);
+ }
+ await machine('本机').click();
+ await btn('本机资料').click();
+ await btn('取消').click();
+ await all();
+ assert.equal(await page.locator('.wb-target small').first().innerText(),'GPT-000');
+ await page.locator('.wb-target').filter({hasText:'GPT-002'}).click();
+ assert.equal(await page.locator('.wb-events li').count(),4);
+ assert.equal(await btn('改编号').count(),grade===6?0:1);
+ assert.equal(await btn('从团队移除').count(),grade===6?0:1);
+ await shot('account-details');
+ await btn('只看认领与移交').click();
+ assert.equal(await page.locator('.wb-events li').count(),2);
+ await page.locator('.wb-target[aria-expanded=true]').click();
+ await page.locator('.wb-target').first().click();
+ assert.equal(await btn('只看认领与移交').count(),0);
+ assert.equal(await btn('改编号').count(),0);
+ assert.equal(await call(),undefined);
+ await page.locator('.wb-target[aria-expanded=true]').click();
+ await btn('同步本地账号').click();
+ assert.equal(await page.locator('.wb-item').count(),1);
+ await page.getByRole('checkbox',{name:/选择同步/}).check();
+ await shot('publish');
+ await btn('核对清单').click();
+ await btn('确认同步').click();
+ assert.deepEqual(await call(),{op:'publish',versions:{a3:'qa-version'}});
+ await btn('处理同名账号').click();
+ assert.equal(await page.locator('.wb-group').count(),1);
+ await shot('claims');
+ assert.equal(await btn('改编号').count(),0);
+ if(grade===6){assert.equal(await btn('同意').count(),0);assert.equal(await btn('确认合并').count(),0)}
+ else{
+   await btn('同意').click();assert.deepEqual(await call(),{op:'review',account:'a0',id:'d2',approve:true});
+   await btn('驳回').click();assert.equal((await call()).approve,false);
+   assert(await btn('确认合并').isDisabled());
+   await page.getByRole('radio').last().check();
+   await page.getByLabel('同步后的管理设备').selectOption('d1');
+   await btn('确认合并').click();
+   assert.deepEqual(await call(),{op:'resolve',decision:{account:'a0',source:'a1',manager:'d1',version:42}});
+ }
+ await machine('临时设备').click();
+ await shot('devices');
+ await page.locator('.wb-recent summary').click();
+ await page.getByText('活动时间线',{exact:true}).waitFor();await shot('profile');
+ await page.locator('.wb-recent summary').click();
+ await page.locator('.wb-relations button').filter({hasText:'当前管理'}).click();
+ assert.equal(await page.locator('.wb-target').filter({hasText:'GPT-002'}).count(),0);
+ await page.locator('.wb-relations button').filter({hasText:'首次带入'}).click();
+ await page.locator('.wb-target').filter({hasText:'GPT-002'}).click();
+ await page.locator('.wb-profile').waitFor();
+ assert.equal(await machine('临时设备').getAttribute('aria-pressed'),'true');
+ assert.equal(await btn('权限与续约').count(),grade===8?1:0);
+ if(grade===8){
+   await btn('权限与续约').click();await btn('续期 7 天').click();await shot('extend');await btn('保存权限').click();
+   assert.equal((await call()).id,'d2');assert((await call()).end>Date.now()/1000+7*86400);
+   await machine('办公笔记本').click();
+   await btn('管理权限').click();await btn('移除设备').click();await btn('确认移除').click();
+   assert.deepEqual(await call(),{op:'remove',id:'d1'});
+   await btn('配对新设备').click();await page.getByRole('dialog').getByRole('button',{name:/K6 临时设备/}).click();await btn('生成配对码').click();
+   assert.equal(await page.getByLabel('配对码',{exact:true}).inputValue(),'qa-only');
+   await btn('取消配对码').click();assert.equal((await call()).op,'cancel');
+ }
+ await btn('服务器连接').click();
+ assert.equal(await btn('配对新设备').count(),0);
+ assert.equal(await btn('管理权限').count(),0);
+ await shot('connection');
+ if(grade===8){assert.equal(await btn('断开连接').count(),0);await close()}
+ else{await btn('断开连接').click();await btn('确认断开').click();assert.equal((await call()).op,'detach');await close()}
+ if(grade===7){
+   await btn('设备工作台').click();
+   await page.evaluate(()=>window.mockClaims());
+   if(!await page.locator('.wb-group').count())await btn('处理同名账号').click();
+   const tasks=page.locator('.wb-group').filter({hasText:/sample[45]@/});
+   await tasks.nth(1).waitFor();
+   await tasks.first().getByRole('radio').first().check();
+   await tasks.last().getByRole('radio').last().check();
+   await tasks.last().getByLabel('同步后的管理设备').selectOption('d0');
+   assert.equal(await tasks.first().getByText('—',{exact:true}).count(),1);
+   await shot('multi');
+   await tasks.first().getByRole('button',{name:'确认合并'}).click();
+   await tasks.nth(1).waitFor({state:'detached'});
+   assert(await tasks.first().getByRole('radio').last().isChecked());
+   assert.equal(await tasks.getByLabel('同步后的管理设备').inputValue(),'d0');
+   await tasks.last().getByRole('button',{name:'确认合并'}).click();
+   assert.deepEqual((await call()).decision,{account:'a5',manager:'d0',source:'private-a5',version:43});
+ }
+ await page.evaluate(()=>window.openBadges());
+ await page.getByRole('heading',{name:'成员工牌',exact:true}).waitFor();
+ assert.equal(await page.locator('.wb-modes').count(),0);
+ await page.locator('.device-roster button').filter({hasText:'临时设备'}).click();
+ assert.equal(await page.locator('.pass-stats b').first().textContent(),'$345.67');
+ await btn('翻转工牌').click();
+ assert.equal(await page.locator('.pass-mountains circle').count(),7);
+ assert.equal(await page.locator('.pass-usd b').textContent(),'$10.50');
+ assert.equal(await page.locator('.pass-total b').textContent(),[10248,30642,12650,28784,72616,17476,39900].reduce((a,b)=>a+b).toLocaleString('en-US'));
+ assert.equal(await page.locator('.pass-activity b').count(),3);
+ assert.notEqual(await page.locator('.pass-activity b').first().textContent(),'—');
+ assert.equal(await page.locator('.pass-activity b').nth(1).textContent(),grade===8?'8':'3');
+ await page.waitForTimeout(650);await shot('pass-back');
+ assert(await page.locator('.k-pass-back').evaluate(el=>el.scrollHeight<=el.clientHeight));
+ await btn('查看工牌正面').click();await page.waitForTimeout(650);
+ await shot('badges');
+ assert.equal(await page.locator('.pass-score').evaluate(el=>getComputedStyle(el).fontSize),'18px');
+ if(grade===7){
+   await page.evaluate(()=>window.largeUsage());
+   await page.locator('.pass-score').filter({hasText:'$1,245,123.46'}).waitFor();
+   await btn('翻转工牌').click();await page.locator('.pass-totals[data-compact=true]').waitFor();
+   await shot('large-usage');
+   assert(await page.locator('.pass-score, .pass-total, .pass-usd, .k-face').evaluateAll(nodes=>nodes.every(el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1)));
+ }
+ assert.deepEqual(errors,[]);
+ console.log('PASS K'+grade);
+ await page.close();
+}
+}finally{await browser.close()}

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { AccountAvatar } from './account-avatar';
-import { activeObservation, formatDate, planGroup, quotaStale, subscriptionExpiryDate, type Account } from './domain';
+import { formatDate, planGroup, subscriptionExpiryDate, type Account } from './domain';
 import { PlanPill } from './ui';
-import { useCachedUsage, type UsageCache } from './usage-cache';
+import type { useLedger } from './usage-cache';
 import { copyReceiptImage } from './receipt-image';
 import './account-receipt.css';
 
@@ -32,9 +32,9 @@ function TicketPaper({front}: {front: boolean}) {
   </svg>;
 }
 
-export function AccountReceipt({rows, accountId, close, select, cache, connected}: {
+export function AccountReceipt({rows, accountId, close, select, ledger, connected}: {
   rows: Account[]; accountId: string; close: () => void; select: (id: string) => void;
-  cache: UsageCache['receipts']; connected: boolean;
+  ledger: ReturnType<typeof useLedger>; connected: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const stage = useRef<HTMLDivElement>(null);
@@ -44,7 +44,7 @@ export function AccountReceipt({rows, accountId, close, select, cache, connected
   const [closing, setClosing] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [shareResult, setShareResult] = useState<{id: string; error?: string}>();
-  const {data: usage, pending, error} = useCachedUsage(cache, connected ? 'account-totals' : '', 'account_usage_totals');
+  const {data: usage, pending, error} = ledger;
   const index = rows.findIndex(row => row.id === accountId);
   const account = rows[index];
   const neighbors = receiptStack(rows, index, previous);
@@ -84,10 +84,8 @@ export function AccountReceipt({rows, accountId, close, select, cache, connected
   }
 
   function content(row: Account) {
-    const totals = usage?.[row.id];
+    const totals = usage?.accounts[row.id];
     const quotas = row.quotaConsumption;
-    const report = !quotas?.since && row.teamQuotaSource ? activeObservation(row) : null;
-    const used = (minutes: number) => report?.quota?.windows.find(w => w.durationMinutes === minutes)?.usedPercent;
     return <div className="receipt-content">
       <header className="receipt-account">
         <AccountAvatar account={row}/>
@@ -102,14 +100,16 @@ export function AccountReceipt({rows, accountId, close, select, cache, connected
 
         <dl className="receipt-metrics">
           <div><dt>Token</dt><dd>{totals ? number.format(totals.tokens) : '—'}</dd></div>
-          <div><dt>五小时窗消耗</dt><dd>{quotaPercent(quotas?.short ?? used(300))}</dd></div>
-          <div><dt>周窗消耗</dt><dd>{quotaPercent(quotas?.week ?? used(10080))}</dd></div>
+          <div><dt>五小时窗消耗</dt><dd>{quotaPercent(quotas?.short)}</dd></div>
+          <div><dt>周窗消耗</dt><dd>{quotaPercent(quotas?.week)}</dd></div>
         </dl>
-        <p className="receipt-note">
-          {totals ? `按本地日志估算 · ${totals.pricedRequests}/${totals.requests} 条可计价${error ? ' · 上次统计' : ''}`
-            : error ? '暂无法读取本地用量' : pending && !usage ? '正在统计本地用量…' : !connected ? '请在用量统计中接入本机日志' : '暂无归属到该账号的本地日志'}
+        <p className="receipt-note" title={error}>
+          {totals ? totals.pricedRequests ? `本地消费账本 · ${totals.pricedRequests}/${totals.requests} 条可计价${error ? ' · 上次入账' : ''}`
+            : `已归属 ${totals.requests} 条请求 · 暂无适用的模型费率`
+            : error ? '消费账本暂不可用' : pending && !usage ? '正在读取消费账本…'
+            : !connected ? '请在用量统计中接入本机日志'
+            : '暂无可确认归属的消费记录'}
           <br/>{quotas?.since ? `额度统计自 ${formatDate(quotas.since)} · 已核验消耗`
-            : report ? `团队${quotaStale(report, Date.now() / 1000) ? '上次记录' : '当前窗口'} · ${formatDate(report.onlineVerifiedAt)}`
             : '暂无可累计的额度记录'}
         </p>
       </section>

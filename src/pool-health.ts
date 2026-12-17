@@ -1,4 +1,4 @@
-import { activeObservation, isManuallyUnavailable, planGroup, planOrder, plans, subscriptionLifetime, type Account, type Plan, type QuotaSample } from './domain';
+import { activeObservation, isManuallyUnavailable, planGroup, planOrder, plans, subscriptionLifetime, hasDashboardShortWindow, type Account, type Plan, type QuotaSample } from './domain';
 
 const hour = 3600;
 const day = 24 * hour;
@@ -13,17 +13,17 @@ function usableShortQuota(shortRemaining: number, weeklyRemaining: number) {
   return Math.min(shortRemaining, weeklyRemaining * shortPerWeeklyPercent);
 }
 
-function currentQuota(account: Account, now: number) {
+function currentQuota(account: Account, now: number, dual:boolean) {
   const observation = activeObservation(account);
   const quota = observation?.quota;
   const at = observation?.onlineVerifiedAt;
-  if (!at || !quota || observation?.state !== 'connected' || now - at >= hour ||
+  if (!at || !quota || observation?.state !== 'connected' || observation.identityUnverified ||
       (quota.status !== 'available' && quota.status !== 'limitReached')) return null;
   const window = (duration: number) => quota.windows.find(item => item.durationMinutes === duration &&
     (item.resetsAt === null || item.resetsAt > now));
-  const short = window(300);
+  const short = dual ? window(300) : undefined;
   const week = window(10_080);
-  const usable = quota.status === 'available' && !!short && !!week && short.usedPercent < 100 && week.usedPercent < 100;
+  const usable = quota.status === 'available' && (!dual||!!short&&short.usedPercent<100) && !!week && week.usedPercent < 100;
   return {at, short, week, usable};
 }
 
@@ -63,16 +63,16 @@ function resetMinute(reset: number | null | undefined, after: number, expiresAt:
   return reset != null && reset > after && (expiresAt === null || reset < expiresAt) ? Math.floor(reset / 60) * 60 : null;
 }
 
-function measurePool(accounts: Account[], now: number) {
+function measurePool(accounts: Account[], now: number, dual:boolean) {
   const lives = accounts.map(account => ({account, life: subscriptionLifetime(account, now)}));
   const active = lives.filter(({life}) => life.expiresAt === null || life.expiresAt > now);
   const live = active.flatMap(({account, life}) => {
-    const check = currentQuota(account, now);
+    const check = currentQuota(account, now,dual);
     return check && (check.short || check.week) ? [{...check, expiresAt: life.expiresAt, history: account.quotaHistory ?? []}] : [];
   });
   const rated = live.flatMap(({short, week, at, usable, expiresAt, history}) => {
-    if (!short || !week) return [];
-    const sample: QuotaSample = [at, short.usedPercent, short.resetsAt, week.usedPercent, week.resetsAt];
+    if ((dual&&!short) || !week) return [];
+    const sample: QuotaSample = [at, short?.usedPercent??0, short?.resetsAt??null, week.usedPercent, week.resetsAt];
     return [{sample, usable, expiresAt, history}];
   });
   const available = rated.filter(item => item.usable).length;
@@ -86,7 +86,7 @@ function measurePool(accounts: Account[], now: number) {
   const short = liveWindow('short');
   const week = liveWindow('week');
   const usableShort = rated.reduce((sum, {sample, usable}) =>
-    sum + (usable ? usableShortQuota(100 - sample[1], 100 - sample[3]) : 0), 0);
+    sum + (dual&&usable ? usableShortQuota(100 - sample[1], 100 - sample[3]) : 0), 0);
   const usableWeek = rated.reduce((sum, item) => sum + (item.usable ? 100 - item.sample[3] : 0), 0);
   const cap = rated.length;
   const histories = rated.map(({history, sample}) => [
@@ -98,16 +98,16 @@ function measurePool(accounts: Account[], now: number) {
     for (const sample of history) {
       // A short-lived sample can cover the next boundary when refreshes are staggered.
       const first = Math.ceil(sample[0] / 1800);
-      const last = Math.floor(Math.min(now, sample[0] + 2700, sample[2] ?? now, sample[4] ?? now) / 1800);
+      const last = Math.floor(Math.min(now, sample[0] + 2700, dual?(sample[2] ?? now):now, sample[4] ?? now) / 1800);
       for (let slot = first; slot <= last; slot++) {
-        if (sample[2] === slot * 1800 || sample[4] === slot * 1800) break;
+        if ((dual&&sample[2] === slot * 1800) || sample[4] === slot * 1800) break;
         lastBySlot.set(slot, sample);
       }
     }
     for (const [slot, sample] of lastBySlot) {
       const state = checks.get(slot) ?? {seen: 0, empty: 0};
       state.seen++;
-      if (sample[1] >= 100 || sample[3] >= 100) state.empty++;
+      if ((dual&&sample[1] >= 100) || sample[3] >= 100) state.empty++;
       checks.set(slot, state);
     }
   }
@@ -116,9 +116,9 @@ function measurePool(accounts: Account[], now: number) {
   const emptyRate = fullChecks.length ? emptyChecks / fullChecks.length : null;
   const sampleSpan = fullChecks.length > 1
     ? (Math.max(...fullChecks.map(([slot]) => slot)) - Math.min(...fullChecks.map(([slot]) => slot))) * 1800 : 0;
-  const shortRate = peakDemand(histories, now, windowSpecs[0]);
+  const shortRate = dual?peakDemand(histories, now, windowSpecs[0]):null;
   const weekRate = peakDemand(histories, now, windowSpecs[1]);
-  const enough = fullChecks.length >= 12 && sampleSpan >= 3 * day && shortRate !== null && weekRate !== null;
+  const enough = fullChecks.length >= 12 && sampleSpan >= 3 * day && (!dual||shortRate !== null) && weekRate !== null;
   const demand = Math.max((shortRate ?? 0) * 5, (weekRate ?? 0) * 168);
   const target = Math.ceil(demand - 1e-6);
   const emptyDays = new Set(fullChecks.filter(([, sample]) => sample.empty === cap)
@@ -131,7 +131,7 @@ function measurePool(accounts: Account[], now: number) {
   const score = cap ? Math.round(
     35 * (demand > 0 ? Math.min(1, cap / demand) : 1) +
     25 * (1 - (emptyRate ?? 0)) +
-    20 * (0.5 * available / cap + 0.5 * Math.min(1, usableShort / (cap * 30))) +
+    20 * (0.5 * available / cap + 0.5 * Math.min(1, (dual?usableShort:usableWeek) / (cap * 30))) +
     15 * (1 - expiring / cap) +
     5 * Math.min(1, cap / 3),
   ) : null;
@@ -154,14 +154,14 @@ function measurePool(accounts: Account[], now: number) {
       entry[key] += used;
       resets.set(batch, entry);
     }
-    if (short && week && !usable && (shortUsed >= 100 || weekUsed >= 100) &&
+    if ((!dual||short) && week && !usable && (shortUsed >= 100 || weekUsed >= 100) &&
         (shortUsed < 100 || shortAt !== null) && (weekUsed < 100 || weekAt !== null)) {
       const batch = Math.max(shortUsed >= 100 ? shortAt! : 0, weekUsed >= 100 ? weekAt! : 0);
       resets.get(batch)!.unlocked++;
     }
   }
   const batches = [...resets].sort(([a], [b]) => a - b).map(([at, batch]) => ({at, ...batch}));
-  return {count: accounts.length, expired: lives.length - active.length, expiring, unverified, rated: cap, available, lifeKnown,
+  return {dual,count: accounts.length, expired: lives.length - active.length, expiring, unverified, rated: cap, available, lifeKnown,
     live, short, week, usableShort, usableWeek, shortRate, weekRate, fullChecks: fullChecks.length, emptyChecks, emptyRate,
     enough, urgent, recurringOutage, score, provisionalScore, activeCount: active.length, gap, batches};
 }
@@ -218,12 +218,12 @@ export function accountPool(accounts: Account[], now: number) {
   const pools = planOrder.flatMap(plan => {
     const members = groups.get(plan);
     const label = plan === 'plus' ? 'Plus / Team' : plan === 'business' ? 'Pro 100 / Business' : plans[plan];
-    return members ? [{plan, label, ...measurePool(members, now)}] : [];
+    return members ? [{plan, label, ...measurePool(members, now,hasDashboardShortWindow(plan))}] : [];
   });
-  const batches = new Map<number, {at: number; groups: {label: string; short: number; week: number; unlocked: number}[]}>();
+  const batches = new Map<number, {at: number; groups: {label: string;dual:boolean; short: number; week: number; unlocked: number}[]}>();
   for (const pool of pools) for (const batch of pool.batches) {
     const entry = batches.get(batch.at) ?? {at: batch.at, groups: []};
-    entry.groups.push({label: pool.label, ...batch});
+    entry.groups.push({label: pool.label,dual:pool.dual, ...batch});
     batches.set(batch.at, entry);
   }
   return {

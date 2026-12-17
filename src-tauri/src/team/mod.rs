@@ -1,5 +1,6 @@
 mod crypto;
 pub mod desktop;
+pub mod grades;
 pub mod invites;
 mod protocol;
 mod secrets;
@@ -11,8 +12,7 @@ pub mod workspace;
 use crate::{model, vault::Vault, AppState};
 use crypto::{SecretBundle, TeamKey};
 use protocol::{
-    AccountView, EventView, ObservationUpload, Quota, SecretEnvelope, TeamInfo,
-    UpdateProfileRequest, PROTOCOL_VERSION,
+    AccountView, EventView, SecretEnvelope, TeamInfo, UpdateProfileRequest, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -90,34 +90,6 @@ pub struct TeamStatus {
     pub streaming: bool,
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TeamLinkView {
-    pub remote_id: String,
-    pub label: String,
-    pub plan: String,
-    pub owner: String,
-    pub revision: u64,
-    pub has_secret: bool,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TeamConflict {
-    pub local_id: Uuid,
-    pub remote_id: String,
-    pub label: String,
-    pub reason: String,
-    pub remote_revision: u64,
-    pub remote_key_version: Option<u32>,
-    pub resolution: Option<String>,
-}
-
-struct ConflictState {
-    view: TeamConflict,
-    remote: AccountView,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamView {
@@ -145,13 +117,11 @@ pub struct TeamView {
     pub usage: Vec<protocol::UsageMark>,
     pub usage_supported: bool,
     pub invites_supported: bool,
-    pub usage_links: HashMap<Uuid, String>,
     pub retry_at: Option<u64>,
     pub sync_ms: Option<u64>,
     pub streaming: bool,
     pub accounts: Vec<AccountView>,
     pub events: Vec<EventView>,
-    pub conflicts: Vec<TeamConflict>,
 }
 
 #[derive(Deserialize)]
@@ -204,7 +174,6 @@ pub(crate) struct Share {
     pub plan: String,
     pub identity_key: Option<String>,
     pub secret: Option<ShareSecret>,
-    pub observation: Option<ObservationUpload>,
 }
 
 pub(crate) struct ShareSecret {
@@ -216,8 +185,6 @@ pub(crate) struct ShareSecret {
 
 pub struct TeamSync {
     pub metrics: workspace::Metrics,
-    pub desktop_id: Mutex<Option<Uuid>>,
-    remote_desktop: Mutex<Option<desktop::Binding>>,
     data_dir: PathBuf,
     config: Mutex<TeamConfig>,
     status: Mutex<TeamStatus>,
@@ -226,9 +193,7 @@ pub struct TeamSync {
     state_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
     accounts: Mutex<Vec<AccountView>>,
     events: Mutex<VecDeque<EventView>>,
-    conflicts: Mutex<HashMap<Uuid, ConflictState>>,
     epoch: tokio::sync::watch::Sender<u64>,
-    dirty: AtomicBool,
     generation: Mutex<Option<u64>>,
     request: AtomicBool,
     manual_sync: Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
@@ -236,19 +201,20 @@ pub struct TeamSync {
     // Keep a poll's snapshot read and cache commit on the same side of a workspace edit.
     snapshot_lock: tokio::sync::Mutex<()>,
     usage_lock: tokio::sync::Mutex<()>,
-    sent_observations: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl TeamSync {
     pub fn new(directory: &Path) -> Self {
-        let config = std::fs::read_to_string(directory.join("team-config.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<TeamConfig>(&text).ok())
-            .unwrap_or_default();
+        // Retired multi-user settings must never enroll this device.
+        let config = TeamConfig {
+            auto_import: false,
+            share_all: false,
+            upload_secrets: Some(false),
+            share_usage: false,
+            ..TeamConfig::default()
+        };
         Self {
             metrics: Default::default(),
-            desktop_id: Default::default(),
-            remote_desktop: Default::default(),
             data_dir: directory.to_owned(),
             config: Mutex::new(config),
             status: Mutex::new(TeamStatus::default()),
@@ -257,16 +223,13 @@ impl TeamSync {
             state_key: Mutex::new(None),
             accounts: Mutex::new(Vec::new()),
             events: Mutex::new(VecDeque::new()),
-            conflicts: Mutex::new(HashMap::new()),
             epoch: tokio::sync::watch::channel(0).0,
-            dirty: AtomicBool::new(false),
             generation: Mutex::new(None),
             request: AtomicBool::new(false),
             manual_sync: Mutex::default(),
             storage_failed: AtomicBool::new(false),
             snapshot_lock: tokio::sync::Mutex::new(()),
             usage_lock: tokio::sync::Mutex::new(()),
-            sent_observations: Mutex::default(),
         }
     }
 
@@ -320,10 +283,6 @@ impl TeamSync {
         }
     }
 
-    pub fn account_changed(&self) {
-        self.dirty.store(true, Ordering::Release);
-    }
-
     pub fn request_sync(&self) {
         self.request.store(true, Ordering::Relaxed);
     }
@@ -357,12 +316,6 @@ impl TeamSync {
             .lock()
             .map(|events| events.iter().cloned().collect())
             .unwrap_or_default();
-        let mut conflicts: Vec<TeamConflict> = self
-            .conflicts
-            .lock()
-            .map(|conflicts| conflicts.values().map(|state| state.view.clone()).collect())
-            .unwrap_or_default();
-        conflicts.sort_by(|left, right| left.label.cmp(&right.label));
         TeamView {
             workspace: status.workspace,
             diagnostics: self.metrics.snapshot(),
@@ -376,11 +329,6 @@ impl TeamSync {
             usage: status.usage,
             usage_supported: status.usage_supported,
             invites_supported: status.invites_supported,
-            usage_links: self
-                .state
-                .lock()
-                .map(|s| s.usage_links.clone())
-                .unwrap_or_default(),
             enabled: config.enabled,
             configured,
             server_url: config.server_url,
@@ -398,7 +346,6 @@ impl TeamSync {
             user_name: status.user_name,
             accounts,
             events,
-            conflicts,
         }
     }
 
@@ -413,27 +360,6 @@ impl TeamSync {
                 .unwrap_or(false)
     }
 
-    pub fn link_for(&self, local_id: Uuid) -> Option<TeamLinkView> {
-        let config = self.config();
-        if !config.enabled || config.excluded.contains(&local_id) || config.team_id.is_empty() {
-            return None;
-        }
-        let remote_id = {
-            let state = self.state.lock().ok()?;
-            state.links.get(&local_id.to_string())?.remote_id.clone()
-        };
-        let accounts = self.accounts.lock().ok()?;
-        let account = accounts.iter().find(|row| row.remote_id == remote_id)?;
-        Some(TeamLinkView {
-            remote_id: account.remote_id.clone(),
-            label: account.label.clone(),
-            plan: account.plan.clone(),
-            owner: account.owner.clone(),
-            revision: account.revision,
-            has_secret: account.has_secret,
-        })
-    }
-
     pub fn load(&self, vault: &Vault, generation: u64) {
         let Ok(mut current) = self.generation.lock() else {
             return;
@@ -446,10 +372,6 @@ impl TeamSync {
         self.invalidate();
 
         self.storage_failed.store(false, Ordering::Relaxed);
-        self.sent_observations
-            .lock()
-            .map(|mut map| map.clear())
-            .ok();
         if let Err(error) = secrets::SaveBatch::recover(self, vault) {
             self.storage_error(error);
             return;
@@ -494,20 +416,10 @@ impl TeamSync {
         if let Ok(mut events) = self.events.lock() {
             events.clear();
         }
-        if let Ok(mut conflicts) = self.conflicts.lock() {
-            conflicts.clear();
-        }
     }
 
     pub fn stop(&self) {
-        if let Ok(mut remote) = self.remote_desktop.lock() {
-            *remote = None;
-        }
-        if let Ok(mut id) = self.desktop_id.lock() {
-            *id = None;
-        }
         self.invalidate();
-        self.dirty.store(false, Ordering::Release);
         if let Ok(mut generation) = self.generation.lock() {
             *generation = None;
         }
@@ -529,13 +441,6 @@ impl TeamSync {
         if let Ok(mut events) = self.events.lock() {
             events.clear();
         }
-        if let Ok(mut conflicts) = self.conflicts.lock() {
-            conflicts.clear();
-        }
-        self.sent_observations
-            .lock()
-            .map(|mut map| map.clear())
-            .ok();
         self.request.store(false, Ordering::Relaxed);
     }
 
@@ -633,13 +538,6 @@ impl TeamSync {
             .unwrap_or_default()
     }
 
-    pub(crate) fn mark_deleted(&self, remote_id: &str) {
-        if let Ok(mut state) = self.state.lock() {
-            state.deleted.insert(remote_id.to_owned());
-        }
-        self.persist_state();
-    }
-
     pub(crate) fn forget_remote(&self, remote_id: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.deleted.insert(remote_id.to_owned());
@@ -647,9 +545,6 @@ impl TeamSync {
         }
         if let Ok(mut cache) = self.accounts.lock() {
             cache.retain(|account| account.remote_id != remote_id);
-        }
-        if let Ok(mut conflicts) = self.conflicts.lock() {
-            conflicts.retain(|_, state| state.remote.remote_id != remote_id);
         }
         self.persist_state();
     }
@@ -670,83 +565,6 @@ impl TeamSync {
             .lock()
             .map(|accounts| accounts.clone())
             .unwrap_or_default()
-    }
-
-    pub(crate) fn record_conflict(&self, local_id: Uuid, remote: AccountView, reason: &str) {
-        if let Ok(mut conflicts) = self.conflicts.lock() {
-            let resolution = conflicts
-                .get(&local_id)
-                .filter(|prior| {
-                    prior.remote.remote_id == remote.remote_id
-                        && prior.remote.revision == remote.revision
-                        && prior.remote.key_version == remote.key_version
-                })
-                .and_then(|prior| prior.view.resolution.clone());
-            conflicts.insert(
-                local_id,
-                ConflictState {
-                    view: TeamConflict {
-                        local_id,
-                        remote_id: remote.remote_id.clone(),
-                        label: remote.label.clone(),
-                        reason: reason.to_owned(),
-                        remote_revision: remote.revision,
-                        remote_key_version: remote.key_version,
-                        resolution,
-                    },
-                    remote,
-                },
-            );
-        }
-    }
-
-    pub(crate) fn clear_conflict(&self, local_id: Uuid) {
-        if let Ok(mut conflicts) = self.conflicts.lock() {
-            conflicts.remove(&local_id);
-        }
-    }
-
-    pub(crate) fn clear_conflicts(&self) {
-        if let Ok(mut conflicts) = self.conflicts.lock() {
-            conflicts.clear();
-        }
-    }
-
-    pub(crate) fn prune_conflicts(&self, remote_ids: &HashSet<String>) {
-        if let Ok(mut conflicts) = self.conflicts.lock() {
-            conflicts.retain(|_, state| remote_ids.contains(&state.remote.remote_id));
-        }
-    }
-
-    pub(crate) fn conflict_remote(&self, local_id: Uuid) -> Option<AccountView> {
-        self.conflicts
-            .lock()
-            .ok()?
-            .get(&local_id)
-            .map(|state| state.remote.clone())
-    }
-
-    fn force_local(&self, local_id: Uuid, key_version: u32) -> Result<(), String> {
-        let mut conflicts = self.conflicts.lock().map_err(|_| "无法读取团队冲突。")?;
-        let conflict = conflicts
-            .get_mut(&local_id)
-            .ok_or("冲突已不存在，请重新同步。")?;
-        // Upload-only clients know the remote key version without downloading the bundle.
-        if let Some(remote) = conflict.remote.key_version.filter(|v| *v > key_version) {
-            return Err(format!(
-                "团队密钥已更新至 v{remote}，本机为 v{key_version}。请在设置中更新团队密钥和版本后重试。"
-            ));
-        }
-        conflict.view.resolution = Some("local".into());
-        Ok(())
-    }
-
-    pub(crate) fn unforce_local(&self, local_id: Uuid) {
-        if let Ok(mut conflicts) = self.conflicts.lock() {
-            if let Some(conflict) = conflicts.get_mut(&local_id) {
-                conflict.view.resolution = None;
-            }
-        }
     }
 
     pub(crate) fn cache_account(&self, mut account: AccountView) {
@@ -875,16 +693,7 @@ impl TeamSync {
         }
     }
 
-    pub(crate) fn set_notice(&self, notice: impl Into<String>) {
-        if let Ok(mut status) = self.status.lock() {
-            status.last_error = Some(notice.into());
-        }
-    }
-
     pub(crate) fn set_team_info(&self, info: &TeamInfo) {
-        if matches!(info.role.as_str(), "viewer" | "operator") {
-            self.clear_conflicts();
-        }
         if let Ok(mut status) = self.status.lock() {
             status.workspace = info.workspace.clone();
             status.team_name = Some(info.team_name.clone());
@@ -980,10 +789,6 @@ impl TeamSync {
         }
         let next_key = team_key.as_ref().map(|value| value.as_str()).unwrap_or("");
         let key_bytes_changed = existing_team_key.as_str() != next_key;
-        let key_version_changed = current_secrets
-            .as_ref()
-            .map_or(1, |secrets| secrets.key_version)
-            != key_version;
         if input.enabled {
             if server_url.is_empty() {
                 return Err("请填写团队服务器地址。".into());
@@ -1067,10 +872,6 @@ impl TeamSync {
         batch
             .save(self, vault)
             .map_err(|error| self.storage_error(error))?;
-        self.sent_observations
-            .lock()
-            .map(|mut map| map.clear())
-            .ok();
         self.invalidate();
         if let Ok(mut slot) = self.secrets.lock() {
             *slot = Some(secrets);
@@ -1093,17 +894,6 @@ impl TeamSync {
             if let Ok(mut status) = self.status.lock() {
                 *status = TeamStatus::default();
             }
-        }
-        // A version-only change preserves identity, deletion markers and the
-        // last synchronized revision needed for optimistic concurrency.
-        if !input.auto_import
-            || !input.share_all
-            || reset_state
-            || key_version_changed
-            || token_changed
-            || !upload_secrets
-        {
-            self.clear_conflicts();
         }
         self.request_sync();
         Ok(self.view())
@@ -1131,7 +921,6 @@ impl TeamSync {
                 saved.approved.remove(&id);
             }
             self.persist_state();
-            self.clear_conflict(id);
         }
         self.request_sync();
         Ok(self.view())
@@ -1157,19 +946,9 @@ impl TeamSync {
                 continue;
             }
             let link = links.get(&account.info.id.to_string());
-            let conflict = self.conflicts.lock().ok().and_then(|conflicts| {
-                conflicts
-                    .get(&account.info.id)
-                    .map(|entry| (entry.view.clone(), entry.remote.identity_key.clone()))
-            });
-            let identity_key = conflict
-                .as_ref()
-                .and_then(|(_, identity)| identity.clone())
-                .filter(|identity| !identity.is_empty())
-                .or_else(|| {
-                    link.map(|link| link.identity_key.clone())
-                        .filter(|v| !v.is_empty())
-                })
+            let identity_key = link
+                .map(|link| link.identity_key.clone())
+                .filter(|v| !v.is_empty())
                 .or_else(|| team_key.as_ref().map(|key| key.identity_key(account)));
             let matched = identity_key.as_ref().and_then(|key| {
                 existing
@@ -1182,10 +961,8 @@ impl TeamSync {
                     .values()
                     .find(|a| a.previous_ids.contains(&local_remote))
             });
-            let remote_id = conflict
-                .as_ref()
-                .map(|(view, _)| view.remote_id.clone())
-                .or_else(|| link.map(|link| link.remote_id.clone()))
+            let remote_id = link
+                .map(|link| link.remote_id.clone())
                 .filter(|remote_id| !remote_id.is_empty())
                 .or_else(|| matched.map(|a| a.remote_id.clone()))
                 .or_else(|| legacy.map(|a| a.remote_id.clone()))
@@ -1204,45 +981,14 @@ impl TeamSync {
             }
             let server = existing.get(&remote_id);
             // A restore hold survives restarts, lost responses and disabled imports.
-            if link.is_some_and(|l| l.restore_pending) && conflict.is_none() {
+            if link.is_some_and(|l| l.restore_pending) {
                 continue;
-            }
-            // Do not patch labels or plans from a version awaiting a decision.
-            if let Some((view, _)) = &conflict {
-                if view.resolution.as_deref() != Some("local")
-                    || server.is_none_or(|row| row.revision != view.remote_revision)
-                {
-                    continue;
-                }
             }
             let label = secrets::mask_email(&account.info.email);
             let account_plan = enum_key(&account.info.plan);
-            // Only a real check for this email can supersede a teammate's quota.
-            let observation = account
-                .observation()
-                .filter(|_| {
-                    account
-                        .link
-                        .as_ref()
-                        .is_none_or(|link| link.email.eq_ignore_ascii_case(&account.info.email))
-                })
-                .filter(|value| {
-                    value.checked_at > 0
-                        && !value.identity_unverified
-                        && !matches!(value.state, model::ConnectionState::IdentityMismatch)
-                })
-                .map(|value| ObservationUpload {
-                    account_id: remote_id.clone(),
-                    observed_at: value.checked_at as i64,
-                    plan: share_plan(account),
-                    availability: enum_key(&account.info.availability),
-                    state: enum_key(&value.state),
-                    quota: value.quota.as_ref().and_then(convert_quota),
-                    online_verified_at: value.online_verified_at.map(|value| value as i64),
-                });
             // A UUID from an old export is enough to coordinate activity, not
             // to modify somebody else's encrypted account or its metadata.
-            if conflict.is_none() && link.is_none() && matched.is_none() {
+            if link.is_none() && matched.is_none() {
                 if let Some(row) = legacy.filter(|row| {
                     row.has_secret || row.identity_key.is_some() || row.remote_id != local_remote
                 }) {
@@ -1253,7 +999,6 @@ impl TeamSync {
                         plan: row.plan.clone(),
                         identity_key: None,
                         secret: None,
-                        observation,
                     });
                     continue;
                 }
@@ -1274,13 +1019,18 @@ impl TeamSync {
                                                 !bundle.matches_baseline(fp, &link.fingerprint)
                                             }))
                                 });
-                                (!row.has_secret || conflict.is_some() || changed)
+                                (!row.has_secret || changed)
                                     .then_some((row.revision + 1, Some(row.revision)))
                             }
                         };
                         match (action, fingerprint) {
                             (Some((next_revision, base_revision)), Some(fingerprint)) => key
-                                .encrypt(&config.team_id, &remote_id, next_revision, &bundle)
+                                .encrypt(
+                                    &config.team_id,
+                                    &remote_id,
+                                    next_revision,
+                                    &bundle.for_publication(),
+                                )
                                 .ok()
                                 .map(|envelope| ShareSecret {
                                     envelope,
@@ -1303,7 +1053,6 @@ impl TeamSync {
                 plan: account_plan,
                 identity_key,
                 secret,
-                observation,
             });
         }
         shares
@@ -1353,25 +1102,6 @@ fn enum_key<T: Serialize>(value: &T) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-fn share_plan(account: &model::Account) -> String {
-    if let Some(observation) = account.observation() {
-        if let Some(plan) = observation
-            .plan
-            .as_deref()
-            .filter(|plan| !plan.is_empty() && !plan.eq_ignore_ascii_case("unknown"))
-        {
-            return plan.to_owned();
-        }
-    }
-    enum_key(&account.info.plan)
-}
-
-fn convert_quota(quota: &crate::quota::Quota) -> Option<Quota> {
-    serde_json::to_value(quota)
-        .ok()
-        .and_then(|value| serde_json::from_value(value).ok())
-}
-
 pub(crate) fn http_client() -> Result<reqwest::Client, String> {
     client_builder()
         .timeout(Duration::from_secs(20))
@@ -1402,7 +1132,7 @@ fn client_builder() -> reqwest::ClientBuilder {
     builder
 }
 
-fn normalize_server_url(value: &str) -> Result<String, String> {
+pub(crate) fn normalize_server_url(value: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
         return Ok(String::new());
@@ -1578,96 +1308,6 @@ pub fn copy_team_key(app: tauri::AppHandle, value: String) -> Result<(), String>
     let key = value.trim();
     TeamKey::parse(key, 1)?;
     crate::copy_and_clear(app, key)
-}
-
-#[tauri::command]
-pub fn resolve_team_conflict(
-    state: State<AppState>,
-    id: Uuid,
-    remote_id: String,
-    remote_revision: u64,
-    choice: String,
-) -> Result<TeamView, String> {
-    let mut inner = state.guard()?;
-    inner.expire();
-    let generation = inner.generation;
-    let vault = inner.vault()?;
-    state.team.load(vault, generation);
-    let config = state.team.config();
-    if !config.enabled || (!config.auto_import && choice != "local") {
-        return Err("请先启用团队同步和自动导入完整账号。".into());
-    }
-    let remote = state
-        .team
-        .conflict_remote(id)
-        .ok_or_else(|| "冲突已不存在，请先立即同步。".to_string())?;
-    if remote.remote_id != remote_id || remote.revision != remote_revision {
-        return Err("团队版本已更新，请核对最新冲突后重新选择。".into());
-    }
-    let key = state
-        .team
-        .team_key()
-        .ok_or_else(|| "未配置团队密钥。".to_string())?;
-    match choice.as_str() {
-        "team" => {
-            let envelope = remote
-                .secret
-                .as_ref()
-                .ok_or_else(|| "团队账号缺少加密凭据。".to_string())?;
-            let key_version = remote
-                .key_version
-                .ok_or_else(|| "团队账号缺少密钥版本。".to_string())?;
-            let bundle = key.decrypt(
-                &config.team_id,
-                &remote.remote_id,
-                remote.revision,
-                key_version,
-                envelope,
-            )?;
-            let mut book = vault.book.clone();
-            let local = book
-                .accounts
-                .iter()
-                .find(|account| account.info.id == id)
-                .ok_or_else(|| "本地账号不存在。".to_string())?;
-            let updated = bundle.to_account(local.info.number.clone(), Some(local))?;
-            let fingerprint = SecretBundle::from_account(&updated)
-                .fingerprint()
-                .unwrap_or_default();
-            let identity = remote
-                .identity_key
-                .clone()
-                .unwrap_or_else(|| key.identity_key(&updated));
-            if let Some(row) = book
-                .accounts
-                .iter_mut()
-                .find(|account| account.info.id == id)
-            {
-                *row = updated;
-            }
-            vault.commit(&state.path, book)?;
-            vault.activity();
-            state.team.record_link(
-                id,
-                remote.remote_id,
-                remote.revision,
-                key_version,
-                identity,
-                fingerprint,
-            );
-            state.team.clear_conflict(id);
-        }
-        "local" => {
-            if !config.share_all || !config.sends_secrets() {
-                return Err("请先启用共享和凭据发送，再上传本地版本。".into());
-            }
-            state.team.force_local(id, key.version)?;
-            state.team.request_sync();
-        }
-        _ => return Err("未知的冲突处理方式。".into()),
-    }
-    state.team.invalidate();
-    Ok(state.team.view())
 }
 
 #[tauri::command]

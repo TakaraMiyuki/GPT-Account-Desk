@@ -1,11 +1,10 @@
 import { ProductMark } from './product-mark';
-import { teamDetail } from './team-usage';
 import { LocalAccount, LocalLoginBadge } from './local-login';
 import { presentDossier } from './dossier-motion';
 import {
   ArchiveRestore, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard,
   Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Monitor, Pin, Plus, RefreshCw, ShieldCheck,
-  Trash2, Unlink, Users, X,
+  Trash2, Unlink, X,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -14,7 +13,7 @@ import {
   desktopSwitchBlock, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
-import { AccessPass } from './access-pass';
+import { AccountDeck } from './access-pass';
 import { QuotaMeter, ResetCard } from './quota-ui';
 import { parseTheme, themes, type Theme } from './theme';
 
@@ -53,8 +52,8 @@ export function ConnectionPill({account}: {account: Account}) {
   if (account.pendingDisconnect) return <Pill tone="warm">断开待核对</Pill>;
   const status = connectionState(account);
   if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm">身份待核对</Pill>;
-  if (status !== 'reauth' && (account.teamQuotaSource || (!account.linkProfile && status))) {
-    return <span className="plain-indicator"><i />{account.teamQuotaSource ? '团队额度' : '本机额度'}</span>;
+  if (status !== 'reauth' && !account.linkProfile && status) {
+    return <span className="plain-indicator"><i />本机额度</span>;
   }
   if (!status) return <span className="plain-indicator"><i />未连接</span>;
   const tone = status === 'connected' ? 'good' : status === 'unreachable' ? 'bad' : 'warm';
@@ -114,7 +113,7 @@ export function Gate({create, working, error, trusted, onUnlock, onDevice, onRes
   }
   return <main className="gate">
     <div className="gate-illustration"><Brand/>
-      <AccessPass locked/>
+      <AccountDeck locked/>
       <div className="gate-caption"><span className="gate-chip"><ShieldCheck size={15}/> 本地加密</span>
       <p>ChatGPT 账号管理</p><span>账号资料、登录凭据与核验记录</span></div>
     </div>
@@ -244,7 +243,7 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
           if(block) setChapter(Number(block.dataset.chapter));
         }}>
         <div id="edit-chapter-0" data-chapter="0" className="form-section"><h3>基本资料</h3><div className="field-grid">
-          <label className="field"><span>账号编号</span><input required value={number} maxLength={32} onChange={e => setNumber(e.target.value)}/></label>
+          <label className="field"><span>账号编号</span><input disabled={account?.numberLocked} title={account?.numberLocked?"认领结束后，主设备或管理该账号的辅助设备可改号":undefined} required value={number} maxLength={32} onChange={e => setNumber(e.target.value)}/></label>
           <label className="field"><span>登录邮箱</span><input required value={email} maxLength={320} inputMode="email" autoComplete="off"
             onChange={e => setEmail(e.target.value)} placeholder="name@example.com"/></label>
           <SelectField label="套餐" value={plan} options={plans} onChange={setPlan}/>
@@ -287,12 +286,12 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
   </Modal>;
 }
 
-export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, teamExcluded, setTeamExclusion}:
+export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
   {account: Account; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
-    cancelLogin: () => void; copyLoginLink: () => void; teamExcluded: boolean; setTeamExclusion: (excluded: boolean) => void;}) {
+    cancelLogin: () => void; copyLoginLink: () => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
@@ -338,8 +337,7 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
       <div className={'detail-identity dossier-pass plan-'+planGroup(account)}>
         <span className="pass-mast"><Fingerprint size={18}/> Codex ID</span><AccountAvatar account={account}/>
         <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><LocalLoginBadge account={account}/><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/>
-          {account.team && <Pill tone="blue" title={`团队共享：${account.team.label} · ${account.team.owner}${account.team.hasSecret ? ' · 凭据已加密' : ''}`}><Users size={11}/> 团队</Pill>}
-          {account.team?.hasSecret && <Pill tone="good" title="账号凭据已用团队密钥端到端加密"><ShieldCheck size={11}/> 加密凭据</Pill>}</div></div>
+          </div></div>
       </div>
       <div className="id-file-content">
       <section className="dossier-cover"><div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
@@ -360,7 +358,6 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
           }}>{otp ? <EyeOff size={16}/> : <Fingerprint size={16}/>}</Button>
           <Button aria-label="复制验证码" className="icon-button" onClick={() => copy('totp')}><Clipboard size={15}/></Button></div>}
         </div>
-        {account.teamUsage && <p className="login-progress">{account.teamUsage.label} · {account.teamUsage.detail}</p>}
         {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
         <div className="connection-actions">
           <Button kind="primary" disabled={busyAny || !!desktopSwitchBlock(account)} onClick={switchDesktop}
@@ -381,17 +378,17 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
             <Button disabled={busyAny} onClick={disconnect}><Unlink size={16}/> 清理本地关联</Button>
           </> : <>
           <div className="connection-title"><ConnectionPill account={account}/>
-            {observation && <span>{account.teamQuotaSource ? formatDate(observation.checkedAt) : stationTime(observation.checkedAt)}</span>}</div>
+            {observation && <span>{stationTime(observation.checkedAt)}</span>}</div>
           {unavailable ? <p className="connection-note">账号已手动标记为不可用。可在下方「确认可用」后恢复 Codex 连接和额度检查。</p>
             : !observation && <p>使用与本条记录相同的邮箱在浏览器登录 ChatGPT，授权后回到此页面。</p>}
           {observation && <dl>
             <div><dt>授权邮箱</dt><dd>{observation.email || '—'}</dd></div>
             <div><dt>检测到的套餐</dt><dd>{reported ? planName(reported) : '—'}</dd></div>
-            <div><dt>上次成功检查</dt><dd>{formatDate(observation.lastSuccessAt, !account.teamQuotaSource)}</dd></div>
+            <div><dt>上次成功检查</dt><dd>{formatDate(observation.lastSuccessAt, true)}</dd></div>
 
           </dl>}
           {!unavailable && observation?.detail && <p className="connection-note">{observation.detail}</p>}
-          {!unavailable && !account.teamQuotaSource && observation?.state === 'unreachable' && <p className="connection-note">{autoRefresh ? '自动重试至少间隔 15 分钟。' : '已关闭自动刷新。'}网络恢复后可手动刷新。</p>}
+          {!unavailable && observation?.state === 'unreachable' && <p className="connection-note">{autoRefresh ? '自动重试至少间隔 15 分钟。' : '已关闭自动刷新。'}网络恢复后可手动刷新。</p>}
           {!unavailable && observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
           {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
@@ -430,16 +427,6 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
         </dl>
         {account.tags.length > 0 && <div className="row-chips wrap">{account.tags.map(tag => <Pill key={tag}>{tag}</Pill>)}</div>}
         <p className="note-text">{account.notes || '暂无备注'}</p>
-        {(account.team || teamExcluded) && <div className="team-share-panel">
-          <div className="team-share-copy"><span className="team-share-title"><Users size={15}/> 团队共享</span>
-            <small>{account.team
-              ? `${account.team.label} · 由 ${account.team.owner || '未知成员'} 共享${account.team.hasSecret ? ' · 凭据已加密' : ''}${teamExcluded ? '（当前已排除）' : ''}`
-              : '此账号当前已从团队同步中排除。'}</small></div>
-          {account.teamReport && !teamExcluded && <small className="team-share-copy">{teamDetail(account)}</small>}
-          <Button disabled={busyAny} onClick={() => setTeamExclusion(!teamExcluded)}>
-            {teamExcluded ? <Users size={15}/> : <Unlink size={15}/>}
-            {teamExcluded ? '恢复共享' : '从团队同步中排除'}</Button>
-        </div>}
         <div className="connection-actions">
           <Button onClick={() => mark('available')} disabled={busyAny}><Check size={16}/> 确认可用</Button>
           <Button onClick={() => mark('unavailable')} disabled={busyAny}><CircleAlert size={16}/> 标记不可用</Button>
@@ -449,7 +436,7 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
       </div>
     </div>
     <div className="modal-footer detail-footer">
-      <Button kind="ghost" className="icon-button delete-button" aria-label="删除账号" disabled={busyAny} onClick={remove}><Trash2 size={17}/></Button>
+      <Button kind="ghost" className="icon-button delete-button" aria-label="删除账号" disabled={busyAny||account.numberLocked||account.deleteLocked} title={account.deleteLocked?"请在设备工作台从团队移除，保留各设备的本地账号":undefined} onClick={remove}><Trash2 size={17}/></Button>
       <Button kind="primary" onClick={edit}>编辑账号 <ArrowRight size={16}/></Button>
     </div>
   </Modal>;
@@ -537,7 +524,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
       </select><ChevronDown size={14}/></span></label>
   );
   return <div className="settings-view">
-    <header className="device-hero"><div><h1>设置</h1><p>这台设备上的 Account Desk</p>
+    <header className="page-header device-hero"><div><h1>设置</h1><p>这台设备上的 Account Desk</p>
       <div className="device-status"><Monitor size={15}/> Windows <span>·</span> {book.deviceTrusted ? '已信任设备' : '标准解锁'}</div></div>
       <div className="theme-samples" role="group" aria-label="主题预览">
         {themes.map(({id, name}) => <button key={id} type="button" data-swatch={id} title={name}
@@ -555,7 +542,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
     </section>
     <section id="pref-1" className="settings-card" aria-label="锁定与刷新"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><h3>锁定与刷新</h3></div>
       {select('闲置后自动锁定', 'lockMinutes', [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [30, '30 分钟'], [0, '永不']])}
-      {book.team.enabled && <p role="status">团队同步期间暂停托管账号的后台检查。可在详情逐个手动刷新。关闭团队同步后恢复下方个人设置。</p>}
+      {book.devices?.enabled?<p className="settings-row">多设备同步已启用，暂停本机后台额度检查。点击顶部「本机 Codex」可核验当前登录。</p>:<>
       {select('Codex 自动刷新', 'autoRefreshMinutes', [[5, '每 5 分钟'], [10, '每 10 分钟'], [0, '关闭']])}
       <label className="settings-row">
         <span className="path-info"><strong>后台检查范围</strong><small>仅限已连接的本机托管账号。手动刷新不受范围限制。</small></span>
@@ -580,6 +567,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
           </label>)}
         </div>}
       </div>}
+      </>}
       <div className="settings-row"><span className="path-info"><strong>信任此设备，记住主密码</strong>
         <small>同一 Windows 用户重新打开应用时自动解锁。</small></span>
         <Button disabled={!!busy} onClick={() => trust(!book.deviceTrusted)}>{book.deviceTrusted ? '撤销信任' : '信任此设备'}</Button></div>
@@ -633,7 +621,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         <small>共 {book.accounts.length} 个账号</small></span>
         <strong>{manualStatusSummary(book.accounts)}</strong></div>
       <div className="settings-row"><span className="path-info"><strong>本地加密文件</strong>
-        <small>保存账号资料、凭据、手动状态和核验时间。换机后需重新连接 Codex。</small></span><div className="row-chips wrap">
+        <small>保存账号资料、凭据、手动状态、核验时间和消费账本。恢复时合并去重，换机后需重新连接 Codex。</small></span><div className="row-chips wrap">
         <Button disabled={!!busy} onClick={exportBackup}><ArrowDownToLine size={16}/> 导出备份</Button>
         <Button disabled={!!busy} onClick={restore}><ArchiveRestore size={16}/> 恢复备份</Button>
       </div></div>

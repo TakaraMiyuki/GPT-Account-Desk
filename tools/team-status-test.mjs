@@ -8,7 +8,7 @@ const vite = await createServer({
   optimizeDeps: {noDiscovery:true},
 });
 try {
-  const {accountQuickState, usageSummary, withTeamUsage} = await vite.ssrLoadModule('/src/team-usage.tsx');
+  const {accountQuickState, usageSummary} = await vite.ssrLoadModule('/src/team-usage.tsx');
   const now = Math.floor(Date.now()/1000);
   const team = {
     enabled:true, connected:true, usageSupported:true, userId:'one', usage:[],
@@ -21,6 +21,19 @@ try {
   ]};
   const obs = {state:'connected',availability:'available',onlineVerifiedAt:now-60,
     observedAt:now,sourceUser:'Lin',quota};
+  const {quotaStale, cardsStale, effectiveStatus} = await vite.ssrLoadModule('/src/domain.ts');
+  const old = {...obs, onlineVerifiedAt:now-7200};
+  const status = (observed,time=now)=>effectiveStatus({observed,availability:'available'},time);
+  assert(!quotaStale(old,now) && !cardsStale(old,now));
+  assert.equal(status(old).label,'Codex 可用');
+  assert.equal(status({...old,state:'unreachable'}).label,'暂无法核验');
+  assert.equal(status({...old,quota:null}).label,'未返回额度');
+  const low={...old, quota:{...quota, windows:[{...quota.windows[0],usedPercent:99},quota.windows[1]]}};
+  assert.equal(status(low).label,'额度不足');
+  assert.equal(status(low,now+1000).label,'Codex 可用');
+  assert.equal(status(low,now+3600).label,'周期已结束');
+  assert.equal(status({...low,quota:{...low.quota,status:'workspaceLimited'}},now+3600).label,'工作区受限');
+  console.log('PASS: personal quota remains valid across hours, real resets and failed checks stay distinct');
   const quick = (latest, overrides={}) =>
     accountQuickState({remoteId:'a',latest},{},{...team,...overrides},now);
   const valid = quick(obs);
@@ -44,16 +57,7 @@ try {
   assert.equal(usageSummary({...selected,workspace:null},'a',false,now).label,'Lin近期选择');
   const workspace = {...team.workspace, activity:[{...mark,at:now,seen:null}]};
   assert.equal(quick(obs,{workspace}).label,'Lin近期登录');
-  const original = {state:'connected',onlineVerifiedAt:now-500};
-  const merge = latest => withTeamUsage([{id:'local',teamUsageId:'a',availability:'available',observed:original}],
-    {...team,accounts:[{remoteId:'a',latest}]})[0];
-  for (const latest of [{...obs,availability:'unavailable'},{...obs,state:'reauth'},
-    {...obs,state:'identityMismatch'},{...obs,state:'unreachable'}]) {
-    assert.equal(merge(latest).observed,original);
-    assert.equal(merge(latest).teamQuotaSource,undefined);
-  }
-  assert.equal(merge(obs).teamQuotaSource,'Lin');
-  console.log('PASS: eligibility, expiration, selection vs login, disabled observations and valid quota sharing');
+  console.log('PASS: directory eligibility, expiration, selection vs login');
 } finally {
   await vite.close();
 }

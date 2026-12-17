@@ -4,7 +4,7 @@ param(
     [switch]$CheckStoreDiscovery,
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive','CodexSafety')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive','CodexSafety','Health')]
     [string]$Scenario = 'Offline',
     [switch]$SkipClipboard
 )
@@ -40,6 +40,7 @@ try {
         'Compact' { 'fixture' }
         'Offline' { 'fixture' }
         'CodexSafety' { 'fixture' }
+        'Health' { 'fixture' }
         'Team' { 'team-fixture' }
         'TeamLive' { 'team-live-fixture' }
         'Ranking' { 'ranking-fixture' }
@@ -117,6 +118,7 @@ try {
         'Compact' { 'compact' }
         'Offline' { 'desktop' }
         'CodexSafety' { 'safety' }
+        'Health' { 'health' }
         'Team' { 'team' }
         'TeamLive' { 'team-live' }
         'DefaultLogs' { 'empty' }

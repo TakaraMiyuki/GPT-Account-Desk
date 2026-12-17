@@ -133,6 +133,8 @@ pub struct Account {
     // Local-only anchor for historical usage. Never inferred from team marks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<crate::ownership::Owner>,
+    // Local reset pairs used to identify requests even after the short
+    // quota chart rolls over. Kept under the original encrypted field name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub desktop_windows: Vec<(u64, u64)>,
 }
@@ -179,7 +181,7 @@ impl Default for Settings {
         Self {
             lock_minutes: 5,
             review_days: 30,
-            auto_refresh_minutes: 5,
+            auto_refresh_minutes: 0,
             auto_refresh_accounts: None,
             codex_proxy: Default::default(),
             browser: default_browser_setting(),
@@ -263,6 +265,9 @@ mod vault_settings {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Book {
+    // Only a local commit can select a restored ledger file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ledger_revision: Option<Uuid>,
     pub accounts: Vec<Account>,
     #[serde(default)]
     pub manual_order: bool,
@@ -286,6 +291,7 @@ pub struct AccountView<'a> {
     pub has_password: bool,
     pub has_totp: bool,
     pub observed: Option<&'a Observation>,
+    pub observed_on_desktop: bool,
     pub linked_email: Option<&'a str>,
     pub link_profile: Option<Uuid>,
     pub pending_disconnect: Option<Uuid>,
@@ -347,13 +353,6 @@ impl Account {
 
     pub fn record_desktop(&mut self, observation: Observation) {
         self.track_observation(&observation);
-        // Only keep the reset times needed to match earlier requests after a rollover.
-        if let Some(pair) = crate::usage::reset_pair(&observation) {
-            let cutoff = now().saturating_sub(90 * 86_400);
-            self.desktop_windows
-                .retain(|old| old.0 >= cutoff && *old != pair);
-            self.desktop_windows.push(pair);
-        }
         self.desktop = Some(observation);
     }
 
@@ -385,6 +384,10 @@ impl Account {
             has_password: !self.password.is_empty(),
             has_totp: !self.totp.is_empty(),
             observed: self.observation(),
+            observed_on_desktop: self
+                .observation()
+                .zip(self.desktop.as_ref())
+                .is_some_and(|(a, b)| std::ptr::eq(a, b)),
             linked_email: self.link.as_ref().map(|link| link.email.as_str()),
             link_profile: self.link.as_ref().map(|link| link.profile),
             pending_disconnect: self.pending_disconnect(),

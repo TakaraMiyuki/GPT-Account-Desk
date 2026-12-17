@@ -1,4 +1,4 @@
-import { Inbox, ScanFace, BadgeCheck, ArrowUpRight } from 'lucide-react';
+import { ScanFace, BadgeCheck, ArrowUpRight } from 'lucide-react';
 import { connectionState, type Account } from './domain';
 
 export const reviewReasons = {all:'全部队列', login:'重新登录', connection:'连接检查', manual:'人工确认'} as const;
@@ -13,7 +13,7 @@ export function ReviewDesk({rows, candidates, lane, change, open}: {
 }) {
   const first = rows[0];
   const reason = first && reviewReasons[reviewLane(first)];
-  return <header className="review-desk"><div><Inbox size={27}/><h1>待复核</h1>
+  return <header className="page-header review-desk"><div><h1>待复核</h1>
     <p>当前筛选下有 <b>{rows.length}</b> 个账号需要处理。</p>
     <div className="review-lanes" role="group" aria-label="选择复核队列">
       {(Object.keys(reviewReasons) as ReviewLane[]).map(key=><button type="button" key={key} aria-pressed={key===lane} onClick={()=>change(key)}>

@@ -7,7 +7,7 @@ import { plusMarket, plusPriceReference } from './pool-market';
 import type { PriceFeed } from './price-feed';
 import { activeRadarSchedule, RadarForecast, RadarPanel, useRadarFeed } from './radar-panel';
 import { Button } from './ui';
-import { AccessPass } from './access-pass';
+import { AccountDeck } from './access-pass';
 
 const number = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
 const money = new Intl.NumberFormat('zh-CN', {style: 'currency', currency: 'CNY'});
@@ -49,7 +49,7 @@ function PoolRow({pool}: {pool: Pool}) {
   return <details className="pool-plan" aria-label={pool.label + ' 账号池'}>
     <summary>
       <span className="pool-plan-name"><strong>实时容量分析</strong><small>{pool.available} / {pool.count} 个可用</small></span>
-      <span><small>五小时余量</small><strong>{pool.short.reported ? percent(pool.short.remaining) : '—'}</strong></span>
+      {pool.dual&&<span><small>五小时余量</small><strong>{pool.short.reported ? percent(pool.short.remaining) : '—'}</strong></span>}
       <span><small>周额度余量</small><strong>{pool.week.reported ? percent(pool.week.remaining) : '—'}</strong></span>
       <span><small>健康度</small><HealthNumber score={score}/></span>
       <span className={`pill ${score === null ? '' : 'tone-'+healthTone(score)}`}>{assessment}</span>
@@ -59,9 +59,9 @@ function PoolRow({pool}: {pool: Pool}) {
         ? `，再复测。持续维持当前峰值预计缺 ${pool.gap} 个` : ''}。`
         : score === null ? '健康度需要持续采集额度记录。' : '按已观测到的需求，暂无扩容依据。'}</p>
       <dl>
-        <div><dt>双窗口覆盖</dt><dd>{pool.rated} 个账号</dd></div>
-        <div><dt>可用账号的五小时窗 / 周窗余量</dt><dd>{pool.rated ? `${percent(pool.usableShort)} / ${percent(pool.usableWeek)}` : '—'}</dd></div>
-        <div><dt>五小时窗消耗峰值</dt><dd>{pool.shortRate === null ? '—' : `${percent(pool.shortRate * 100)} / 小时`}</dd></div>
+        <div><dt>{pool.dual?'双窗口覆盖':'周窗覆盖'}</dt><dd>{pool.rated} 个账号</dd></div>
+        {pool.dual?<><div><dt>可用账号的五小时窗 / 周窗余量</dt><dd>{pool.rated ? `${percent(pool.usableShort)} / ${percent(pool.usableWeek)}` : '—'}</dd></div>
+        <div><dt>五小时窗消耗峰值</dt><dd>{pool.shortRate === null ? '—' : `${percent(pool.shortRate * 100)} / 小时`}</dd></div></>:<div><dt>可用账号的周窗余量</dt><dd>{pool.rated?percent(pool.usableWeek):'—'}</dd></div>}
         <div><dt>周窗消耗峰值</dt><dd>{pool.weekRate === null ? '—' : `${percent(pool.weekRate * 2400)} / 天`}</dd></div>
         <div><dt>近 7 天全组耗尽</dt><dd>{pool.emptyChecks} / {pool.fullChecks} 批{pool.recurringOutage && ' · 多日重复'}</dd></div>
         <div><dt>近 7 天到期 / 已到期</dt><dd>{pool.expiring} / {pool.expired} 个</dd></div>
@@ -92,7 +92,9 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
   ].sort((left, right) => left.at - right.at);
   const selected = batches.find(batch => batch.id === selectedId);
   const globalPreview = selected && global && global.at <= selected.at;
-  const [channel, setChannel] = useState<'short' | 'week'>('short');
+  const [preferred, setChannel] = useState<'short' | 'week'>('short');
+  const dual=data.pools.some(p=>p.dual);
+  const channel=dual?preferred:'week';
   const projection = (at?: number) => data.pools.map(pool => at === undefined ? pool :
     global && global.at <= at ? previewGlobalReset(pool, at) : previewQuota(pool, at));
   const average = (at?: number) => {
@@ -116,7 +118,7 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
   return <div className="pool-dashboard">
     <header className="launch-scene">
       <div className="launch-copy">
-        <div className="product-signature"><ProductMark size={26} flat/> Account Deck</div>
+        <div className="product-signature"><ProductMark size={24} flat/> Account Deck</div>
         <h1>ChatGPT 账号簿<span className="title-dot" aria-hidden="true"/></h1>
         <p>专为 Codex 深度用户打造的账号管理工具</p>
         <div className="launch-actions"><Button kind="primary" onClick={openAccounts}>管理账号 <ArrowUpRight size={15}/></Button>
@@ -127,14 +129,14 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
           <div><strong>{data.expiring}</strong><span>7 天内到期</span></div>
         </div>
       </div>
-      <AccessPass initialId={passId} onCompact={onCompact} refreshing={refreshing} accounts={accounts} now={now} onOpen={openAccount} onSwitch={switchAccount} switchBusy={switchBusy}/>
+      <AccountDeck initialId={passId} onCompact={onCompact} refreshing={refreshing} accounts={accounts} now={now} onOpen={openAccount} onSwitch={switchAccount} switchBusy={switchBusy}/>
     </header>
     <section className="forecast-section" aria-label="额度重置预报">
       <div className="forecast-reading">
         <h2>额度时间线</h2>
-        <div className="horizon-switch" role="group" aria-label="推演窗口">
+        {dual&&<div className="horizon-switch" role="group" aria-label="推演窗口">
           {(['short','week'] as const).map(key => <button key={key} type="button" aria-pressed={key===channel} onClick={()=>setChannel(key)}>{key==='short'?'五小时窗':'周窗口'}</button>)}
-        </div>
+        </div>}
         <p className="forecast-value" key={channel+String(level)}>{level===null?'—':number.format(level)}{level!==null && <small>%</small>}</p>
         <p className="pool-preview-status" role="status">{selected ? '预计平均余量 · '+formatDate(selected.at,true) : '实时平均余量 · 已核验窗口'}</p>
         <div className="forecast-tools">
@@ -159,8 +161,8 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
         </div>
         <div className="forecast-detail" key={inspected?.id}>
           <Clock3 size={15}/><div>{inspected ? <><b>{selected?'所选节点':'下一次重置'} · {formatDate(inspected.at,true)}</b>
-            {inspected.kind==='global'? <span>{inspected.at<=now?'预告时间已过 · 等待确认':'全员重置预告'} · 五小时窗和周窗恢复满额</span>
-            : inspected.groups.map(group=><span key={group.label}>{group.label} · 五小时 +{percent(group.short)} · 周窗 +{percent(group.week)}{group.unlocked>0 && ' · '+group.unlocked+' 个账号预计恢复可用'}</span>)}</>
+            {inspected.kind==='global'? <span>{inspected.at<=now?'预告时间已过 · 等待确认':'全员重置预告'} · {dual?'Plus / Team 五小时窗及全部周窗':'周窗'}恢复满额</span>
+            : inspected.groups.map(group=><span key={group.label}>{group.label}{group.dual&&<> · 五小时 +{percent(group.short)}</>} · 周窗 +{percent(group.week)}{group.unlocked>0 && ' · '+group.unlocked+' 个账号预计恢复可用'}</span>)}</>
             : '暂无可预估的额度重置。'}</div>
         </div>
         {announced?.type==='regular' && !global && <RadarForecast scheduled={announced} now={now}/>}
@@ -175,7 +177,7 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
             return <section className="pool-quota-group" key={pool.plan} aria-label={pool.label + ' 额度'}>
               <h2><span className={`pill plan-${pool.plan}`}>{pool.label}</span></h2>
               <div className="pool-instruments">
-                <QuotaCard title="五小时窗额度" window={quota.short} usable={pool.rated ? quota.usableShort : null} count={pool.activeCount} preview={!!selected}/>
+                {pool.dual&&<QuotaCard title="五小时窗额度" window={quota.short} usable={pool.rated ? quota.usableShort : null} count={pool.activeCount} preview={!!selected}/>}
                 <QuotaCard title="周窗额度" window={quota.week} usable={null} count={pool.activeCount} preview={!!selected} weekly/>
               </div>
               <PoolRow pool={pool}/>
@@ -183,7 +185,7 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
           })}
         </section>
         {!data.count && <p className="pool-footnote">{accounts.length ? '暂无参与额度统计的账号。' : '添加账号并连接 Codex 后即可查看额度。'}</p>}
-        <p className="pool-footnote">每个账号的五小时实际可用额度以五小时余量为上限，按 1% 周额度可支撑 {shortPerWeeklyPercent}% 五小时额度折算后汇总。
+        <p className="pool-footnote">{dual&&<>Plus / Team 按 1% 周额度可支撑 {shortPerWeeklyPercent}% 五小时额度折算，且不超过五小时余量。</>}其他套餐仅统计周窗。
           {globalPreview ? ' 预览假设全员重置按预告发生，届时未到期的已核验额度窗恢复至 100%，期间没有新增消耗。'
             : selected && ' 预览计入截至所选节点的已知重置，假设期间没有新增消耗。'}</p>
       </section>
@@ -211,7 +213,7 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
     <RadarPanel now={now} feed={radar}/>
     <details className="pool-surface pool-method">
       <summary>健康度和大盘评级怎么算</summary>
-      <p>健康分按供给覆盖（35 分）、全组耗尽频率（25 分）、实时余量（20 分）、近七天到期风险（15 分）和账号冗余（5 分）计算。历史评分至少需要跨 3 天的 12 批双窗口数据。历史不足时，评级使用已核验账号的实时余量、到期风险和冗余作估算。</p>
+      <p>健康分按供给覆盖（35 分）、全组耗尽频率（25 分）、实时余量（20 分）、近七天到期风险（15 分）和账号冗余（5 分）计算。历史评分至少需要跨 3 天的 12 批对应套餐的额度数据。历史不足时，评级使用已核验账号的实时余量、到期风险和冗余作估算。</p>
       <p>大盘评级合计 Plus 和 Team 的健康度。健康度越低、有效报价越低，评级越高。补仓紧迫度占 65%，以 ¥{plusPriceReference} 为中点的价格分占 35%。A、B、C 的分数门槛分别为 70、55、40，其余为 D。</p>
     </details>
   </div>;

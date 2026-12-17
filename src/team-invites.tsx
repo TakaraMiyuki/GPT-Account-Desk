@@ -3,14 +3,8 @@ import { Check, Clipboard, RefreshCw, UserRoundPlus } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatDate, type TeamView } from './domain';
 import { Button, Modal, SelectField } from './ui';
-import { TeamAdvanced, sharingPreferences } from './team-advanced';
-
-const roles = {member:'普通成员', operator:'状态协作员', viewer:'观察者'};
-const details = {
-  member:'可发布本人的账号。读取其他成员的凭据需要单独授权和团队密钥。',
-  operator:'可以查看团队状态、上报额度和登录标记，不能读取完整凭据。',
-  viewer:'仅查看账号状态和额度，不能上报登录标记或读取完整凭据。'
-};
+const roles = {member:'K0 外部成员'};
+const details = {member:'新成员仅可查阅本人获发的账号。管理员可在入团后调整职级和合同。'};
 const hours = {'1':'1 小时','24':'24 小时','72':'3 天','168':'7 天'};
 const uses = {'1':'1 人','2':'2 人','3':'3 人','5':'5 人','10':'10 人'};
 type Invite = {id:string; role:keyof typeof roles; uses:number; maxUses:number; expiresAt:number};
@@ -101,7 +95,7 @@ function CreateInvite({team,close}:{team:TeamView;close:()=>void}) {
 function JoinTeam({team,close,joined}:{team:TeamView;close:()=>void;joined:()=>void}) {
   const [code,setCode] = useState('');
   const [name,setName] = useState('');
-  const [preferences,setPreferences] = useState(()=>sharingPreferences(team));
+  const preferences = {shareAll:true,shareUsage:false,uploadSecrets:false,autoImport:false};
   const [dest,setDest] = useState<Destination>();
   const [requestId] = useState(()=>crypto.randomUUID());
   const [error,setError] = useState('');
@@ -133,9 +127,7 @@ function JoinTeam({team,close,joined}:{team:TeamView;close:()=>void;joined:()=>v
           <div className="invite-result"><strong>{dest.serverUrl}</strong><p>团队 ID · {dest.teamId}</p>
             <p>请先与邀请人核对服务器和团队 ID，确认后才会连接。</p></div>
           <label className="field"><span>团队显示名</span><input autoFocus required maxLength={40} placeholder="其他成员看到的名字" value={name} onChange={e=>setName(e.target.value)}/></label>
-          <p>{preferences.shareAll ? '先匹配团队目录。已关联账号按权限同步状态和额度，新增账号需预览确认。' : '本机账号不会上传。'}
-            {preferences.shareUsage && '绑定成功或桌面账号核验通过后会同步登录标记。'}邀请码不含团队密钥，加入时不会收发完整凭据。</p>
-          <TeamAdvanced value={preferences} change={setPreferences} hasKey={false} disabled={working}/>
+          <p>顶部检测成功后同步入团以来的费用总额。仅匹配到有权访问的团队账号时，才同步该账号的额度。个人库和登录凭据保留在本机。</p>
         </>}
         {error && <div role="alert" className="form-error">{error}</div>}
       </div>

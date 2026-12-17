@@ -123,7 +123,8 @@ pub async fn run() -> Result<(), String> {
 
 async fn serve(config: &Config, pool: SqlitePool) -> Result<(), String> {
     let pepper = config.pepper_bytes()?;
-    let state = AppState::new(pool.clone(), pepper, config.retention_days);
+    let mut state = AppState::new(pool.clone(), pepper, config.retention_days);
+    state.enrollment_hash = config.device_setup_hash.clone();
     let retention_pool = pool.clone();
     let retention_days = config.retention_days;
     tokio::spawn(async move {
@@ -317,28 +318,10 @@ async fn admin(config: &Config, pool: SqlitePool, command: AdminCommand) -> Resu
             }
         }
         AdminCommand::DbBackup { out } => {
-            let path = out.to_str().ok_or("备份路径不是有效 UTF-8")?.to_owned();
-            sqlx::query("VACUUM INTO ?1")
-                .bind(&path)
-                .execute(&pool)
-                .await
-                .map_err(|error| format!("备份失败: {error}"))?;
-            let options = sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(&out)
-                .read_only(true);
-            let copy = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(options)
-                .await
-                .map_err(|e| format!("无法读取备份: {e}"))?;
-            let check: String = sqlx::query_scalar("PRAGMA integrity_check")
-                .fetch_one(&copy)
-                .await
-                .map_err(|e| format!("备份校验失败: {e}"))?;
-            copy.close().await;
-            if check != "ok" {
-                return Err("备份未通过 SQLite 完整性校验。".into());
-            }
+            let version = db::schema_version(&pool).await.map_err(|e| e.to_string())?;
+            let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+            crate::backup::verified_copy(&mut conn, &out, version).await?;
+            let path = out.display();
             println!("backup: {path}");
         }
     }

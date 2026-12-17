@@ -12,6 +12,7 @@ pub enum Change {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub enrollment_hash: Option<String>,
     pub pool: SqlitePool,
     pub pepper: Arc<[u8]>,
     pub events: broadcast::Sender<(String, Change)>,
@@ -23,6 +24,7 @@ impl AppState {
     pub fn new(pool: SqlitePool, pepper: Vec<u8>, retention_days: u32) -> Self {
         let (events, _) = broadcast::channel(256);
         Self {
+            enrollment_hash: None,
             pool,
             pepper: Arc::from(pepper.into_boxed_slice()),
             events,

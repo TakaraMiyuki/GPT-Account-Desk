@@ -1,6 +1,8 @@
 # Account Desk Team Sync Server
 
-Team sync server for Account Desk: accounts, latest status/quota, events, SSE, and optional end-to-end encrypted credential bundles. The server never receives plaintext passwords, TOTP seeds, notes, or full email addresses; credential bundles are opaque ciphertext encrypted with a team key that never leaves clients.
+Personal multi-device spaces use device protocol 2 starting with 0.3.0-dev.4. See [device workflows](../docs/DEVICE_SPACE.md) and [wire changes](docs/API.md#personal-device-books-protocol-2). Version 0.3.0-dev.5 adds optional encrypted device summaries in schema 0012 and accepts a claim that keeps the previous manager. Back up the database and upgrade the server before the paired clients.
+
+Account Desk supports graded teams through database migration 0009. After a backup and an upgrade, an existing owner can explicitly activate the new directory from the client. Activation invalidates previous invites and closes legacy APIs for that team. The new directory stores masked labels, matching fingerprints, grants, quota and per-device cumulative estimates. It does not accept sign-in material. See [rollout and access rules](../docs/TEAM_SYNC.md). Legacy endpoints described below apply only to teams that have not activated grades.
 
 ## Requirements
 
@@ -17,7 +19,7 @@ cp deploy/server.toml.example server.toml
 # edit server.toml, generate token_pepper with: openssl rand -hex 32
 
 cargo run -- --config server.toml admin team-create --name "My Team"
-cargo run -- --config server.toml admin token-create --team TEAM_UUID --name "Alice"
+cargo run -- --config server.toml admin token-create --team TEAM_UUID --name "Alice" --role owner
 cargo run -- --config server.toml admin account-list --team TEAM_UUID
 cargo run -- --config server.toml serve
 ```

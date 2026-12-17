@@ -102,6 +102,25 @@ impl FromRequestParts<AppState> for AuthUser {
         if !state.rate_limit.allow(&user.device_id) {
             return Err(ApiError::rate_limited());
         }
+        // An enabled workspace has exactly one filtered snapshot. No legacy
+        // directory, credential, observation, event or role routes remain reachable.
+        if crate::grades::enabled(&state.pool, &user.team_id).await? {
+            let p = parts.uri.path();
+            if !matches!(
+                p,
+                "/v1/team" | "/v1/stream" | "/v1/grades" | "/v1/me" | "/v1/invites"
+            ) && !p.starts_with("/v1/invites/")
+            {
+                return Err(ApiError::forbidden());
+            }
+            if !matches!(p, "/v1/team" | "/v1/grades" | "/v1/stream") {
+                let grade:Option<i64>=sqlx::query_scalar("SELECT grade FROM users WHERE id=? AND disabled=0 AND (contract_end IS NULL OR contract_end>?)")
+                .bind(&user.id).bind(account_desk_protocol::now_seconds()).fetch_optional(&state.pool).await?;
+                if grade.is_none_or(|g| p != "/v1/me" && g < 7) {
+                    return Err(ApiError::forbidden());
+                }
+            }
+        }
         Ok(Self {
             id: user.id,
             team_id: user.team_id,

@@ -1,7 +1,3 @@
-.exhibit-controls button.compact-entry {
-  display:inline-flex; width:auto; height:25px; gap:5px; padding:0 9px;
-  align-items:center; border-radius:20px; font-size:10px; font-weight:600;
-}
 body:has(.compact-pass) {min-width:0; margin:0; overflow:hidden; background:#101d2c;}
 .compact-pass {
   position:relative; isolation:isolate; width:100vw; height:100dvh; box-sizing:border-box;

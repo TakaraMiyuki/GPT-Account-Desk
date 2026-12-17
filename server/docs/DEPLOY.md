@@ -4,6 +4,8 @@ Run build and installation commands from `server/`. The systemd example uses `/e
 
 ## Upgrade and local administration
 
+For device passes and retaining the current manager during account consolidation, deploy 0.3.0-dev.5 before updating the clients. Verify that `/readyz` reports database version 12. Existing devices have no performance data until their updated client syncs.
+
 Back up the database, configuration and matching executable before upgrading. Normal startup migrates the SQLite schema under one write transaction. The third migration moves active token hashes to the devices table. Reverting requires the matching pre-upgrade database and configuration. The backup command skips migration and checks SQLite integrity after copying.
 
 ```sh
@@ -95,6 +97,16 @@ work=$(mktemp -d)
 age -d -i /path/to/backup.agekey -o "$work/team.sqlite" /path/to/team-YYYYMMDD-HHMMSS.sqlite.age
 sqlite3 "$work/team.sqlite" 'PRAGMA integrity_check'
 ```
+
+## Schema upgrades and local recovery
+
+Starting with 0.2.0-dev.1, an upgrade of an existing on-disk database first takes the SQLite writer lock. A separate read-only connection copies the committed database, including WAL changes, into a private directory next to the database. The server checks SQLite integrity and the original schema version before applying migrations. A failed backup prevents migration. A fresh database and a restart on the same schema skip this step.
+
+Look for `migration_snapshot_verified pre-v8-to-v9-<uuid>/snapshot.sqlite` in the service journal. Only `snapshot.sqlite` has passed verification. The directory is mode 0700 on Linux. Keep this local copy private and retain independent encrypted backups of the database and matching configuration. A local migration snapshot shares the live disk's failure risks.
+
+The same migration guard applies to administrative commands that open an older database. Use `admin db-backup` for an explicit pre-upgrade copy that leaves the schema untouched. Test recovery on an isolated **copy** of the snapshot. Check the original schema version, integrity, team membership and a new upgrade before using a snapshot for rollback. Preserve any newer writes before reverting. Replacing the binary alone cannot downgrade a database.
+
+For separate development instances, check the target unit, executable, configuration and database paths before deployment. The repository's default `deploy.sh` and backup job target the main service. Use the operator's development-specific paths and service controls instead.
 
 ## Health and limits
 

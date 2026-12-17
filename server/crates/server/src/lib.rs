@@ -1,8 +1,11 @@
 pub mod auth;
+mod backup;
 pub mod cli;
 pub mod config;
 pub mod db;
+mod device_books;
 pub mod error;
+mod grades;
 mod invites;
 pub mod routes;
 pub mod state;

@@ -1,4 +1,4 @@
-use crate::model::Book;
+use crate::{model::Book, usage::Ledger};
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
@@ -14,6 +14,8 @@ use std::{
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8] = b"ACCOUNT-DESK\x01";
+const BACKUP_MAGIC: &[u8] = b"ACCOUNT-DESK\x02";
+const MAX_BACKUP_BYTES: u64 = MAX_BYTES + MAX_USAGE_BYTES;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const HEADER: usize = MAGIC.len() + 16 + 12;
 const USAGE_MAGIC: &[u8] = b"ACCOUNT-DESK-USAGE\x01";
@@ -84,6 +86,50 @@ pub struct Vault {
 }
 
 impl Vault {
+    pub(crate) fn device_store(
+        &self,
+        path: &Path,
+    ) -> Result<(UsageCacheKey, std::path::PathBuf), String> {
+        let id = data_encoding::HEXLOWER.encode(&self.salt);
+        Ok((
+            UsageCacheKey(self.subkey(b"personal-devices-v1")?),
+            path.with_file_name(format!("devices-{id}.cache")),
+        ))
+    }
+    pub(crate) fn health_store(
+        &self,
+        path: &Path,
+    ) -> Result<(UsageCacheKey, std::path::PathBuf), String> {
+        let id = data_encoding::HEXLOWER.encode(&self.salt);
+        Ok((
+            UsageCacheKey(self.subkey(b"account-desk-health-v1")?),
+            path.with_file_name(format!("health-{id}.cache")),
+        ))
+    }
+
+    // Keep history separate from the disposable index, including when another
+    // vault is opened in the same directory.
+    pub fn ledger_store(&self, book: &Path) -> Result<(UsageCacheKey, std::path::PathBuf), String> {
+        self.ledger_file(book, self.book.ledger_revision)
+    }
+
+    fn ledger_file(
+        &self,
+        book: &Path,
+        revision: Option<uuid::Uuid>,
+    ) -> Result<(UsageCacheKey, std::path::PathBuf), String> {
+        let mut id = data_encoding::HEXLOWER.encode(&self.salt);
+        if let Some(revision) = revision {
+            id.push('-');
+            id.push_str(&revision.simple().to_string());
+        }
+        let key = self.subkey(b"account-desk-consumption-ledger-v1")?;
+        Ok((
+            UsageCacheKey(key),
+            book.with_file_name(format!("consumption-{id}.ledger")),
+        ))
+    }
+
     pub fn usage_cache_key(&self) -> UsageCacheKey {
         UsageCacheKey(self.key.clone())
     }
@@ -152,6 +198,23 @@ impl Vault {
         Self::decrypt(&contents, key)
     }
 
+    // A portable v2 backup is a single authenticated (book, ledger) payload.
+    // A v1 export is still an ordinary encrypted book with no bundled history.
+    pub fn open_backup(path: &Path, password: &str) -> Result<(Self, Ledger), String> {
+        let contents = read_limited(path, MAX_BACKUP_BYTES)?;
+        if contents.len() < HEADER + 16
+            || !(contents.starts_with(BACKUP_MAGIC)
+                || (contents.starts_with(MAGIC) && contents.len() as u64 <= MAX_BYTES))
+        {
+            return Err("备份格式无效，或版本暂不支持。".into());
+        }
+        let salt = contents[MAGIC.len()..MAGIC.len() + 16].try_into().unwrap();
+        let key = derive_key(password, &salt)?;
+        let (mut vault, ledger) = Self::decode(&contents, key)?;
+        vault.book.ledger_revision = None;
+        Ok((vault, ledger))
+    }
+
     pub fn from_device(path: &Path, token: &Path) -> Result<Self, String> {
         Self::decrypt(&read_file(path)?, crate::device::load(token)?)
     }
@@ -164,6 +227,10 @@ impl Vault {
         if contents.len() < HEADER + 16 || !contents.starts_with(MAGIC) {
             return Err("文件格式无效，或版本暂不支持。".into());
         }
+        Self::decode(contents, key).map(|(vault, _)| vault)
+    }
+
+    fn decode(contents: &[u8], key: Zeroizing<[u8; 32]>) -> Result<(Self, Ledger), String> {
         let salt = contents[MAGIC.len()..MAGIC.len() + 16].try_into().unwrap();
         let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| "无法初始化加密库。")?;
         let clear = Zeroizing::new(
@@ -177,31 +244,53 @@ impl Vault {
                 )
                 .map_err(|_| "主密码不正确，或文件已损坏。")?,
         );
-        let mut book: Book =
-            serde_json::from_slice(&clear).map_err(|_| "加密库内的资料无法读取。")?;
+        let (mut book, ledger): (Book, Ledger) = if contents.starts_with(BACKUP_MAGIC) {
+            serde_json::from_slice(&clear).map_err(|_| "备份内的账号或账本无法读取。")?
+        } else {
+            (
+                serde_json::from_slice(&clear).map_err(|_| "加密库内的资料无法读取。")?,
+                Ledger::default(),
+            )
+        };
         book.settings.validate()?;
         for account in &mut book.accounts {
             crate::ownership::migrate(account);
+            crate::ownership::retain_usage_windows(account);
             let info = &mut account.info;
             let legacy_date = std::mem::take(&mut info.renewal_date);
             if info.subscription_purchase_date.is_empty() {
                 info.subscription_purchase_date = legacy_date;
             }
         }
-        Ok(Self {
-            book,
-            key,
-            salt,
-            last_activity: Instant::now(),
-        })
+        Ok((
+            Self {
+                book,
+                key,
+                salt,
+                last_activity: Instant::now(),
+            },
+            ledger,
+        ))
     }
 
     fn encrypt(&self, book: &Book) -> Result<Vec<u8>, String> {
-        let clear = Zeroizing::new(serde_json::to_vec(book).map_err(|_| "无法编码账号资料。")?);
+        self.seal(book, MAGIC, MAX_BYTES)
+    }
+
+    fn seal(
+        &self,
+        payload: &impl serde::Serialize,
+        magic: &[u8],
+        limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        let clear = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| "无法编码账号资料。")?);
+        if (HEADER + clear.len() + 16) as u64 > limit {
+            return Err("加密文件超过大小上限。".into());
+        }
         let mut nonce = [0; 12];
         OsRng.fill_bytes(&mut nonce);
         let mut output = Vec::with_capacity(HEADER + clear.len() + 16);
-        output.extend_from_slice(MAGIC);
+        output.extend_from_slice(magic);
         output.extend_from_slice(&self.salt);
         output.extend_from_slice(&nonce);
         let cipher =
@@ -216,9 +305,6 @@ impl Vault {
             )
             .map_err(|_| "无法加密账号资料。")?;
         output.extend_from_slice(&encrypted);
-        if output.len() as u64 > MAX_BYTES {
-            return Err("加密库已超过首版文件大小上限。".into());
-        }
         Ok(output)
     }
 
@@ -226,19 +312,40 @@ impl Vault {
         write_atomic(path, &self.encrypt(book)?)
     }
 
-    pub fn export_backup(&self, path: &Path) -> Result<(), String> {
+    pub fn export_backup(&self, live: &Path, path: &Path) -> Result<(), String> {
+        let (key, file) = self.ledger_store(live)?;
+        for protected in [live, file.as_path()] {
+            if path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&protected.to_string_lossy())
+                || fs::canonicalize(path)
+                    .ok()
+                    .zip(fs::canonicalize(protected).ok())
+                    .is_some_and(|(a, b)| {
+                        a.to_string_lossy()
+                            .eq_ignore_ascii_case(&b.to_string_lossy())
+                    })
+            {
+                return Err("请选择与当前账号库及消费账本不同的保存位置。".into());
+            }
+        }
+        let ledger = Ledger::load(&key, &file)?;
         let mut backup = self.book.clone();
+        backup.ledger_revision = None;
         for row in &mut backup.accounts {
             row.owner = None;
             row.link = None;
             row.desktop = None;
             row.desktop_windows.clear();
         }
-        let bytes = self.encrypt(&backup)?;
+        let bytes = self.seal(&(&backup, &ledger), BACKUP_MAGIC, MAX_BACKUP_BYTES)?;
         drop(backup);
 
         // Verify each account before replacing an existing backup, even if totals match.
-        let decoded = Self::decrypt(&bytes, self.key.clone())?;
+        let (decoded, history) = Self::decode(&bytes, self.key.clone())?;
+        if history != ledger {
+            return Err("消费账本校验失败，未写入备份文件。".into());
+        }
         let manual_state = |row: &crate::model::Account| {
             let info = &row.info;
             (
@@ -264,6 +371,37 @@ impl Vault {
             return Err("账号备份校验失败，未写入备份文件。".into());
         }
         write_atomic(path, &bytes)
+    }
+
+    // Stage history first. Only the atomic replacement of the vault switches
+    // readers to the new ledger. An interrupted restore keeps the old pair valid.
+    pub fn restore_book(
+        &mut self,
+        path: &Path,
+        mut book: Book,
+        history: Ledger,
+    ) -> Result<(), String> {
+        book.ledger_revision = self.book.ledger_revision;
+        if history.is_empty() {
+            return self.commit(path, book);
+        }
+        let (key, original) = self.ledger_store(path)?;
+        let mut merged = Ledger::load(&key, &original)?;
+        if !merged.merge_backup(history) {
+            return self.commit(path, book);
+        }
+        book.ledger_revision = Some(uuid::Uuid::new_v4());
+        let (_, next) = self.ledger_file(path, book.ledger_revision)?;
+        let bytes = self.encrypt(&book)?;
+        key.write(&next, &merged)
+            .map_err(|_| "合并后的消费账本无法保存，未替换本机账号库。")?;
+        if let Err(error) = write_atomic(path, &bytes) {
+            let _ = fs::remove_file(&next);
+            return Err(error);
+        }
+        self.book = book;
+        let _ = fs::remove_file(original);
+        Ok(())
     }
 
     pub fn prepare_restore(&mut self, current: Option<&Self>) -> Result<(), String> {
@@ -334,13 +472,17 @@ fn derive_key(password: &str, salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>, St
 }
 
 pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_limited(path, MAX_BYTES)
+}
+
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let mut file = File::open(path).map_err(|_| "无法读取加密文件。")?;
     let mut bytes = Vec::new();
     (&mut file)
-        .take(MAX_BYTES + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "无法读取加密文件。")?;
-    if bytes.len() as u64 > MAX_BYTES {
+    if bytes.len() as u64 > limit {
         return Err("加密文件超过大小上限。".into());
     }
     Ok(bytes)
@@ -403,7 +545,7 @@ mod tests {
     #[test]
     fn refresh_modes_migrate_and_round_trip_in_the_encrypted_vault() {
         let mut vault = Vault::new("Refresh settings regression test").unwrap();
-        assert_eq!(vault.book.settings.auto_refresh_minutes, 5);
+        assert_eq!(vault.book.settings.auto_refresh_minutes, 0);
         for (old, new) in [(0, 5), (15, 10), (30, 10), (60, 10)] {
             let book: Book = serde_json::from_value(serde_json::json!({
                 "accounts": [],
@@ -538,8 +680,8 @@ mod tests {
                 expected
             );
         };
-        source.export_backup(&file).unwrap();
-        let mut incoming = Vault::from_file(&file, password).unwrap();
+        source.export_backup(&path, &file).unwrap();
+        let mut incoming = Vault::open_backup(&file, password).unwrap().0;
         assert!(incoming.book.accounts.iter().all(|row| row.link.is_none()));
         incoming.prepare_restore(None).unwrap();
         incoming.write(&path, &incoming.book).unwrap();
@@ -557,7 +699,7 @@ mod tests {
             restored.book.accounts[0].link.as_ref().unwrap().profile,
             profile
         );
-        let mut conflict = Vault::from_file(&file, password).unwrap();
+        let mut conflict = Vault::open_backup(&file, password).unwrap().0;
         conflict.book.accounts[0].info.email = "different@example.com".into();
         assert!(conflict.prepare_restore(Some(&restored)).is_err());
     }

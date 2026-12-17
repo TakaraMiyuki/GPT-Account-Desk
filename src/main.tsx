@@ -1,14 +1,14 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
-  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Star, Users, X, ListOrdered, PanelsTopLeft, Table2,
+  History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
+  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
-import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
-  manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, rebindLabels, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, type TeamConflict, type TeamView, Unlocked,
+  manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
@@ -16,9 +16,10 @@ import { AccountAvatar } from './account-avatar';
 import { LocalAccount, LocalLoginBadge, useLocalLogin } from './local-login';
 import { AccountReceipt } from './account-receipt';
 import { QuotaMeter, QuotaUseBadge } from './quota-ui';
+import {makeReport, RefreshResults, type RefreshReport} from './refresh-report';
 import { useRowReorder } from './reorder';
 import { UsageView } from './usage-view';
-import { createUsageCache, usageScope } from './usage-cache';
+import { createUsageCache, useLedger, usageScope } from './usage-cache';
 import { PriceView } from './price-view';
 import { usePriceFeed } from './price-feed';
 import { quotaWasConsumed } from './account-value';
@@ -27,11 +28,8 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
-import { HubTeamInfo, UsageWarning, withTeamUsage } from './team-usage';
-import { TeamDangerZone, WorkspacePanel, type TeamSwitch } from './team-workspace';
-import { TeamPage, TeamSettingsCard, type TeamConfigInput, type TeamTestInput, type TeamTestResult } from './team-view';
+import { DeviceDesk, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
-import { useFavorites } from './favorites';
 import { useTheme } from './theme';
 import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
@@ -40,11 +38,13 @@ import './workspace.css';
 import './inner-pages.css';
 import './account-files.css';
 import './monitor.css';
+import './account-deck.css';
 import './night.css';
+import './page-layout.css';
 import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
 
 const desktop = isTauri();
-const defaultQuickFilters = {query: '', plan: '', availability: '', rebind: ''};
+const defaultQuickFilters = {query: '', plan: '', availability: ''};
 const defaultSavedFilters = {accounts: defaultDetailedFilters, review: defaultDetailedFilters};
 
 function restoreStatuses(legacy: Availability[] | null): DetailedFilters['statuses'] {
@@ -70,25 +70,29 @@ function restoredFilters(filters: AccountFilters) {
     review: restoreDetailed(filters.reviewDetailed),
   };
 }
-type Page = 'accounts' | 'pool' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
+const HistoryView = lazy(() => import('./health-view'));
+
+type Page = 'accounts' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
+  health: {title: '历史记录', subtitle: '按时间查看账号切换和本机 Codex 记录。'},
   value: {title: '使用价值', subtitle: '优先消耗快重置的额度，并考虑自然重置前能否用卡多跑一轮。'},
   review: {title: '待复核', subtitle: '处理待人工确认、未连接 Codex 或需要重新登录的账号。'},
   usage: {title: '用量统计', subtitle: '按时间、账号和模型查看 Codex 用量。'},
   prices: {title: '价格监控', subtitle: '追踪 PriceAI 的 ChatGPT Plus 报价和库存。'},
-  team: {title: '团队', subtitle: '查看团队共享的账号状态与额度。'},
-  teamSettings: {title: '团队设置', subtitle: ''},
+  team: {title: '设备', subtitle: ''},
+  teamSettings: {title: '同步管理', subtitle: ''},
   settings: {title: '设置', subtitle: ''},
 };
 const sections = [
   {page: 'pool', icon: LayoutDashboard}, {page: 'accounts', icon: BookOpen},
   {page: 'value', icon: ListOrdered}, {page: 'review', icon: ClipboardCheck},
+  {page: 'health', icon: History},
   {page: 'usage', icon: ChartNoAxesCombined}, {page: 'prices', icon: ChartCandlestick},
-  {page: 'team', icon: Users}, {page: 'teamSettings', icon: SlidersHorizontal}, {page: 'settings', icon: Settings2},
+  {page: 'team', icon: Monitor}, {page: 'teamSettings', icon: SlidersHorizontal}, {page: 'settings', icon: Settings2},
 ] as const;
 
 const errText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
@@ -96,11 +100,6 @@ const errText = (reason: unknown) => reason instanceof Error ? reason.message : 
 function App() {
   const [book, setBook] = useState<Snapshot | null>(null);
   const [theme, setTheme] = useTheme();
-  const [hubSource, setHubSource] = useState<'all' | 'personal' | 'team'>('all');
-  const [hubFavOnly, setHubFavOnly] = useState(false);
-  const [hubGroupBy, setHubGroupBy] = useState<'plan' | 'mark'>('plan');
-  const [hubTeamShown, setHubTeamShown] = useState<number | null>(null);
-  const [collapsedMarks, setCollapsedMarks] = useState<Set<string>>(new Set());
   const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
   const [lane, setLane] = useState<ReviewLane>('all');
@@ -124,7 +123,7 @@ function App() {
   }
   const [page, setPage] = useState<Page>('pool');
   const [quickFilters, setQuickFilters] = useState(defaultQuickFilters);
-  const {query, plan, availability, rebind} = quickFilters;
+  const {query, plan, availability} = quickFilters;
   const [savedFilters, setSavedFilters] = useState(defaultSavedFilters);
   const [accountPreset, setAccountPreset] = useState(false);
   const filterPage = page === 'review' ? 'review' : 'accounts';
@@ -137,7 +136,7 @@ function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [receiptId, setReceiptId] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'connect-auto' | 'connect-manual' | null>(null);
+  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [refreshing, setRefreshing] = useState(false);
@@ -178,6 +177,7 @@ function App() {
   const updateQuickFilters = (patch: Partial<typeof defaultQuickFilters>) => setQuickFilters(previous => ({...previous, ...patch}));
 
   function resetView() {
+    setReport(null); setShowReport(false);
     setPassId('');
     setQuickSwitchId(null); setLane('all'); setPage('pool'); setAccountPreset(false); setQuickFilters(defaultQuickFilters); setSelected(new Set()); setActiveId(null);
     setCollapsedPlans(new Set());
@@ -197,10 +197,6 @@ function App() {
     setBook(snapshot);
   }
 
-  function applyTeam(team: TeamView) {
-    setBook(latest => latest?.phase === 'unlocked' ? {...latest, team} : latest);
-  }
-
   function refreshSnapshot() {
     const started = epoch.current;
     void invoke<Snapshot>('snapshot').then(snapshot => {
@@ -217,29 +213,30 @@ function App() {
     const subscription = listen('vault-locked', () => {
       invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); }).catch(() => {});
     });
-    let refreshingTeam = false;
-    let teamPending = false;
-    const receiveTeam = () => {
-      if (!alive || currentPhase.current !== 'unlocked') return;
-      if (refreshingTeam) {
-        teamPending = true;
-        return;
-      }
-      refreshingTeam = true;
-      teamPending = false;
-      const started = epoch.current;
-      void invoke<Snapshot>('snapshot').then(snapshot => {
-        if (alive && started === epoch.current && currentPhase.current === 'unlocked') applySnapshot(snapshot);
-      }).catch(() => {}).finally(() => {
-        refreshingTeam = false;
-        if (teamPending) receiveTeam();
+    const disconnected = listen<string>('device-disconnected',event=>{
+      if(!alive)return;
+      const seq=++epoch.current;
+      resetView();
+      setLogin(null);setOrigin('all');
+      setPage('teamSettings');
+      void invoke<boolean>('get_compact_mode').then(on=>{if(on&&alive)void changeMode(false);});
+      void invoke<Snapshot>('snapshot').then(snapshot=>{
+        if(!alive||seq!==epoch.current)return;
+        applySnapshot(snapshot);
+        if(snapshot.phase==='unlocked'){
+          setSavedFilters(restoredFilters(snapshot.accountFilters));
+          setNotice({text:event.payload});
+        }
       });
-    };
-    const teamSubscription = listen('team-changed', receiveTeam);
+    });
+    const personalSubscription = listen('personal-changed', () => {
+      if (alive && currentPhase.current === 'unlocked') refreshSnapshot();
+    });
     return () => {
       alive = false;
       void subscription.then(unlisten => unlisten());
-      void teamSubscription.then(unlisten => unlisten());
+      void disconnected.then(unlisten=>unlisten());
+      void personalSubscription.then(unlisten => unlisten());
     };
   }, []);
 
@@ -275,11 +272,11 @@ function App() {
     return () => window.removeEventListener('keydown', focusSearch);
   }, [activeId, receiptId, editing, confirmation, importOpen]);
 
+  const [publishLocal,setPublishLocal]=useState(false);
   function go(next: Page, preset?: typeof defaultQuickFilters) {
     window.scrollTo(0, 0);
-    setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
+    setPublishLocal(false);setOrigin('all'); setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
     setLane('all'); setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
-    if (preset) setHubSource('all');
   }
 
   async function perform<T>(key: string, action: () => Promise<T>): Promise<T | undefined> {
@@ -332,19 +329,25 @@ function App() {
     try { applySnapshot(await invoke<Snapshot>('lock')); } catch (reason) { setNotice({text: errText(reason), error: true}); }
   }
 
-  const current = useMemo(() => book?.phase === 'unlocked'
-    ? {...book, accounts: withTeamUsage(book.accounts, book.team)} : null, [book]);
-  const localBook = book?.phase === 'unlocked' ? book : null;
-  const localLogin = useLocalLogin(localBook, busy === 'switch-desktop');
-  const usageKey = usageScope(localBook);
-  const usageCache = useMemo(createUsageCache, [usageKey]);
+  const current = book?.phase === 'unlocked' ? book : null;
+  const localLogin = useLocalLogin(current, busy === 'switch-desktop');
+  const usageKey = usageScope(current);
+  const usageCache = useMemo(createUsageCache, [usageKey, current?.vaultGeneration]);
+  const ledger = useLedger(usageCache.receipts, !!current);
   const accounts = current?.accounts ?? [];
-  const favorites = useFavorites(accounts);
+  const [origin,setOrigin]=useState('all');
+  const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}));
+  const deviceLabels=new Map(current?.devices?.devices?.map(d=>[d.id,d.name]));
+  const originOf=(row:Account)=>current?.devices?.accounts?.[row.id]?.manager ?? 'personal';
+  const labelOf=(row:Account)=>originOf(row)==='personal'?'本地':(deviceLabels.get(originOf(row)) ?? '—');
+  for (const row of accounts) if(!deviceLabels.has(originOf(row)))deviceLabels.set(originOf(row),labelOf(row));
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
   const active = accounts.find(account => account.id === activeId) ?? null;
   const editingAccount = accounts.find(account => account.id === editing) ?? null;
   const attention = useMemo(() => (current?.accounts ?? []).filter(needsAttention), [current]);
   const totalLinked = accounts.filter(row => row.linkProfile && row.observed && row.observed.state !== 'reauth' && !isManuallyUnavailable(row)).length;
+  const [report,setReport] = useState<RefreshReport|null>(null);
+  const [showReport,setShowReport] = useState(false);
   const [quotaNow, setQuotaNow] = useState(seconds);
   const previousQuotaAccounts = useRef(new Map<string, Account>());
   const [usedAt, setUsedAt] = useState<ReadonlyMap<string, number>>(new Map());
@@ -369,8 +372,7 @@ function App() {
     const timer = setInterval(() => setQuotaNow(seconds()), 30_000);
     return () => clearInterval(timer);
   }, [!!current]);
-  // Keep personal preferences intact while team sync suspends background profile checks.
-  const refreshMinutes = current?.team.enabled ? 0 : current?.settings.autoRefreshMinutes ?? 0;
+  const refreshMinutes = current?.devices?.enabled ? 0 : current?.settings.autoRefreshMinutes ?? 0;
   const refreshAccounts = current?.settings.autoRefreshAccounts;
   const refreshScope = refreshAccounts?.join(',') ?? 'all';
   const installReady = Boolean(current?.codexPath);
@@ -378,8 +380,7 @@ function App() {
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
   async function refresh(ids?: string[], automatic = false) {
-    const syncAll = current?.team.enabled && !automatic && !ids;
-    if (!installReady && !syncAll) {
+    if (!installReady) {
       if (!automatic) setNotice({text: '请先在设置中选择 Codex CLI。', error: true});
       return;
     }
@@ -387,47 +388,42 @@ function App() {
     refreshingRef.current = true;
     setRefreshing(true);
     const started = epoch.current;
+    if(!automatic && !ids)setReport(null);
     try {
-      if (syncAll) {
-        try {
-          await syncTeamAndWait();
-        } catch (reason) {
-          if (started === epoch.current) setNotice({text: '团队同步失败。' + errText(reason), error: true});
-          return;
-        }
-        if (started !== epoch.current) return;
-      }
-      const result = syncAll ? await invoke<Snapshot>('snapshot') :
-        await invoke<Snapshot>('refresh_accounts', {ids: ids ?? null, automatic});
+      const result = await invoke<Snapshot & {checkedProfiles?:[string,string][]}>('refresh_accounts', {ids: ids ?? null, automatic});
       if (started !== epoch.current || result.phase !== 'unlocked') return;
-      if (syncAll) {
-        applySnapshot(result);
-        setQuotaNow(seconds());
-        setNotice({text: '团队同步完成。'});
-        return;
-      }
-      const observations = new Map(result.accounts.map(row => [row.id, row]));
-      setBook(latest => latest?.phase !== 'unlocked' ? latest : {...latest, accounts: latest.accounts.map(row => {
-        const updated = observations.get(row.id);
-        return updated?.linkProfile && row.linkProfile === updated.linkProfile && updated.observed &&
-          row.observed && (updated.observed.state === 'reauth' || updated.observed.checkedAt >= row.observed.checkedAt)
-          ? {...row, observed: updated.observed, reviewConfirmed: updated.reviewConfirmed,
-            quotaHistory: updated.quotaHistory, quotaConsumption: updated.quotaConsumption} : row;
-      })});
-      setQuotaNow(seconds());
-      if (!automatic) {
-        const paused = result.accounts.filter(row => (!ids || ids.includes(row.id)) &&
-          !isManuallyUnavailable(row) && row.observed?.state === 'reauth').length;
-        const failed = result.accounts.filter(row => (!ids || ids.includes(row.id)) && row.linkProfile &&
-          !isManuallyUnavailable(row) && row.observed?.state === 'unreachable').length;
-        const review = result.accounts.filter(row => (!ids || ids.includes(row.id)) && row.linkProfile &&
-          !isManuallyUnavailable(row) && row.observed?.state === 'identityMismatch').length;
-        const message = [
-          review ? `${review} 个账号的身份待核对，已保留原归属。` : '',
-          failed ? `${failed} 个账号检查失败，请在详情查看原因。` : '',
-          paused ? `有 ${paused} 个账号需重新登录，已暂停刷新。请在详情中重新连接。` : '',
+      const completed=new Map(result.checkedProfiles??[]);
+      const checked=result.accounts.filter(row=>row.linkProfile && completed.get(row.id)===row.linkProfile);
+      const observations=new Map(checked.map(row=>[row.id,row]));
+      setBook(latest => latest?.phase !== 'unlocked' || latest.vaultGeneration!==result.vaultGeneration ? latest :
+        {...latest,accounts:latest.accounts.map(row=>{
+          const updated=observations.get(row.id);
+          if(!updated || row.linkProfile!==updated.linkProfile || row.pendingDisconnect ||
+             updated.email!==row.email || isManuallyUnavailable(row))return row;
+          if(updated.observed && row.observed && row.observed.checkedAt>updated.observed.checkedAt &&
+            updated.observed.state!=='reauth')return row;
+          return {...row, observed:updated.observed, observedOnDesktop:updated.observedOnDesktop, reviewConfirmed:updated.reviewConfirmed,
+            quotaHistory:updated.quotaHistory,quotaConsumption:updated.quotaConsumption};
+        })});
+      const now=seconds();
+      setQuotaNow(now);
+      if(!automatic){
+        const scope=result.accounts.filter(row=>!ids||ids.includes(row.id));
+        const resultReport=makeReport(accounts, scope, checked, now);
+        const {full,used}=resultReport.counts;
+        const {summary}=resultReport;
+        if(!ids)setReport(resultReport);
+        const paused=scope.filter(row=>row.observed?.state==='reauth' && !isManuallyUnavailable(row)).length;
+        const review=checked.filter(row=>row.observed?.identityUnverified||row.observed?.state==='identityMismatch').length;
+        const failed=checked.filter(row=>row.observed?.state==='unreachable').length;
+        const detail=[
+          review?review+' 个账号的身份待核对。':'',
+          failed?failed+' 个账号检查失败，请在详情查看原因。':'',
+          paused?paused+' 个账号需重新登录。':'',
+          checked.length===0?'未检查任何账号，请确认本机绑定和停用状态。':'',
+          full>1&&!used?'所有有效读数均为零消耗，可在刷新结果中核对各周期。':'',
         ].join('');
-        setNotice({text: message || 'Codex 刷新完成，可在详情查看结果。', error: failed + review > 0});
+        setNotice({text: summary+'。'+detail,error:failed+review>0});
       }
     } catch (reason) {
       if (!automatic && started === epoch.current) setNotice({text: errText(reason), error: true});
@@ -437,92 +433,11 @@ function App() {
     }
   }
 
-  async function saveTeamConfig(input: TeamConfigInput) {
-    const started = epoch.current;
-    try {
-      const result = await perform('team-save', () => invoke<TeamView>('save_team_config', {input}));
-      if (!result || started !== epoch.current) return;
-      applyTeam(result);
-      refreshSnapshot();
-      setNotice({text: result.enabled ? '团队同步设置已保存。' : '已关闭团队同步。'});
-      return result;
-    } catch (reason) {
-      if (started === epoch.current) setNotice({text: errText(reason), error: true});
-    }
-  }
-
-  async function testTeamConnection(input: TeamTestInput) {
-    const started = epoch.current;
-    try {
-      return await perform('team-test', () => invoke<TeamTestResult>('test_team_connection', {input: {
-        serverUrl: input.serverUrl, teamId: input.teamId, token: input.token,
-      }}));
-    } catch (reason) {
-      if (started === epoch.current) setNotice({text: '连接测试失败：' + errText(reason), error: true});
-    }
-  }
-
-  function syncTeamAndWait() {
-    return invoke<TeamView>('sync_team_now', {wait: true});
-  }
-
-  function syncTeam() {
-    void run<TeamView>('team-sync', syncTeamAndWait, result => {
-      applyTeam(result);
-      setNotice({text: '团队同步完成。'});
-    });
-  }
-
-  function resolveTeamConflict(conflict: TeamConflict, choice: 'team' | 'local') {
-    const {localId: id, remoteId, remoteRevision} = conflict;
-    void run<TeamView>('team-conflict', () => invoke('resolve_team_conflict', {id, remoteId, remoteRevision, choice}), result => {
-      applyTeam(result);
-      refreshSnapshot();
-      setNotice({text: choice === 'team' ? '已采用团队版本，并更新本地账号。' : '已排队上传本地版本。'});
-    });
-  }
-
-  async function updateTeamDisplayName(name: string) {
-    const started = epoch.current;
-    try {
-      const result = await perform('team-display-name', () => invoke<TeamView>('update_team_display_name', {name}));
-      if (!result || started !== epoch.current) return;
-      applyTeam(result);
-      setNotice({text: '团队显示名已更新。'});
-      return result;
-    } catch (reason) {
-      if (started === epoch.current) setNotice({text: errText(reason), error: true});
-    }
-  }
-
-  function deleteTeamAccount(remoteId: string) {
-    void run<TeamView>('team-delete-account', () => invoke('delete_team_account', {remoteId}), result => {
-      applyTeam(result);
-      refreshSnapshot();
-      setNotice({text: '已从团队删除共享记录。'});
-    });
-  }
-
-  function setTeamExclusion(id: string, excluded: boolean) {
-    void run<TeamView>('team-exclusion', () => invoke('set_team_exclusion', {id, excluded}), result => {
-      applyTeam(result);
-      refreshSnapshot();
-      setNotice({text: excluded ? '已从团队同步中排除此账号。' : '已恢复共享此账号。'});
-    });
-  }
-
-  useEffect(() => {
-    if (!current?.team.enabled) return;
-    const resume = () => { void invoke('sync_team_now').catch(() => {}); };
-    window.addEventListener('online', resume);
-    return () => window.removeEventListener('online', resume);
-  }, [current?.team.enabled]);
-
   const refreshDue = useRef(() => {});
   refreshDue.current = () => {
     if (!refreshMinutes) return;
     const now = seconds();
-    const due = (localBook?.accounts ?? []).filter(row => {
+    const due = (current?.accounts ?? []).filter(row => {
       if (refreshAccounts && !refreshAccounts.includes(row.id)) return false;
       if (!row.linkProfile || row.pendingDisconnect || isManuallyUnavailable(row)) return false;
       const observation = row.observed;
@@ -556,64 +471,33 @@ function App() {
     if (!current || (page !== 'accounts' && page !== 'review')) return [];
     const needle = query.trim().toLocaleLowerCase();
     const rows = (page === 'review' ? attention : current.accounts).filter(row => {
+      if(page==='accounts'&&origin!=='all'&&(origin==='team'?originOf(row)==='personal':origin!==originOf(row)))return false;
       const group = planGroup(row);
       const status = effectiveStatus(row, quotaNow).kind;
       if ((plan && plan !== group) || (detailed.planGroups && !detailed.planGroups.includes(group))) return false;
       if ((availability && availability !== status) || (detailed.statuses && !detailed.statuses.includes(status))) return false;
-      if ((rebind && rebind !== row.rebind) || (detailed.rebinds && !detailed.rebinds.includes(row.rebind))) return false;
+      if (detailed.rebinds && !detailed.rebinds.includes(row.rebind)) return false;
       if (detailed.tags && !(row.tags.length ? row.tags.some(tag => detailed.tags?.includes(tag)) : detailed.tags.includes(''))) return false;
       if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
-      return !needle || [row.number, row.email, row.previousEmail, row.notes, ...row.tags,
-        row.teamMeta ? 'GPT-'+String(row.teamMeta.number).padStart(3,'0') : '', row.teamMeta?.tag ?? '', row.team?.owner ?? '', row.teamUsage?.label ?? '', row.teamUsage?.detail ?? '', row.teamReport?.sourceUser ?? '']
+      return !needle || [labelOf(row)+' '+row.number, row.email, row.previousEmail, row.notes, ...row.tags]
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
     if (current.manualOrder) return rows;
     return rows.sort((a, b) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true}) * (descending ? -1 : 1));
-  }, [current, attention, page, query, plan, availability, rebind, detailed, descending, quotaNow]);
+  }, [current, attention, page, query, plan, availability, detailed, descending, quotaNow, origin]);
 
   const displayRows = page === 'review' && lane !== 'all'
     ? matchingRows.filter(row => reviewLane(row) === lane)
-    : page === 'accounts' && hubFavOnly
-      ? matchingRows.filter(row => favorites.isAccountFav(row))
-      : matchingRows;
-  const rowGroups: {key: string; label: string | null; pillClass: string; rows: Account[]; expanded: boolean; isMark: boolean}[] =
-    page === 'accounts'
-      ? hubGroupBy === 'mark'
-        ? [
-            {
-              key: 'fav',
-              label: '喜爱账号',
-              pillClass: 'mark-fav',
-              rows: displayRows.filter(row => favorites.isAccountFav(row)),
-              expanded: !collapsedMarks.has('fav'),
-              isMark: true,
-            },
-            {
-              key: 'unmarked',
-              label: '未标记账号',
-              pillClass: 'mark-unmarked',
-              rows: displayRows.filter(row => !favorites.isAccountFav(row) && !row.teamMeta?.tag?.trim()),
-              expanded: !collapsedMarks.has('unmarked'),
-              isMark: true,
-            },
-            {
-              key: 'tagged',
-              label: '团队标记账号',
-              pillClass: 'mark-tagged',
-              rows: displayRows.filter(row => !favorites.isAccountFav(row) && !!row.teamMeta?.tag?.trim()),
-              expanded: !collapsedMarks.has('tagged'),
-              isMark: true,
-            },
-          ].filter(group => group.rows.length)
-        : planOrder.map(plan => ({
+    : matchingRows;
+  const rowGroups = page === 'accounts'
+    ? planOrder.map(plan => ({
             key: plan,
             label: plans[plan],
             pillClass: `plan-${plan}`,
             rows: displayRows.filter(row => planGroup(row) === plan),
             expanded: !collapsedPlans.has(plan),
-            isMark: false,
           })).filter(group => group.rows.length)
-      : [{key: 'review', label: null, pillClass: '', rows: displayRows, expanded: true, isMark: false}];
+      : [{key: 'review', label: null, pillClass: '', rows: displayRows, expanded: true}];
   const visibleRows = rowGroups.flatMap(({rows, expanded}) => expanded ? rows : []);
   const visibleRowIdSet = useMemo(() => new Set(visibleRows.map(row => row.id)), [visibleRows]);
   useEffect(() => {
@@ -631,7 +515,7 @@ function App() {
   const receiptOpen = receiptId && visibleRows.some(row => row.id === receiptId);
   const selectedShown = visibleRows.filter(row => selected.has(row.id)).length;
   const allChecked = visibleRows.length > 0 && selectedShown === visibleRows.length;
-  useEffect(() => { if (selectAll.current) selectAll.current.indeterminate = selectedShown > 0 && !allChecked; }, [selectedShown, allChecked, hubSource, page]);
+  useEffect(() => { if (selectAll.current) selectAll.current.indeterminate = selectedShown > 0 && !allChecked; }, [selectedShown, allChecked, page]);
 
   function toggle(id: string) {
     setSelected(previous => {
@@ -661,36 +545,27 @@ function App() {
     }
   }
 
-  function toggleGroup(key: string, expanded: boolean, isMark: boolean) {
-    if (isMark) {
-      setCollapsedMarks(previous => {
-        const next = new Set(previous);
-        if (expanded) next.add(key); else next.delete(key);
-        return next;
-      });
-      if (expanded && selected.size) {
-        const groupIds = new Set(rowGroups.find(g => g.key === key && g.isMark)?.rows.map(row => row.id) ?? []);
-        setSelected(previous => new Set([...previous].filter(id => !groupIds.has(id))));
-      }
-      return;
-    }
-    togglePlan(key as Plan, expanded);
-  }
-
   const hasDetailedFilters = Object.values(detailed).some(values => values !== null);
-  const hasFilters = !!(query.trim() || plan || availability || rebind || hasDetailedFilters || (page === 'review' && lane !== 'all') || (page === 'accounts' && hubFavOnly));
-  const orderable = page === 'accounts' && hubGroupBy === 'plan' && !hasFilters && rowGroups.some(group => group.expanded && group.rows.length >= 2);
-  const canReorder = orderable && !busy;
+  const hasFilters = !!(query.trim() || plan || availability || hasDetailedFilters || (page === 'review' && lane !== 'all') || (page === 'accounts' && origin!=='all'));
+  const canReorder = page === 'accounts' && !busy;
   function reorder(id: string, target: {id: string; after: boolean}) {
-    if (!canReorder || id === target.id || !rowGroups.some(({rows}) =>
-      rows.some(row => row.id === id) && rows.some(row => row.id === target.id))) return;
-    const ids = displayRows.map(row => row.id);
+    if (!canReorder || id === target.id) return;
+    const group = rowGroups.find(g => g.expanded && g.rows.some(row => row.id === id));
+    if (!group || !group.rows.some(row => row.id === target.id)) return;
+    const ids = group.rows.map(row => row.id);
+    const slots = new Set(ids);
     ids.splice(ids.indexOf(id), 1);
     const destination = ids.indexOf(target.id);
     if (destination < 0) return;
     ids.splice(destination + (target.after ? 1 : 0), 0, id);
-    if (ids.every((key, index) => key === displayRows[index].id)) return;
-    void run('reorder', () => invoke<Snapshot>('reorder_accounts', {ids}), applySnapshot);
+    if (ids.every((key, index) => key === group.rows[index].id)) return;
+    // Replace only the visible slots of the dragged plan. Hidden
+    // and other-plan accounts keep their positions in the full local order.
+    const full = current?.manualOrder ? accounts : [...accounts].sort((a,b) =>
+      a.number.localeCompare(b.number, 'zh-CN', {numeric:true}) * (descending ? -1 : 1));
+    let index = 0;
+    const order = full.map(row => slots.has(row.id) ? ids[index++] : row.id);
+    void run('reorder', () => invoke<Snapshot>('reorder_accounts', {ids:order}), applySnapshot);
   }
   const {hold, drag, preview: dragPreview, blocksClick} = useRowReorder(canReorder, reorder);
 
@@ -766,44 +641,15 @@ function App() {
     return () => { active = false; window.clearTimeout(timer); };
   }, [loginId]);
 
-  function switchTeamAccount(selection: TeamSwitch) {
-    if (busyRef.current) return;
-    setNotice(null);
-    void run('switch-desktop', () => invoke('switch_team_desktop_account', {...selection, vaultGeneration: current?.vaultGeneration}), () => {
-      localLogin.markSwitched();
-      refreshSnapshot();
-      setNotice({text:'已核对 Codex 桌面客户端的团队账号。'});
-    });
-  }
-
-  function reportSelection(account: Account) {
-    if (!current?.team.enabled || !current.team.shareUsage) return;
-    const started = epoch.current;
-    // Reporting is advisory. A timeout or an older server must never block local sign-in.
-    void invoke('mark_team_usage', {id: account.id}).catch(error => {
-      if (started === epoch.current) setNotice({text: '登录不受影响。' + errText(error), error: true});
-    });
-  }
-
-  function connect(account: Account, automatic: boolean, confirmed = false) {
+  function connect(account: Account, automatic: boolean) {
     if (isManuallyUnavailable(account)) return;
     if (!installReady) { setNotice({text: '请先在设置中选择 Codex CLI。', error: true}); return; }
     if (busyRef.current) return;
-    if (!confirmed && account.teamUsage?.others) {
-      setConfirmation(automatic ? 'connect-auto' : 'connect-manual');
-      return;
-    }
     const attempt = crypto.randomUUID();
     setLogin({attempt, account: account.id, automatic, stage: null});
     void run('connect', () => invoke<Changed & {cancelled: boolean}>('connect_codex', {
       id: account.id, attempt, privateWindow: automatic ? true : privateWindow, automatic,
     }), result => {
-      if (!result.cancelled && result.snapshot.phase === 'unlocked') {
-        const bound = result.snapshot.accounts.find(row => row.id === account.id);
-        if (bound?.linkProfile && bound.observed?.state === 'connected' && !bound.observed.identityUnverified) {
-          reportSelection(bound);
-        }
-      }
       setQuotaNow(seconds());
       updateChanged(result, result.cancelled ? '已取消 Codex 登录。' : '已绑定 Codex 账号，请查看额度与连接状态。');
     }).finally(() => {setLogin(current => current?.attempt === attempt ? null : current);});
@@ -872,7 +718,6 @@ function App() {
       void run('switch-desktop', () => invoke('switch_desktop_account', {
         id: account.id, vaultGeneration: data.vaultGeneration, editVersion: account.editVersion, tasksConfirmed,
       }), () => {
-        reportSelection(account);
         localLogin.markSwitched();
         setNotice({text: '桌面邮箱已核对。工作区授权待手动检测，旧会话能否继续尚未确认。'});
       });
@@ -884,7 +729,7 @@ function App() {
   </div>;
   const restoreModal = confirmation === 'restore' && <Modal title="恢复加密备份" close={() => { setConfirmation(null); setBackupPassword(''); }}>
     <form onSubmit={restore}>
-      <div className="modal-body small-modal-body"><p>{current ? '恢复会替换当前台账。请输入备份创建时使用的主密码，然后选择备份文件。' : '输入备份创建时使用的主密码，然后选择备份文件。'}</p>
+      <div className="modal-body small-modal-body"><p>{current ? '账号资料和设置会按备份恢复。消费账本按请求合并去重，保留本机已有记录。旧版备份不影响本机账本。请输入备份主密码。' : '输入备份创建时使用的主密码，然后选择备份文件。'}</p>
         <label className="field"><span>备份主密码</span><input autoFocus type="password" required maxLength={1024} autoComplete="off"
           value={backupPassword} onChange={event => setBackupPassword(event.target.value)}/></label>
       </div><div className="modal-footer"><Button onClick={() => { setConfirmation(null); setBackupPassword(''); }}>取消</Button><Button type="submit" kind="primary">选择备份文件</Button></div>
@@ -903,14 +748,19 @@ function App() {
     trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}
     {update.installing && <UpdateInProgress/>}</NoticeContext.Provider>;
 
+  const hubCount=accounts.length;
   const countAvailable = accounts.filter(row => effectiveStatus(row, quotaNow).kind === 'available').length;
   const countPaid = accounts.filter(row => ['go', 'plus', 'team', 'business', 'pro', 'pro100', 'pro200', 'pro500', 'enterprise', 'edu'].includes(planGroup(row))).length;
   let nextNumber = 1;
-  while (accounts.some(row => row.number.toUpperCase() === 'GPT-' + String(nextNumber).padStart(3, '0'))) nextNumber += 1;
+  const reserved=new Set(accounts.map(row=>{
+    const shared=current.devices?.accounts?.[row.id];
+    return (shared?shared.personalNumber:row.number)?.toUpperCase();
+  }));
+  while (reserved.has('GPT-' + String(nextNumber).padStart(3, '0'))) nextNumber += 1;
   const suggested = 'GPT-' + String(nextNumber).padStart(3, '0');
 
   const stats = [
-    {label: '全部账号', count: accounts.length, icon: Users, tone: 'green', action: () => go('accounts', defaultQuickFilters)},
+    {label: '全部账号', count: hubCount, icon: Users, tone: 'green', action: () => go('accounts', defaultQuickFilters)},
     {label: '可用账号', count: countAvailable, icon: ShieldCheck, tone: 'green', action: () => go('accounts', {...defaultQuickFilters, availability: 'available'})},
     {label: '付费套餐', count: countPaid, icon: KeyRound, tone: 'blue'},
     {label: '待复核', count: attention.length, icon: Hourglass, tone: 'gold', action: () => go('review')},
@@ -920,7 +770,7 @@ function App() {
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
-        {Object.entries({监控:['pool'],账号管理:['accounts','review','value'],团队协作:['team','teamSettings'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
+        {Object.entries({监控:['pool'],账号管理:['accounts','review','value','health'],团队空间:['team','teamSettings'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
           <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
           aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
           <Icon size={16}/><span>{strings[destination].title}</span>
@@ -934,9 +784,10 @@ function App() {
     <div className="workspace">
       {!desktop && <>{updateAction}</>}
       <main key={page} className="main-content" data-page={page}>
-        {page === 'accounts' && <header className="account-directory"><h1>账号枢纽</h1>
+        {page === 'accounts' && <header className="page-header account-directory"><h1>账号枢纽</h1>
           <div className="page-actions"><Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
-            <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button></div>
+            <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
+            {current.devices?.enabled&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
           <section aria-label="账号概览" className="stats-grid">
           {stats.map(({label, count, icon: Icon, tone, action}) => {
             const contents = <><div className={`stat-icon stat-${tone}`}><Icon size={18} strokeWidth={1.9}/></div>
@@ -948,10 +799,11 @@ function App() {
         </header>}
         {page === 'review' && <ReviewDesk rows={displayRows} candidates={matchingRows} lane={lane}
           change={next => {setLane(next); setSelected(new Set());}} open={setActiveId}/>}
-        {page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={refreshing}
-          refreshDisabled={(!totalLinked && !current.team.enabled) || !!busy || refreshing} onRefresh={() => void refresh()} onOpen={setActiveId}/>
+        {page === 'health' ? <Suspense fallback={<p>正在载入历史记录…</p>}><HistoryView key={current.vaultGeneration} accounts={accounts} generation={current.vaultGeneration}/></Suspense>
+        : page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={refreshing}
+          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} onOpen={setActiveId}/>
         : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={refreshing} feed={priceFeed}
-          refreshDisabled={(!totalLinked && !current.team.enabled) || !!busy || refreshing} onRefresh={() => void refresh()} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
+          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
         : page === 'usage' ? <UsageView book={current} busy={busy} cache={usageCache.reports} connected={!!usageKey}
           addSource={(account, useDefault) => run<Snapshot | null>('add-usage-source', () => invoke('add_usage_source', {account, useDefault}), result => {
             if (result) applySnapshot(result);
@@ -959,23 +811,8 @@ function App() {
           assignSource={(id, account) => run<Snapshot>('assign-usage-source', () => invoke('assign_usage_source', {id, account}), applySnapshot)}
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
-        : page === 'team' ? <TeamPage switchAccount={switchTeamAccount} view={current.team} accounts={accounts} now={quotaNow} busy={busy} refresh={syncTeam}
-          test={testTeamConnection} openSettings={() => go('teamSettings')} resolveConflict={resolveTeamConflict}
-          deleteAccount={deleteTeamAccount} isFav={favorites.isTeamFav} toggleFav={favorites.toggleTeamFav}
-          changed={refreshSnapshot} joined={()=>{refreshSnapshot();setNotice({text:'已加入团队，正在同步团队状态。'});}}/>
-        : page === 'teamSettings' ? <div className="settings-view team-preferences">
-          <header className="crew-heading"><h1>团队设置</h1><Button onClick={() => go('team')}>返回团队</Button></header>
-          <div className="preferences-body">
-            {current.team.enabled && current.team.configured && current.team.workspace &&
-              <WorkspacePanel settings key={current.team.teamId} switchAccount={switchTeamAccount} switchBusy={!!busy}
-                team={current.team} accounts={accounts} now={quotaNow} changed={refreshSnapshot}/>}
-            <TeamSettingsCard key={`${current.team.enabled}-${current.team.configured}-${current.team.keyVersion}`} view={current.team} accounts={accounts} busy={busy}
-              save={saveTeamConfig} test={testTeamConnection} setExclusion={setTeamExclusion}
-              setUsageLink={(id, remoteId) => void run<TeamView>('team-link', () => invoke('set_team_usage_link', {id, remoteId}), applyTeam)}
-              updateDisplayName={updateTeamDisplayName}/>
-            <TeamDangerZone team={current.team} changed={refreshSnapshot}/>
-          </div>
-        </div>
+        : page === 'team' || page==='teamSettings' ? <DeviceDesk key={current.vaultGeneration+'-'+page} book={current} settings={page==='teamSettings'}
+          sync={deviceSync} open={next=>go(next)} publishLocal={publishLocal}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           theme={theme} setTheme={setTheme}
@@ -987,76 +824,40 @@ function App() {
             applySnapshot(result); setNotice({text: trusted ? '已信任此设备。' : '已撤销此设备的信任。'});
           })}
           exportBackup={() => void run('export', () => invoke<boolean>('export_backup'), result => {
-            if (result) setNotice({text: `已导出加密备份。手动状态已校验 · ${manualStatusSummary(current.accounts)}`});
+            if (result) setNotice({text: `已导出账号和消费账本。手动状态已校验 · ${manualStatusSummary(current.accounts)}`});
           })}
           restore={() => setConfirmation('restore')}/> : (() => {
-          const teamReady = !!(current.team.enabled && current.team.workspace);
-          const activeSource = page === 'accounts' && teamReady ? hubSource : 'personal';
-          const teamAll = teamReady ? current.team.accounts.filter(r => current.team.workspace?.directory[r.remoteId]) : [];
-          const teamNeedle = query.trim().toLowerCase();
-          const filteredTeamCount = teamAll.filter(r => {
-            if (hubFavOnly && !favorites.isTeamFav(r.remoteId)) return false;
-            if (!teamNeedle) return true;
-            const d = current.team.workspace?.directory[r.remoteId];
-            const numLabel = d ? 'gpt-' + String(d.number).padStart(3, '0') : '';
-            const ownerName = d?.assignee ? current.team.workspace?.members.find(m => m.id === d.assignee)?.name ?? '' : '';
-            return [r.owner, numLabel, r.label, r.plan, d?.tag ?? '', ownerName].some(s => s.toLowerCase().includes(teamNeedle));
-          }).length;
-          const activeTeamCount = hubTeamShown ?? filteredTeamCount;
-          const headingCount = page === 'accounts' && activeSource === 'team' ? activeTeamCount : displayRows.length;
+          const headingCount = displayRows.length;
           return <section className="table-card account-hub" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
           <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{headingCount}</span></h2>
-            {page === 'accounts' && <p>{activeSource === 'team' ? '仅显示团队同步账号（虚拟视图，不写入本地个人库）。' : hubGroupBy === 'mark' ? '当前按标记状态分组：喜爱账号 → 未标记账号 → 团队标记账号。' : hasFilters ? '清除筛选后可拖动排序。' : '长按账号行可在同一套餐内排序。'}</p>}</div>
-            <Button onClick={() => refresh()} disabled={(!totalLinked && !current.team.enabled) || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
-              {refreshing ? '检查中…' : current.team.enabled ? '刷新团队' : '刷新 Codex'}</Button></header>
+            {page === 'accounts' && <p>{report ? <>{report.summary}<button type="button" className="report-link" onClick={()=>{setNotice(null);setShowReport(true);}}>查看结果<ChevronRight size={13}/></button></>
+              : refreshing ? '正在逐个核对托管 Codex 的额度…' : '拖动把手可在同套餐内排序，筛选外的账号保持原位。'}</p>}</div>
+            <Button onClick={() => refresh()} disabled={!totalLinked || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
+              {refreshing ? '检查中…' : '刷新 Codex'}</Button></header>
           <div className="toolbar account-toolbar">
-            {page === 'accounts' && activeSource !== 'team' && <div className="view-switch" role="group" aria-label="账号布局">
+            {page === 'accounts' && <div className="view-switch" role="group" aria-label="账号布局">
               <button type="button" aria-label="卡片视图" title="卡片视图" aria-pressed={cardView} onClick={() => setCardView(true)}><PanelsTopLeft size={16}/></button>
               <button type="button" aria-label="表格视图" title="表格视图" aria-pressed={!cardView} onClick={() => setCardView(false)}><Table2 size={16}/></button>
             </div>}
             <div className="search-box"><Search size={17}/><input ref={search} aria-label="搜索账号" placeholder="搜索邮箱、编号或标签" value={query}
               onChange={event => updateQuickFilters({query: event.target.value})}/>{query ? <button type="button" aria-label="清空搜索" onClick={() => updateQuickFilters({query: ''})}><X size={15}/></button>
                 : <kbd>Ctrl F</kbd>}</div>
-            {activeSource !== 'team' && <>
+              {page==='accounts' && <label className={'filter-select source-filter'+(origin==='all'?'':' filter-active')}>
+                <span className="sr-only">账号来源</span>
+                <select aria-label="账号来源" value={origin} onChange={e=>{setOrigin(e.target.value);setSelected(new Set());}}>
+                  <option value="all">全部来源</option><option value="personal">仅本地</option>
+                  {current.devices?.enabled&&<><option value="team">全部团队账号</option>
+                  {Array.from(deviceLabels,([id,name])=>id!=='personal'&&<option key={id} value={id}>{name}{id===current.devices?.device?' · 本机管理':''}</option>)}</>}
+                </select><ChevronDown size={13}/></label>}
               <Filter label="套餐" value={plan} onChange={plan => updateQuickFilters({plan})} options={plans}/>
               <Filter label="状态" value={availability} onChange={availability => updateQuickFilters({availability})} options={statusFilterLabels}/>
-              <Filter label="改绑" value={rebind} onChange={rebind => updateQuickFilters({rebind})} options={rebindLabels}/>
               <DetailedFilterPanel key={page} filters={savedFilters[filterPage]} tags={tags} active={hasDetailedFilters}
                 onOpen={() => setAccountPreset(false)} onChange={changeDetailedFilters}/>
               {page === 'accounts' && <label className="filter-select order-control"><span className="sr-only">排序方式</span>
                 <select aria-label="排序方式" disabled={!!busy} value={current.manualOrder ? 'manual' : 'number'} onChange={event => setOrder(event.target.value === 'manual')}>
                   <option value="number">按账号编号</option><option value="manual" disabled={!current.hasCustomOrder}>自定义顺序</option>
                 </select><ChevronDown size={13}/></label>}
-            </>}
           </div>
-          {page === 'accounts' && (() => {
-            const linkedIds = new Set(accounts.map(a => a.team?.remoteId ?? a.teamUsageId));
-            const teamFavCount = activeSource === 'personal'
-              ? 0
-              : teamAll.filter(r => (activeSource === 'team' || !linkedIds.has(r.remoteId)) && favorites.isTeamFav(r.remoteId)).length;
-            const localFavCount = activeSource === 'team' ? 0 : accounts.filter(row => favorites.isAccountFav(row)).length;
-            const totalFavCount = localFavCount + teamFavCount;
-            return <div className="hub-scope-bar">
-              <div className="hub-scope-group">
-                {teamReady && <div className="hub-seg" role="group" aria-label="账号来源">
-                  <button type="button" aria-pressed={hubSource === 'all'} onClick={() => setHubSource('all')}>全部</button>
-                  <button type="button" aria-pressed={hubSource === 'personal'} onClick={() => setHubSource('personal')}>仅个人库</button>
-                  <button type="button" aria-pressed={hubSource === 'team'} onClick={() => setHubSource('team')}>仅团队账号</button>
-                </div>}
-                <button type="button" className="crew-pill-btn fav-pill" aria-pressed={hubFavOnly}
-                  onClick={() => setHubFavOnly(prev => !prev)}>
-                  <Star size={12} fill={hubFavOnly ? 'currentColor' : 'none'}/> 仅喜爱 {totalFavCount}
-                </button>
-              </div>
-              <div className="hub-seg" role="group" aria-label="分类方式">
-                <button type="button" aria-pressed={hubGroupBy === 'plan'} onClick={() => setHubGroupBy('plan')}>按套餐分类</button>
-                <button type="button" aria-pressed={hubGroupBy === 'mark'} onClick={() => setHubGroupBy('mark')}>按标记状态</button>
-              </div>
-            </div>;
-          })()}
-          {page==='accounts' && current.team.enabled && current.team.workspace && hubSource !== 'personal' &&
-            <WorkspacePanel switchAccount={switchTeamAccount} switchBusy={!!busy} key={current.team.teamId} team={current.team} accounts={accounts} now={quotaNow} changed={refreshSnapshot} deleteAccount={deleteTeamAccount} syncTeam={syncTeam} syncing={busy === 'team-sync' || refreshing} isFav={favorites.isTeamFav} toggleFav={favorites.toggleTeamFav} favOnly={hubFavOnly} showAllTeam={hubSource === 'team'} groupByMark={hubGroupBy === 'mark'} onHubCountChange={setHubTeamShown} hub query={query}/>}
-          {(page !== 'accounts' || !(current.team.enabled && current.team.workspace && hubSource === 'team')) && <>
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
@@ -1068,11 +869,11 @@ function App() {
               <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th>
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
-            {rowGroups.map(({key, label, pillClass, rows, expanded, isMark}) => <tbody key={key} aria-label={label ?? undefined}
+            {rowGroups.map(({key, label, pillClass, rows, expanded}) => <tbody key={key} aria-label={label ?? undefined}
               data-slots={expanded ? Math.min(3, rows.length) : 1}
               className={drag ? 'dragging-rows' : ''}>
               {label && <tr className="account-plan-heading"><th scope="rowgroup" colSpan={8}>
-                <button type="button" className="account-plan-toggle" aria-expanded={expanded} onClick={() => toggleGroup(key, expanded, isMark)}>
+                <button type="button" className="account-plan-toggle" aria-expanded={expanded} onClick={() => togglePlan(key as Plan, expanded)}>
                   <span className={`pill ${pillClass}`}>{label}</span>
                   <span className="account-plan-count">{rows.length} 个账号</span>
                   <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
@@ -1084,27 +885,21 @@ function App() {
                 drag?.target?.id === row.id && drag.from !== row.id ? drag.target.after ? 'drop-after' : 'drop-before' : ''].join(' ')}>
               <td className="check-col"><input type="checkbox" aria-label={`选择 ${row.number}`} checked={selected.has(row.id)} onChange={() => toggle(row.id)}/></td>
               <td className="identity-col"><div className="identity-actions">
-                {orderable && rows.length > 1 && <button type="button" className="drag-grip" aria-disabled={!canReorder} title="长按拖动，或使用上下方向键" aria-label={`移动 ${row.number}`}
+                {page==='accounts' && <button type="button" className="drag-grip" aria-disabled={!canReorder || rows.length<2}
+                  title={rows.length<2?'当前套餐只显示一个账号，暂无可交换的位置':'拖动可在同套餐内排序，也可使用上下方向键'} aria-label={`移动 ${row.number}`}
                   onKeyDown={event => {
                     const offset = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
                     const target = rows[index + offset];
                     if (offset && target) { event.preventDefault(); reorder(row.id, {id: target.id, after: offset > 0}); }
-                  }}><GripVertical size={15}/></button>}
-                <button type="button" className={'fav-star-btn' + (favorites.isAccountFav(row) ? ' active' : '')}
-                  aria-label={(favorites.isAccountFav(row) ? '取消喜爱 ' : '标记喜爱 ') + row.number}
-                  aria-pressed={favorites.isAccountFav(row)}
-                  title={favorites.isAccountFav(row) ? '取消喜爱' : '标记喜爱'}
-                  onClick={() => favorites.toggleAccountFav(row)}>
-                  <Star size={14} fill={favorites.isAccountFav(row) ? 'currentColor' : 'none'}/>
-                </button>
+                  }}><GripVertical size={18} strokeWidth={2.6}/></button>}
                 <button type="button" className="identity-button" title={`查看 ${row.email} 的用量收据`} aria-haspopup="dialog"
                   onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
                 <AccountAvatar account={row}/>
-                <span className="table-id"><strong>{row.email}</strong><small>{row.number}
+                <span className="table-id"><strong>{row.email}</strong><small>{page==='accounts'?<span className={"account-number "+(row.deviceName?"team-number":"personal-number")} title={labelOf(row)}>{labelOf(row)} {row.number}</span>:row.number}
                   <LocalLoginBadge account={row}/>
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
                   {row.tags[0] ? ' · ' + row.tags[0] : ''}</small>
-                  <HubTeamInfo account={row}/></span></button></div></td>
+                  </span></button></div></td>
               <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
               <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
               {page === 'review' ? <td><div className="review-action">
@@ -1113,25 +908,24 @@ function App() {
               </div></td> : <td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/></td>}
               <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>)}</tbody>)}
           </table></div>
-          {!displayRows.length && <div className="empty"><div className="section-icon">{hasFilters ? <Search size={22}/> : <BookOpen size={22}/>}</div>
+          {!headingCount && <div className="empty"><div className="section-icon">{hasFilters ? <Search size={22}/> : <BookOpen size={22}/>}</div>
             <h3>{hasFilters ? '没有符合筛选的账号' : page === 'review' ? '目前没有待复核的账号' : '还没有账号记录'}</h3>
             {!hasFilters && (page === 'accounts'
               ? <Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
               : <Button onClick={() => go('accounts', defaultQuickFilters)}>查看全部账号</Button>)}</div>}
-          </>}
           <footer className="table-footer">
-            {page === 'accounts' && activeSource === 'team'
-              ? <><span>显示 {activeTeamCount} / {teamAll.length} 条</span><span><Users size={14}/> 虚拟视图</span></>
-              : <><span>显示 {visibleRows.length} / {page === 'review' ? attention.length : accounts.length} 条</span><span><ShieldCheck size={14}/> 本地存储</span></>}
+            <span>显示 {visibleRows.length} / {page === 'review' ? attention.length : hubCount} 条</span><span><ShieldCheck size={14}/> {current.devices?.enabled?'加密同步':'本地存储'}</span>
           </footer>
         </section>; })()}
       </main>
     </div>
 
+    {report && showReport && current && <RefreshResults report={report} visible={visibleRowIdSet}
+      teamNumbers={new Map(accounts.filter(a=>a.deviceName).map(a=>[a.id,labelOf(a)+' '+a.number]))} close={()=>setShowReport(false)}/>}
     {drag && <div className="row-drag-preview" ref={dragPreview} aria-hidden="true"><GripVertical size={15}/>
       <strong>{accounts.find(row=>row.id===drag.from)?.number}</strong></div>}
     {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
-      cache={usageCache.receipts} connected={!!usageKey}/>}
+      ledger={ledger} connected={!!usageKey}/>}
     {active && editing === null && !confirmation && <Detail key={active.id} account={active} autoRefresh={refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
       remove={() => setConfirmation('remove')} copy={kind => void copy(active.id, kind)}
@@ -1143,8 +937,7 @@ function App() {
       loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
       refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
-      teamExcluded={(current.team?.excluded ?? []).includes(active.id)}
-      setTeamExclusion={excluded => setTeamExclusion(active.id, excluded)}/>}
+      />}
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
       inspect={input => quickImport(input, false)} commit={(input, options) => quickImport(input, true, options)}
       updateBatch={updateImportBatch}/>}
@@ -1157,13 +950,6 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : active.pendingDisconnect ? '仅清理本地关联' : '断开连接'}</Button></div>
     </Modal>}
-    {(confirmation === 'connect-auto' || confirmation === 'connect-manual') && active &&
-      <Modal title="确认登录" close={() => setConfirmation(null)}>
-        <div className="modal-body small-modal-body"><UsageWarning account={active}/>
-          <strong className="confirm-email">{active.email}</strong></div>
-        <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
-          <Button kind="primary" onClick={() => {setConfirmation(null); connect(active, confirmation === 'connect-auto', true);}}>继续登录</Button></div>
-      </Modal>}
     {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id + switchTarget.editVersion}
       target={switchTarget} dismiss={dismissSwitch} confirm={confirmAction}/>}
     {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
@@ -1180,7 +966,6 @@ function SwitchPrompt({target, dismiss, confirm}: {target: Account; dismiss: () 
     <div className="modal-body small-modal-body">
       <p>将退出当前桌面账号，并用无痕窗口登录下方账号。换号可能中断任务，旧会话也可能需要重新核验授权。</p>
       <strong className="confirm-email">{target.email}</strong>
-      <UsageWarning account={target}/>
       {blocked ? <p role="alert">{blocked}</p> : <>
         <p role="status">无法确认全部任务状态。请检查 Codex 的其他会话与后台任务。</p>
         <label className="checkbox-text"><input type="checkbox" checked={checked} onChange={e => setChecked(e.target.checked)}/>

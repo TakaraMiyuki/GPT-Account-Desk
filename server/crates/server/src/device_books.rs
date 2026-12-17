@@ -1,0 +1,561 @@
+use crate::{auth::hash_token, error::ApiError, state::AppState};
+use account_desk_protocol::now_seconds;
+use axum::{extract::State, http::HeaderMap, Json};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+type Registry = BTreeMap<String, [String; 2]>;
+#[derive(Default, serde::Serialize, Deserialize)]
+struct Claim {
+    steward: Option<String>,
+    pending: BTreeSet<String>,
+    #[serde(default)]
+    approved: BTreeSet<String>,
+    #[serde(default)]
+    history: Vec<Value>,
+    #[serde(default)]
+    introduced: Option<i64>,
+    #[serde(default)]
+    merged: BTreeSet<String>,
+}
+impl Claim {
+    fn log(&mut self, at: i64, kind: &str, actor: &str, target: Option<&str>) {
+        self.history
+            .push(json!({"at":at,"kind":kind,"actor":actor,"target":target}));
+        if self.history.len() > 64 {
+            self.history.remove(0);
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolution {
+    group: String,
+    keep: String,
+    manager: String,
+    receipt: Option<String>,
+}
+fn contains(reg: &Registry, tag: &str) -> bool {
+    reg.values().any(|p| p[1] == tag)
+}
+type Claims = BTreeMap<String, Claim>;
+fn duplicate(reg: &Registry, tag: &str) -> bool {
+    reg.values().filter(|pair| pair[1] == tag).take(2).count() == 2
+}
+fn check_end(end: Option<i64>, now: i64) -> Result<(), ApiError> {
+    if end.is_some_and(|e| e <= now || e > 253402300799) {
+        return Err(ApiError::bad_request("合同到期时间无效。"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Request {
+    Create {
+        setup: String,
+        name: String,
+    },
+    Join {
+        ticket: String,
+        name: String,
+    },
+    Pair {
+        ticket: String,
+        wrapped: String,
+        end: Option<i64>,
+    },
+    Cancel,
+    Leave,
+    Access {
+        id: String,
+        end: Option<i64>,
+    },
+    Claim {
+        group: String,
+    },
+    Retract {
+        group: String,
+    },
+    Review {
+        group: String,
+        id: String,
+        approve: bool,
+    },
+    Remove {
+        id: String,
+    },
+    Rename {
+        name: String,
+    },
+    Sync {
+        version: i64,
+        payload: Option<String>,
+        registry: Option<Registry>,
+        resolve: Option<Resolution>,
+        performance: Option<String>,
+    },
+}
+
+fn label(name: &str) -> Result<&str, ApiError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("请输入 1 至 40 个字符的设备名。"));
+    }
+    Ok(name)
+}
+fn envelope(text: &str, limit: usize) -> Result<(), ApiError> {
+    if text.len() > limit || !B64.decode(text).is_ok_and(|data| data.len() >= 29) {
+        return Err(ApiError::bad_request("加密包损坏或过大。"));
+    }
+    Ok(())
+}
+fn proof(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+pub async fn handle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(action): Json<Request>,
+) -> Result<Json<Value>, ApiError> {
+    let key = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| proof(s))
+        .ok_or_else(ApiError::unauthorized)?;
+    let digest = hash_token(&state.pepper, &format!("personal-v1:{key}"));
+    let now = now_seconds();
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let current: Option<(String, String, bool)> =
+        sqlx::query_as("SELECT id,book,principal FROM book_devices WHERE auth=?")
+            .bind(&digest)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let mut wrapped = None::<String>;
+    let mut known = -1;
+    let (device, book, principal) = if let Some(device) = current {
+        device
+    } else {
+        if !state.rate_limit.allow("device-enrollment") {
+            return Err(ApiError::rate_limited());
+        }
+        let device = Uuid::new_v4().to_string();
+        let (book, name, primary, deadline) = match &action {
+            Request::Create { setup, name } => {
+                let hash = hex::encode(Sha256::digest(setup.as_bytes()));
+                if !proof(setup) || state.enrollment_hash.as_ref() != Some(&hash) {
+                    return Err(ApiError::forbidden());
+                }
+                let id = Uuid::new_v4().to_string();
+                let created = sqlx::query(
+                    "INSERT OR IGNORE INTO device_books(id,enrollment,changed) VALUES(?,?,?)",
+                )
+                .bind(&id)
+                .bind(hash)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                if created.rows_affected() == 0 {
+                    return Err(ApiError::conflict("该开通码已使用。"));
+                }
+                (id, label(name)?, true, None)
+            }
+            Request::Join { ticket, name } if proof(ticket) => {
+                let (id, box_,end): (String, String, Option<i64>) = sqlx::query_as(
+                    "SELECT id,wrapped,invitation_end FROM device_books WHERE ticket=? AND expires>? AND (invitation_end IS NULL OR invitation_end>?)",
+                )
+                .bind(hash_token(&state.pepper, ticket)).bind(now)
+                .bind(now)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(ApiError::forbidden)?;
+                sqlx::query(
+                    "UPDATE device_books SET ticket=NULL,wrapped=NULL,expires=NULL,invitation_end=NULL WHERE id=?",
+                )
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+                wrapped = Some(box_);
+                (id, label(name)?, false, end)
+            }
+            _ => return Err(ApiError::unauthorized()),
+        };
+        // Keep an expired token distinguishable from a live token, but release its name.
+        sqlx::query("UPDATE book_devices SET label='expired-device-'||id WHERE book=? AND deadline<=? AND label=?")
+            .bind(&book).bind(now).bind(name).execute(&mut *tx).await?;
+        let badge: i64 = sqlx::query_scalar(
+            "UPDATE device_books SET last_badge=last_badge+1 WHERE id=? RETURNING last_badge",
+        )
+        .bind(&book)
+        .fetch_one(&mut *tx)
+        .await?;
+        let added=sqlx::query("INSERT OR IGNORE INTO book_devices(id,book,auth,label,principal,seen,deadline,joined,badge) VALUES(?,?,?,?,?,?,?,?,?)")
+            .bind(&device).bind(&book).bind(&digest).bind(name).bind(primary).bind(now).bind(deadline).bind(now).bind(badge).execute(&mut *tx).await?;
+        if added.rows_affected() == 0 {
+            return Err(ApiError::conflict("设备名称已存在。"));
+        }
+        (device, book, primary)
+    };
+    let deadline: Option<i64> = sqlx::query_scalar("SELECT deadline FROM book_devices WHERE id=?")
+        .bind(&device)
+        .fetch_one(&mut *tx)
+        .await?;
+    if deadline.is_some_and(|e| e <= now) {
+        return Err(ApiError::new(
+            axum::http::StatusCode::GONE,
+            "expired",
+            "临时设备合同已到期。",
+        ));
+    }
+    let (index, raw): (Option<String>, String) =
+        sqlx::query_as("SELECT registry,claims FROM device_books WHERE id=?")
+            .bind(&book)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut registry: Option<Registry> = index
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let mut claims: Claims = serde_json::from_str(&raw).map_err(ApiError::internal)?;
+    if !state.rate_limit.allow(&device) {
+        return Err(ApiError::rate_limited());
+    }
+    match action {
+        Request::Create { .. } if principal => {}
+        Request::Join { .. } if wrapped.is_some() => {}
+        Request::Pair {
+            ticket,
+            wrapped,
+            end,
+        } if principal && proof(&ticket) => {
+            check_end(end, now)?;
+            envelope(&wrapped, 512)?;
+            sqlx::query(
+                "UPDATE device_books SET ticket=?,wrapped=?,expires=?,invitation_end=? WHERE id=?",
+            )
+            .bind(hash_token(&state.pepper, &ticket))
+            .bind(wrapped)
+            .bind(now + 300)
+            .bind(end)
+            .bind(&book)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Request::Cancel if principal => {
+            sqlx::query("UPDATE device_books SET ticket=NULL,wrapped=NULL,expires=NULL,invitation_end=NULL WHERE id=?")
+                .bind(&book)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Request::Leave if !principal => {
+            sqlx::query("DELETE FROM book_devices WHERE book=? AND id=? AND principal=0")
+                .bind(&book)
+                .bind(&device)
+                .execute(&mut *tx)
+                .await?;
+            // No book data is returned once this device has given up access.
+            tx.commit().await?;
+            return Ok(Json(json!({"left":true})));
+        }
+        Request::Remove { id } if principal => {
+            let deleted =
+                sqlx::query("DELETE FROM book_devices WHERE id=? AND book=? AND principal=0")
+                    .bind(id)
+                    .bind(&book)
+                    .execute(&mut *tx)
+                    .await?;
+            if deleted.rows_affected() != 1 {
+                return Err(ApiError::forbidden());
+            }
+        }
+        Request::Rename { name } => {
+            if sqlx::query("UPDATE OR IGNORE book_devices SET label=? WHERE id=?")
+                .bind(label(&name)?)
+                .bind(&device)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                != 1
+            {
+                return Err(ApiError::conflict("设备名称已存在。"));
+            }
+        }
+        Request::Access { id, end } if principal => {
+            check_end(end, now)?;
+            let changed=sqlx::query("UPDATE book_devices SET deadline=? WHERE book=? AND id=? AND principal=0 AND (deadline IS NULL OR deadline>?)")
+            .bind(end).bind(&book).bind(id).bind(now).execute(&mut *tx).await?;
+            if changed.rows_affected() != 1 {
+                return Err(ApiError::forbidden());
+            }
+        }
+        Request::Claim { group } if registry.as_ref().is_some_and(|r| contains(r, &group)) => {
+            let c = claims.entry(group).or_default();
+            if c.pending.insert(device.clone()) {
+                c.log(now, "request", &device, None);
+            }
+        }
+        Request::Retract { group } => {
+            let c = claims.get_mut(&group).ok_or_else(ApiError::forbidden)?;
+            if !c.pending.remove(&device) {
+                return Err(ApiError::forbidden());
+            }
+            c.approved.remove(&device);
+            c.log(now, "cancel", &device, None);
+        }
+        Request::Review { group, id, approve } if deadline.is_none() && device != id => {
+            let c = claims.get_mut(&group).ok_or_else(ApiError::forbidden)?;
+            if !c.pending.contains(&id) {
+                return Err(ApiError::forbidden());
+            }
+            if approve {
+                c.approved.insert(id.clone());
+            } else {
+                c.pending.remove(&id);
+                c.approved.remove(&id);
+            }
+            c.log(
+                now,
+                if approve { "approve" } else { "reject" },
+                &device,
+                Some(&id),
+            );
+        }
+        Request::Sync {
+            version,
+            payload,
+            registry: proposed,
+            resolve,
+            performance,
+        } => {
+            known = version;
+            if let Some(cipher) = performance {
+                envelope(&cipher, 2048)?;
+                sqlx::query("UPDATE book_devices SET performance=? WHERE book=? AND id=?")
+                    .bind(cipher)
+                    .bind(&book)
+                    .bind(&device)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if let Some(payload) = payload {
+                envelope(&payload, 4 * 1024 * 1024)?;
+                let next = proposed.ok_or_else(|| ApiError::bad_request("请升级客户端。"))?;
+                let mut numbers = BTreeSet::new();
+                if next.iter().any(|(id, [n, g])| {
+                    Uuid::parse_str(id).is_err()
+                        || !proof(n)
+                        || !proof(g)
+                        || !numbers.insert(n.to_ascii_lowercase())
+                }) {
+                    return Err(ApiError::conflict("账号编号重复或索引无效。"));
+                }
+                if deadline.is_some()
+                    && registry.as_ref().is_none_or(|old| {
+                        old.iter()
+                            .any(|(id, old_pair)| next.get(id) != Some(old_pair))
+                    })
+                {
+                    return Err(ApiError::forbidden());
+                }
+                let empty = Registry::new();
+                let old = registry.as_ref().unwrap_or(&empty);
+                // Keep the history and the steward when the manager changes an email.
+                for (id, [_, g]) in &next {
+                    if let Some([_, prev]) = old.get(id).filter(|p| p[1] != *g) {
+                        if contains(old, g)
+                            || duplicate(old, prev)
+                            || claims.get(prev).is_some_and(|c| {
+                                !c.pending.is_empty()
+                                    || c.steward.as_ref().is_some_and(|m| m != &device)
+                            })
+                        {
+                            return Err(ApiError::forbidden());
+                        }
+                        let mut moved = claims.remove(prev).unwrap_or_default();
+                        moved.log(now, "email", &device, None);
+                        claims.insert(g.clone(), moved);
+                    }
+                }
+                let mut groups = BTreeMap::<&str, usize>::new();
+                for pair in next.values() {
+                    *groups.entry(&pair[1]).or_default() += 1;
+                }
+                for (id, [n, g]) in &next {
+                    // A v10 payload can arrive without an index. Its first index
+                    // describes existing records, including any historical duplicates.
+                    if registry.is_some()
+                        && groups[g.as_str()] > 1
+                        && old.get(id).is_none_or(|prev| prev[1] != *g)
+                    {
+                        return Err(ApiError::conflict("已有同名账号，请先认领。"));
+                    }
+                    if registry.is_some() && !old.contains_key(id) && !contains(old, g) {
+                        let c = claims.entry(g.clone()).or_default();
+                        c.introduced = Some(now);
+                        c.steward = Some(device.clone());
+                        c.log(now, "publish", &device, None);
+                    }
+                    if old.get(id).is_some_and(|p| p[0] != *n) {
+                        let c = claims.entry(g.clone()).or_default();
+                        if duplicate(old, g)
+                            || !c.pending.is_empty()
+                            || (!principal && c.steward.as_ref().is_some_and(|m| m != &device))
+                        {
+                            return Err(ApiError::forbidden());
+                        }
+                        c.log(now, "number", &device, None);
+                    }
+                }
+                for (id, [_, g]) in old {
+                    if next.get(id).is_some_and(|p| p[1] == *g) {
+                        continue;
+                    }
+                    if resolve.as_ref().is_some_and(|r| r.group == *g) {
+                        continue;
+                    }
+                    if duplicate(old, g)
+                        || claims.get(g).is_some_and(|c| {
+                            !c.pending.is_empty()
+                                || (!principal && c.steward.as_ref().is_some_and(|m| m != &device))
+                        })
+                    {
+                        return Err(ApiError::forbidden());
+                    }
+                }
+                if let Some(Resolution {
+                    group,
+                    keep,
+                    manager,
+                    receipt,
+                }) = resolve
+                {
+                    if old.get(&keep).is_none_or(|p| p[1] != group)
+                        || old.get(&keep) != next.get(&keep)
+                        || groups.get(group.as_str()) != Some(&1)
+                        || old
+                            .iter()
+                            .any(|(id, p)| p[1] == group && id != &keep && next.contains_key(id))
+                    {
+                        return Err(ApiError::conflict("认领数据已变化。"));
+                    }
+                    let c = claims.entry(group.clone()).or_default();
+                    let legacy = duplicate(old, &group);
+                    let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_devices WHERE book=? AND id=? AND (deadline IS NULL OR deadline>?))")
+                        .bind(&book).bind(&manager).bind(now).fetch_one(&mut *tx).await?;
+                    // A candidate may link to the existing steward, never assign a third party.
+                    let retaining = manager != device
+                        && receipt.is_some()
+                        && c.pending.contains(&device)
+                        && c.steward.as_ref() == Some(&manager);
+                    if !active
+                        || (!legacy
+                            && !c.pending.contains(&device)
+                            && c.steward.as_ref() != Some(&device)
+                            && !principal)
+                        || (deadline.is_some()
+                            && ((manager != device && !retaining)
+                                || !c.approved.contains(&device)
+                                || legacy))
+                        || (manager != device
+                            && !retaining
+                            && !principal
+                            && c.steward.as_ref() != Some(&device)
+                            && !legacy)
+                    {
+                        return Err(ApiError::forbidden());
+                    }
+                    c.merged.extend(
+                        old.iter()
+                            .filter(|(id, p)| p[1] == group && **id != keep)
+                            .map(|(id, _)| id.clone()),
+                    );
+                    c.log(
+                        now,
+                        if retaining {
+                            "link"
+                        } else if legacy {
+                            "merge"
+                        } else if c.pending.contains(&device) {
+                            "claim"
+                        } else {
+                            "transfer"
+                        },
+                        &device,
+                        Some(&manager),
+                    );
+                    if let Some(receipt) = receipt {
+                        if Uuid::parse_str(&receipt).is_err()
+                            || !c.pending.contains(&device)
+                            || (device != manager && !retaining)
+                        {
+                            return Err(ApiError::forbidden());
+                        }
+                        if let Some(event) = c.history.last_mut() {
+                            event["receipt"] = json!(receipt);
+                        }
+                    }
+                    c.steward = Some(manager);
+                    c.pending.remove(&device);
+                    c.approved.clear();
+                }
+                let encoded = serde_json::to_string(&next).map_err(ApiError::internal)?;
+                registry = Some(next);
+                let changed=sqlx::query("UPDATE device_books SET payload=?, registry=?, version=version+1, changed=? WHERE id=? AND version=?")
+                    .bind(payload).bind(encoded).bind(now).bind(&book).bind(version).execute(&mut *tx).await?;
+                if changed.rows_affected() == 0 {
+                    return Err(ApiError::conflict("另一台设备刚完成同步，请重试。"));
+                }
+                known += 1;
+            }
+        }
+        _ => return Err(ApiError::forbidden()),
+    }
+    sqlx::query("UPDATE book_devices SET seen=? WHERE id=? AND seen<?")
+        .bind(now)
+        .bind(&device)
+        .bind(now - 30)
+        .execute(&mut *tx)
+        .await?;
+    let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN version!=? AND version>0 THEN payload END,changed,expires FROM device_books WHERE id=?")
+        .bind(known).bind(&book).fetch_one(&mut *tx).await?;
+    let devices=sqlx::query("SELECT id,label,principal,seen,deadline,joined,badge,performance FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,label")
+        .bind(&book).bind(now).fetch_all(&mut *tx).await?.iter().map(|r|json!({"performance":r.get::<Option<String>,_>("performance"),"end":r.get::<Option<i64>,_>("deadline"),"badge":r.get::<i64,_>("badge"),"joined":r.get::<i64,_>("joined"),"id":r.get::<String,_>("id"),"name":r.get::<String,_>("label"),"primary":r.get::<bool,_>("principal"),"seen":r.get::<i64,_>("seen")})).collect::<Vec<_>>();
+    let active = |id: &str| devices.iter().any(|d| d["id"] == id);
+    let primary_id = devices
+        .iter()
+        .find(|d| d["primary"] == true)
+        .and_then(|d| d["id"].as_str());
+    claims.retain(|tag, c| {
+        c.pending.retain(|id| active(id));
+        c.approved.retain(|id| c.pending.contains(id));
+        if c.steward.as_deref().is_some_and(|id| !active(id)) {
+            c.log(
+                now,
+                "return",
+                c.steward.clone().as_deref().unwrap_or_default(),
+                primary_id,
+            );
+            c.steward = primary_id.map(str::to_owned);
+        }
+        registry.as_ref().is_some_and(|r| contains(r, tag))
+    });
+    let encoded = serde_json::to_string(&claims).map_err(ApiError::internal)?;
+    if encoded != raw {
+        sqlx::query("UPDATE device_books SET claims=? WHERE id=?")
+            .bind(encoded)
+            .bind(&book)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(
+        json!({"protocol":2,"devicePass":true,"retainManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
+    ))
+}

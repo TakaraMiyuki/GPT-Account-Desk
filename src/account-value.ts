@@ -42,9 +42,10 @@ export function accountValue(account: Account, now: number) {
   }
   const quota = observation.quota;
   if (observation.identityUnverified) return {kind: 'pending', reason: '仅匹配邮箱，身份待核对'} as const;
-  if (!quota || quotaStale(observation, now)) return {kind: 'pending', reason: '额度待刷新'} as const;
+  if (!quota || !observation.onlineVerifiedAt) return {kind: 'pending', reason: '缺少已核验的额度'} as const;
   if (quota.status === 'workspaceLimited') return {kind: 'blocked', reason: '工作区受限'} as const;
 
+  if (quotaStale(observation, now)) return {kind: 'pending', reason: '部分额度周期已结束'} as const;
   const shortWindow = quota.windows.find(window => window.durationMinutes === 300);
   const weeklyWindow = quota.windows.find(window => window.durationMinutes === 10_080);
   if (quota.status === 'unknown' || !shortWindow || !weeklyWindow || !observation.plan ||

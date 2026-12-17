@@ -38,6 +38,14 @@ cd F:\GPT-Account-Desk-example
 - `Build` 生成 `src-tauri\target\release\account-desk.exe` 和 `WebView2Loader.dll`。运行时两者放在同一目录。
 - `Smoke` 用独立的模拟库启动发布版，覆盖账号详情、改绑标签、重置卡、页面缩放、用量归属、价格区间与库存筛选。截图和测试库位于 `.qa\desktop-*`。并行运行时可用 `-Port 19747` 指定独立端口。
 
+### 本机客户端验收
+
+如需把构建交付到已有的便携版客户端，可在当前工作区根目录创建 Git 忽略的 `.env.client.local.json`，只填写现有程序的绝对路径。例如 `{"executable":"D:/Apps/Account Desk/Account Desk.exe"}`。
+
+配置后，`./tools/dev.ps1 -Task Build` 会先构建，再用隔离的模拟库运行 Team 桌面冒烟。验证通过后，脚本核对构建哈希及 WebView2 加载器，将旧版程序和加载器保存在客户端目录下的 `backup-before-local-*`，再替换主程序。相同构建跳过替换。正在运行的实例需要退出后重开，最小化到托盘的实例可通过托盘菜单退出。脚本不会强制结束进程。回退时先退出账号簿，再从对应备份目录恢复程序。
+
+仅需要构建产物时运行 `./tools/dev.ps1 -Task Build -SkipDeploy`。未配置本机路径时，Build 只生成产物。Build 和 Smoke 都支持通过 `CARGO_TARGET_DIR` 指向独立的 Cargo 构建目录。
+
 ```powershell
 ./tools/desktop-smoke.ps1 -Scenario DefaultLogs
 ./tools/desktop-smoke.ps1 -Scenario LivePrice
@@ -51,7 +59,7 @@ cd F:\GPT-Account-Desk-example
 
 `DefaultLogs` 验证从模拟的默认 Codex 目录导入。 `LivePrice` 访问 PriceAI 官方数据源，需要联网。登录取消脚本使用模拟 Codex App Server。旧版升级回归脚本 `windows-smoke.ps1` 和 `quota-smoke.ps1` 需额外提供相应的历史可执行文件。
 
-`Team` 用 `tools/team-mock.mjs` 启动本地 HTTP 模拟团队服务器（端口为 `-Port + 1`），用合成 vault 验证团队页的状态/额度、加密凭据上传、团队成员新账号自动导入，以及上传请求不包含密码/TOTP/完整邮箱/备注。该场景不需要真实团队服务器或账号。团队同步仍默认关闭；启用、服务器地址、令牌、团队密钥、自动导入和排除列表在「设置 → 团队同步」中配置。
+`Team` 用 `tools/team-mock.mjs` 启动本地 HTTP 模拟团队服务器（端口为 `-Port + 1`），用模拟账号验证旧配置隔离、工牌翻面、个人绑定和配对确认。检查本机资料未被覆盖、后台未请求密文、个人操作未上报标记或额度。
 
 ### Codex 联动回归
 
@@ -78,7 +86,9 @@ foreach ($case in 'Inherited','Missing','Override','Empty') {
 
 ### 双客户端回归
 
-在仓库根目录运行。服务端是 `server/` 下独立构建的 Rust 工作区。测试自动在 `.qa/pair-*` 分配本地数据库、临时成员、模拟账号库和独立端口。两个桌面实例通过本地服务同步，模拟登录只发标记，不会实际切换 Codex。先运行 `Build` 以确保桌面程序对应当前源码。非默认构建目录可用 `ACCOUNT_DESK_SMOKE_SERVER` 和 `ACCOUNT_DESK_SMOKE_CLIENT` 指定两个可执行文件。
+配对只接收团队记录。A 同步两个账号，B 选中本地同名账号后先验证团队库只有原记录，再由 B 选择资料、确认认领。回归还核对退出和停止同步后两端原始 ID、不同个人编号、备注、凭据是否恢复。运行 `node tools/device-workbench-test.mjs` 检查三种角色和旧库合并交互。手动验收请从「账号枢纽 → 同步本地账号」开始。
+
+在仓库根目录运行。服务端是 `server/` 下独立构建的 Rust 工作区。测试自动在 `.qa/pair-*` 分配本地数据库、临时设备、模拟账号库和独立端口。两个桌面实例通过本地服务验证同一人多设备配对、角色调整、唯一编号、认领审批、额度隔离、合同到期、主动断连、主设备移除和重新配对，并检查个人账号 ID 与编号恢复，不会实际切换 Codex。先运行 `Build` 以确保桌面程序对应当前源码。非默认构建目录可用 `ACCOUNT_DESK_SMOKE_SERVER` 和 `ACCOUNT_DESK_SMOKE_CLIENT` 指定两个可执行文件。
 
 ```powershell
 . ./tools/rust-env.ps1
@@ -102,6 +112,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --release --features tauri/custo
 
 | 领域 | 文件 |
 | --- | --- |
+| 设备工牌、工作台、账号枢纽 | `src/member-pass.tsx`、`src/device-desk.tsx`、`src/main.tsx` |
+| 设备配对、同步和权限 | `src-tauri/src/device_book.rs`、`server/crates/server/src/device_books.rs`、`server/migrations/0011_device_roles.sql` |
 | 账号台账、导航和设置 | `src/main.tsx`、`src/ui.tsx`、`src/domain.ts` |
 | 解锁、账号数据与备份 | `src-tauri/src/main.rs`、`model.rs`、`vault.rs`、`device.rs` |
 | Codex 登录、额度与重置卡 | `src-tauri/src/codex.rs`、`login.rs`、`quota.rs`、`src/quota-ui.tsx` |

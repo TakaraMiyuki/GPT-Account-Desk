@@ -18,6 +18,7 @@ struct TestServer {
 async fn spawn() -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
+        device_setup_hash: None,
         bind: "127.0.0.1:0".into(),
         database: dir.path().join("test.sqlite"),
         token_pepper: "ab".repeat(32),
@@ -32,7 +33,9 @@ async fn spawn() -> TestServer {
     let user_id = db::create_user(&pool, &team.id, "Alice", &hash, &token[..12])
         .await
         .unwrap();
-    let state = AppState::new(pool.clone(), pepper, config.retention_days);
+    let mut state = AppState::new(pool.clone(), pepper, config.retention_days);
+    use sha2::Digest;
+    state.enrollment_hash = Some(hex::encode(sha2::Sha256::digest("a".repeat(64))));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -323,6 +326,7 @@ async fn usage_is_private_to_team_and_one_per_member_without_exclusion() {
 async fn old_schema_upgrades_and_devices_revoke_independently() {
     let dir = tempfile::tempdir().unwrap();
     let pool = db::connect(&Config {
+        device_setup_hash: None,
         bind: "127.0.0.1:0".into(),
         database: dir.path().join("upgrade.sqlite"),
         token_pepper: "ab".repeat(32),
@@ -1473,6 +1477,263 @@ b"}),
 }
 
 #[tokio::test]
+async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let create = json!({"op":"create","name":"Desk","setup":"a".repeat(64)});
+    let a: Value = request("1", create.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a["primary"], true);
+    assert_eq!(request("2", create).await.unwrap().status(), 409);
+    let offer = json!({"op":"pair","ticket":"e".repeat(64),"wrapped":"A".repeat(96)});
+    assert_eq!(request("1", offer.clone()).await.unwrap().status(), 200);
+    let join = json!({"op":"join","name":"Notebook","ticket":"e".repeat(64)});
+    let b: Value = request("2", join.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a["book"], b["book"]);
+    assert_eq!(b["primary"], false);
+    assert_eq!(request("3", join).await.unwrap().status(), 403);
+    assert_eq!(request("2", offer).await.unwrap().status(), 403);
+    let update = json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":{}});
+    assert_eq!(request("2", update.clone()).await.unwrap().status(), 200);
+    assert_eq!(request("1", update).await.unwrap().status(), 409);
+    let pull = json!({"op":"sync","version":0});
+    let synced: Value = request("1", pull.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(synced["payload"], "A".repeat(160));
+    assert!(synced["wrapped"].is_null());
+    let id1 = uuid::Uuid::new_v4().to_string();
+    let id2 = uuid::Uuid::new_v4().to_string();
+    let group = "b".repeat(64);
+    let mut indexed = json!({"op":"sync","version":1,"payload":"A".repeat(160),"registry":{(id1.clone()):["a".repeat(64),group],(id2.clone()):["c".repeat(64),group]}});
+    assert_eq!(request("2", indexed.clone()).await.unwrap().status(), 409);
+    // Simulate an existing v11 registry with duplicate rows.
+    sqlx::query("UPDATE device_books SET version=2, registry=? WHERE id=?")
+        .bind(indexed["registry"].to_string())
+        .bind(a["book"].as_str().unwrap())
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let end = account_desk_protocol::now_seconds() + 900;
+    let demote = json!({"op":"access","id":b["device"],"end":end});
+    assert_eq!(request("2", demote.clone()).await.unwrap().status(), 403);
+    assert_eq!(request("1", demote).await.unwrap().status(), 200);
+    let claim = json!({"op":"claim","group":group});
+    assert_eq!(request("2", claim).await.unwrap().status(), 200);
+    let review = json!({"op":"review","group":group,"id":b["device"],"approve":true});
+    assert_eq!(request("2", review.clone()).await.unwrap().status(), 403);
+    let accepted: Value = request("1", review).await.unwrap().json().await.unwrap();
+    assert_eq!(accepted["claims"][&group]["approved"][0], b["device"]);
+    indexed["version"] = json!(2);
+    indexed["registry"][&id1][0] = json!("c".repeat(64));
+    assert_eq!(request("1", indexed.clone()).await.unwrap().status(), 409);
+    indexed["registry"][&id1][0] = json!("d".repeat(64));
+    assert_eq!(request("2", indexed.clone()).await.unwrap().status(), 403);
+    assert_eq!(request("1", indexed.clone()).await.unwrap().status(), 403);
+    indexed["registry"][&id1][0] = json!("a".repeat(64));
+    indexed["registry"].as_object_mut().unwrap().remove(&id2);
+    assert_eq!(request("1", indexed.clone()).await.unwrap().status(), 403);
+    indexed["resolve"] = json!({"group":group,"keep":id1,"manager":b["device"]});
+    let resolved: Value = request("1", indexed.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolved["claims"][&group]["steward"], b["device"]);
+    assert_eq!(resolved["claims"][&group]["merged"][0], id2);
+    assert_eq!(request("1", indexed).await.unwrap().status(), 409);
+    let ask = json!({"op":"claim","group":group});
+    assert_eq!(request("2", ask).await.unwrap().status(), 200);
+    let receipt = uuid::Uuid::new_v4().to_string();
+    let finish = json!({"op":"sync","version":3,"payload":"A".repeat(160),"registry":{(id1.clone()):["a".repeat(64),group]},
+          "resolve":{"group":group,"keep":id1,"manager":b["device"],"receipt":receipt}});
+    assert_eq!(request("2", finish.clone()).await.unwrap().status(), 403);
+    let approve = json!({"op":"review","group":group,"id":b["device"],"approve":true});
+    assert_eq!(request("1", approve).await.unwrap().status(), 200);
+    let result: Value = request("2", finish)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        result["claims"][&group]["history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["receipt"],
+        receipt
+    );
+    assert_eq!(result["registry"].as_object().unwrap().len(), 1);
+    assert_eq!(result["primaryAccountControl"], false);
+    assert_eq!(a["primaryAccountControl"], true);
+    // A temporary steward cannot change the index, even for its own account.
+    let mut change = json!({"op":"sync","version":result["version"],"payload":"A".repeat(160),"registry":result["registry"]});
+    change["registry"][&id1][0] = json!("f".repeat(64));
+    let mut remove_row = change.clone();
+    remove_row["registry"] = json!({});
+    assert_eq!(request("2", change.clone()).await.unwrap().status(), 403);
+    assert_eq!(
+        request("2", remove_row.clone()).await.unwrap().status(),
+        403
+    );
+    // Open claims block even the primary until the decision is final.
+    assert_eq!(
+        request("2", json!({"op":"claim","group":group}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(request("1", change.clone()).await.unwrap().status(), 403);
+    assert_eq!(
+        request("1", remove_row.clone()).await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        request("2", json!({"op":"retract","group":group}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let result: Value = request("1", change)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["claims"][&group]["steward"], b["device"]);
+    let last = result["claims"][&group]["history"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(last["kind"], "number");
+    assert_eq!(last["actor"], a["device"]);
+    sqlx::query("UPDATE book_devices SET deadline=1 WHERE principal=0")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(request("2", pull.clone()).await.unwrap().status(), 410);
+    let remove = json!({"op":"remove","id":b["device"]});
+    assert_eq!(request("2", remove.clone()).await.unwrap().status(), 410);
+    assert_eq!(request("1", remove).await.unwrap().status(), 200);
+    assert_eq!(request("2", pull.clone()).await.unwrap().status(), 401);
+    assert_eq!(
+        request("1", json!({"op":"leave"})).await.unwrap().status(),
+        403
+    );
+    let pair = json!({"op":"pair","ticket":"9".repeat(64),"wrapped":"A".repeat(96)});
+    assert_eq!(request("1", pair).await.unwrap().status(), 200);
+    let join = json!({"op":"join","name":"Notebook","ticket":"9".repeat(64)});
+    assert_eq!(request("3", join).await.unwrap().status(), 200);
+    remove_row["version"] = result["version"].clone();
+    assert_eq!(
+        request("3", remove_row.clone()).await.unwrap().status(),
+        403
+    );
+    // Link this device to the current record without transferring stewardship.
+    let cipher = "D".repeat(96);
+    let metrics = json!({"op":"sync","version":result["version"],"performance":cipher});
+    let updated: Value = request("3", metrics)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["version"], result["version"]);
+    assert_eq!(updated["devices"][1]["performance"], cipher);
+    assert!(updated["devices"][0]["performance"].is_null());
+    let receipt = uuid::Uuid::new_v4().to_string();
+    let mut link = json!({"op":"sync","version":result["version"],"registry":result["registry"],"payload":"A".repeat(160),
+        "resolve":{"group":group,"keep":id1,"manager":a["device"],"receipt":receipt}});
+    assert_eq!(request("3", link.clone()).await.unwrap().status(), 403);
+    assert_eq!(
+        request("3", json!({"op":"claim","group":group}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    link["resolve"]["manager"] = b["device"].clone();
+    assert_eq!(request("3", link.clone()).await.unwrap().status(), 403);
+    link["resolve"]["manager"] = a["device"].clone();
+    let result: Value = request("3", link)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["claims"][&group]["steward"], a["device"]);
+    assert_eq!(result["claims"][&group]["pending"], json!([]));
+    assert_eq!(
+        result["claims"][&group]["history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["kind"],
+        "link"
+    );
+    remove_row["version"] = result["version"].clone();
+    let left: Value = request("3", json!({"op":"leave"}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(left, json!({"left":true}));
+    assert_eq!(request("3", pull.clone()).await.unwrap().status(), 401);
+    let fresh: Value = request("1", pull).await.unwrap().json().await.unwrap();
+    assert_eq!(fresh["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(fresh["version"], result["version"]);
+    assert_eq!(fresh["claims"][&group]["steward"], a["device"]);
+    let changed: Value = request("1", remove_row)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(changed["registry"], json!({}));
+}
+
+#[tokio::test]
 async fn health_is_static_and_ready_checks_the_database() {
     let server = spawn().await;
     for path in ["/healthz", "/readyz"] {
@@ -1484,6 +1745,11 @@ async fn health_is_static_and_ready_checks_the_database() {
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
+        if path == "/readyz" {
+            assert_eq!(body["databaseVersion"], 12);
+        } else {
+            assert!(body.get("databaseVersion").is_none());
+        }
     }
 }
 
@@ -2230,4 +2496,325 @@ async fn stale_usage_retention_with_empty_account_and_skewed_status_override() {
         .unwrap();
     let row = accounts.iter().find(|r| r["remoteId"] == acc1).unwrap();
     assert_eq!(row["latest"]["availability"], "unavailable");
+}
+
+impl TestServer {
+    async fn person(&self, name: &str) -> (String, String) {
+        let token = auth::generate_token();
+        let hash = auth::hash_token(&[0xab; 32], &token);
+        let id = db::create_user(&self.pool, &self.team_id, name, &hash, &token[..12])
+            .await
+            .unwrap();
+        (id, token)
+    }
+    async fn action(&self, token: &str, input: Value) -> u16 {
+        let response = client()
+            .post(format!("http://{}/v1/grades", self.addr))
+            .bearer_auth(token)
+            .json(&input)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        if status >= 400 {
+            eprintln!(
+                "{}: {status} {}",
+                input["kind"],
+                response.text().await.unwrap()
+            );
+        }
+        status
+    }
+    async fn roster(&self, token: &str) -> Value {
+        client()
+            .get(format!("http://{}/v1/team", self.addr))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["workspace"]
+            .clone()
+    }
+    async fn activate(&self) {
+        sqlx::query("UPDATE users SET role='owner' WHERE id=?")
+            .bind(&self.user_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        assert!(self.action(&self.token, json!({"kind":"activate"})).await < 300);
+        assert_eq!(self.roster(&self.token).await["me"]["grade"], 8);
+    }
+}
+
+fn listing(n: usize) -> Value {
+    json!({"kind":"publish","label":"a***@example.com","source":remote_id(),"fingerprint":format!("{n:064x}"),"plan":"plus","value":n})
+}
+
+#[tokio::test]
+async fn invitation_lifetime_follows_shorter_contract_but_never_extends() {
+    let s = spawn().await;
+    let (id, token) = s.person("Inviter").await;
+    s.activate().await;
+    assert_eq!(
+        s.action(&s.token, json!({"kind":"grade","target":id,"value":7}))
+            .await,
+        204
+    );
+    let end = account_desk_protocol::now_seconds() + 1800;
+    let contract = |date| json!({"kind":"contract","target":id,"value":date});
+    assert_eq!(s.action(&s.token, contract(end)).await, 204);
+    let issued: Value = client()
+        .post(format!("http://{}/v1/invites", s.addr))
+        .bearer_auth(&token)
+        .json(&json!({"role":"member","hours":24,"maxUses":2}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(issued["expiresAt"], end);
+    for date in [end - 600, 0] {
+        assert_eq!(s.action(&s.token, contract(date)).await, 204);
+        let expires: i64 = sqlx::query_scalar("SELECT expires_at FROM team_invites WHERE id=?")
+            .bind(issued["id"].as_str().unwrap())
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(expires, end - 600);
+    }
+    assert_eq!(s.action(&s.token, contract(1)).await, 204);
+    assert_eq!(s.action(&s.token, contract(0)).await, 204);
+    let join = client()
+        .post(format!("http://{}/v1/join", s.addr))
+        .json(
+            &json!({"teamId":s.team_id,"name":"Lin","code":issued["code"],"requestId":remote_id()}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join.status(), 404);
+}
+
+#[tokio::test]
+async fn grades_protect_leader_contracts_and_performance() {
+    let s = spawn().await;
+    let (b, bt) = s.person("Bo").await;
+    let (d, dt) = s.person("Di").await;
+    s.activate().await;
+    let grade = |id: &str, g: i64| json!({"kind":"grade","target":id,"value":g});
+    assert!(s.action(&s.token, grade(&b, 7)).await < 300);
+    assert!(s.action(&bt, grade(&d, 7)).await < 300);
+    assert_eq!(s.action(&bt, grade(&s.user_id, 0)).await, 403);
+    assert_eq!(s.action(&bt, grade(&d, 8)).await, 400);
+    assert_eq!(
+        s.action(&bt, json!({"kind":"contract","target":s.user_id,"value":1}))
+            .await,
+        403
+    );
+    assert!(s.action(&bt, grade(&d, 6)).await < 300);
+    assert_eq!(s.action(&dt, grade(&b, 0)).await, 403);
+    assert!(s.action(&dt, listing(90)).await < 300);
+    for amount in [110, 110, 89, 120] {
+        assert!(s.action(&dt, json!({"kind":"check","micros":amount})).await < 300);
+    }
+    let ws = s.roster(&dt).await;
+    assert_eq!(ws["me"]["micros"], 120);
+    assert_eq!(ws["members"].as_array().unwrap().len(), 3);
+    assert!(
+        s.action(&bt, json!({"kind":"contract","target":d,"value":1}))
+            .await
+            < 300
+    );
+    let frozen = s.roster(&dt).await;
+    assert_eq!(frozen["active"], false);
+    assert_eq!(frozen["resources"], json!([]));
+    assert_eq!(frozen["members"].as_array().unwrap().len(), 1);
+    assert_eq!(s.action(&dt, listing(91)).await, 403);
+    assert!(
+        s.action(&bt, json!({"kind":"contract","target":d,"value":0}))
+            .await
+            < 300
+    );
+    assert!(
+        s.action(&dt, json!({"kind":"requestGrade","value":7}))
+            .await
+            < 300
+    );
+    assert!(s.action(&bt, grade(&d, 7)).await < 300);
+    assert_eq!(s.roster(&dt).await["me"]["requestGrade"], Value::Null);
+}
+
+#[tokio::test]
+async fn issued_directory_is_scoped_atomic_and_non_reclaimable() {
+    let s = spawn().await;
+    s.activate().await;
+    let (b, bt) = s.person("Bo").await;
+    let (d, dt) = s.person("Di").await;
+    assert!(
+        s.action(&s.token, json!({"kind":"grade","target":b,"value":2}))
+            .await
+            < 300
+    );
+    assert_eq!(s.action(&bt, listing(3)).await, 403);
+    assert!(s.action(&s.token, listing(1)).await < 300);
+    assert!(s.action(&s.token, listing(2)).await < 300);
+    let ws = s.roster(&s.token).await;
+    let id = &ws["resources"][0]["id"];
+    let other = &ws["resources"][1]["id"];
+    assert_eq!(s.roster(&bt).await["resources"], json!([]));
+    assert_eq!(
+        client()
+            .get(format!("http://{}/v1/accounts", s.addr))
+            .bearer_auth(&bt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let issue = |r: &Value, v: i64, uid: &str| json!({"kind":"issue","resource":r,"target":uid,"version":v});
+    let (left, right) = tokio::join!(
+        s.action(&s.token, issue(id, 1, &b)),
+        s.action(&s.token, issue(id, 1, &b))
+    );
+    assert!(left.min(right) < 300 && left.max(right) == 409);
+    assert_eq!(s.action(&s.token, issue(other, 1, &b)).await, 409);
+    assert_eq!(s.action(&s.token, issue(id, 2, &d)).await, 409);
+    assert_eq!(s.roster(&dt).await["resources"], json!([]));
+    let mine = s.roster(&bt).await;
+    assert_eq!(mine["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(mine["resources"][0]["id"], *id);
+    assert!(!mine.to_string().contains(other.as_str().unwrap()));
+    assert!(
+        s.action(
+            &s.token,
+            json!({"kind":"availability","resource":id,"version":2,"value":0})
+        )
+        .await
+            < 300
+    );
+    assert!(s.action(&s.token, issue(other, 1, &b)).await < 300);
+    assert_eq!(
+        s.action(
+            &s.token,
+            json!({"kind":"availability","resource":id,"version":3,"value":1})
+        )
+        .await,
+        409
+    );
+    assert_eq!(s.roster(&bt).await["me"]["lifetime"], 2);
+    assert!(
+        s.action(&s.token, json!({"kind":"remove","target":b}))
+            .await
+            < 300
+    );
+    assert_eq!(s.action(&s.token, issue(other, 2, &d)).await, 409);
+}
+#[tokio::test]
+async fn duplicate_claims_keep_independent_sources_and_numbers() {
+    let s = spawn().await;
+    s.activate().await;
+    let (b, bt) = s.person("Bo").await;
+    assert!(
+        s.action(&s.token, json!({"kind":"grade","target":b,"value":6}))
+            .await
+            < 300
+    );
+    let first = listing(7);
+    assert!(s.action(&s.token, first.clone()).await < 300);
+    let second = listing(7);
+    assert!(s.action(&bt, second.clone()).await < 300);
+    let before = s.roster(&bt).await;
+    assert_eq!(before["resources"].as_array().unwrap().len(), 1);
+    let r = &before["resources"][0];
+    assert_eq!(r["pending"], true);
+    assert_eq!(r["sources"], json!([second["source"]]));
+    let change = |k: &str, v: i64| json!({"kind":k,"version":v,"resource":r["id"],"target":b,"value":77,"source":second["source"]});
+    assert_eq!(s.action(&bt, change("assign", 2)).await, 403);
+    assert!(s.action(&bt, change("claim", 2)).await < 300);
+    assert!(s.action(&s.token, change("assign", 3)).await < 300);
+    assert!(s.action(&s.token, change("number", 4)).await < 300);
+    assert!(s.action(&bt, change("withdraw", 5)).await < 300);
+    let after = s.roster(&s.token).await;
+    assert_eq!(after["resources"][0]["number"], 77);
+    assert_eq!(after["resources"][0]["sources"], json!([first["source"]]));
+}
+
+#[tokio::test]
+async fn demotion_retains_only_withdrawal_handles_and_existing_grants() {
+    let s = spawn().await;
+    s.activate().await;
+    let (id, token) = s.person("Kai").await;
+    let change = |grade| json!({"kind":"grade","target":id,"value":grade});
+    assert!(s.action(&s.token, change(6)).await < 300);
+    let item = listing(23);
+    assert!(s.action(&token, item.clone()).await < 300);
+    assert!(s.action(&s.token, change(3)).await < 300);
+    let mine = s.roster(&token).await;
+    assert_eq!(mine["me"]["cap"], 3);
+    assert_eq!(mine["resources"], json!([]));
+    assert_eq!(mine["contributions"], json!([item["source"]]));
+    assert!(!mine
+        .to_string()
+        .contains(item["fingerprint"].as_str().unwrap()));
+    assert!(
+        s.action(
+            &token,
+            json!({"kind":"withdrawOwn","source":item["source"]})
+        )
+        .await
+            < 300
+    );
+    assert_eq!(s.roster(&s.token).await["resources"], json!([]));
+}
+
+#[tokio::test]
+async fn graded_caps_and_irreversible_archive() {
+    let s = spawn().await;
+    s.activate().await;
+    let (id, token) = s.person("Han").await;
+    assert_eq!(s.roster(&token).await["me"]["cap"], Value::Null);
+    assert!(
+        s.action(&s.token, json!({"kind":"grade","target":id,"value":4}))
+            .await
+            < 300
+    );
+    for n in 1..=6 {
+        assert!(s.action(&s.token, listing(n)).await < 300);
+        let r = s.roster(&s.token).await["resources"][n - 1].clone();
+        let code = s
+            .action(
+                &s.token,
+                json!({"kind":"issue","resource":r["id"],"version":1,"target":id}),
+            )
+            .await;
+        if n == 6 {
+            assert_eq!(code, 409)
+        } else {
+            assert!(code < 300)
+        }
+    }
+    let mine = s.roster(&token).await;
+    assert_eq!(mine["me"]["held"], 5);
+    let resource = &mine["resources"][0]["id"];
+    assert!(
+        s.action(
+            &s.token,
+            json!({"kind":"archive","resource":resource,"version":2})
+        )
+        .await
+            < 300
+    );
+    assert!(s.action(&s.token, listing(1)).await < 300);
+    let after = s.roster(&s.token).await;
+    assert_eq!(after["resources"][0]["holder"], id);
+    assert_eq!(after["resources"][0]["unavailable"], true);
+    assert_eq!(s.roster(&token).await["me"]["held"], 4);
 }

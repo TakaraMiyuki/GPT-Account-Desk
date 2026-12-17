@@ -24,7 +24,7 @@
 
 html:has(.account-receipt-dialog[open]) { overflow: hidden; overscroll-behavior: none; }
 
-.receipt-stage { width: min(328px, 58vw); }
+.receipt-stage { position:relative; width: min(328px, 58vw); }
 .receipt-stage:focus { outline: none; }
 .receipt-stack {
   position: relative;

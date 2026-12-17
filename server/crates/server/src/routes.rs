@@ -28,6 +28,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .route("/v1/team", get(team))
+        .route("/v1/grades", post(crate::grades::act))
         .route("/v1/workspace", post(crate::workspace::act))
         .merge(crate::invites::routes())
         .route("/v1/me", patch(update_profile))
@@ -42,6 +43,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/events", get(list_events))
         .route("/v1/stream", get(stream_events))
         .layer(RequestBodyLimitLayer::new(256 * 1024))
+        .route(
+            "/v1/device-books",
+            post(crate::device_books::handle)
+                .layer(axum::extract::DefaultBodyLimit::max(5 * 1024 * 1024)),
+        )
         .layer(axum::middleware::from_fn(observe_response))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -76,15 +82,17 @@ async fn health() -> Json<HealthView> {
         status: "ok".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: PROTOCOL_VERSION,
+        database_version: None,
     })
 }
 
 async fn ready(State(state): State<AppState>) -> Result<Json<HealthView>, ApiError> {
-    db::health(&state.pool).await?;
+    let database_version = db::schema_version(&state.pool).await?;
     Ok(Json(HealthView {
         status: "ok".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: PROTOCOL_VERSION,
+        database_version: Some(database_version),
     }))
 }
 
@@ -101,7 +109,24 @@ async fn member_info(
     let mut info = db::team_info(&state.pool, &user.team_id, &user.id)
         .await?
         .ok_or_else(|| ApiError::not_found("团队不存在。"))?;
+    if let Some(snapshot) = crate::grades::snapshot(&state.pool, user).await? {
+        info.usage.clear();
+        info.role = match snapshot["me"]["grade"].as_i64() {
+            Some(8) => "owner",
+            Some(7) => "admin",
+            _ => "member",
+        }
+        .into();
+        info.capabilities = vec![
+            "gradesV1".into(),
+            "teamStreamV1".into(),
+            "teamInvitesV1".into(),
+        ];
+        info.workspace = snapshot;
+        return Ok(Json(info));
+    }
     info.workspace = crate::workspace::snapshot(&state.pool, user).await?;
+    info.workspace["gradesAvailable"] = json!(true);
     info.usage
         .retain(|mark| info.workspace["directory"].get(&mark.account_id).is_some());
     if needs_legacy_ids(headers) && !info.usage.is_empty() {
@@ -432,6 +457,12 @@ async fn stream_events(
                     "team.changed"
                 };
                 page.push(Ok(Event::default().event(kind).data("{}")));
+            }
+            if crate::grades::enabled(&state.pool, &user.team_id)
+                .await
+                .ok()?
+            {
+                return Some((stream::iter(page), (state, user, receiver, after, true)));
             }
             if after < floor {
                 after = floor;

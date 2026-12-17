@@ -5,14 +5,28 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
+impl Cache {
+    pub(crate) fn ledger(&self, g: u64) -> Option<Arc<usage::Ledger>> {
+        if self.generation == g {
+            self.ledger.clone()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn activity(&self, g: u64) -> Option<std::collections::BTreeMap<Uuid, u64>> {
+        (self.generation == g).then(|| self.stored.index.last_by_account())
+    }
+}
 pub struct Cache {
     generation: u64,
     stored: Arc<StoredUsage>,
+    ledger: Option<Arc<usage::Ledger>>,
     persisted: bool,
 }
 
@@ -34,7 +48,8 @@ impl Sources {
             .collect::<Vec<_>>();
         profiles.sort_unstable();
         Self {
-            ownership_version: 3,
+            // Cached requests embed their price. Rebuild when the rate table changes.
+            ownership_version: 4,
             selected: selected_sources(book),
             profiles,
             identities: known_identities(&book.accounts),
@@ -316,6 +331,89 @@ fn encrypted_owner_survives_quarantine_and_duplicate_owners_are_ambiguous() {
     assert_eq!(known_identities(&rows).users["first"], None);
 }
 
+#[test]
+fn receipt_keeps_verified_pairs_after_chart_rollover_but_rejects_ambiguity() {
+    use serde_json::json;
+    let (mut rows, _) = crate::import::plan(
+        "first@example.com----example----\nsecond@example.com----example----",
+        &[],
+        &Default::default(),
+    )
+    .unwrap();
+    let id = rows[0].info.id;
+    let at = 1_700_000_000u64;
+    let old = (at + 600, at + 32_000);
+    let verified = |n: u64| {
+        serde_json::from_value::<crate::model::Observation>(json!({
+            "state":"connected","email":"first@example.com","userId":"owner","checkedAt":at+n,
+            "onlineVerifiedAt":at+n,"quota":{"status":"available","windows":[
+                {"durationMinutes":300,"usedPercent":10,"resetsAt":old.0+n},
+                {"durationMinutes":10080,"usedPercent":12,"resetsAt":old.1+n}
+            ]}
+        }))
+        .unwrap()
+    };
+    rows[0].link = Some(
+        serde_json::from_value(json!({
+            "profile":Uuid::new_v4(),"email":"first@example.com","observation":verified(86400),
+            "quotaHistory":[[at,10,old.0,12,old.1]]
+        }))
+        .unwrap(),
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("vault");
+    let mut vault = crate::Vault::new("synthetic-receipt").unwrap();
+    vault.book.accounts = rows;
+    vault.write(&path, &vault.book).unwrap();
+    let mut rows = crate::Vault::from_file(&path, "synthetic-receipt")
+        .unwrap()
+        .book
+        .accounts;
+    let later = verified(120 * 86400);
+    crate::ownership::pin(&mut rows[0], &later);
+    crate::ownership::pin(&mut rows[0], &later);
+    let mut unverified = verified(121 * 86400);
+    unverified.identity_unverified = true;
+    assert!(crate::quota::sample(&unverified).is_none());
+    crate::ownership::pin(&mut rows[0], &unverified);
+    rows[0].record_desktop(later.clone());
+    let link = rows[0].link.as_mut().unwrap();
+    link.quota_history.clear();
+    link.observation = later;
+    assert_eq!(rows[0].desktop_windows.len(), 3);
+    let source = usage::Source {
+        id: Uuid::nil(),
+        account_id: None,
+        folder: folder.path().to_owned(),
+    };
+    let msg = json!({"type":"event_msg","timestamp":"2023-11-14T22:13:20Z","payload":{
+        "type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"output_tokens":100}},
+        "rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,"resets_at":old.0},
+          "secondary":{"window_minutes":10080,"resets_at":old.1}}}});
+    std::fs::write(
+        folder.path().join("rollout-old.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}),
+            msg
+        ),
+    )
+    .unwrap();
+    let scan = |rows: &[Account]| {
+        let index = usage::Index::scan(std::slice::from_ref(&source), &[], &known_identities(rows));
+        let mut ledger = usage::Ledger::default();
+        ledger.ingest(&index);
+        serde_json::to_value(ledger.receipt_summary()).unwrap()
+    };
+    let report = scan(&rows);
+    assert_eq!(report["accounts"][id.to_string()]["cost"], 0.012);
+    assert_eq!(report["unassigned"], 0);
+    rows[1].desktop_windows.push(old);
+    let ambiguous = scan(&rows);
+    assert_eq!(ambiguous["accounts"], json!({}));
+    assert_eq!(ambiguous["unassigned"], 1);
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UsageRead {
@@ -330,21 +428,35 @@ pub async fn local_usage(
     query: usage::Query,
     mode: UsageRead,
 ) -> Result<Option<usage::LocalUsage>, String> {
-    read_usage(app, mode, move |index| index.query(&query)).await
+    read_usage(
+        app,
+        mode,
+        move |index, _| Ok(index.map(|i| i.query(&query))),
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn account_usage_totals(
     app: AppHandle,
     mode: UsageRead,
-) -> Result<Option<BTreeMap<Uuid, usage::Totals>>, String> {
-    read_usage(app, mode, usage::Index::account_totals).await
+) -> Result<Option<usage::ReceiptSummary>, String> {
+    read_usage(app, mode, |_, ledger| Ok(Some(ledger?.receipt_summary()))).await
+}
+
+pub(crate) async fn team_total(app: AppHandle, joined: i64) -> Result<Option<u64>, String> {
+    read_usage(app, UsageRead::Refresh, move |_, ledger| {
+        Ok(Some(ledger?.team_cost_micros(joined)))
+    })
+    .await
 }
 
 async fn read_usage<T: Send + 'static>(
     app: AppHandle,
     mode: UsageRead,
-    read: impl FnOnce(&usage::Index) -> T + Send + 'static,
+    read: impl FnOnce(Option<&usage::Index>, Result<&usage::Ledger, String>) -> Result<Option<T>, String>
+        + Send
+        + 'static,
 ) -> Result<Option<T>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -353,7 +465,7 @@ async fn read_usage<T: Send + 'static>(
         } else {
             Some(state.usage_scan.lock().map_err(|_| "无法启动用量扫描。")?)
         };
-        let (generation, sources, key) = {
+        let (generation, sources, key, (ledger_key, ledger_path)) = {
             let mut inner = state.guard()?;
             inner.expire();
             let generation = inner.generation;
@@ -362,17 +474,28 @@ async fn read_usage<T: Send + 'static>(
                 generation,
                 Sources::for_book(&vault.book),
                 vault.usage_cache_key(),
+                vault.ledger_store(&state.path)?,
             )
         };
         let cache_file = state.path.with_file_name("usage-index.cache");
-        let (previous, persisted) = state
+        let (previous, persisted, history) = state
             .usage_cache
             .lock()
             .map_err(|_| "无法读取用量缓存。")?
             .as_ref()
             .filter(|cache| generation == cache.generation && sources == cache.stored.sources)
-            .map(|cache| (Some(Arc::clone(&cache.stored)), cache.persisted))
-            .unwrap_or((None, true));
+            .map(|cache| {
+                (
+                    Some(Arc::clone(&cache.stored)),
+                    cache.persisted,
+                    cache.ledger.clone(),
+                )
+            })
+            .unwrap_or((None, true, None));
+        let ledger_missing = history.is_none();
+        let mut ledger = history
+            .map(Ok)
+            .unwrap_or_else(|| usage::Ledger::load(&ledger_key, &ledger_path).map(Arc::new));
         let previous = previous.or_else(|| {
             key.read::<StoredUsage>(&cache_file)
                 .filter(|stored| stored.sources == sources)
@@ -382,7 +505,13 @@ async fn read_usage<T: Send + 'static>(
         let mut scanned = false;
         let stored = if matches!(mode, UsageRead::Cached) {
             let Some(stored) = previous.clone() else {
-                return Ok(None);
+                let result = read(None, ledger.as_deref().map_err(Clone::clone));
+                let mut inner = state.guard()?;
+                inner.expire();
+                if inner.generation != generation {
+                    return Err(LOCKED.into());
+                }
+                return result;
             };
             stored
         } else {
@@ -396,6 +525,8 @@ async fn read_usage<T: Send + 'static>(
             };
             if let Some(previous) = previous.as_ref().filter(|previous| {
                 matches!(mode, UsageRead::Refresh)
+                    && previous.index.has_event_keys()
+                    && !ledger_missing
                     && previous.managed == managed
                     && previous.index.is_recent(Duration::from_secs(60))
             }) {
@@ -431,6 +562,13 @@ async fn read_usage<T: Send + 'static>(
                 || !previous.as_ref().is_some_and(|prior| {
                     prior.managed == stored.managed && stored.index.shares_snapshot(&prior.index)
                 }));
+        // The scan mutex serializes writers. A cache hit, lock or source removal
+        // must never truncate the independent account history.
+        let ledger_changed = scanned
+            && (write_needed || ledger_missing)
+            && ledger
+                .as_mut()
+                .is_ok_and(|history| Arc::make_mut(history).ingest(&stored.index));
         {
             let mut inner = state.guard()?;
             inner.expire();
@@ -439,6 +577,14 @@ async fn read_usage<T: Send + 'static>(
             }
             if Sources::for_book(&inner.vault()?.book) != stored.sources {
                 return Err("日志来源已变更，请刷新。".into());
+            }
+            if ledger_changed {
+                if let Ok(history) = &ledger {
+                    if ledger_key.write(&ledger_path, history.as_ref()).is_err() {
+                        // Never report uncommitted charges. The next scan retries from disk.
+                        ledger = Err("无法保存消费账本，已保留上次入账记录。".into());
+                    }
+                }
             }
             let mut cache = state.usage_cache.lock().map_err(|_| "无法保存用量缓存。")?;
             if scanned
@@ -449,6 +595,7 @@ async fn read_usage<T: Send + 'static>(
                 *cache = Some(Cache {
                     generation,
                     stored: Arc::clone(&stored),
+                    ledger: ledger.as_ref().ok().cloned(),
                     persisted: !write_needed,
                 });
             }
@@ -460,7 +607,7 @@ async fn read_usage<T: Send + 'static>(
                 current.persisted = true;
             }
         }
-        let result = read(&stored.index);
+        let result = read(Some(&stored.index), ledger.as_deref().map_err(Clone::clone));
         let mut inner = state.guard()?;
         inner.expire();
         if inner.generation != generation {
@@ -469,7 +616,7 @@ async fn read_usage<T: Send + 'static>(
         if Sources::for_book(&inner.vault()?.book) != stored.sources {
             return Err("日志来源已变更，请刷新。".into());
         }
-        Ok(Some(result))
+        result
     })
     .await
     .map_err(|_| "无法统计 Codex 会话日志。")?
