@@ -13,6 +13,14 @@ Missing/invalid/revoked token: `401`. Rate limit: 120 requests per token per min
 
 ## GET /v1/team
 
+Protocol 2 supports both legacy teams and teams using grades. Check `workspace.gradesAvailable` for an upgrade offer and `workspace.grades === 1` for a team that has activated grades. In the latter case, use the filtered `workspace.members` and `workspace.resources` snapshot. The legacy directory, credential, observation and event endpoints are closed for that team. The stream sends change hints. Read the authorized snapshot again when it changes.
+
+Send graded actions to `POST /v1/grades`. A successful action returns 204. Supply the current resource version for issue, number, availability, claim, assignment, withdrawal and archival. A 409 requires a fresh snapshot and review of the change. An owner must explicitly activate a team. Activation invalidates old invites and starts a separate empty directory. New members enter at K0. Invitations cannot outlive the issuer's contract, and renewing the contract does not extend an existing invitation.
+
+The unauthenticated `GET /healthz` reports the build and protocol version. `GET /readyz` additionally reads the active SQLite schema as `databaseVersion` (9 in 0.2.0-dev.1). Neither endpoint indicates whether a specific team has activated grades.
+
+Legacy team response example
+
 ```json
 {
   "teamId": "…",
@@ -206,3 +214,15 @@ Public, checks SQLite with `SELECT 1`. Returns `200` with the same shape, or `50
 - Events: 30 days.
 - Deleted accounts: tombstone for 30 days.
 - A server-side cleanup runs on startup and every 6 hours.
+
+## Personal device books, protocol 2
+
+`POST /v1/device-books` returns `protocol: 2` alongside the existing versioned encrypted payload, registry and claim directory. This is separate from the legacy team API. Deploy the server first and upgrade paired clients together. Schema 0011 stores the extended claims as JSON. Back up before rollout. Older readers may reject the new encrypted activity field.
+
+From 0.3.0-dev.5, `devicePass` advertises schema 0012. The optional `sync.performance` envelope belongs to the calling device only. The server stores it independently of the account payload and returns it in the device list without advancing the book version. Associated data is `pass/1/{book}/{device}`. The encrypted report contains cumulative priced microdollars, priced and unpriced counts and seven local calendar days with daily totals and token counts. Missing reports are null.
+
+When `retainManager` is true, a pending applicant may submit its receipt with the current steward as manager. The normal version, approval and active-device checks apply. The resulting `link` event carries the receipt, applicant and retained manager. This choice does not allow assigning an unrelated manager.
+
+The optional `primaryAccountControl` response flag is true for the primary device on servers supporting direct administration. An absent flag defaults to false. For a unique account with no pending claim, the primary can change its number or withdraw it without a transfer. Renumbering records the caller and preserves the steward. An auxiliary device must be the steward. Temporary devices cannot change or delete existing registry entries. The override does not grant permission to rebind a different steward's email. The server checks the authenticated role on each request.
+
+A claim refers to the keyed email tag of an existing registry entry. A private candidate remains local. `claim` adds a pending device, `retract` withdraws it, and `review` approves or rejects it. Approval alone never commits the candidate. The applicant submits a versioned `sync` with the encrypted payload, registry and `resolve` containing the group, retained ID, manager and optional random receipt UUID. The server checks the retained number, group cardinality, role and version in the same transaction. An approved temporary device may finish its own claim but cannot remove duplicate IDs. The server rejects new duplicate groups after initial indexing. Existing duplicates require explicit consolidation. The claim directory retains up to 64 events per active group plus its current manager and retired IDs. Per-device last use remains inside the encrypted payload.

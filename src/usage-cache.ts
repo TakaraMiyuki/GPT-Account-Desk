@@ -22,7 +22,15 @@ export function usageScope(book: Unlocked | null) {
   return book.usageSources.length || profiles.length ? JSON.stringify([book.vaultGeneration, book.usageSources, profiles, desktop, windows]) : '';
 }
 
-export const createUsageCache = () => ({reports: new Map<string, LocalUsage>(), receipts: new Map<string, Record<string, Totals>>()});
+type ReceiptSummary = {accounts: Record<string, Totals>; unassigned: number};
+
+// Collect once on unlock and on the same local schedule as usage reports.
+// An empty source list still permits reading previously committed charges.
+export function useLedger(cache: Map<string, ReceiptSummary>, unlocked: boolean) {
+  return useCachedUsage(cache, unlocked ? 'account-totals' : '', 'account_usage_totals');
+}
+
+export const createUsageCache = () => ({reports: new Map<string, LocalUsage>(), receipts: new Map<string, ReceiptSummary>()});
 export type UsageCache = ReturnType<typeof createUsageCache>;
 
 export function useCachedUsage<T>(cache: Map<string, T>, key: string, command: 'local_usage' | 'account_usage_totals', query?: Query, revision = 0) {
@@ -64,6 +72,9 @@ export function useCachedUsage<T>(cache: Map<string, T>, key: string, command: '
         const result = await load(force ? 'force' : 'refresh');
         if (!active) return;
         if (result !== null) show(result);
+        // A manual report refresh also posts new charges. Fetch its committed
+        // summary immediately, without forcing another scan of the files.
+        if (force && command === 'local_usage') window.dispatchEvent(new Event('usage-posted'));
         setStatus({...target, pending: false});
       } catch (error) {
         if (active) setStatus({...target, pending: false, error: String(error)});
@@ -74,11 +85,13 @@ export function useCachedUsage<T>(cache: Map<string, T>, key: string, command: '
     void update();
     const visible = () => { if (!document.hidden) void update(); };
     const timer = window.setInterval(visible, 61_000);
+    if (command === 'account_usage_totals') window.addEventListener('usage-posted', visible);
     window.addEventListener('focus', visible);
     document.addEventListener('visibilitychange', visible);
     return () => {
       active = false;
       window.clearInterval(timer);
+      window.removeEventListener('usage-posted', visible);
       window.removeEventListener('focus', visible);
       document.removeEventListener('visibilitychange', visible);
     };

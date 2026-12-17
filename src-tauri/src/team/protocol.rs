@@ -133,24 +133,6 @@ pub struct UpdateAccountRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ObservationUpload {
-    pub account_id: String,
-    pub observed_at: i64,
-    pub plan: String,
-    pub availability: String,
-    pub state: String,
-    pub quota: Option<Quota>,
-    pub online_verified_at: Option<i64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObservationBatch {
-    pub observations: Vec<ObservationUpload>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct EventView {
     pub id: i64,
     pub kind: String,

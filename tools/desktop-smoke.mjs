@@ -78,7 +78,18 @@ async function fixture() {
       short:0, cards:0, revoked:true},
     {email: 'haven@example.com', manualPlan:'free', manualStatus:'available', purchase:-34},
   ];
+  if(mode==='team-live-fixture'&&process.env.QA_SECOND_DEVICE==='1'){
+    for(const item of scenarios)if(item.email!=='haven@example.com')item.email='second-'+item.email;
+  }
   // Same export on independent synthetic machines, with isolated CLI homes.
+  if(mode==='team-fixture'){
+    // Include a large set of genuinely empty windows alongside partially used accounts.
+    for(let i=0;i<19;i++)scenarios.push({
+      email:(i%2?'extra-':'sort-')+i+'@example.com',manualPlan:'pro',manualStatus:'available',
+      plan:'pro',short:0,week:i<5?7+i:0,cards:0,
+    });
+    scenarios.push({email:'unlinked@example.com',manualPlan:'free',manualStatus:'available'});
+  }
   const cohort = mode==='team-live-fixture' && process.env.QA_TEAM_ACCOUNT_IDS ? JSON.parse(process.env.QA_TEAM_ACCOUNT_IDS) : null;
   if(cohort){
     scenarios[4].plan='plus';
@@ -172,6 +183,12 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       password:(mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0 ? 'mock-login-password' : '',
       totp:(mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0 ? 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' : '',link});
   }
+  if(mode==='team-live-fixture'&&process.env.QA_SECOND_DEVICE==='1'&&process.env.TEAM_JOIN_FIXTURE==='1'){
+    const candidate=accounts.find(a=>a.email==='haven@example.com');
+    candidate.number='GPT-842';
+    candidate.notes='仅在辅助设备留存的原始备注';
+    candidate.password='fixture-local-only';
+  }
   const linked = join(data, 'fixture-sessions-atlas');
   const mixed = join(data, 'fixture-sessions-mixed');
   for (const folder of [linked,mixed]) await mkdir(folder,{recursive:true});
@@ -205,6 +222,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     {id:randomUUID(),accountId:null,folder:mixed}
   ];
   if (mode === 'store-fixture') for (const account of accounts) account.link = null;
+  if (endpoint === 'Health') await (await import('./health-smoke.mjs')).seed(localHome, accounts, now);
   const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
       detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
@@ -215,6 +233,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const nonce = randomBytes(12);
   const salt = randomBytes(16);
   const key = argon2Sync('argon2id', {message:Buffer.from(master),nonce:salt,parallelism:1,tagLength:32,memory:65536,passes:3});
+  if (endpoint === 'Health') await (await import('./health-smoke.mjs')).seedHistory(data, key, salt, accounts, now);
   const header = Buffer.concat([Buffer.from('ACCOUNT-DESK\x01'),salt,nonce]);
   const cipher = createCipheriv('aes-256-gcm',key,nonce);
   cipher.setAAD(header);
@@ -471,61 +490,190 @@ await heading('解锁账号库').waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('ChatGPT 账号簿').waitFor();
+if (mode === 'health') {
+  try { await (await import('./health-smoke.mjs')).verify(page, screenshot, data); }
+  finally { await browser.close(); }
+  process.exit(0);
+}
 if (mode === 'safety') {
   try { await (await import('./codex-safety-smoke.mjs')).verify(page, data, master); }
   finally { await browser.close(); }
   process.exit(0);
 }
 if (mode === 'team-live') {
-  const navigation = page.getByRole('navigation',{name:'主要导航'});
-  await navigation.getByRole('button',{name:'团队',exact:true}).click();
-  await heading('团队').waitFor();
-  const status = page.getByRole('region',{name:'团队同步状态'});
-  await status.getByText('Team',{exact:true}).waitFor({timeout:30000});
-  await page.getByRole('region',{name:'团队成员'}).getByRole('button',{name:/Alice（我）/}).waitFor();
-  await page.locator('.ws-cards button').first().waitFor({timeout:30000});
   const snap=await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
-  assert(snap.team.accounts.some(a=>a.hasSecret));
-  assert(!snap.accounts.some(a=>a.email==='live@example.com'));
-  console.log('PASS: live directory remains separate from personal accounts');
+  assert(!snap.team.enabled && !snap.devices,'old settings cannot silently pair');
   await browser.close();
   process.exit(0);
 }
 if (mode === 'team') {
   const navigation = page.getByRole('navigation',{name:'主要导航'});
-  await navigation.getByRole('button',{name:'团队',exact:true}).click();
-  await heading('团队').waitFor();
-  await page.getByText('QA Team',{exact:true}).waitFor({timeout:20000});
-  await page.getByRole('region',{name:'共享账号'}).getByText('a***@example.com',{exact:true}).first().waitFor({timeout:20000});
-  await page.getByRole('region',{name:'团队同步状态'}).getByText('定时轮询',{exact:true}).waitFor();
-  await page.getByRole('region',{name:'共享账号'}).getByText('共享者 Alice',{exact:true}).first().waitFor();
-  await page.getByRole('region',{name:'共享账号'}).getByText('Codex 可用',{exact:true}).first().waitFor();
-  await button('立即同步').click();
-  await page.getByRole('region',{name:'共享账号'}).getByText('i***@example.com',{exact:true}).waitFor({timeout:30000});
-  await page.getByRole('region',{name:'共享账号'}).getByText('加密凭据',{exact:true}).first().waitFor();
-  await page.getByRole('region',{name:'共享账号'}).getByText('已在本机',{exact:true}).first().waitFor();
-  const conflicts = page.getByRole('region',{name:'凭据冲突'});
-  await conflicts.getByText('atlas@example.com',{exact:true}).waitFor({timeout:30000});
-  await conflicts.getByRole('button',{name:'采用团队版本',exact:true}).click();
-  await conflicts.waitFor({state:'detached',timeout:20000});
+  const geometry = () => page.locator('main[data-page] h1').evaluate(title => {
+    const css=getComputedStyle(title), rect=title.getBoundingClientRect();
+    const frame=title.closest('main').getBoundingClientRect();
+    return [rect.left, rect.top, frame.left, frame.width, css.fontFamily, css.fontSize, css.fontWeight, css.lineHeight];
+  });
+  const frames = {};
+  for (const name of ['仪表盘','账号枢纽','待复核','使用价值','同步管理','用量统计','价格监控','设置','设备']) {
+    if(name!=='仪表盘')await navigation.getByRole('button',{name:new RegExp('^'+name)}).click();
+    await page.waitForTimeout(620);
+    frames[name] = await geometry();
+    if (['仪表盘','设备'].includes(name)) await page.screenshot({path:join(output,'page-'+name+'.png'),animations:'disabled'});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,name+' overflow');
+  }
+  console.log('Page title geometry',JSON.stringify(frames));
+  assert(parseFloat(frames['仪表盘'][5]) > parseFloat(frames['账号枢纽'][5]),'dashboard has a dedicated larger title');
+  for (const [name,frame] of Object.entries(frames)) {
+    if (name!=='仪表盘') assert.deepEqual(frame,frames['账号枢纽'],name+' title and page frame');
+  }
+  await heading('成员工牌').waitFor();
+  await button('设置设备同步').waitFor();
+  await button('翻转工牌').click();
+  await button('查看工牌正面').click();
+  assert.equal(await navigation.getByRole('button',{name:/团队管理|^成员$/}).count(),0);
+  assert.equal(await page.getByText('i***@example.com',{exact:true}).count(),0);
+  const personal = await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+  assert(personal.accounts.every(row => !Object.keys(row).some(key => key.startsWith('team'))));
   await page.getByRole('navigation',{name:'主要导航'}).getByRole('button',{name:'账号枢纽'}).click();
   await heading('账号枢纽').waitFor();
+  assert.equal(await page.getByRole('button',{name:/喜爱/}).count(),0);
+  assert.equal(await page.getByLabel('改绑筛选',{exact:true}).count(),0);
+  assert.deepEqual((await page.locator('.account-toolbar select').evaluateAll(list=>list.map(s=>s.getAttribute('aria-label')))).slice(0,3),['账号来源','套餐筛选','状态筛选']);
+  const localRows=await page.evaluate(async()=>(await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts);
+  const fixtures=[];
+  assert.equal(localRows.length,25);
+  for(const row of localRows.filter(r=>r.linkProfile && r.observed.state!=='reauth')){
+    const path=join(data,'codex',row.linkProfile,'fixture.json');
+    const original=JSON.parse(await readFile(path,'utf8'));
+    fixtures.push({row,path,original});
+    await writeFile(path,JSON.stringify({...original,short:0,week:0,reached:null}));
+  }
+  const meter=(row)=>page.locator('tr[data-row="'+row.id+'"] .quota-meter progress');
+  const values=row=>meter(row).evaluateAll(nodes=>nodes.map(n=>n.value));
+  await button('刷新 Codex').click();
+  await page.locator('.table-heading').getByText(/零用量 22 个/).waitFor({timeout:60000});
+  for(const {row,path,original} of fixtures){
+    assert.deepEqual(await values(row),[100,100]);
+    await writeFile(path,JSON.stringify(original));
+  }
+  await button('刷新 Codex').click();
+  await page.locator('.table-heading').getByText(/本次检查 22 个，取得有效额度 22 个 · 有用量 8 个 · 零用量 14 个 · 跳过 3 个/).waitFor({timeout:60000});
+  for(const {row,original} of fixtures){
+    assert.deepEqual(await values(row),[100-original.short,100-original.week]);
+  }
+  await page.locator('.toast').waitFor({state:'hidden',timeout:16000});
+  await page.screenshot({path:join(output,'personal-refresh.png'),animations:'disabled'});
+  const initialSize=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
+  for(const width of [1920,1280,960,840]){
+    await page.setViewportSize({width,height:880});
+    await page.waitForTimeout(280);
+    const bounds=()=>page.evaluate(()=>['.page-header','.page-header h1','.table-heading','.account-toolbar','.table-scroller'].map(selector=>{
+      const r=document.querySelector(selector).getBoundingClientRect();
+      return [r.left,r.top,r.width];
+    }));
+    const cards=await bounds();
+    await button('表格视图').click();
+    await page.locator('.table-scroller[data-cards="false"]').waitFor();
+    assert.deepEqual(await bounds(),cards,'table frame at '+width);
+    if(width===1280) await page.screenshot({path:join(output,'account-table-1280.png'),animations:'disabled'});
+    await button('卡片视图').click();
+    await page.locator('.table-scroller[data-cards="true"]').waitFor();
+    assert.deepEqual(await bounds(),cards,'restored card frame at '+width);
+    const layout=await page.locator('tr[data-row]').filter({hasText:'lumen@example.com'}).evaluate(row=>{
+      const right=el=>Math.round(el.getBoundingClientRect().right);
+      const list=row.closest('.table-scroller');
+      return {left:Math.round(row.getBoundingClientRect().left-list.getBoundingClientRect().left),
+        gutter:innerWidth-right(list),inset:right(list)-right(row),overflow:list.scrollWidth-list.clientWidth,
+        meterEnd:right(row)-right(row.querySelector('.quota-meter'))};
+    });
+    console.log('Account cards',width,JSON.stringify(layout));
+    assert(layout.gutter<=Math.ceil(width*.032)+1 && layout.overflow===0,'card view fills the available width');
+    assert.equal(layout.inset,0,'single account fills its row');
+    if(width===1280) assert(layout.left<100,'windowed plan column leaves room for account details');
+    await page.screenshot({path:join(output,'account-cards-'+width+'.png'),animations:'disabled'});
+  }
+  await page.setViewportSize(initialSize);
+  await button('查看结果').click();
+  const batch=page.getByRole('dialog',{name:'Codex 刷新结果'});
+  assert.equal(await batch.locator('.report-row').count(),8);
+  assert.match(await batch.innerText(),/100% → 68%/);
+  assert.match(await batch.innerText(),/100% → 93%/);
+  await page.waitForTimeout(300);
+  await page.screenshot({path:join(output,'refresh-results.png'),animations:'disabled'});
+  await batch.getByRole('button',{name:'零用量 14'}).click();
+  assert.equal(await batch.locator('.report-row').count(),14);
+  await batch.getByRole('button',{name:'未取得额度 3'}).click();
+  assert.equal(await batch.locator('.report-row').count(),3);
+  await batch.getByRole('button',{name:'关闭'}).click();
+  console.log('PASS: 25 local accounts, 22 verified, 8 with usage, 14 empty and 3 skipped');
+  const search=page.getByLabel('搜索账号',{exact:true});
+  await search.fill('sort-');
+  const first=page.locator('tr[data-row]').first();
+  const grip=button('移动 GPT-006');
+  await grip.scrollIntoViewIfNeeded();
+  const from=await grip.boundingBox(),to=await button('移动 GPT-008').boundingBox();
+  await page.mouse.move(from.x+9,from.y+12);
+  await page.mouse.down();
+  await page.mouse.move(to.x+9,to.y+to.height-3,{steps:7});
+  await page.locator('.row-drag-preview').waitFor();
+  await page.mouse.up();
+  await first.getByText('本地 GPT-008',{exact:true}).waitFor();
+  const afterDrag=await page.evaluate(async()=>(await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.map(r=>r.number));
+  assert.deepEqual(afterDrag.slice(5,8),['GPT-008','GPT-007','GPT-006']);
+  await search.fill('');
+  await page.getByText('本地 GPT-007',{exact:true}).waitFor();
+  console.log('PASS: pointer drag within filtered accounts preserves hidden positions');
+  await page.locator('tr[data-row]').filter({hasText:'atlas@example.com'}).locator('.avatar').click();
+  const receiptCard=page.getByRole('dialog',{name:'账号用量收据'});
+  const readBook=mode=>page.evaluate(mode=>window.__TAURI_INTERNALS__.invoke('account_usage_totals',{mode}),mode);
+  const atlas=localRows.find(row=>row.email==='atlas@example.com').id;
+  await receiptCard.locator('.receipt-front').getByText('$0.0053',{exact:true}).waitFor();
+  assert.equal((await readBook('cached')).unassigned,1);
+  assert.equal(await receiptCard.locator('.receipt-scan').count(),0);
+  await writeFile(join(data,'fixture-sessions-atlas','rollout-receipt-rescan.jsonl'),JSON.stringify({
+    timestamp:new Date().toISOString(),type:'token_usage_record',payload:{response_id:'receipt-rescan',
+      model:'gpt-6.3-astra',usage:{input_tokens:1000,output_tokens:100}}
+  })+'\n',{flag:'wx'});
+  const firstPost=await readBook('force');
+  assert.equal(firstPost.accounts[atlas].tokens,2300);
+  assert.deepEqual(await readBook('force'),firstPost);
+  // Replace only the synthetic file just created with wx. A log rotation must
+  // not subtract posted charges, even on the next unlock.
+  await writeFile(join(data,'fixture-sessions-atlas','rollout-receipt-rescan.jsonl'),'');
+  assert.deepEqual(await readBook('force'),firstPost);
+  await page.keyboard.press('Escape');
+  await receiptCard.waitFor({state:'hidden'});
+  await button('锁定账号库').click();
+  await heading('解锁账号库').waitFor();
+  await page.getByLabel('主密码',{exact:true}).fill(master);
+  await button('解锁').click();
+  await heading('ChatGPT 账号簿').waitFor();
+  assert.deepEqual(await readBook('force'),firstPost);
+  await navigation.getByRole('button',{name:'账号枢纽'}).click();
+  await page.locator('tr[data-row]').filter({hasText:'atlas@example.com'}).locator('.avatar').click();
+  await receiptCard.locator('.receipt-front').getByText('$0.0173',{exact:true}).waitFor();
+  await receiptCard.locator('.receipt-front').getByText('2,300',{exact:true}).waitFor();
+  await page.waitForTimeout(350);
+  await page.screenshot({path:join(output,'receipt-ledger.png')});
+  await page.keyboard.press('Escape');
+  await receiptCard.waitFor({state:'hidden'});
+  console.log('PASS: encrypted ledger survives rescans, log rotation and lock/unlock; conflicting usage unassigned');
   assert(!(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'))).accounts.some(row=>row.email==='imported@example.com'));
   await button('查看 GPT-004 详情').click();
   const connection = dialog.locator('.connection-panel');
   await connection.getByText('需重新登录',{exact:true}).waitFor();
-  await connection.getByText(/当前额度来自团队成员 Alice/).waitFor();
-  await connection.getByRole('progressbar',{name:/剩余 58%/}).waitFor();
+  assert.equal(await connection.getByText(/当前额度来自团队成员 Alice/).count(),0);
+  assert.equal(await connection.getByRole('progressbar',{name:/剩余 58%/}).count(),0);
   assert.equal(await connection.getByRole('button',{name:'刷新',exact:true}).count(),0);
   await dialog.getByRole('button',{name:'关闭',exact:true}).click();
-  console.log('PASS: teammate quota preserves local reauthentication and disables refresh');
+  console.log('PASS: teammate quota does not appear on a personal account requiring reauthentication');
   await button('查看 GPT-001 详情').click();
   const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
   await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
-  await atlasDetail.getByText(/小周近期选择/).waitFor();
+  assert.equal(await atlasDetail.getByText(/小周近期选择/).count(),0);
   await atlasDetail.getByRole('button',{name:'自动切换 Codex 账号'}).click();
   const warning = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
-  await warning.getByText(/其他成员近期选择或登录过此账号/).waitFor();
+  assert.equal(await warning.getByText(/其他成员近期选择或登录过此账号/).count(),0);
   assert(await warning.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   assert(await warning.getByRole('button',{name:'取消',exact:true}).evaluate(b=>document.activeElement===b));
   await warning.getByRole('checkbox',{name:/我已确认/}).check();
@@ -540,7 +688,6 @@ if (mode === 'team') {
   const originalBinding = await snapshotBinding();
   assert(originalBinding);
   await atlasDetail.getByRole('button',{name:'重新连接',exact:true}).click();
-  await page.getByRole('dialog',{name:'确认登录'}).getByRole('button',{name:'继续登录'}).click();
   const cancelLogin = atlasDetail.getByRole('button',{name:'取消登录',exact:true});
   await cancelLogin.waitFor();
   const pendingRoot = join(data,'codex');
@@ -555,16 +702,16 @@ if (mode === 'team') {
   await cancelLogin.click();
   await atlasDetail.getByText('已取消 Codex 登录。',{exact:true}).waitFor();
   assert.equal(await snapshotBinding(),originalBinding);
-  await atlasDetail.getByText(/小周近期选择/).waitFor();
+  assert.equal(await atlasDetail.getByText(/小周近期选择/).count(),0);
   console.log('PASS: cancelled switch and pending login preserve the original profile and prior selection');
-  const selectionRequests = async () => (await readFile(process.env.TEAM_MOCK_LOG,'utf8')).trim().split('\n')
+  const mockRequests = async () => readFile(process.env.TEAM_MOCK_LOG,'utf8').catch(err=>{if(err.code==='ENOENT')return '';throw err;});
+  const selectionRequests = async () => (await mockRequests()).trim().split('\n').filter(Boolean)
     .map(line=>JSON.parse(line)).filter(row=>row.path==='/v1/me/usage' && row.method==='PUT');
   assert.equal((await selectionRequests()).length,0);
   // The inert /fixture URL is rejected by the real browser helper. Only the
   // fake app-server may signal success in this private test directory.
   await writeFile(join(pendingRoot,'simulate-automatic-login'),'1');
   await atlasDetail.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).click();
-  await page.getByRole('dialog',{name:'确认登录'}).getByRole('button',{name:'继续登录'}).click();
   await cancelLogin.waitFor();
   for (let attempt=0; attempt<80 && !(await sawStart()); attempt++) await page.waitForTimeout(75);
   assert(await sawStart());
@@ -577,105 +724,41 @@ if (mode === 'team') {
   await writeFile(join(pendingRoot,logins[0],'complete-login.txt'),'atlas@example.com');
   await atlasDetail.getByText('已绑定 Codex 账号，请查看额度与连接状态。',{exact:true}).waitFor();
   assert.equal(await snapshotBinding(),logins[0]);
-  for (let attempt=0; attempt<80 && !(await selectionRequests()).length; attempt++) await page.waitForTimeout(75);
-  assert.equal((await selectionRequests()).length,1);
-  console.log('PASS: only the completed synthetic binding publishes a single team selection');
+  assert.equal((await selectionRequests()).length,0);
+  console.log('PASS: personal binding succeeds without publishing a team selection');
   await atlasDetail.getByRole('button',{name:'显示密码'}).click();
-  await atlasDetail.getByText('team-conflict-password',{exact:true}).waitFor();
+  await atlasDetail.getByText('mock-login-password',{exact:true}).waitFor();
   await atlasDetail.getByRole('button',{name:'关闭',exact:true}).click();
-  await navigation.getByRole('button',{name:'团队设置',exact:true}).click();
-  const settings = page.getByRole('region',{name:'团队同步',exact:true});
-  const connectionPanel=settings.locator('details.crew-connection');
-  await connectionPanel.waitFor();
-  if(await connectionPanel.getAttribute('open')===null) await connectionPanel.locator('summary').click();
-  const advanced = settings.locator('details.team-advanced');
-  assert.equal(await advanced.getAttribute('open'),null);
-  assert.equal(await settings.getByRole('switch',{name:'发送加密凭据'}).count(),0);
-  await advanced.getByText('高级设置',{exact:true}).click();
-  for (const label of ['同步我的登录标记','共享全部账号','发送加密凭据','按需访问团队凭据']) {
-    assert(await advanced.getByRole('switch',{name:label,exact:true}).isChecked());
-  }
-  await advanced.getByText('排除账号',{exact:true}).waitFor();
-  assert.equal(await advanced.getByRole('combobox',{name:'本机账号',exact:true}).inputValue(),'');
-  await advanced.getByRole('switch',{name:'发送加密凭据'}).uncheck();
-  await advanced.getByText('高级设置',{exact:true}).click();
-  await advanced.getByText('高级设置',{exact:true}).click();
-  assert(!await advanced.getByRole('switch',{name:'发送加密凭据'}).isChecked());
-  assert(await advanced.getByRole('switch',{name:'按需访问团队凭据'}).isChecked());
-  const teamId = settings.getByLabel('团队 ID',{exact:true});
-  const originalId = await teamId.inputValue();
-  await teamId.fill('11111111-1111-4111-8111-111111111112');
-  assert(await settings.getByRole('button',{name:'更新显示名'}).isDisabled());
-  assert(await settings.getByRole('button',{name:'保存团队设置'}).isDisabled());
-  await settings.getByText(/更换服务器或团队后/).waitFor();
-  await teamId.fill(originalId);
-  await settings.getByLabel('团队显示名',{exact:true}).fill('QA Member');
-  await settings.getByRole('button',{name:'更新显示名'}).click();
-  await settings.getByText('团队显示名已更新。',{exact:true}).waitFor();
-  await navigation.getByRole('button',{name:'团队',exact:true}).click();
-  await page.getByText('成员 QA Member',{exact:true}).waitFor();
-  assert(!(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'))).accounts.some(row=>row.email==='imported@example.com'));
-  await screenshot('team-sync.png');
-  const mockLog = process.env.TEAM_MOCK_LOG;
-  if (!mockLog) throw new Error('TEAM_MOCK_LOG is required for the team scenario');
-  await navigation.getByRole('button',{name:'账号枢纽'}).click();
-  const refreshAll = button('刷新团队');
-  await writeFile(mockLog+'.mode','delayed-error');
-  await refreshAll.click();
-  await page.waitForTimeout(450);
-  assert(await button('检查中…').isDisabled());
-  assert.equal(await page.locator('.toast').filter({hasText:/刷新完成|同步完成/}).count(),0);
-  await page.locator('.toast-error').filter({hasText:'团队同步失败'}).waitFor();
-  await writeFile(mockLog+'.mode','directory');
-  await refreshAll.click();
-  await page.locator('.toast').filter({hasText:'团队同步完成'}).waitFor();
-  await navigation.getByRole('button',{name:'设置',exact:true}).click();
-  await button('预览夜间').click();
-  await navigation.getByRole('button',{name:'账号枢纽'}).click();
-  const hubHeading = page.locator('.ws-hub .ws-hub-title h3');
-  await hubHeading.waitFor();
-  await page.locator('.ws-tile-info').first().waitFor();
-  const contrast = await hubHeading.evaluate(el => {
-    const lum = color => color.match(/\d+/g).map(Number).reduce((sum,x,i) =>
-      sum+[.2126,.7152,.0722][i]*(x<=10 ? x/3294.6 : ((x/255+.055)/1.055)**2.4),0);
-    const fg = lum(getComputedStyle(el).color);
-    const bg = lum(getComputedStyle(el.closest('.ws-hub')).backgroundColor);
-    return (fg+.05)/(bg+.05);
-  });
-  assert(contrast >= 4.5, 'night directory contrast '+contrast);
-  await screenshot('night-team-hub.png');
-  console.log('PASS: delayed sync failure, successful retry and night team hub contrast',contrast);
-  await navigation.getByRole('button',{name:'团队设置',exact:true}).click();
-  await settings.getByRole('switch',{name:/启用团队同步/}).uncheck();
-  assert.equal(await advanced.getAttribute('open'),null);
-  await settings.getByRole('button',{name:'保存团队设置'}).click();
-  await settings.getByText(/默认关闭，首次启用/).waitFor();
+  await navigation.getByRole('button',{name:'同步管理',exact:true}).click();
+  await heading('同步管理').waitFor();
+  assert.equal(await page.getByRole('button',{name:'创建团队空间'}).isDisabled(),true);
+  await button('加入已有空间').click();
+  await page.getByLabel('一次性配对码',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'连接设备'}).isDisabled(),true);
+  await screenshot('device-sync.png');
+  const mockLog=process.env.TEAM_MOCK_LOG;
+  if(!mockLog)throw new Error('TEAM_MOCK_LOG is required');
   const disabled = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('snapshot'));
   assert.equal(disabled.team.enabled, false);
-  assert.equal(disabled.team.autoImport, true);
+  assert.equal(disabled.team.autoImport, false);
   assert.equal(disabled.team.connected, false);
   assert.equal(disabled.team.accounts.length, 0);
   assert(disabled.accounts.some(account => account.email === 'lumen@example.com'));
   assert(!disabled.accounts.some(account => account.team));
-  const requests = await readFile(mockLog,'utf8');
+  const requests = await mockRequests();
   for (const secret of ['mock-login-password','GEZDGNBVGY3TQOJQ','atlas@example.com','用于验证的模拟账号',
     'imported-password','imported@example.com','团队自动导入测试','team-conflict-password','团队冲突版本']) {
     assert.equal(requests.includes(secret), false, `team request leaked ${secret}`);
   }
-  assert.equal(requests.includes('/v1/accounts'), true);
+  assert.equal(requests.includes('/v1/accounts'), false);
   assert.equal(requests.includes('/v1/observations'), false);
   assert.equal(requests.includes('include=secret'), false);
-  assert(requests.includes('/v1/accounts/secrets'));
-  assert.equal((await selectionRequests()).length,1,'only a successful binding publishes a selection');
+  assert(!requests.includes('/v1/accounts/secrets'));
+  assert.equal((await selectionRequests()).length,0,'personal binding must stay local');
   assert.equal(requests.includes('ciphertext'), false, 'binding alone must not authorize a credential upload');
-  const records = requests.trim().split('\n').map(line => JSON.parse(line)).filter(row => row.path.startsWith('/v1/'));
-  assert.equal(records[0].path, '/v1/team');
-  assert(records.some(row => row.method === 'PATCH' && row.path === '/v1/me'));
-  assert(!records.some(row => row.method === 'DELETE'));
-  const observations = records.filter(row => row.path === '/v1/observations').flatMap(row => JSON.parse(row.body).observations);
-  assert.equal(new Set(observations.map(row => JSON.stringify(row))).size, observations.length);
-  assert.equal(observations.length,0);
-  console.log('PASS: legacy metadata, no automatic imports or uploads, conflict, settings, rename and disable');
+  assert.equal(disabled.devices,null);
+  assert.equal(requests.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(r=>r.path.startsWith('/v1/')).length,0);
+  console.log('PASS: legacy config is inert, no uploads, device pairing requires explicit consent');
   await browser.close();
   process.exit(0);
 }
@@ -735,8 +818,8 @@ if (mode === 'compact') {
   const workspace = () => page.evaluate(()=>({x:screenX,y:screenY,w:innerWidth,h:innerHeight}));
   const enter = button('进入紧凑模式');
   const expand = button('返回完整工作台');
-  const serial = page.locator('.pass-id small');
-  const panel = page.getByRole('main',{name:'置顶通行证'});
+  const serial = page.locator('.pass-front .pass-id small');
+  const panel = page.getByRole('main',{name:'置顶账号卡'});
   const compactSize = async () => {
     await panel.waitFor();
     await page.waitForFunction(()=>innerWidth<600);
@@ -753,16 +836,16 @@ if (mode === 'compact') {
   await quota.locator('progress').first().waitFor();
   const count = Number((await panel.locator('output').textContent()).split('/')[1]);
   const number = panel.locator('.compact-identity strong');
-  for (let i=0; i<count && await number.textContent()!=='GPT-001'; i++) await button('下一张通行证').click();
+  for (let i=0; i<count && await number.textContent()!=='GPT-001'; i++) await button('下一张账号卡').click();
   await panel.getByText('atlas@example.com',{exact:true}).waitFor();
   await panel.getByText('本机登录',{exact:true}).waitFor();
   await panel.getByText('68%',{exact:true}).waitFor();
   checkTopmost(true);
   const first = await panel.locator('.compact-identity strong').textContent();
-  await button('下一张通行证').click();
+  await button('下一张账号卡').click();
   assert.notEqual(await panel.locator('.compact-identity strong').textContent(),first);
   assert.equal(await panel.locator('.local-login-badge').count(),0);
-  await button('上一张通行证').click();
+  await button('上一张账号卡').click();
   assert.equal(await panel.locator('.compact-identity strong').textContent(),first);
   // Change only the synthetic provider response. The card must render a fresh backend reading.
   const profiles = join(dataDir,'codex');
@@ -775,7 +858,7 @@ if (mode === 'compact') {
   await panel.getByText('41%',{exact:true}).waitFor();
   await page.screenshot({path:join(output,'compact-pass.png')});
   assert(await panel.evaluate(el=>el.scrollHeight<=el.clientHeight && el.scrollWidth<=el.clientWidth));
-  await button('下一张通行证').click();
+  await button('下一张账号卡').click();
   const chosen = await panel.locator('.compact-identity strong').textContent();
   await expand.click();
   await heading('ChatGPT 账号簿').waitFor();
@@ -807,12 +890,12 @@ if (mode === 'compact') {
   process.exit(0);
 }
 if (mode === 'desktop') {
-  const pass = button('翻转通行证');
-  const serial = page.locator('.pass-id small');
-  await button('下一张通行证').waitFor();
-  const count = Number((await page.locator('.exhibit-controls').innerText()).split('/')[1].split('·')[0].trim());
+  const pass = button('翻转账号卡');
+  const serial = page.locator('.pass-front .pass-id small');
+  await button('下一张账号卡').waitFor();
+  const count = await page.evaluate(async()=>(await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.length);
   for (let index=0; index<count && await serial.textContent()!=='GPT-001'; index++) {
-    await button('下一张通行证').click();
+    await button('下一张账号卡').click();
   }
   assert.equal(await serial.textContent(),'GPT-001');
   await page.locator('.pass-mount .local-login-badge').waitFor();
@@ -953,15 +1036,16 @@ if (mode === 'market') {
   process.exit(0);
 }
 if (mode === 'pool') {
-  const pass = button('翻转通行证');
-  const serial = page.locator('.pass-id small');
+  const pass = button('翻转账号卡');
+  const serial = page.locator('.pass-front .pass-id small');
   await page.getByRole('meter',{name:'五小时窗额度余量'}).first().waitFor();
   const featured = await serial.textContent();
   assert.equal(await page.locator('.neighbor-pass').count(),2);
+  assert.equal(await page.locator('.exhibit-controls output,.deck-hint').count(),0);
   assert.equal(await page.locator('.product-signature').innerText(),'Account Deck');
   const badge = '.pass-stamp';
   assert.equal(await page.locator('.pass-front').locator(badge).count(),1);
-  await button('下一张通行证').click();
+  await button('下一张账号卡').click();
   const next = await serial.textContent();
   assert.notEqual(next,featured);
   const previous = page.locator('.neighbor-pass.previous');
@@ -970,23 +1054,232 @@ if (mode === 'pool') {
   if (!await page.evaluate(()=>matchMedia('(prefers-reduced-motion: reduce)').matches)) {
     assert.equal(await page.locator('.outgoing-pass').locator(badge).count(),1);
   }
-  await button('上一张通行证').click();
+  const stamp=await previous.locator(badge).boundingBox();
+  assert(stamp.height<stamp.width,'the lower card keeps a horizontal recommendation badge');
+  await button('上一张账号卡').click();
   assert.equal(await serial.textContent(),featured);
   assert.equal(await page.locator('.pass-front').locator(badge).count(),1);
+  const settled=()=>page.locator('.outgoing-pass').waitFor({state:'detached'});
+  await settled();
+  const currentView=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
+  for(const width of [840,960,1280,1920]) {
+    await page.setViewportSize({width,height:880});
+    const card=await pass.boundingBox();
+    assert(Math.abs(card.width/card.height-85.6/53.98)<.01, 'ISO ID-1 proportions');
+    assert(await page.locator('.pass-mount').evaluate(holder=>{
+      const top=holder.getBoundingClientRect();
+      const layers=Array.from(holder.querySelectorAll('.neighbor-pass'),el=>{
+        const rect=el.getBoundingClientRect();
+        const matrix=new DOMMatrix(getComputedStyle(el).transform);
+        return {offset:rect.bottom-top.bottom,center:(rect.left+rect.right-top.left-top.right)/2,angle:matrix.b};
+      }).sort((a,b)=>a.offset-b.offset);
+      return layers.every(layer=>Math.abs(layer.center)<.5 && layer.angle===0) &&
+        layers[0].offset>3 && Math.abs(layers[1].offset-2*layers[0].offset)<.5;
+    }), 'deck layers stay centered, level and evenly spaced at '+width);
+    assert(await pass.evaluate(el=>{
+      const depth=selector=>new DOMMatrix(getComputedStyle(el.querySelector(selector)).transform).m43;
+      return depth('.pass-front')>0 && depth('.pass-back')<0;
+    }), 'card faces have physical separation');
+    if(width===1280) assert(card.width>305 && card.width<350,'slightly smaller dashboard card');
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    assert(await page.locator('.pass-front').evaluate(el=>el.scrollHeight<=el.clientHeight+1));
+    if(width===1280 || width===840)await page.screenshot({path:join(output,'card-front-'+width+'.png'),animations:'disabled'});
+  }
+  await page.setViewportSize(currentView);
   await pass.focus();
+  const reducedMotion=await page.evaluate(()=>matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const rotor=page.locator('.pass-rotor');
+  const underneath=page.locator('.neighbor-pass.next');
+  assert.equal(await underneath.locator('.pass-id small').textContent(),next);
+  assert.equal(await underneath.locator('.pass-word').textContent(),'Codex');
+  assert.equal(await underneath.locator('.card-chip').count(),1);
+  if (!reducedMotion) await rotor.evaluate(el=>{
+    el.addEventListener('transitionrun',()=>{
+      for(const anim of el.getAnimations()) anim.pause();
+    },{once:true});
+  });
   await page.keyboard.press('Enter');
   assert.equal(await pass.getAttribute('aria-pressed'),'true');
+  if (!reducedMotion) {
+    for(const angle of [55,90,130]) {
+      await rotor.evaluate((el,angle)=>{
+        const flip=el.getAnimations().find(anim=>anim.transitionProperty==='transform');
+        const target=Math.cos(angle*Math.PI/180);
+        let low=0, high=flip.effect.getTiming().duration;
+        for(let i=0;i<12;i++) {
+          flip.currentTime=(low+high)/2;
+          if(new DOMMatrix(getComputedStyle(el).transform).m11>target) low=flip.currentTime;
+          else high=flip.currentTime;
+        }
+      },angle);
+      const action=await rotor.locator('.pass-switch').boundingBox();
+      if(angle===90) assert(action.width<2,'the switch turns edge-on with the back');
+      if(angle===130) {
+        const back=await pass.locator('.pass-back').boundingBox();
+        assert(action.x>=back.x && action.x+action.width<=back.x+back.width,'switch stays on the angled back');
+      }
+      await page.locator('.access-exhibit').screenshot({path:join(output,'card-flip-'+angle+'.png')});
+    }
+    await rotor.evaluate(el=>el.getAnimations().forEach(anim=>anim.play()));
+  }
+  await button('快捷切换账号').waitFor();
+  await page.waitForTimeout(550);
+  await page.screenshot({path:join(output,'card-back.png'),animations:'disabled'});
+  const featuredPlan=await pass.locator('.pass-front .pass-id b').textContent();
+  assert.equal(await pass.locator('.pass-back progress').count(),/^(Plus|Team)$/i.test(featuredPlan)?2:1);
+  await pass.locator('.pass-back .quota-line').first().hover();
+  assert(await pass.locator('.pass-back .quota-line[title]:hover').count(), 'back retains quota timestamp tooltips');
+  await pass.locator('.back-score').hover();
+  assert(await pass.locator('.back-score[title]:hover').count(), 'score tooltip remains accessible');
+  const face=pass.locator('.pass-back .card-back-id strong');
+  const backScroll=await page.evaluate(()=>scrollY);
+  const wheelSettled=async()=>{
+    if(reducedMotion) await page.waitForTimeout(460);
+    await settled();
+  };
+  await pass.hover();
+  await page.mouse.wheel(0,110);
+  await face.filter({hasText:next}).waitFor();
+  assert.equal(await pass.getAttribute('aria-pressed'),'true');
+  assert.equal(await pass.locator('.pass-front').getAttribute('aria-hidden'),'true');
+  if (!await page.evaluate(()=>matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+    assert.equal(await page.locator('.outgoing-pass .card-back-id strong').textContent(),featured);
+    assert.equal(await page.locator('.outgoing-pass .card-chip').count(),0);
+    assert(await page.locator('.deck-draw').evaluate(el=>el.getAnimations().length>0));
+    await page.locator('.pass-mount').evaluate(holder=>{
+      for (const layer of holder.querySelectorAll('.deck-draw,.outgoing-pass')) {
+        for (const anim of layer.getAnimations()) {
+          anim.pause();
+          anim.currentTime=anim.effect.getTiming().duration*(.4);
+        }
+      }
+    });
+    assert(await page.locator('.pass-mount').evaluate(holder=>{
+      const old=getComputedStyle(holder.querySelector('.outgoing-pass'));
+      const current=getComputedStyle(holder.querySelector('.deck-draw'));
+      return old.opacity==='1' && current.opacity==='1' && Number(old.zIndex)<Number(current.zIndex);
+    }), 'the old quota never bleeds through the current card at the lift');
+    await page.screenshot({path:join(output,'card-draw.png')});
+    await page.locator('.pass-mount').evaluate(holder=>{
+      for (const layer of holder.querySelectorAll('.deck-draw,.outgoing-pass')) {
+        for (const anim of layer.getAnimations()) anim.play();
+      }
+    });
+  }
+  await wheelSettled();
+  await page.mouse.wheel(0,-110);
+  await face.filter({hasText:featured}).waitFor();
+  await wheelSettled();
+  assert.equal(await pass.getAttribute('aria-pressed'),'true');
+  assert.equal(await page.evaluate(()=>scrollY),backScroll);
+  await button('下一张账号卡').click();
+  await face.filter({hasText:next}).waitFor();
+  await page.keyboard.press('ArrowLeft');
+  await face.filter({hasText:featured}).waitFor();
+  await settled();
+  assert.equal(await pass.getAttribute('aria-pressed'),'true');
+  assert.equal(await button('快捷切换账号').count(),1);
+  await pass.hover();
+  // Hold the same wheel cadence across discrete ticks, trackpad deltas and reversals.
+  for(const [step,expected] of [[1,next],[-1,featured]]) {
+    await page.mouse.wheel(0,step*110);
+    await face.filter({hasText:expected}).waitFor();
+    const burst=await page.locator('.pass-stage').evaluate(async (stage,step)=>{
+      const layer=stage.querySelector('.deck-draw');
+      const anim=layer.getAnimations()[0];
+      const seen=[];
+      for(const delta of [110,120,500,-140,10,22,30,-120]) {
+        const wheel=new WheelEvent('wheel',{deltaY:step*delta,bubbles:true,cancelable:true});
+        stage.dispatchEvent(wheel);
+        if (!wheel.defaultPrevented) throw Error('wheel scrolled page');
+        await new Promise(resolve=>setTimeout(resolve,18));
+        seen.push(stage.querySelector('.pass-back .card-back-id strong').textContent);
+      }
+      return {seen,duration:anim?.effect.getTiming().duration,uninterrupted:layer.getAnimations()[0]===anim};
+    },step);
+    assert(burst.seen.every(number=>number===expected),'burst skipped a card');
+    if(!reducedMotion) {
+      assert.equal(burst.duration,430);
+      assert(burst.uninterrupted,'wheel interrupted the active draw');
+    }
+    await wheelSettled();
+    await page.waitForTimeout(100);
+    assert.equal(await face.textContent(),expected,'wheel should not queue extra turns');
+  }
+  assert.equal(await pass.getAttribute('aria-pressed'),'true');
+  assert.equal(await page.locator('.deck-draw').evaluate(el=>el.getAnimations().length),0);
+  assert.equal(await page.evaluate(()=>scrollY),backScroll);
+  console.log('PASS: fixed 430 ms wheel cadence, no skips or queued turns, back face retained');
   await pass.click();
   assert.equal(await pass.getAttribute('aria-pressed'),'false');
-  await button('下一张通行证').click();
-  const viewport = await page.evaluate(()=>({x:innerWidth/2,y:innerHeight/2}));
-  const bounds = await pass.boundingBox();
-  await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+  assert.equal(await button('快捷切换账号').count(),0,'no switch action accessible from the front');
+  await pass.hover();
+  const scroll=await page.evaluate(()=>scrollY);
+  await page.mouse.wheel(0,110);
+  await page.locator('.pass-front small').filter({hasText:next}).waitFor();
+  assert.equal(await serial.textContent(),next);
+  await wheelSettled();
+  await page.mouse.wheel(0,-110);
+  await page.locator('.pass-front small').filter({hasText:featured}).waitFor();
+  assert.equal(await page.evaluate(()=>scrollY),scroll);
+  await button('下一张账号卡').click();
+  await settled();
+  const holder=page.locator('.pass-mount');
+  const surface=page.locator('.card-surface');
+  const bounds=await holder.boundingBox();
+  const file=page.getByRole('dialog',{name:'账号详情'});
+  const chip=pass.locator('.card-chip');
+  const chipRect=await chip.boundingBox();
+  const center={x:bounds.x+bounds.width/2,y:bounds.y+bounds.height/2};
+  await page.mouse.move(chipRect.x+7,chipRect.y+5);
   await page.mouse.down();
-  await page.mouse.move(viewport.x-110,viewport.y+70,{steps:14});
-  assert.equal(await page.locator('.pass-drop').count(),0);
+  await page.locator('.pass-mount[data-tilting]').waitFor();
+  await page.waitForTimeout(130);
+  const tilt=()=>surface.evaluate(el=>getComputedStyle(el).transform);
+  const left=await tilt();
+  await page.mouse.move(bounds.x+bounds.width-20,bounds.y+25,{steps:6});
+  await page.waitForTimeout(150);
+  const right=await tilt();
+  if (!await page.evaluate(()=>matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+    assert.notEqual(left,'none');
+    assert.notEqual(left,right);
+  }
+  assert.deepEqual(await holder.boundingBox(),bounds);
+  await page.screenshot({path:join(output,'card-tilt.png')});
   await page.mouse.up();
-  const file = page.getByRole('dialog',{name:'账号详情'});
+  await page.waitForTimeout(420);
+  assert.equal(await tilt(),'none');
+  assert.equal(await file.count(),0);
+  assert.equal(await pass.getAttribute('aria-pressed'),'false');
+  await page.mouse.move(center.x,center.y);
+  await page.mouse.down();
+  await page.mouse.move(300,center.y+80,{steps:10});
+  assert.deepEqual(await holder.boundingBox(),bounds);
+  await page.mouse.up();
+  assert.equal(await file.count(),0);
+  assert.equal(await pass.getAttribute('aria-pressed'),'false');
+  // A wheel turn during a captured long press must disarm that press.
+  await page.mouse.move(center.x,center.y);
+  await page.mouse.down();
+  await page.locator('.pass-mount[data-tilting]').waitFor();
+  await page.mouse.wheel(0,-110);
+  await serial.filter({hasText:featured}).waitFor();
+  await page.mouse.up();
+  await wheelSettled();
+  assert.equal(await holder.getAttribute('data-tilting'),null);
+  assert.equal(await pass.getAttribute('aria-pressed'),'false');
+  await page.mouse.wheel(0,110);
+  await serial.filter({hasText:next}).waitFor();
+  await settled();
+  await chip.click();
+  await file.waitFor();
+  assert.equal(await file.locator('.dossier-pass p').textContent(),next);
+  await file.getByRole('button',{name:'关闭',exact:true}).click();
+  await file.waitFor({state:'hidden'});
+  assert.equal(await pass.getAttribute('aria-pressed'),'false');
+  console.log('PASS: long press inclines in place, returns flat, chip opens only the current account');
+  await button('账号详情').click();
+  console.log('PASS: landscape card dimensions, flipping, wheel pagination, stationary drag and explicit details');
   assert.equal(await file.locator('.dossier-pass p').textContent(),next);
   await file.getByRole('button',{name:'关闭',exact:true}).click();
   await button('使用价值').click();
@@ -1060,7 +1353,7 @@ if (mode === 'pool') {
   await dialog.getByRole('button',{name:'关闭',exact:true}).click();
   await proRows.getByRole('button',{name:'移动 GPT-005',exact:true}).focus();
   await page.keyboard.press('ArrowUp');
-  await proRows.first().getByText('GPT-005',{exact:true}).waitFor();
+  await proRows.first().getByText('本地 GPT-005',{exact:true}).waitFor();
   await proRows.first().getByRole('checkbox').check();
   const togglePro = proGroup.getByRole('button',{name:/Pro 200.*5 个账号/});
   await togglePro.click();
@@ -1076,7 +1369,7 @@ if (mode === 'pool') {
   await togglePro.focus();
   await page.keyboard.press('Space');
   assert.equal(await togglePro.getAttribute('aria-expanded'),'true');
-  await proRows.first().getByText('GPT-005',{exact:true}).waitFor();
+  await proRows.first().getByText('本地 GPT-005',{exact:true}).waitFor();
   assert.equal(await proRows.count(),5);
   await button('仪表盘').click();
   const plusStatus = page.locator('details.pool-plan[aria-label="Plus / Team 账号池"]');
@@ -1084,8 +1377,8 @@ if (mode === 'pool') {
   await plusStatus.getByText(/建议先增配 .* 个 Plus \/ Team 账号/).waitFor();
   const proStatus = page.locator('details.pool-plan[aria-label="Pro 200 账号池"]');
   await proStatus.getByText('采集中',{exact:true}).waitFor();
-  await proStatus.getByText('500%',{exact:true}).waitFor();
-  await proStatus.getByText('401%',{exact:true}).waitFor();
+  assert(!/五小时|双窗口/.test(await proStatus.textContent()));
+  await proStatus.locator('summary').getByText('401%',{exact:true}).waitFor();
   const resets = page.getByRole('region',{name:'额度重置预报'});
   const globalNode = resets.getByRole('button',{name:/全员重置预告/});
   await globalNode.waitFor();
@@ -1104,7 +1397,8 @@ if (mode === 'pool') {
   await meter.waitFor();
   assert.deepEqual(await meter.evaluate(el => [el.value, el.max]),[60,300]);
   for (const [name,expected] of [['Go',100],['Pro 100 / Business',200],['Pro 200',500],['Pro 500',100]]) {
-    assert.equal(await group(name).getByRole('meter',{name:'五小时窗额度余量'}).evaluate(el => el.max),expected);
+    assert.equal(await group(name).getByRole('meter',{name:'五小时窗额度余量'}).count(),0);
+    assert.equal(await group(name).getByRole('meter',{name:'周窗额度余量'}).evaluate(el=>el.max),expected);
   }
   const weekMeter = plusGroup.getByRole('meter',{name:'周窗额度余量'});
   const shortCard = plusGroup.getByRole('region',{name:'五小时窗额度',exact:true});
@@ -1321,7 +1615,7 @@ await asCards.click();
 assert.equal(await accountRows.first().evaluate(row => getComputedStyle(row).display),'grid');
 assert.deepEqual(await recordIds(),initialIds);
 assert.equal(await accountSearch.inputValue(),'');
-for (const name of ['套餐','状态','改绑']) assert.equal(await quickFilter(name).inputValue(),'');
+for (const name of ['套餐','状态']) assert.equal(await quickFilter(name).inputValue(),'');
 await detailedPanel.waitFor({state:'hidden'});
 await panelToggle.click();
 assert(await statusChoice('可用').isChecked());
@@ -1343,7 +1637,7 @@ const rejectedProfile = await page.evaluate(async () =>
   (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.email==='mira@example.com').linkProfile);
 await page.evaluate(()=>{window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));});
 await button('刷新 Codex').click();
-await page.getByText(/有 1 个账号需重新登录/).waitFor();
+await page.getByText(/1 个账号需重新登录/).waitFor();
 assert.equal(await readFile(join(data,'codex',rejectedProfile,'rejected-checks.txt'),'utf8'),'x');
 await atlasRow.getByText('本机登录',{exact:true}).waitFor();
 assert.equal(await readFile(join(localHome,'local-launches.txt'),'utf8'),'x');
@@ -1408,7 +1702,7 @@ const shareReceipt = receipt.getByRole('button',{name:'复制收据图片',exact
 assert.equal(await shareReceipt.locator('svg[fill="currentColor"] path').count(),1);
 if (!skipClipboard) {
 await shareReceipt.click();
-const shareStatus = receipt.getByRole('status');
+const shareStatus = receipt.locator('.receipt-share-status');
 await shareStatus.waitFor();
 assert.equal(await shareStatus.textContent(),'已复制卡片',await shareStatus.getAttribute('title'));
 assert(await receipt.isVisible());
@@ -1444,10 +1738,11 @@ assert.equal(await receiptPreview.locator('h2').textContent(),'lumen@example.com
 const outgoingPaper = await receipt.locator('.receipt-front .receipt-outline').elementHandle();
 const frontFill = await outgoingPaper.evaluate(el => getComputedStyle(el).fill);
 const receiptClips = await page.evaluate(() => ({
-  resting: {x: innerWidth / 2 - 250, y: innerHeight / 2 - 248, width: 500, height: 510},
+  resting: {x: innerWidth / 2 - 250, y: innerHeight / 2 - 248, width: 500, height: 542},
   switching: {x: innerWidth / 2 - 325, y: innerHeight / 2 - 290, width: 650, height: 580},
 }));
 await page.screenshot({path:join(output,'account-receipt.png'),clip:receiptClips.resting,animations:'disabled'});
+assert.equal(await receipt.locator('.receipt-scan').count(),0);
 assert(await receiptFront.evaluate(el => {
   const {left, top, width, height} = el.getBoundingClientRect();
   return getComputedStyle(el).transform === 'none'
@@ -1491,7 +1786,7 @@ await receipt.locator('.receipt-entering').waitFor({state:'detached'});
 assert.notEqual(await outgoingPaper.evaluate(el => getComputedStyle(el).fill),middleFill);
 assert.equal(await receiptPreview.locator('h2').textContent(),'atlas@example.com');
 await receiptPreview.getByText('1,200',{exact:true}).waitFor();
-await receiptFront.getByText('暂无归属到该账号的本地日志',{exact:false}).waitFor();
+await receiptFront.getByText('暂无可确认归属的消费记录',{exact:false}).waitFor();
 await page.keyboard.press('ArrowDown');
 await receiptAccount('atlas@example.com').waitFor();
 await receipt.locator('.receipt-entering').waitFor({state:'detached'});
@@ -1749,7 +2044,7 @@ const automaticCalls = await page.evaluate(() => {
 });
 assert.equal(automaticCalls,0);
 await button('刷新 Codex').click();
-await page.getByText(/有 1 个账号需重新登录/).waitFor();
+await page.getByText(/1 个账号需重新登录/).waitFor();
 await button('设置').click();
 assert.equal(await refreshMode.inputValue(),'0');
 await saveRefreshMode(5);
@@ -2028,7 +2323,7 @@ await goRow.waitFor({state:'hidden'});
 await screenshot('detailed-filters.png');
 await page.keyboard.press('Escape');
 await detailedPanel.waitFor({state:'hidden'});
-const quickChoices = [['套餐','pro200'], ['状态','available'], ['改绑','native']];
+const quickChoices = [['套餐','pro200'], ['状态','available']];
 for (const [name,value] of quickChoices) await quickFilter(name).selectOption(value);
 await accountSearch.fill('atlas@example.com');
 await accountRow('atlas@example.com').waitFor();
@@ -2158,7 +2453,7 @@ assert(await readDenied(batchSnapshot.vaultGeneration,batchAccount.editVersion))
 const newGeneration = await page.evaluate(async()=>(await window.__TAURI_INTERNALS__.invoke('snapshot')).vaultGeneration);
 assert(await readDenied(newGeneration,'stale'));
 for (const [number,email] of [['GPT-006','batch-first@example.test'],['GPT-007','batch-second@example.test']]) {
-  await accountRow(email).getByText(number,{exact:true}).waitFor();
+  await accountRow(email).getByText('本地 '+number,{exact:true}).waitFor();
   await button('查看 '+number+' 详情').click();
   await dialog.getByText('2028-02-29',{exact:true}).waitFor();
   await dialog.getByText('2028-03-30',{exact:true}).waitFor();
@@ -2208,7 +2503,7 @@ for (const [number,email] of [['GPT-006','batch-first@example.test'],['GPT-007',
   await dialog.getByRole('button',{name:'关闭',exact:true}).click();
 }
 console.log('PASS: masked imported credentials after unlock, edit, replacement, removal and stale read rejection');
-await accountRow('haven@example.com').getByText('GPT-005',{exact:true}).waitFor();
+await accountRow('haven@example.com').getByText('本地 GPT-005',{exact:true}).waitFor();
 assert.equal(await accountRows.count(),beforeImport+2);
 await page.clock.install();
 const overdueDays = async (region) => {

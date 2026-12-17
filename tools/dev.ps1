@@ -5,7 +5,8 @@ param(
     [string]$Task,
     [ValidateRange(1024,65535)]
     [int]$Port = 1420,
-    [switch]$Release
+    [switch]$Release,
+    [switch]$SkipDeploy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,6 +37,8 @@ try {
     }
     Initialize-Node
     . ./tools/rust-env.ps1
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'src-tauri\target' }
+    $program = Join-Path $target 'release\account-desk.exe'
 
     switch ($Task) {
         'Setup' {
@@ -81,10 +84,18 @@ try {
         'Build' {
             npm.cmd run tauri -- build --no-bundle
             Assert-Exit 'Tauri release build'
+            $localClient = Join-Path $root '.env.client.local.json'
+            if (!$SkipDeploy -and (Test-Path -LiteralPath $localClient -PathType Leaf)) {
+                $config = Get-Content -LiteralPath $localClient -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($Port -eq 1420) { $Port = 19746 }
+                $hash = (Get-FileHash -LiteralPath $program).Hash
+                ./tools/desktop-smoke.ps1 -Executable $program -Scenario Team -Port $Port -SkipClipboard
+                ./tools/deploy-client.ps1 -Program $program -ExpectedHash $hash -Client $config.executable
+            }
         }
         'Smoke' {
             if ($Port -eq 1420) { $Port = 19746 }
-            ./tools/desktop-smoke.ps1 -Port $Port
+            ./tools/desktop-smoke.ps1 -Executable $program -Port $Port
         }
     }
 } finally {

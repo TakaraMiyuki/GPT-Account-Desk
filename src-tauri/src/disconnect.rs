@@ -154,10 +154,9 @@ pub async fn disconnect_codex(
         let vault = inner.vault()?;
         let intent = prepare(vault, &state.path, id, profile, recovery)?;
         vault.activity();
-        state.team.account_changed();
         (exe, intent, vault.book.settings.codex_proxy)
     };
-    let _ = app.emit("team-changed", ());
+    let _ = app.emit("personal-changed", ());
     let cleared = if recovery.is_some() {
         clear_local(&state.profiles, &state.profile(profile))
     } else {
@@ -173,8 +172,7 @@ pub async fn disconnect_codex(
     let row = get_account_mut(&mut book.accounts, id)?;
     if finish(row, intent) {
         vault.commit(&state.path, book)?;
-        state.team.account_changed();
-        let _ = app.emit("team-changed", ());
+        let _ = app.emit("personal-changed", ());
     } else if row.link.is_some() {
         return Err("授权已更改，已保留新的连接。".into());
     }

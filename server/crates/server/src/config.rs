@@ -3,6 +3,8 @@ use std::{fs, path::Path};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub device_setup_hash: Option<String>,
     pub bind: String,
     pub database: std::path::PathBuf,
     pub token_pepper: String,

@@ -2,147 +2,25 @@ use super::{http_client, model, secrets, sync::Session, SecretBundle, Share, Tea
 use crate::AppState;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub struct Metrics {
-    pub sequence: AtomicU64,
     pub syncs: AtomicU64,
     pub snapshots: AtomicU64,
-    pub reports: AtomicU64,
-    pub desktop: AtomicU64,
-    pub profiles: AtomicU64,
-    pub failures: AtomicU64,
-    quota_errors: AtomicU64,
-    authorization: AtomicU64,
-    connectivity: AtomicU64,
-    days: std::sync::Mutex<(u64, u64)>,
 }
 impl Metrics {
-    pub fn failure(&self, reason: &crate::codex::Failure, quota: bool) {
-        use crate::codex::Failure;
-        self.failures.fetch_add(1, Ordering::Relaxed);
-        if quota {
-            self.quota_errors.fetch_add(1, Ordering::Relaxed);
-        }
-        match reason {
-            Failure::Auth | Failure::SignedOut => {
-                self.authorization.fetch_add(1, Ordering::Relaxed);
-            }
-            Failure::Network | Failure::WorkspaceTimeout => {
-                self.connectivity.fetch_add(1, Ordering::Relaxed);
-            }
-            Failure::Unsupported
-            | Failure::Request(_)
-            | Failure::IdentityChanged
-            | Failure::IdentityUnclear(_)
-            | Failure::WorkspaceUnavailable
-            | Failure::QuotaDenied
-            | Failure::RefreshTemporary => {}
-        }
-        if let Ok(mut days) = self.days.lock() {
-            let today = model::now() / 86400;
-            if days.0 != today {
-                *days = (today, 0);
-            }
-            days.1 += 1;
-        }
-    }
     pub fn snapshot(&self) -> Value {
-        let today = self
-            .days
-            .lock()
-            .ok()
-            .filter(|d| d.0 == model::now() / 86400)
-            .map_or(0, |d| d.1);
         json!({
-        "syncs":self.syncs.load(Ordering::Relaxed),"snapshots":self.snapshots.load(Ordering::Relaxed),
-        "reports":self.reports.load(Ordering::Relaxed),"desktop":self.desktop.load(Ordering::Relaxed),
-        "today":today, "quotaErrors":self.quota_errors.load(Ordering::Relaxed),
-        "authorization":self.authorization.load(Ordering::Relaxed),"connectivity":self.connectivity.load(Ordering::Relaxed),
-        "profiles":self.profiles.load(Ordering::Relaxed),"failures":self.failures.load(Ordering::Relaxed)
+            "syncs": self.syncs.load(Ordering::Relaxed),
+            "snapshots": self.snapshots.load(Ordering::Relaxed),
         })
     }
 }
 
 impl TeamSync {
-    pub(crate) fn reviewed(&self, account: &model::Account) -> bool {
-        let Ok(fp) = SecretBundle::from_account(account).fingerprint() else {
-            return false;
-        };
-        self.state
-            .lock()
-            .is_ok_and(|s| s.approved.get(&account.info.id) == Some(&fp))
-    }
-    pub(super) fn review_shares(
-        &self,
-        shares: &mut Vec<Share>,
-        local: &[model::Account],
-        ws: &Value,
-        role: &str,
-    ) {
-        let rows = self.accounts_snapshot();
-        let current = self.desktop_id.lock().ok().and_then(|id| *id);
-        shares.retain_mut(|share| {
-            let Some(account) = local.iter().find(|a| a.info.id == share.local_id) else {
-                return false;
-            };
-            // Never republish the last independent profile scan as a desktop check.
-            share.observation = account
-                .desktop
-                .as_ref()
-                .filter(|v| {
-                    current == Some(share.local_id)
-                        && matches!(v.state, model::ConnectionState::Connected)
-                        && v.online_verified_at.is_some()
-                        && v.email
-                            .as_ref()
-                            .is_some_and(|email| email.eq_ignore_ascii_case(&account.info.email))
-                })
-                .and_then(|v| {
-                    Some(super::ObservationUpload {
-                        account_id: share.remote_id.clone(),
-                        observed_at: v.checked_at as i64,
-                        plan: super::share_plan(account),
-                        availability: super::enum_key(&account.info.availability),
-                        state: super::enum_key(&v.state),
-                        quota: Some(super::convert_quota(v.quota.as_ref()?)?),
-                        online_verified_at: v.online_verified_at.map(|t| t as i64),
-                    })
-                });
-            let approved = self.reviewed(account);
-            let row = rows.iter().find(|row| row.remote_id == share.remote_id);
-            let access = ws["directory"][&share.remote_id]["level"]
-                .as_i64()
-                .unwrap_or(0);
-            if row.is_none() {
-                return approved
-                    && !matches!(role, "operator" | "viewer")
-                    && !self.links().contains_key(&share.local_id.to_string());
-            }
-            let row = row.unwrap();
-            if access < 2 || self.automatic_usage_id(account).as_ref() != Some(&share.remote_id) {
-                return false;
-            }
-            if !approved || access < 4 {
-                share.label.clone_from(&row.label);
-                share.plan.clone_from(&row.plan);
-                share.secret = None;
-                share.identity_key = None;
-            } else if share.secret.is_none() {
-                let sends_secrets = self.config().sends_secrets() && self.team_key().is_some();
-                if sends_secrets || (account.info.updated_at as i64) <= row.updated_at {
-                    // Do not let periodic metadata upload revert a team-side admin plan edit
-                    // when the local vault account itself has no newer pending edit.
-                    share.plan.clone_from(&row.plan);
-                }
-            }
-            true
-        });
-    }
-
     pub(super) fn detach(&self, vault: &crate::vault::Vault) -> Result<(), String> {
         let batch = secrets::SaveBatch {
             config: Default::default(),
@@ -180,6 +58,103 @@ pub(super) async fn post(session: &Session, action: &Value) -> Result<(), String
     }
 }
 
+// A local preview only. Do not embed personal data in TeamView or team data in Account.
+#[tauri::command]
+pub fn team_candidates(state: State<AppState>) -> Result<Vec<Value>, String> {
+    let mut inner = state.guard()?;
+    let vault = inner.vault()?;
+    vault
+        .book
+        .accounts
+        .iter()
+        .map(|account| {
+            let remote = state.team.publication_target(account);
+            Ok(json!({
+                "id": account.info.id,
+                "number": account.info.number,
+                "email": account.info.email,
+                "source":super::grades::local_source(&state.team.config().team_id,account),
+                "editVersion": vault.edit_version(account)?,
+                "remoteId": remote,
+                "conflict": state.team.identity_conflict(account),
+            }))
+        })
+        .collect()
+}
+
+fn publication(
+    state: &AppState,
+    session: &Session,
+    info: &super::TeamInfo,
+    action: &Value,
+) -> Result<Vec<Share>, String> {
+    let mut inner = session.guard(state)?;
+    let vault = inner.vault()?;
+    let ids: Vec<Uuid> = serde_json::from_value(action["ids"].clone()).map_err(|_| "请选择账号")?;
+    let include_secrets = session.config.sends_secrets() && state.team.team_key().is_some();
+    if ids.is_empty()
+        || !session.config.share_all
+        || !matches!(info.role.as_str(), "owner" | "admin" | "member")
+        || action["device"].as_str().is_none()
+        || action["device"] != info.workspace["device"]
+        || action["includeSecrets"].as_bool() != Some(include_secrets)
+    {
+        return Err("发布范围、设备或权限已变化，请重新确认。".into());
+    }
+    let mut selected = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        let account = crate::get_account(&vault.book.accounts, id)?;
+        let key = id.to_string();
+        if session.config.excluded.contains(&id)
+            || action["versions"][&key].as_str() != Some(vault.edit_version(account)?.as_str())
+            || state.team.identity_conflict(account)
+        {
+            return Err("账号或共享范围已变化，请重新核对。".into());
+        }
+        let mut share = state
+            .team
+            .shares(std::slice::from_ref(account))
+            .pop()
+            .ok_or("账号关联待核实，无法发布。")?;
+        let remote = state.team.publication_target(account);
+        let entry = &info.workspace["directory"][&share.remote_id];
+        if !seen.insert(share.remote_id.clone())
+            || action["targets"][&key] != json!(remote)
+            || (remote.is_some()
+                && (remote.as_ref() != Some(&share.remote_id)
+                    || entry["level"].as_i64().unwrap_or(0) < 4))
+            || (remote.is_none() && (!entry.is_null() || state.team.links().contains_key(&key)))
+        {
+            return Err("团队记录或权限已变化，请刷新后重新确认。".into());
+        }
+        // A suppressed credential change (stale revision, no trusted baseline
+        // or newer team key) must not appear to be a successful publication.
+        if include_secrets && share.secret.is_none() {
+            let links = state.team.links();
+            let link = links
+                .get(&key)
+                .ok_or("无法核实团队凭据版本，请先核对关联。")?;
+            let bundle = SecretBundle::from_account(account);
+            if !bundle.matches_baseline(&bundle.fingerprint()?, &link.fingerprint)
+                || !state.team.accounts_snapshot().iter().any(|row| {
+                    row.remote_id == share.remote_id
+                        && row.has_secret
+                        && row.revision == link.revision
+                        && row.key_version == Some(link.key_version)
+                })
+            {
+                return Err("团队凭据版本已变化，未发布本机资料。".into());
+            }
+        }
+        if !include_secrets {
+            share.identity_key = None;
+        }
+        selected.push(share);
+    }
+    Ok(selected)
+}
+
 #[tauri::command]
 pub async fn workspace_action(
     app: AppHandle,
@@ -199,49 +174,21 @@ pub async fn workspace_action(
     session.check(&state)?;
     let info = session.verify().await?;
     session.check(&state)?;
+    if info.workspace["grades"] == 1 {
+        return Err("请使用新版团队管理。".into());
+    }
     if !info.workspace.is_object() {
         return Err("团队服务端尚未支持目录管理。".into());
     }
     let mut refreshed_account: Option<super::AccountView> = None;
     let mut refresh_accounts_list = false;
-    if kind == "approve" || kind == "unpublish" {
-        let mut inner = session.guard(&state)?;
-        let vault = inner.vault()?;
-        let ids: Vec<Uuid> =
-            serde_json::from_value(action["ids"].clone()).map_err(|_| "请选择账号")?;
-        let mut next = state
-            .team
-            .state
-            .lock()
-            .map_err(|_| "团队记录不可用")?
-            .clone();
-        if kind == "approve"
-            && (!session.config.share_all || matches!(info.role.as_str(), "viewer" | "operator"))
-        {
-            return Err("请检查共享设置和成员权限。".into());
-        }
-        for id in ids {
-            if kind == "unpublish" {
-                next.approved.remove(&id);
-                continue;
-            }
-            let a = crate::get_account(&vault.book.accounts, id)?;
-            if session.config.excluded.contains(&id)
-                || action["versions"][id.to_string()].as_str()
-                    != Some(vault.edit_version(a)?.as_str())
-            {
-                return Err("账号或共享范围已变化，请重新核对。".into());
-            }
-            next.approved
-                .insert(id, SecretBundle::from_account(a).fingerprint()?);
-        }
-        secrets::write_state(
-            &state.team.state_path(),
-            &*state.team.state_key().ok_or("团队状态不可用")?,
-            &next,
-        )?;
-        *state.team.state.lock().map_err(|_| "团队记录不可用")? = next;
-        state.team.invalidate();
+    if kind == "approve" {
+        // Only this user action can construct an upload. Never queue or replay it.
+        let shares = publication(&state, &session, &info, &action)?;
+        let result = super::sync::upload(&state, &session, shares).await;
+        state.team.request_sync();
+        result?;
+        refresh_accounts_list = true;
     } else if kind == "tag" {
         let raw_id = action["accountId"].as_str().ok_or("缺少团队账号编号。")?;
         let account_id = Uuid::parse_str(raw_id.trim())
@@ -424,12 +371,12 @@ pub async fn workspace_action(
             return Ok(state.team.view());
         }
     } else if matches!(kind, "intent" | "login" | "logout" | "uncertain" | "cancel") {
-        return Err("请通过本机登录核验更新状态。".into());
+        return Err("请通过团队页登录团队账号。".into());
     } else {
         return Err("未知的团队操作类型。".into());
     }
     // Publish the fresh snapshot before releasing the shared poll/edit lock.
-    if kind != "approve" && kind != "unpublish" {
+    {
         let fetched_accounts = if refresh_accounts_list {
             let base = session.config.server_url.trim_end_matches('/');
             match http_client() {
@@ -550,84 +497,4 @@ pub(super) async fn authorized_bundle(
     }
     session.check(state)?;
     super::sync::decrypt_remote(&key, &session.config, row)
-}
-
-pub fn schedule(app: &AppHandle, state: &AppState, kind: &'static str, id: Option<Uuid>) {
-    if kind != "uncertain" {
-        if let Ok(mut remote) = state.team.remote_desktop.lock() {
-            *remote = None;
-        }
-    }
-    // An uncertain read preserves the server's last mark but blocks fresh uploads.
-    if let Ok(mut active) = state.team.desktop_id.lock() {
-        *active = id;
-    }
-    if !state.team.config().enabled {
-        return;
-    }
-    let stamp = state.team.metrics.sequence.fetch_add(1, Ordering::SeqCst) + 1;
-    let epoch = *state.team.epoch.borrow();
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let state = handle.state::<AppState>();
-        if stamp != state.team.metrics.sequence.load(Ordering::SeqCst)
-            || epoch != *state.team.epoch.borrow()
-        {
-            return;
-        }
-        if activity(&state, kind, id, "").await.is_err() {
-            state.team.request_sync();
-        }
-    });
-}
-
-pub async fn activity(
-    state: &AppState,
-    kind: &str,
-    id: Option<Uuid>,
-    attempt: &str,
-) -> Result<(), String> {
-    let _serial = state.team.usage_lock.lock().await;
-    let session = Session::start(state)?;
-    if !session.config.share_usage {
-        return Ok(());
-    }
-    let (remote, modern) = {
-        let mut guard = session.guard(state)?;
-        let view = state.team.view();
-        if view.role == "viewer" {
-            return Ok(());
-        }
-        let remote = id
-            .filter(|id| !session.config.excluded.contains(id))
-            .and_then(|id| {
-                let account = crate::get_account(&guard.vault().ok()?.book.accounts, id).ok()?;
-                view.usage_links
-                    .get(&id)
-                    .cloned()
-                    .or_else(|| state.team.automatic_usage_id(account))
-            })
-            .filter(|id| {
-                view.workspace["directory"][id]["level"]
-                    .as_i64()
-                    .unwrap_or(0)
-                    >= 2
-            });
-        (remote, view.workspace.is_object())
-    };
-    if !modern {
-        return Ok(());
-    }
-    let kind = match (kind, &remote) {
-        ("login", None) => "logout",
-        ("intent", None) => return Ok(()),
-        _ => kind,
-    };
-    post(
-        &session,
-        &json!({"kind":kind,"accountId":remote.unwrap_or_default(),"attempt":attempt}),
-    )
-    .await?;
-    session.check(state)?;
-    Ok(())
 }

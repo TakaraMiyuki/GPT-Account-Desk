@@ -37,17 +37,22 @@ pub async fn connect(config: &Config) -> Result<SqlitePool, String> {
         .map_err(|error| format!("无法打开数据库: {error}"))
 }
 
+const MIGRATIONS: &[&str] = &[
+    include_str!("../../../migrations/0001_init.sql"),
+    include_str!("../../../migrations/0002_account_secrets.sql"),
+    include_str!("../../../migrations/0003_team_usage.sql"),
+    include_str!("../../../migrations/0004_admin_log.sql"),
+    include_str!("../../../migrations/0005_invites.sql"),
+    include_str!("../../../migrations/0006_account_aliases.sql"),
+    include_str!("../../../migrations/0007_workspace.sql"),
+    include_str!("../../../migrations/0008_team_tag.sql"),
+    include_str!("../../../migrations/0009_team_grades.sql"),
+    include_str!("../../../migrations/0010_device_books.sql"),
+    include_str!("../../../migrations/0011_device_roles.sql"),
+    include_str!("../../../migrations/0012_device_performance.sql"),
+];
+
 pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
-    const MIGRATIONS: &[&str] = &[
-        include_str!("../../../migrations/0001_init.sql"),
-        include_str!("../../../migrations/0002_account_secrets.sql"),
-        include_str!("../../../migrations/0003_team_usage.sql"),
-        include_str!("../../../migrations/0004_admin_log.sql"),
-        include_str!("../../../migrations/0005_invites.sql"),
-        include_str!("../../../migrations/0006_account_aliases.sql"),
-        include_str!("../../../migrations/0007_workspace.sql"),
-        include_str!("../../../migrations/0008_team_tag.sql"),
-    ];
     let current = MIGRATIONS.len() as i64;
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(pool)
@@ -66,6 +71,9 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if !(0..=current).contains(&version) {
         return Err(format!("数据库版本 {version} 与当前服务端不兼容"));
+    }
+    if version < current {
+        crate::backup::before_upgrade(&mut tx, version, current).await?;
     }
     if version == 0 {
         // Pre-versioned v2 databases already contain the five credential columns.
@@ -1138,7 +1146,67 @@ pub async fn retention(pool: &SqlitePool, retention_days: u32) -> Result<(), sql
     Ok(())
 }
 
-pub async fn health(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT 1").execute(pool).await?;
-    Ok(())
+pub async fn schema_version(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn v8_snapshot_restores_committed_wal_and_can_be_upgraded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            device_setup_hash: None,
+            bind: "127.0.0.1:0".into(),
+            database: dir.path().join("team.sqlite"),
+            token_pepper: "cd".repeat(32),
+            retention_days: 7,
+        };
+        let pool = connect(&config).await.unwrap();
+        for migration in &MIGRATIONS[..8] {
+            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+        }
+        sqlx::query("PRAGMA user_version = 8")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let team = create_team(&pool, "Upgrade QA").await.unwrap();
+        create_user_with_role(&pool, &team.id, "Owner", "synthetic-hash", "QA", "owner")
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+        migrate(&pool).await.unwrap();
+        assert_eq!(schema_version(&pool).await.unwrap(), 12);
+        let copies: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("pre-v8-to-v12-")
+            })
+            .collect();
+        assert_eq!(copies.len(), 1);
+        let snapshot = copies[0].path().join("snapshot.sqlite");
+        config.database = dir.path().join("restore.sqlite");
+        std::fs::copy(snapshot, &config.database).unwrap();
+        let restored = connect(&config).await.unwrap();
+        assert_eq!(schema_version(&restored).await.unwrap(), 8);
+        assert_eq!(
+            find_user_by_hash(&restored, "synthetic-hash")
+                .await
+                .unwrap()
+                .unwrap()
+                .team_id,
+            team.id
+        );
+        migrate(&restored).await.unwrap();
+        assert_eq!(schema_version(&restored).await.unwrap(), 12);
+        assert!(!crate::grades::enabled(&restored, &team.id).await.unwrap());
+    }
 }

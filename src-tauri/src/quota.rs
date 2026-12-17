@@ -135,7 +135,10 @@ fn window_sample(
 }
 
 pub fn sample(observation: &crate::model::Observation) -> Option<QuotaSample> {
-    if !matches!(observation.state, crate::model::ConnectionState::Connected) {
+    // Managed history also contributes reset pairs for local log attribution.
+    if observation.identity_unverified
+        || !matches!(observation.state, crate::model::ConnectionState::Connected)
+    {
         return None;
     }
     window_sample(observation, true)
@@ -179,10 +182,48 @@ fn timestamp(value: &Value) -> Option<u64> {
     value.as_u64().filter(|n| (1..=253_402_300_799).contains(n))
 }
 
+// The compatibility bucket can describe another model. Only compare two
+// explicitly identified Codex windows with the same duration and reset.
+pub fn contradictory_empty_usage(response: &Value) -> bool {
+    let main = &response["rateLimitsByLimitId"]["codex"];
+    let other = &response["rateLimits"];
+    if !other["limitId"]
+        .as_str()
+        .is_some_and(|v| v.eq_ignore_ascii_case("codex"))
+    {
+        return false;
+    }
+    let windows = |v: &Value| {
+        [window(&v["primary"]), window(&v["secondary"])]
+            .into_iter()
+            .flatten()
+    };
+    let current = windows(main).collect::<Vec<_>>();
+    !current.is_empty()
+        && current.iter().all(|w| w.used_percent == 0.)
+        && windows(other).any(|w| {
+            w.used_percent > 0.
+                && w.resets_at.is_some()
+                && w.duration_minutes.is_some()
+                && current
+                    .iter()
+                    .any(|c| c.duration_minutes == w.duration_minutes && c.resets_at == w.resets_at)
+        })
+}
+
 pub fn read(response: &Value) -> Option<QuotaReport> {
     let main = &response["rateLimitsByLimitId"]["codex"];
     let fallback = &response["rateLimits"];
-    let bucket = if main.is_object() {
+    let empty_main = main.is_object()
+        && window(&main["primary"]).is_none()
+        && window(&main["secondary"]).is_none()
+        && main["rateLimitReachedType"].is_null()
+        && main["spendControlReached"] != true;
+    let explicit_fallback = fallback["limitId"]
+        .as_str()
+        .is_some_and(|v| v.eq_ignore_ascii_case("codex"))
+        && (window(&fallback["primary"]).is_some() || window(&fallback["secondary"]).is_some());
+    let bucket = if main.is_object() && !(empty_main && explicit_fallback) {
         main
     } else if fallback.is_object()
         && fallback["limitId"]
@@ -265,6 +306,24 @@ pub fn read(response: &Value) -> Option<QuotaReport> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn distinguish_missing_ambiguous_and_valid_full_windows() {
+        let mut response = json!({
+            "rateLimitsByLimitId":{"codex":{}},
+            "rateLimits":{"limitId":"codex","primary":{"windowDurationMins":300,"resetsAt":1900000000,"usedPercent":73}}
+        });
+        assert_eq!(read(&response).unwrap().quota.windows[0].used_percent, 73.);
+        response["rateLimitsByLimitId"]["codex"]["primary"] =
+            json!({"windowDurationMins":300,"resetsAt":1900000000,"usedPercent":0});
+        assert!(contradictory_empty_usage(&response));
+        response["rateLimits"]["primary"]["resetsAt"] = json!(1900000020);
+        assert!(!contradictory_empty_usage(&response));
+        response["rateLimits"]["primary"]["resetsAt"] = json!(1900000000);
+        response["rateLimits"]["limitId"] = json!("another_model");
+        assert!(!contradictory_empty_usage(&response));
+        assert_eq!(read(&response).unwrap().quota.windows[0].used_percent, 0.);
+    }
 
     #[test]
     fn prefers_the_codex_bucket_and_the_reported_card_count() {

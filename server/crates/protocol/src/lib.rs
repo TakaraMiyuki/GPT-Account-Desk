@@ -172,6 +172,8 @@ pub struct HealthView {
     pub status: String,
     pub version: String,
     pub protocol_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_version: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

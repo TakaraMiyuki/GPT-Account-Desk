@@ -23,9 +23,12 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
       const x = Math.max(bounds.left + 2, Math.min(bounds.right - 2, entry.x));
       const row = document.elementFromPoint(x, entry.y)?.closest<HTMLElement>('tr[data-row]');
       const origin = table.querySelector(`tr[data-row="${CSS.escape(entry.from)}"]`);
-      if (row?.dataset.row && row.parentElement === origin?.parentElement) {
+      if (row?.dataset.row && origin && row.parentElement === origin.parentElement) {
         const bounds = row.getBoundingClientRect();
-        entry.target = {id: row.dataset.row, after: entry.y >= bounds.top + bounds.height / 2};
+        const horizontal = table.dataset.cards === 'true' &&
+          Math.abs(origin.getBoundingClientRect().top - bounds.top) < 8;
+        entry.target = {id: row.dataset.row, after: horizontal
+          ? entry.x >= bounds.left + bounds.width / 2 : entry.y >= bounds.top + bounds.height / 2};
       } else {
         entry.target = null;
       }
@@ -98,7 +101,7 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
   function hold(event: ReactPointerEvent, id: string) {
     if (!enabled || event.button !== 0 || !event.isPrimary || pending.current
       || (event.target as Element).closest('input, .detail-col')
-      || !(event.currentTarget as Element).querySelector('.drag-grip')) return;
+      || !(event.currentTarget as Element).querySelector('.drag-grip[aria-disabled="false"]')) return;
     const entry: Move = {pointerId: event.pointerId, from: id, x: event.clientX, y: event.clientY, active: false,
       target: null, timer: 0};
     const activate = () => {
@@ -112,7 +115,11 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
       });
     };
     pending.current = entry;
-    if ((event.target as Element).closest('.drag-grip')) activate();
+    const handle = (event.target as Element).closest('.drag-grip');
+    if (handle) {
+      handle.setPointerCapture(event.pointerId);
+      activate();
+    }
     else entry.timer = window.setTimeout(activate,300);
   }
   return {hold, drag, preview, blocksClick: (id: string) => dismissClick.current === id};

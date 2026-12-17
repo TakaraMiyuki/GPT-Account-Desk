@@ -73,7 +73,8 @@ pub async fn switch_desktop_account(
         (email, vault.book.settings.browser.clone(), inner.generation)
     };
     let version = edit_version.as_deref().ok_or("请重新确认目标账号。")?;
-    fill_browser_login(
+    let record = crate::health::start_switch(&state, generation, Some(id), None);
+    let result = fill_browser_login(
         &state,
         LoginSource::Local(id),
         &email,
@@ -81,7 +82,9 @@ pub async fn switch_desktop_account(
         &browser,
         LoginTarget::Desktop(version),
     )
-    .await
+    .await;
+    crate::health::finish_switch(&state, generation, record, result.is_ok());
+    result
 }
 
 pub(crate) enum LoginSource<'a> {

@@ -5,7 +5,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { FormEvent, useEffect, useState } from 'react';
 import {
-  formatDate, planName, plans, type Account, type TeamAccount, type TeamConflict, type TeamEvent,
+  formatDate, planName, plans, type TeamCandidate, type TeamAccount, type TeamEvent,
   type TeamObservation, type TeamQuota, type TeamView,
 } from './domain';
 import { Button, Modal, Pill } from './ui';
@@ -41,9 +41,9 @@ export type TeamTestResult = {teamName: string; userName: string; protocolVersio
 
 const emptyTeam: TeamView = {
   enabled: false, configured: false, serverUrl: '', teamId: '', deviceLabel: '', shareAll: true,
-  userId: null, role: '', usage: [], usageSupported: false, usageLinks: {}, shareUsage: true, uploadSecrets: true,
+  userId: null, role: '', usage: [], usageSupported: false, shareUsage: true, uploadSecrets: true,
   autoImport: true, excluded: [], credentialsConfigured: false, keyVersion: 1, connected: false,
-  lastSyncAt: null, lastError: null, teamName: null, userName: null, accounts: [], events: [], conflicts: [],
+  lastSyncAt: null, lastError: null, teamName: null, userName: null, accounts: [], events: [],
 };
 
 function planTone(plan: string) {
@@ -210,25 +210,22 @@ function SetupCard({view, busy, test, openSettings}: {
   </section>;
 }
 
-export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh, test, openSettings, resolveConflict, deleteAccount, joined, changed, isFav, toggleFav}: {
+export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh, test, openSettings, deleteAccount, joined, changed}: {
   switchAccount:(selection:TeamSwitch)=>void;
   changed:()=>void;
   joined: () => void;
-  view?: TeamView; accounts?: Account[]; now: number; busy: string;
+  view?: TeamView; accounts?: TeamCandidate[]; now: number; busy: string;
   refresh: () => void; test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>; openSettings: () => void;
-  resolveConflict: (conflict: TeamConflict, choice: 'team' | 'local') => void;
   deleteAccount: (remoteId: string) => void;
-  isFav?: (remoteId: string) => boolean;
-  toggleFav?: (remoteId: string) => void;
 }) {
   const team = view ?? emptyTeam;
   const usageNumbers = new Map<string,string[]>();
   for (const row of accounts) {
-    const remote = team.usageLinks[row.id] ?? row.team?.remoteId ?? row.teamUsageId;
+    const remote = row.remoteId;
     if (remote && !team.excluded.includes(row.id)) usageNumbers.set(remote,[...(usageNumbers.get(remote) ?? []),row.number]);
   }
   const roles:Record<string,string> = {viewer:'观察者',operator:'状态协作员',member:'普通成员',admin:'管理员',owner:'所有者'};
-  const linkedRemotes = new Set(accounts.map(account => account.team?.remoteId).filter(Boolean));
+  const linkedRemotes = new Set(accounts.map(account => account.remoteId).filter(Boolean));
   const [deleting, setDeleting] = useState<TeamAccount | null>(null);
   const [showConnection, setShowConnection] = useState(false);
   const syncStamp = formatDate(team.lastSyncAt, true);
@@ -303,36 +300,8 @@ export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh
     </div>}
     {!ready && <SetupCard view={team} busy={busy} test={test} openSettings={openSettings}/>}
 
-    {ready && team.conflicts.length > 0 && <section className="team-panel team-conflicts" aria-label="凭据冲突">
-      <div className="team-panel-heading"><div><h2>待解决冲突 <span>{team.conflicts.length}</span></h2>
-        <p>本地账号与团队凭据不一致。选择保留哪一份，客户端不会自动覆盖。</p></div></div>
-      <ul className="team-conflict-list">{team.conflicts.map(conflict => {
-        const local = accounts.find(account => account.id === conflict.localId);
-        const pending = conflict.resolution === 'local';
-        const updateKey = (conflict.remoteKeyVersion ?? 0) > team.keyVersion;
-        return <li key={conflict.localId}>
-          <div className="team-conflict-copy"><strong>{local?.email || conflict.label}</strong>
-            <span>{conflict.reason === 'restored'
-              ? '恢复的备份与同步记录不同，已暂停上传，请核对团队版本。'
-              : conflict.reason === 'local_changed'
-              ? '团队凭据已更新，本地也有修改。'
-              : '本地已有同账号，但凭据与团队不同。'}</span>
-            <small>{local ? `${local.number} · ` : ''}团队版本修订 {conflict.remoteRevision}</small>
-            {updateKey && <span role="alert">团队密钥已更新至 v{conflict.remoteKeyVersion}，本机为 v{team.keyVersion}。请在设置中更新团队密钥和版本后重试。</span>}</div>
-          <div className="team-conflict-actions">
-            <Button disabled={!!busy || pending || updateKey || !team.autoImport || !!team.workspace} title={team.workspace ? '目录模式下请在团队页按需访问凭据' : team.autoImport ? undefined : '请先启用按需访问团队凭据'} onClick={() => resolveConflict(conflict, 'team')}>
-              采用团队版本</Button>
-            <Button kind="primary" disabled={!!busy || pending || updateKey || !team.shareAll || !team.uploadSecrets}
-              title={team.shareAll && team.uploadSecrets ? undefined : '请先启用共享全部账号和发送加密凭据'}
-              onClick={() => resolveConflict(conflict, 'local')}>
-              {pending ? '正在上传本地版本…' : '保留本地并上传'}</Button>
-          </div>
-        </li>;
-      })}</ul>
-    </section>}
-
     {ready && team.workspace && <WorkspacePanel switchAccount={switchAccount} switchBusy={!!busy} key={team.teamId} team={team} accounts={accounts} now={now} changed={changed}
-      deleteAccount={deleteAccount} isFav={isFav} toggleFav={toggleFav}
+      deleteAccount={deleteAccount}
       detail={account=><ul className="team-account-list"><TeamAccountRow account={account} team={team}
         numbers={usageNumbers.get(account.remoteId) ?? []} linked={linkedRemotes.has(account.remoteId)} now={now}/></ul>}/>}
     {ready && !team.workspace && team.connected && <p className="usage-note" role="status">当前连接未返回完整成员名单，请检查客户端和服务端版本。</p>}
@@ -355,7 +324,7 @@ export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh
 
     {deleting && <Modal title="从团队删除账号" close={() => setDeleting(null)}>
       <div className="modal-body small-modal-body">
-        <p>将从团队服务器删除这条共享记录。本地账号不会删除；其他成员已经自动导入的本地副本也不会被远程删除。</p>
+        <p>将从团队服务器删除这条共享记录。已保存在个人库中的副本会保留。</p>
         <strong className="confirm-email">{deleting.label}</strong>
       </div>
       <div className="modal-footer"><Button onClick={() => setDeleting(null)}>取消</Button>
@@ -365,11 +334,10 @@ export function TeamPage({view, switchAccount, accounts = [], now, busy, refresh
   </div>;
 }
 
-export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion, setUsageLink, updateDisplayName}: {
-  view?: TeamView; accounts: Account[]; busy: string;
+export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion, updateDisplayName}: {
+  view?: TeamView; accounts: TeamCandidate[]; busy: string;
   save: (input: TeamConfigInput) => Promise<TeamView | undefined>;
   test: (input: TeamTestInput) => Promise<TeamTestResult | undefined>;
-  setUsageLink: (id: string, remoteId: string | null) => void;
   setExclusion: (id: string, excluded: boolean) => void;
   updateDisplayName: (name: string) => Promise<TeamView | undefined>;
 }) {
@@ -383,7 +351,6 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   const [keyVersion, setKeyVersion] = useState(team.keyVersion || 1);
   const [preferences, setPreferences] = useState(() => sharingPreferences(team));
   const {shareAll, shareUsage, autoImport, uploadSecrets} = preferences;
-  const [mapLocal, setMapLocal] = useState('');
   const [consent, setConsent] = useState(false);
   const [importConsent, setImportConsent] = useState(false);
   const [keyConfirm, setKeyConfirm] = useState(false);
@@ -492,7 +459,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
 
   return <section id="pref-4" className="settings-card settings-team" aria-label="团队同步">
     <div className="settings-heading"><div className="section-icon"><Users size={19}/></div>
-      <div><h3>团队同步</h3><p>可选功能。将掩码标签、套餐、状态和额度共享到团队服务器。</p></div></div>
+      <div><h3>团队同步</h3><p>独立同步团队目录。个人库仅在手动确认发布时提供所选资料。</p></div></div>
 
     <label className="settings-row"><span className="path-info"><strong>启用团队同步</strong>
       <small>{team.enabled ? '当前已启用。关闭后停止上传并隐藏团队数据。' : '默认关闭，首次启用前需要确认共享范围。'}</small></span>
@@ -503,8 +470,8 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
         }}/></label>
 
     {consentRequired && <div className="team-consent">
-      <p role="alert">{shareAll ? '将共享未排除账号的掩码标签、套餐、状态和额度。' : '本机账号不会上传。'}
-        {shareUsage && '绑定成功或桌面邮箱核对完成后同步登录标记。'}{sending ? '完整凭据将加密上传。' : '不会发送完整凭据。'}</p>
+      <p role="alert">{shareAll ? '可在团队页手动选择并发布账号。' : '本机账号不会上传。'}
+        {shareUsage && '仅通过团队页成功登录时共享登录标记。'}{sending ? '手动发布时将包含加密凭据。' : '不会发送完整凭据。'}</p>
       <label className="checkbox-text"><input type="checkbox" checked={consent} disabled={working}
         onChange={event => setConsent(event.target.checked)}/>我已阅读并同意上述共享范围</label>
     </div>}
@@ -535,7 +502,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
       <label className="field"><span>密钥版本</span><input type="number" min={1} max={1000000} value={keyVersion}
         disabled={working} onChange={event => setKeyVersion(Number(event.target.value) || 1)}/></label>
     </div>
-    <p className="team-key-note"><ShieldCheck size={14}/> 团队密钥仅保存在本机加密库。换密钥时请提高版本号，先备份原密钥并完成同步。已关联账号保留团队编号，开启发送后按修订重新加密。未迁移的旧凭据仍需原密钥。</p>
+    <p className="team-key-note"><ShieldCheck size={14}/> 团队密钥仅保存在本机加密库。换密钥时请提高版本号，先备份原密钥并完成同步。已关联账号保留团队编号，手动重新发布后才更新密文。未迁移的旧凭据仍需原密钥。</p>
     {teamKey.trim() && <div className="team-consent">
       <p role="alert">保存后浏览器/应用不会再显示这份团队密钥。丢失后共享凭据无法解密，只能重新生成并分发给所有成员。</p>
       <label className="checkbox-text"><input type="checkbox" checked={keyConfirm} disabled={working}
@@ -570,21 +537,6 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
         })}</ul> : <p className="team-exclusions-empty">暂无本地账号。</p>}
         <p className="team-exclusions-note">勾选即从共享中排除，取消勾选即恢复。排除状态会立即保存。</p>
       </div>
-      {team.enabled && team.usageSupported && team.accounts.length > 0 && !endpointChanged &&
-        <div className="team-settings-fields team-setup-grid">
-          <label className="field"><span>本机账号</span>
-            <select value={mapLocal} disabled={working} onChange={event => setMapLocal(event.target.value)}>
-              <option value="">默认自动关联，按需选择账号</option>
-              {accounts.filter(a => !team.excluded.includes(a.id)).map(a => <option value={a.id} key={a.id}>{a.number} · {a.email}</option>)}
-            </select></label>
-          <label className="field"><span>登录标记对应的团队记录</span>
-            <select value={team.usageLinks[mapLocal] ?? ''} disabled={working || !mapLocal || team.excluded.includes(mapLocal)}
-              onChange={event => setUsageLink(mapLocal, event.target.value || null)}>
-              <option value="">自动关联</option>
-              {team.accounts.map(a => <option key={a.remoteId} value={a.remoteId}>{a.label} · {a.owner} · {a.remoteId.slice(0,8)}</option>)}
-            </select></label>
-          <p className="team-key-note span-two">默认自动匹配团队记录。手动关联立即保存，仅影响登录标记，不会更改账号或凭据。</p>
-        </div>}
     </TeamAdvanced>
 
     {importConsentRequired && <div className="team-consent">

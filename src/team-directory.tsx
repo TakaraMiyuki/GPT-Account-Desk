@@ -10,7 +10,6 @@ import {
   Search,
   Square,
   SquareCheck,
-  Star,
   Tag,
   Upload,
   UserCheck,
@@ -48,8 +47,6 @@ type Props = {
   canPublish: boolean;
   newCount: number;
   batch: (ids: string[], target: string, instant?: boolean) => void;
-  isFav?: (remoteId: string) => boolean;
-  toggleFav?: (remoteId: string) => void;
 };
 
 export function planBadgeClass(plan: string): string {
@@ -234,12 +231,10 @@ export function TeamDirectory({
   canPublish,
   newCount,
   batch,
-  isFav,
-  toggleFav,
 }: Props) {
   const [search, setSearch] = useState('');
   const [by, setBy] = useState<'assignee' | 'author'>('assignee');
-  const [filterMode, setFilterMode] = useState<'all' | 'free' | 'fav' | 'tagged' | 'claims'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'free' | 'tagged' | 'claims'>('all');
   const [logFilter, setLogFilter] = useState<'all' | 'tag' | 'ownership' | 'status'>('all');
   const [memberFilter, setMemberFilter] = useState('');
   const [folded, setFolded] = useState(new Set<string>());
@@ -270,7 +265,6 @@ export function TeamDirectory({
   const groups = new Map<string, TeamAccount[]>(members.map((m) => [m.id, []]));
   const counts = new Map<string, number>();
   let freeCount = 0;
-  let favCount = 0;
   let taggedCount = 0;
   for (const row of rows) {
     const id = row.remoteId;
@@ -279,7 +273,6 @@ export function TeamDirectory({
     const quick = accountQuickState(row, d, team, now);
     if (ownerId) counts.set(ownerId, (counts.get(ownerId) ?? 0) + 1);
     if (quick.usable) freeCount++;
-    if (isFav?.(id)) favCount++;
     if (d.tag?.trim()) taggedCount++;
   }
 
@@ -296,12 +289,10 @@ export function TeamDirectory({
     const d = directory[id];
     const ownerId = effectiveOwner(id);
     const quick = accountQuickState(row, d, team, now);
-    const starred = isFav?.(id) ?? false;
     const hasTag = !!d.tag?.trim();
 
     if (activeFilterMode === 'claims' && !pending.has(id)) continue;
     if (activeFilterMode === 'free' && !quick.usable) continue;
-    if (activeFilterMode === 'fav' && !starred) continue;
     if (activeFilterMode === 'tagged' && !hasTag) continue;
     if (activeMemberFilter && ownerId !== activeMemberFilter && d.author !== activeMemberFilter) continue;
     if (
@@ -516,21 +507,6 @@ export function TeamDirectory({
           >
             空闲可用 {freeCount}
           </button>
-          {toggleFav && (
-            <button
-              type="button"
-              className="crew-pill-btn fav-pill"
-              aria-pressed={activeFilterMode === 'fav'}
-              onClick={() => {
-                setFilterMode((prev) => (prev === 'fav' ? 'all' : 'fav'));
-                setFolded(new Set());
-                clearSelection();
-              }}
-            >
-              <Star size={12} fill={activeFilterMode === 'fav' ? 'currentColor' : 'none'} />
-              仅喜爱 {favCount}
-            </button>
-          )}
           {taggedCount > 0 && (
             <button
               type="button"
@@ -781,18 +757,6 @@ export function TeamDirectory({
                           </span>
                         </button>
 
-                        {toggleFav && (
-                          <button
-                            type="button"
-                            className={'crew-star-btn' + (isFav?.(id) ? ' active' : '')}
-                            aria-label={(isFav?.(id) ? '取消喜爱 ' : '标记喜爱 ') + number(id)}
-                            aria-pressed={!!isFav?.(id)}
-                            title={isFav?.(id) ? '取消喜爱' : '标记喜爱'}
-                            onClick={() => toggleFav(id)}
-                          >
-                            <Star size={14} fill={isFav?.(id) ? 'currentColor' : 'none'} />
-                          </button>
-                        )}
 
                         {showQuickLogin && (
                           <button

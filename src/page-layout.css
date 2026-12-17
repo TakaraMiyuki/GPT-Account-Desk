@@ -1,0 +1,37 @@
+/* One frame for all full-size pages. List density never changes this frame. */
+.main-content[data-page] {
+  --page-gutter: clamp(22px, 2.8vw, 44px);
+  --page-top: clamp(36px, 5.6vh, 64px);
+  --title-size: clamp(33px, 3.5vw, 50px);
+  --section-gap: clamp(18px, 2vw, 24px);
+  max-width: 2048px;
+  padding: var(--page-top) var(--page-gutter) 54px;
+  gap: var(--section-gap);
+  min-width: 0;
+  align-content: start;
+}
+@media (min-width: 1551px) {
+  .main-content[data-page] { --page-gutter: clamp(44px, 3vw, 68px); }
+}
+@media (max-width: 760px) {
+  .main-content[data-page] { --page-gutter: 15px; --page-top: 22px; }
+}
+
+.main-content[data-page="pool"] { --page-top: clamp(12px, 2vh, 24px); }
+
+.main-content .page-header {
+  min-width: 0;
+  align-items: start;
+  margin: 0;
+  padding: 0 0 21px;
+  border-bottom: 1px solid var(--edge);
+}
+.main-content .page-header h1 {
+  margin: 0;
+  font: 670 var(--title-size)/1.2 var(--display);
+  letter-spacing: -.045em;
+}
+.main-content .page-header :is(.page-actions, .theme-samples, .review-slip, .k-row) {
+  align-self: center;
+}
+.quota-line[data-ended="true"] :is(progress, strong, .quota-reset) { opacity: .66; }

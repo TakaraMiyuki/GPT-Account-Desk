@@ -1,0 +1,600 @@
+import {invoke} from '@tauri-apps/api/core';
+import {useEffect,useRef,useState} from 'react';
+import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search} from 'lucide-react';
+import {plans,formatDate,type SpaceEvent,type Account,type Machine,type DeviceState,type Unlocked} from './domain';
+import {Button,Modal} from './ui';
+import {MemberPass} from './member-pass';
+import {badgeNo} from './grades';
+import './team-desk.css';
+import './device-desk.css';
+
+type Change={op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync'|'cancel'|'detach'}|{op:'pair';end:number|null}|{op:'access';id:string;end:number|null}|
+  {op:'claim';account:string;local:string;version:string}|{op:'retract';account:string}|
+  {op:'resolve';decision:{account:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'remove';id:string}|{op:'rename';name:string}|
+  {op:'create'|'join';name:string;server:string;code:string};
+type Reply=(DeviceState & {code?:string})|null;
+
+const completed:Partial<Record<Change['op'],string>>={
+  publish:'已同步所选账号',withdraw:'已从团队移除，各设备同步后保留原有本地账号',cancel:'已取消配对码',rename:'设备名称已更新',access:'权限与合同已更新',remove:'设备已移除',
+  resolve:'团队账号已统一，归属已更新',retract:'已撤回，保留本地记录',claim:'已发起认领，暂缓上传本地资料',review:'认领状态已更新',renumber:'团队编号已保存',
+};
+export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,notify:(message:string)=>void){
+  const generation=book?.vaultGeneration,enabled=book?.devices?.enabled;
+  const [error,setError]=useState('');
+  const [busy,setBusy]=useState(false);
+  const active=useRef(false);
+  const epoch=useRef(generation);
+  epoch.current=generation;
+  async function run(action:Change){
+    if(active.current||generation===undefined)return;
+    if(action.op!=='sync')setError('');
+    active.current=true;
+    setBusy(true);
+    try{
+      const reply=await invoke<Reply>('device_action',{generation,action});
+      if(epoch.current!==generation)return;
+      setError('');
+      refresh();
+      const previous=book?.devices;
+      const linked=action.op==='resolve' && previous?.accounts[action.decision.account]?.candidate &&
+        action.decision.manager!==previous.device;
+      const message=linked?'已合并同步，保留原管理设备':completed[action.op];
+      if(message)notify(message);
+      return reply;
+    }catch(e){
+      if(epoch.current===generation){setError(String(e));refresh();}
+    }finally{
+      active.current=false;
+      setBusy(false);
+    }
+  }
+  useEffect(()=>{setError('');},[generation]);
+  useEffect(()=>{
+    if(!enabled)return;
+    const pull=()=>{if(navigator.onLine)void run({op:'sync'});};
+    pull();
+    const timer=setInterval(pull,30000);
+    window.addEventListener('online',pull);
+    return ()=>{clearInterval(timer);window.removeEventListener('online',pull);};
+  },[generation,enabled]);
+  const deadline=book?.devices?.end;
+  useEffect(()=>{
+    if(!enabled||!deadline)return;
+    const tick=setInterval(()=>{
+      if(Date.now()>=deadline*1000&&!active.current){clearInterval(tick);void run({op:'sync'});}
+    },1000);
+    return ()=>clearInterval(tick);
+  },[generation,enabled,deadline]);
+  return {busy,error,run};
+}
+
+function Scope(){
+  return <aside className="device-box device-scope">
+    <h2><ShieldCheck size={20}/>同步范围</h2>
+    <div><LockKeyhole/><section><h3>端到端加密</h3><p>同步团队账号资料、手动保存的密码、二次验证密钥和每台设备最近一次已归属请求的时间。工牌同步设备累计绩效和近七天用量汇总。顶部「本机 Codex」核验仅上报团队账号的额度和状态。</p></section></div>
+    <div><Laptop/><section><h3>仅保留在本机</h3><p>Codex 会话、登录缓存、CLI 绑定、消费账本与日志。换号时只在当前设备授权。</p></section></div>
+    <div><Cloud/><section><h3>服务端可见</h3><p>设备名称、身份和合同、最近连接时间、同步版本、密文大小，以及账号标识、编号和邮箱的比对值、认领关系及变更时间。</p></section></div>
+  </aside>
+}
+
+type Sync=ReturnType<typeof useDeviceSync>;
+const grade=(d:Machine)=>d.primary?8:d.end?6:7;
+const rank=(d:Machine)=>d.primary?'K8 主设备':d.end?'K6 临时设备':'K7 辅助设备';
+const localDate=(seconds:number)=>{
+  const d=new Date(seconds*1000);
+  return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16)
+};
+function Duration({value,onChange}:{value:string;onChange:(v:string)=>void}){
+  return <label>合同到期时间<input type="datetime-local" aria-label="合同到期时间" value={value} required
+    min={localDate(Date.now()/1000+60)} onChange={e=>onChange(e.target.value)}/></label>
+}
+type DeskActions={publishLocal?:boolean};
+type Ticket={code:string;expires:number};
+function Access({d,sync,close,issue,replace}:{d?:Machine;sync:Sync;close:()=>void;issue?:(ticket:Ticket)=>void;replace?:boolean}){
+  const [temporary,setTemp]=useState(!!d?.end);
+  const [end,setEnd]=useState(()=>localDate(d?.end||Date.now()/1000+86400));
+  const [remove,ask]=useState(false);
+  const changed=!d||!!d.end!==temporary||temporary&&end!==localDate(d.end!);
+  if(remove&&d)return <div className="wb-form"><p>「{d.name}」下次连接时将返回个人空间，仅保留其本机账号。重新加入需要新的配对码。</p>
+    <div className="wb-actions"><Button onClick={()=>ask(false)}>取消</Button>
+      <Button disabled={sync.busy} kind="danger" onClick={async()=>{if(await sync.run({op:'remove',id:d.id}))close()}}>确认移除</Button></div></div>;
+  return <form className="wb-form" onSubmit={async e=>{
+    e.preventDefault();
+    if(!changed||sync.busy)return;
+    const deadline=temporary?Math.floor(Date.parse(end)/1000):null;
+    const r=await sync.run(d?{op:'access',id:d.id,end:deadline}:{op:'pair',end:deadline});
+    if(r?.code&&r.expires)issue?.({code:r.code,expires:r.expires});
+    else if(r)close();
+  }}>
+    <div className="wb-options">{[false,true].map(t=><button key={String(t)} type="button" aria-pressed={temporary===t} onClick={()=>setTemp(t)}>
+      {t?<Clock3/>:<ShieldCheck/>}<b>{t?'K6 临时设备':'K7 辅助设备'}</b>
+      <small>{t?'限时访问，可申请认领':'长期访问，可改号和审批认领'}</small>
+    </button>)}</div>
+    {temporary&&<><Duration value={end} onChange={setEnd}/>
+      <div className="wb-actions">{[1,7,30].map(days=><Button key={days} onClick={()=>setEnd(localDate(Math.max(Date.now()/1000,d?.end||0)+days*86400))}>
+        {d?.end?'续期 ':''}{days} 天</Button>)}</div></>}
+    <p>{!d&&'仅配对本人设备。'}两种身份都可以查看和使用全部团队账号。{temporary&&'到期后自动断开，仅保留本机账号。'}{replace&&'生成新码后，原配对码立即失效。'}</p>
+    <div className="wb-actions">{d&&<Button kind="ghost" className="wb-remove" onClick={()=>ask(true)}>移除设备</Button>}
+      <Button onClick={close}>取消</Button><Button type="submit" kind="primary" disabled={!changed||sync.busy}>{d?'保存权限':'生成配对码'}</Button></div>
+  </form>
+}
+
+function NumberEditor({row,sync,book}:{row:Account;sync:Sync;book:Unlocked}){
+  const [value,update]=useState(row.number);
+  const [editing,edit]=useState(false);
+  if(!editing)return <Button kind="ghost" onClick={()=>edit(true)}>改编号</Button>;
+  const number=value.trim();
+  const taken=book.accounts.some(a=>book.devices?.accounts[a.id]&&a.id!==row.id&&a.number.trim().toLowerCase()===number.toLowerCase());
+  return <form className="wb-actions" onSubmit={async e=>{
+    e.preventDefault();
+    if(number&&!taken&&number!==row.number&&await sync.run({op:'renumber',account:row.id,number}))edit(false);
+  }}>
+    <input aria-label="团队编号" autoFocus maxLength={32} required value={value} onChange={e=>update(e.target.value)}/>
+    {taken&&<small role="alert">编号已占用</small>}
+    <Button kind="ghost" onClick={()=>{edit(false);update(row.number)}}>取消</Button>
+    <Button disabled={!number||taken||number===row.number||sync.busy} type="submit">保存编号</Button>
+  </form>
+}
+
+type Mode='profile'|'access';
+type Group={email:string;rows:Account[]};
+type Relation='all'|'origin'|'manager'|'used';
+const teamOrder=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
+const keyOf=(a:Account)=>a.email.trim().toLowerCase();
+const labels:Record<string,string>={publish:'首次带入',request:'发起认领',approve:'通过申请',reject:'驳回申请',cancel:'撤回申请',claim:'完成认领',link:'合并同步，保留原管理设备',merge:'合并旧版重复账号',transfer:'移交管理',return:'离开团队，管理权交回',email:'更新了登录邮箱',number:'修改了团队编号',use:'最近一次已归属请求',quota:'核验了本机额度',join:'加入团队'};
+function shortDate(at:number){
+  const date=formatDate(at,true);
+  return date.startsWith(formatDate(Date.now()/1000))?'今天 '+date.slice(-5):date;
+}
+const claimKinds=new Set(['request','approve','reject','cancel','claim','link','merge','transfer','return']);
+function Timeline({events,name}:{events:(SpaceEvent&{email?:string})[];name:(id:string)=>string}){
+  const [claimsOnly,filter]=useState(false);
+  const ordered=events.filter(e=>!claimsOnly||claimKinds.has(e.kind)).reverse().sort((a,b)=>b.at-a.at);
+  const [limit,setLimit]=useState(8);
+  const visible=ordered.slice(0,limit);
+  return <section className="wb-history">
+    <div className="wb-actions"><h3><History size={17}/>活动时间线</h3>
+      {(claimsOnly||events.some(e=>claimKinds.has(e.kind)))&&<Button kind="ghost" aria-pressed={claimsOnly} onClick={()=>{filter(!claimsOnly);setLimit(8)}}>{claimsOnly?'查看全部活动':'只看认领与移交'}</Button>}</div>
+    <ol className="wb-events">{visible.map((e,i)=>{
+      const Icon=claimKinds.has(e.kind)?(e.kind==='transfer'?ArrowRightLeft:GitMerge):e.kind==='publish'?CloudUpload:e.kind==='join'?Monitor:Activity;
+      return <li key={i}>
+        <span className="wb-event-icon" data-claim={claimKinds.has(e.kind)}><Icon size={15}/></span>
+        <span className="wb-event-copy"><b>{labels[e.kind]??e.kind}</b>
+          <span>{name(e.actor)}{e.target&&e.target!==e.actor?' → '+name(e.target):''}</span>
+          {e.email&&<small>{e.email}</small>}</span>
+        <time title={formatDate(e.at,true)}>{shortDate(e.at)}</time>
+      </li>
+    })}</ol>
+    {ordered.length>limit&&<Button kind="ghost" onClick={()=>setLimit(limit+12)}>查看更多活动</Button>}
+    {!visible.length&&<small>{claimsOnly?'暂无认领或移交记录':'暂无活动记录'}</small>}
+  </section>
+}
+// A sync can advance the book version without changing any choices in this group.
+function claimKey(g:Group,space:DeviceState){
+  const entry=space.accounts[g.rows[0].id];
+  return JSON.stringify([space.device,g.email,entry.candidate,!!entry.stale,entry.manager,entry.claim?.steward,
+    !!space.retainManager,g.rows.map(a=>[a.id,a.number,a.editVersion])]);
+}
+function ClaimTask({group,space,book,sync,name,finished,expanded}:{expanded:boolean;finished:(id:string)=>void;group:Group;space:DeviceState;book:Unlocked;sync:Sync;name:(id:string)=>string}){
+  const {rows,email}=group;
+  const legacy=rows.length>1;
+  const entry=space.accounts[rows[0].id],claim=entry.claim;
+  const local=book.accounts.find(a=>a.id===entry.candidate);
+  const choices=local?[...rows,local]:rows;
+  const me=space.device,applied=claim?.pending.includes(me),approved=claim?.approved?.includes(me);
+  const [keep,setKeep]=useState(rows[0].id);
+  const [source,choose]=useState('');
+  const [manager,assign]=useState(local?me:entry.manager);
+  const other=claim?.pending.filter(id=>id!==me)??[];
+  const canResolve=local?(!space.end||approved&&!legacy):legacy&&!space.end&&!applied;
+  const canRetain=space.retainManager&&claim?.steward===entry.manager&&entry.manager!==me&&space.devices.some(d=>d.id===entry.manager);
+  return <details className="wb-group" open={expanded||!!local||undefined}>
+    <summary><ChevronRight size={16}/><b>{email}</b><small className="wb-status attention">{legacy?'旧版重复 · '+rows.length+' 条':approved?'已通过，待确认':local?'同步暂缓':'待审批或确认'}</small></summary>
+    <div className="wb-claims">
+      {!space.end&&other.map(id=><div key={id} className="wb-actions"><b>{name(id)} 申请认领</b>
+        <Button disabled={sync.busy} onClick={()=>void sync.run({op:'review',account:keep,id,approve:false})}>驳回</Button>
+        {!claim?.approved?.includes(id)?<Button disabled={sync.busy} onClick={()=>void sync.run({op:'review',account:keep,id,approve:true})}>同意</Button>:<small>已同意，等待对方确认</small>}</div>)}
+      {applied&&<div className="wb-actions"><b>{entry.stale||!local?'本地记录已变化，请撤回并重新选择':space.end&&!approved?'等待管理设备审批':'本机申请 · 尚未上传资料'}</b>
+        <Button disabled={sync.busy} onClick={()=>void sync.run({op:'retract',account:keep})}>撤回申请</Button></div>}
+      {legacy&&<small>合并后只保留一个团队编号。各设备的个人记录留在本机。</small>}
+      {canResolve&&legacy&&<label>沿用团队编号　<select value={keep} onChange={e=>setKeep(e.target.value)}>{rows.map(a=><option key={a.id} value={a.id}>{a.number} · {name(space.accounts[a.id].origin)}</option>)}</select></label>}
+      {canResolve&&<h3>选择要保留的账号资料</h3>}
+      <div className="wb-choice-grid">{choices.map(a=><label className="wb-choice" key={a.id}>
+        <span className="wb-choice-name">
+          {canResolve&&<input className="wb-check" type="radio" name={'profile-'+email} checked={source===a.id} onChange={()=>choose(a.id)}/>}
+          <b>{a.id===local?.id?'本机资料':name(space.accounts[a.id].origin)==='—'?'—':name(space.accounts[a.id].origin)+' 带入'}</b><span className="wb-id">{a.number}</span>
+        </span>
+        <span className="wb-compare"><small>套餐</small>{plans[a.plan]??'未知'}</span>
+        <span className="wb-compare"><small>备注</small>{a.notes||'无备注'}</span>
+        <span className="wb-compare" data-diff={entry.passwordDiff}><small>密码</small>{a.hasPassword?'已保存':'未保存'}</span>
+        <span className="wb-compare" data-diff={entry.totpDiff}><small>二次验证</small>{a.hasTotp?'已设置':'未设置'}</span>
+      </label>)}</div>
+      {local&&<small>{entry.passwordDiff?'密码不同':'密码相同'} · {entry.totpDiff?'二次验证不同':'二次验证相同'}。合并后沿用团队编号，保留所选资料，登录和用量不转移。</small>}
+      {canResolve&&local&&!space.retainManager&&entry.manager!==me&&<small>当前服务仅支持本机认领。升级同步服务后可保留原管理设备。</small>}
+      {canResolve&&<div className="wb-actions wb-outcome">
+        {(!local||canRetain)&&<label><b>同步后由谁管理</b>
+          <select aria-label="同步后的管理设备" value={manager} onChange={e=>assign(e.target.value)}>
+            {local?<><option value={me}>本机认领 · {name(me)}</option>
+              <option value={entry.manager}>保留原管理设备 · {name(entry.manager)}</option></>:
+              space.devices.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
+          </select>
+        </label>}
+        <Button kind="primary" disabled={sync.busy||!source||entry.stale} onClick={async()=>{
+          const reply=await sync.run({op:'resolve',decision:{account:keep,source,manager,version:space.version}});
+          const row=choices.find(a=>reply?.accounts[a.id]);if(row)finished(row.id);
+        }}>确认合并</Button>
+      </div>}
+      {space.end&&legacy&&<small>请由 K7 或 K8 先合并旧记录。</small>}
+    </div>
+  </details>
+}
+
+function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&{
+  pair:React.ReactNode;book:Unlocked;space:DeviceState;sync:Sync;deviceAction:(d:Machine)=>React.ReactNode;
+}){
+  const [pane,setPane]=useState<'accounts'|'sync'>(publishLocal?'sync':'accounts');
+  const [accountId,expand]=useState('');
+  // Empty hides the checklist, * shows the pending batch, an email opens just that conflict.
+  const [review,setReview]=useState('');
+  const [deviceQuery,findDevice]=useState('');
+  const [relation,setRelation]=useState<Relation>('all');
+  const [selection,select]=useState<Record<string,string>>({});
+  const [confirm,ask]=useState<'publish'|'withdraw'|'transfer'>();
+  const [query,setQuery]=useState('');
+  const [deviceId,setDeviceId]=useState('');
+  const [target,assign]=useState('');
+  const [page,setPage]=useState(0);
+  const panel=useRef<HTMLElement>(null);
+  const taskList=useRef<HTMLDivElement>(null);
+  const opened=useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    const el=opened.current??panel.current;
+    const bounds=el?.getBoundingClientRect();
+    if(bounds&&(bounds.top<44||opened.current&&bounds.bottom>window.innerHeight))el?.scrollIntoView({block:'start'});
+  },[pane,accountId,page,deviceId]);
+  const devices=space.devices;
+  const me=space.device;
+  const name=(id:string)=>devices.find(d=>d.id===id)?.name??'—';
+  // The same team number can have different local UUIDs and positions on each device.
+  const team=book.accounts.filter(a=>space.accounts[a.id]).sort((a,b)=>teamOrder.compare(a.number,b.number)||a.number.localeCompare(b.number));
+  const local=book.accounts.filter(a=>!space.accounts[a.id]);
+  const groups=new Map<string,Group>();
+  for(const a of team){
+    const email=keyOf(a);
+    if(!groups.has(email))groups.set(email,{email,rows:[]});
+    groups.get(email)!.rows.push(a);
+  }
+  const tasks=[...groups.values()].filter(g=>g.rows.length>1||space.accounts[g.rows[0].id].claim?.pending.length);
+  const q=query.trim().toLowerCase();
+  const matches=(a:Account)=>[a.email,a.number,name(space.accounts[a.id]?.manager??me),name(space.accounts[a.id]?.origin??me)].join(' ').toLowerCase().includes(q);
+  const device=devices.find(d=>d.id===deviceId);
+  const related=(a:Account,kind:Relation)=>{
+    if(!device)return true;
+    const r=space.accounts[a.id];
+    const origin=r.origin===device.id,manager=r.manager===device.id,used=!!r.activity?.[device.id];
+    return kind==='all'?origin||manager||used:kind==='origin'?origin:kind==='manager'?manager:used;
+  };
+  const accounts=(pane==='sync'?local:team.filter(a=>related(a,relation))).filter(matches);
+  const machines=devices.filter(d=>devices.length<=5||[d.name,rank(d),badgeNo(d.badge)].join(' ').toLowerCase().includes(deviceQuery.trim().toLowerCase()));
+  const taskCount=tasks.length;
+  useEffect(()=>{
+    if(!review)return;
+    if(taskCount&&taskList.current&&taskList.current.getBoundingClientRect().top<44)taskList.current.scrollIntoView({block:'start'});
+  },[review,taskCount]);
+  useEffect(()=>{if(!taskCount)setReview('')},[taskCount]);
+  const selected=local.filter(a=>selection[a.id]);
+  const ready=selected.filter(a=>!groups.has(keyOf(a)));
+  const pending=selected.filter(a=>groups.has(keyOf(a)));
+  const stale=selected.length!==Object.keys(selection).length||selected.some(a=>selection[a.id]!==a.editVersion);
+  const total=accounts.length;
+  const size=12,pages=Math.max(1,Math.ceil(total/size)),index=Math.min(page,pages-1);
+  const visible=<T,>(rows:T[])=>rows.slice(index*size,(index+1)*size);
+  const account=team.find(a=>a.id===accountId);
+  const entry=account&&space.accounts[account.id];
+  const focus=(id:string)=>{expand(id);assign('');ask(undefined)};
+  const search=(text:string)=>{setQuery(text);setPage(0);focus('')};
+  const inspect=(id:string)=>{setDeviceId(id);setRelation('all');search('');setReview('')};
+  const choose=(next:typeof pane)=>{setPane(next);inspect('');select({});findDevice('')};
+  const reviewAccount=(email:string)=>{choose('accounts');setReview(email)};
+  const events=(a:Account)=>{
+    const r=space.accounts[a.id];
+    const items:SpaceEvent[]=[...r.claim?.history??[]];
+    for(const [actor,at] of Object.entries(r.activity??{}))items.push({actor,at,kind:'use'});
+    if(r.reading)items.push({actor:r.reading.device,at:r.reading.at,kind:'quota'});
+    return items;
+  };
+  function row(a:Account){
+    const r=space.accounts[a.id];
+    const status=groups.get(keyOf(a))!.rows.length>1?'旧版重复':r.claim?.pending.length?'待认领':'';
+    const last=events(a).reduce<SpaceEvent|undefined>((prev,e)=>!prev||e.at>=prev.at?e:prev,undefined);
+    const identity=<span className="wb-copy"><b>{a.email}</b><small>{a.number}</small></span>;
+    const active=accountId===a.id;
+    return <div key={a.id} ref={active?opened:undefined} className="wb-record">
+      <div className="wb-item"><button type="button" className="wb-target wb-columns" aria-expanded={active} onClick={()=>focus(active?'':a.id)}>
+      {identity}
+      <span className="wb-cell">{name(r.origin)}</span>
+      <span className="wb-cell wb-manager"><span>{name(r.manager)}</span>{r.manager===me&&<em>本机</em>}</span>
+      <span className="wb-cell wb-last">{status?<span className="wb-status attention">{status}</span>:last?<><span className={claimKinds.has(last.kind)?'wb-claim-event':''}>{labels[last.kind]??last.kind}</span><small title={formatDate(last.at,true)}>{shortDate(last.at)}</small></>:<small>暂无记录</small>}</span>
+      <ChevronRight size={16}/>
+    </button></div>
+      {active&&accountDetails}
+    </div>;
+  }
+  const online=(d:Machine)=>{
+    const age=Date.now()/1000-d.seen;
+    return !!d.seen&&age>=-30&&age<90&&!sync.error;
+  };
+  const presence=(d:Machine)=><span className="wb-presence" data-online={online(d)}>{online(d)?'近期在线':d.seen?'最近联系 '+shortDate(d.seen):'尚未联系'}</span>;
+  const history:(SpaceEvent&{email?:string})[]=device?team.flatMap(a=>events(a).filter(e=>e.actor===device.id||e.target===device.id).map(e=>({...e,email:a.email}))):[];
+  if(device?.joined)history.push({kind:'join',at:device.joined,actor:device.id});
+  const latest=history.reduce<typeof history[number]|undefined>((last,e)=>!last||e.at>=last.at?e:last,undefined);
+  async function submit(){
+    if(stale)return;
+    if(ready.length&&!await sync.run({op:'publish',versions:Object.fromEntries(ready.map(a=>[a.id,selection[a.id]]))}))return;
+    const remaining={...selection};
+    for(const a of ready)delete remaining[a.id];
+    for(const a of pending){
+      const group=groups.get(keyOf(a))!;
+      if(!await sync.run({op:'claim',account:group.rows[0].id,local:a.id,version:selection[a.id]})){
+        select(remaining);ask(undefined);return;
+      }
+      delete remaining[a.id];
+    }
+    if(pending.length)reviewAccount(pending.length>1?'*':keyOf(pending[0]));else choose('accounts');
+  }
+  const needsReview=account&&tasks.some(g=>g.email===keyOf(account));
+  const accountDetails=account&&entry&&<div className="wb-profile">
+        <div className="wb-facts">{[['首次带入',entry.origin],['当前管理',entry.manager]].map(([label,id])=><div key={label}><small>{label}</small>
+          {devices.some(d=>d.id===id)?<Button kind="ghost" onClick={()=>inspect(id)}>{name(id)} <ChevronRight size={14}/></Button>:<b>—</b>}
+          {label==='首次带入'&&<small>{entry.claim?.introduced?formatDate(entry.claim.introduced,true):'带入时间未记录'}</small>}</div>)}
+          <div><small>使用过的设备</small>{Object.keys(entry.activity??{}).length?Object.keys(entry.activity!).map(id=>devices.some(d=>d.id===id)?<Button kind="ghost" key={id} onClick={()=>inspect(id)}>{name(id)}</Button>:<b key={id}>—</b>):<b>尚无已归属请求</b>}</div>
+        </div>
+        {needsReview&&<div className="wb-actions"><b>该账号有待处理的认领</b><Button onClick={()=>{setReview(keyOf(account));taskList.current?.scrollIntoView({block:'start'})}}>查看认领</Button></div>}
+        <Timeline events={events(account)} name={name}/>
+        {(entry.canManage||space.primary)&&!needsReview&&<div className="wb-actions wb-manage">
+          {space.primary&&!entry.canManage&&entry.manager!==me&&!space.primaryAccountControl&&<small>请升级同步服务，主设备即可直接改号或移除团队账号。</small>}
+          {entry.canManage&&<NumberEditor key={account.number} row={account} sync={sync} book={book}/>}
+          {devices.length>1&&<><select aria-label="移交管理设备" value={target} onChange={e=>assign(e.target.value)}><option value="">选择接管设备</option>{devices.filter(d=>d.id!==entry.manager).map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select>
+            <Button disabled={!target} onClick={()=>ask('transfer')}>移交管理</Button></>}
+          {entry.canManage&&<Button kind="ghost" onClick={()=>ask('withdraw')}>从团队移除</Button>}</div>}
+    </div>;
+  const reviewing=tasks.find(g=>g.email===review);
+  const shownTasks=reviewing?[reviewing]:tasks;
+  return <div className="wb">
+    {(space.protocol??0)<2&&<div className="device-alert">设备同步服务需要升级，暂时无法提交新账号或认领。</div>}
+    {pane==='accounts'&&taskCount>0&&<div className="wb-inbox" ref={taskList}>
+      <div className="wb-actions"><GitMerge size={16}/><b>{taskCount} 个同名账号待处理</b>
+        {reviewing&&taskCount>1&&<Button kind="ghost" onClick={()=>setReview('*')}>查看全部</Button>}
+        <Button kind="ghost" aria-expanded={!!review} onClick={()=>setReview(review?'':'*')}>{review?'收起处理清单':'处理同名账号'}</Button>
+      </div>
+      {review&&shownTasks.map(g=><ClaimTask key={claimKey(g,space)}
+        expanded={shownTasks.length===1} group={g} space={space} book={book} sync={sync} name={name}
+        finished={()=>setReview(taskCount>1?'*':'')}/>)}
+    </div>}
+    <div className="wb-layout" data-sync={pane==='sync'}>
+      {pane==='accounts'&&<aside className="wb-fleet" aria-label="团队设备">
+        <div className="wb-directory"><h3>团队设备 <small>{devices.length}</small></h3>{pair}</div>
+        {devices.length>5&&<input type="search" placeholder="查找设备或工牌" aria-label="查找设备" value={deviceQuery} onChange={e=>findDevice(e.target.value)}/>}
+        <div className="wb-machines">
+          <button type="button" className="wb-machine" aria-pressed={!device} onClick={()=>inspect('')}>
+            <span className="wb-symbol"><Database size={18}/></span>
+            <span className="wb-copy"><b>全部设备</b><small>{groups.size} 个团队账号</small></span>
+          </button>
+          {machines.map(d=><button className="wb-machine" key={d.id} type="button" aria-pressed={d.id===device?.id} title={d.name} onClick={()=>inspect(d.id)}>
+            <span className="wb-symbol" data-online={online(d)}>{d.primary?<Monitor size={18}/>:<Laptop size={18}/>}</span>
+            <span className="wb-copy"><b>{d.name}</b><small>{rank(d)}{d.id===me?' · 本机':''}</small></span>
+          </button>)}
+          {!machines.length&&<small>没有匹配的设备</small>}
+        </div>
+      </aside>}
+      <section className="wb-panel" ref={panel}>
+      {pane==='accounts'&&device&&<section className="wb-context" key={device.id}>
+        <div className="wb-title"><div className="wb-copy"><h2>{device.name}</h2><small>{rank(device)} · № {badgeNo(device.badge)}</small></div>{deviceAction(device)}</div>
+        <div className="wb-meta">{presence(device)}<span>{device.joined?'加入于 '+formatDate(device.joined):'加入时间未记录'}</span>
+          <span>{device.end?'到期于 '+formatDate(device.end,true):'长期有效'}</span></div>
+        <details className="wb-recent">
+          <summary><History size={15}/><span>{latest?(labels[latest.kind]??latest.kind)+(latest.email?' · '+latest.email:''):'暂无设备活动'}</span>
+            {latest&&<time>{shortDate(latest.at)}</time>}<b>活动记录</b><ChevronRight size={14}/></summary>
+          <Timeline events={history} name={name}/>
+        </details>
+        <div className="wb-relations" role="group" aria-label="账号与设备的关系">
+          {([['all','全部关联'],['origin','首次带入'],['manager','当前管理'],['used','使用过']] as const).map(([kind,label])=>
+            <button key={kind} type="button" aria-pressed={kind===relation} onClick={()=>{setRelation(kind);search('')}}>{label} <b>{team.filter(a=>related(a,kind)).length}</b></button>)}
+        </div>
+      </section>}
+
+      {pane==='sync'&&<div className="wb-actions wb-lead"><b>同步本地账号</b><Button kind="ghost" onClick={()=>choose('accounts')}>返回团队账号</Button></div>}
+      <div className="wb-tools">
+        {pane==='accounts'&&!device&&<h3>团队账号</h3>}
+        <label><Search size={16}/><input type="search" aria-label="工作台搜索" placeholder={pane==='sync'?'搜索本地邮箱或编号':'搜索邮箱、编号或设备'} value={query} onChange={e=>search(e.target.value)}/></label>
+        {pane==='accounts'&&<Button kind="primary" onClick={()=>choose('sync')}><CloudUpload size={16}/>同步本地账号</Button>}
+      </div>
+      {pane==='accounts'&&total>0&&<><div className="wb-columns wb-head" aria-hidden="true"><span>账号 / 编号</span><span>首次带入</span><span>当前管理</span><span>最近动态</span></div>{visible(accounts).map(a=>row(a))}</>}
+      {pane==='sync'&&<>
+        <div className="wb-publish"><span>{selected.length?<>已选 {selected.length} 个　可直接同步 {ready.length} 个 · 同名暂缓 {pending.length} 个</>:<>勾选要同步的本地账号，同名账号将先发起认领。</>}</span>
+          <Button disabled={sync.busy||!selected.length||stale} onClick={()=>ask('publish')}>核对清单</Button></div>
+        {stale&&<Button onClick={()=>select({})}>记录已变化，清空选择</Button>}
+        {visible(accounts).map(a=>{
+          const match=groups.get(keyOf(a)),candidate=match&&space.accounts[match.rows[0].id].candidate;
+          return <label className="wb-item wb-select" key={a.id}><input className="wb-check" type="checkbox" aria-label={'选择同步 '+a.email+' '+a.number}
+            disabled={!!candidate||sync.busy||!a.editVersion} checked={!!selection[a.id]} onChange={e=>{
+              const next={...selection};if(e.target.checked)next[a.id]=a.editVersion!;else delete next[a.id];select(next);
+            }}/><span className="wb-copy"><b>{a.email}</b><small>个人编号 {a.number}</small></span>
+            {candidate?<Button onClick={()=>reviewAccount(keyOf(a))}>继续认领</Button>:<span className={'wb-status'+(match?' attention':'')}>{match?'团队已有 '+match.rows[0].number+' · 需认领':'可直接同步'}</span>}</label>})}
+      </>}
+      {!total&&<div className="wb-empty">{q?<Search/>:<Database/>}
+        <b>{q?'没有匹配的记录':pane==='sync'?'没有待同步的本地账号':device?'该设备暂无符合条件的账号':'暂无团队账号'}</b>
+        {q&&<Button kind="ghost" onClick={()=>search('')}>清除搜索</Button>}
+      </div>}
+      {pages>1&&<div className="wb-pager"><small>{index*size+1} – {Math.min(total,(index+1)*size)} / {total}</small>
+        <Button aria-label="上一页" disabled={!index} onClick={()=>{focus('');setPage(index-1)}}><ChevronLeft size={16}/></Button>
+        <Button aria-label="下一页" disabled={index+1>=pages} onClick={()=>{focus('');setPage(index+1)}}><ChevronRight size={16}/></Button></div>}
+    </section>
+    </div>
+    {confirm&&<Modal title={confirm==='publish'?'核对同步清单':confirm==='withdraw'?'从团队移除账号':'移交管理'} close={()=>ask(undefined)} variant="wb-dialog"><div className="modal-body wb-form">
+      {sync.error&&<div role="alert" className="device-alert">{sync.error}</div>}
+      {confirm==='publish'?<>
+        {!!ready.length&&<><p>以下账号资料、密码和二次验证密钥将加密同步到团队设备。</p><div className="wb-review">{ready.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
+        {!!pending.length&&<><p>以下同名账号先发起认领，不上传本地资料，不生成新编号。{space.retainManager?'确认合并时可保留原管理设备。':''}</p><div className="wb-review">{pending.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
+        {stale&&<p role="alert">选择后账号已变化，请重新选择。</p>}
+        <Button kind="primary" disabled={sync.busy||stale||!selected.length} onClick={()=>void submit()}>{pending.length?ready.length?'同步并发起认领':'发起认领':'确认同步'}</Button>
+      </>:account&&<><p>{account.email}　{confirm==='withdraw'?'将从所有设备的团队库中移除该账号。同步后，各设备恢复原有的本地账号和编号。已保存的副本和登录不会被撤销。':'将交由 '+name(target)+' 管理，沿用原团队编号和资料。'}</p>
+        <Button kind="danger" disabled={sync.busy} onClick={async()=>{
+          if(await sync.run(confirm==='withdraw'?{op:'withdraw',account:account.id}:{op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}}))choose('accounts');
+        }}>{confirm==='withdraw'?'确认从团队移除':'确认移交'}</Button></>}
+    </div></Modal>}
+  </div>
+}
+
+export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{book:Unlocked;settings:boolean;sync:Sync;open:(p:'teamSettings'|'team'|'accounts')=>void}){
+  const space=book.devices, ready=space?.enabled;
+  const local=space?.devices?.find(d=>d.id===space.device);
+  const {busy,run,error}=sync;
+  const [connection,setConnection]=useState(false);
+  const [join,setJoin]=useState(false);
+  const [name,setName]=useState(local?.name??'');
+  const [server,setServer]=useState('');
+  const [code,setCode]=useState('');
+  const [consent,setConsent]=useState(false);
+  const [issued,setIssued]=useState<Ticket>();
+  const [now,setNow]=useState(Date.now()/1000);
+  const [other,choose]=useState('');
+  const [rosterQuery,setRosterQuery]=useState('');
+  const [confirm,ask]=useState(false);
+  const [modal,setModal]=useState<Mode|'pair'|'ticket'>();
+  const target=space?.devices?.find(item=>item.id===other);
+  const d=target??local;
+  const expiry=issued?.expires??space?.expires;
+  const active=!!expiry&&expiry>now;
+  useEffect(()=>{
+    if(!expiry)return;
+    setNow(Date.now()/1000);
+    const timer=setInterval(()=>{
+      const current=Date.now()/1000;
+      setNow(current);
+      if(current>=expiry){clearInterval(timer);setIssued(undefined);}
+    },1000);
+    return ()=>clearInterval(timer);
+  },[expiry]);
+  useEffect(()=>{
+    if(!ready){setConnection(false);setIssued(undefined);ask(false);setModal(undefined);choose('');}
+  },[ready]);
+  useEffect(()=>{
+    if(issued&&space?.expires!==issued.expires)setIssued(undefined);
+  },[space?.expires]);
+  useEffect(()=>{
+    if(!target&&modal==='access')setModal(undefined);
+  },[target,modal]);
+  const close=()=>setModal(undefined);
+  function show(mode:Mode,device:Machine){
+    if(mode==='profile')setName(device.name);
+    ask(false);choose(device.id);setModal(mode);
+  }
+  const titles={profile:'本机资料',pair:'配对新设备',ticket:'一次性配对码',access:'设备权限与合同'};
+  const count=d&&space?Object.values(space.accounts).filter(a=>a.origin===d.id).length:0;
+  const member=d?{...d,number:d.badge,grade:grade(d),joined:d.joined,cap:null,reported:d.seen,micros:d.performance?.micros??null,held:count,lifetime:Object.keys(space!.accounts).length}:undefined;
+  const deviceAction=(item:Machine)=>item.id===local?.id?
+    <Button onClick={()=>show('profile',item)}><Settings2 size={15}/>本机资料</Button>:
+    space?.primary&&!item.primary?<Button onClick={()=>show('access',item)}><ShieldCheck size={15}/>{item.end?'权限与续约':'管理权限'}</Button>:null;
+  const badges=!settings&&<div className="k-members">
+      <MemberPass key={d?.id||'none'} member={member} name={d?.name||'本机设备'} team="团队空间"/>
+      <aside className="k-stack member-aside">
+        {ready&&local?<><section className="k-panel member-status">
+          <h3><Monitor size={18}/>设备工牌 <span className="k-indicator">{space.devices.length} 台</span></h3>
+          {space.devices.length>5&&<input type="search" aria-label="搜索工牌" placeholder="设备名称、编号或身份" value={rosterQuery} onChange={e=>setRosterQuery(e.target.value)}/>}
+          <div className="device-roster">{space.devices.filter(item=>[item.name,rank(item),badgeNo(item.badge)].join(' ').toLowerCase().includes(rosterQuery.trim().toLowerCase())).map(item=><button key={item.id} type="button" aria-pressed={item.id===d?.id} onClick={()=>choose(item.id)}>
+            <span>{item.name}{item.id===local.id?' · 本机':''}</span><b>{rank(item)}</b>
+          </button>)}</div>
+          {!space.devicePass&&<p>升级同步服务后可查看设备绩效。</p>}
+          {d?.end&&<p>合同到期时间　{formatDate(d.end,true)}</p>}
+        </section>
+        {d&&<section className="k-panel member-info">
+          <h3><ShieldCheck size={18}/>设备权限</h3>
+          <div className="k-line"><span>账号管理</span><b>提供和使用团队账号</b></div>
+          <div className="k-line"><span>同名认领</span><b>{d.end?'申请认领':'认领与审批'}</b></div>
+          <div className="k-line"><span>改号与移除团队账号</span><b>{d.primary?'全部团队账号':d.end?'无权限':'仅限本机管理的账号'}</b></div>
+          <div className="k-line"><span>设备与合同管理</span><b>{d.primary?'允许':'无权限'}</b></div>
+        </section>}
+        <div className="k-row member-links">
+          <Button onClick={()=>open('accounts')}>账号枢纽 <ArrowRight size={15}/></Button>
+        </div></>:<section className="k-panel">
+          <h3><Monitor size={18}/>本机未配对</h3><p>在自己的设备间同步账号簿。创建团队空间后，本机会成为主设备。</p>
+          <Button kind="primary" onClick={()=>open('teamSettings')}>设置设备同步 <ArrowRight size={16}/></Button>
+        </section>}
+      </aside>
+    </div>;
+  return <div className="k-desk device-workspace">
+    <header className="page-header k-heading"><h1>{settings?'同步管理':'成员工牌'}</h1>
+      {settings&&ready&&local&&<div className="wb-identity">
+        <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!error&&!!space.last} title={formatDate(space.last,true)}>{error?'同步异常':busy?'同步中…':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
+        <Button aria-label="立即同步" title="立即同步" disabled={busy} onClick={()=>void run({op:'sync'})}><RefreshCw size={16} className={busy?'spin':''}/></Button>
+      </div>}
+    </header>
+    {settings&&ready&&<div className="wb-modes" role="group" aria-label="同步管理">
+      <button type="button" aria-pressed={!connection} onClick={()=>{setConnection(false);ask(false)}}><Monitor/>设备工作台</button>
+      <button type="button" aria-pressed={connection} onClick={()=>setConnection(true)}><Cloud/>服务器连接</button>
+    </div>}
+    {(error||space?.error)&&!modal&&<div className="device-alert" role="alert">{error||space?.error}</div>}
+    {ready&&modal&&<Modal title={titles[modal]+(target&&modal==='access'?' · '+target.name:'')} close={close} variant="wb-dialog">
+      <div className="modal-body">
+        {error&&<div className="device-alert" role="alert">{error}</div>}
+        {modal==='access'&&space.primary&&target&&!target.primary&&<Access key={target.id+target.end} d={target} sync={sync} close={close}/>}
+        {modal==='pair'&&space.primary&&<Access sync={sync} replace={active} close={close} issue={ticket=>{
+          setNow(Date.now()/1000);setIssued(ticket);setModal('ticket');
+        }}/>}
+        {modal==='ticket'&&space.primary&&<div className="wb-form device-ticket">
+          {active?<><p>在另一台设备的「同步管理」选择「加入已有空间」，填写相同的服务地址。剩余 {Math.ceil(expiry-now)} 秒。</p>
+            {issued?<input aria-label="配对码" readOnly onFocus={e=>e.currentTarget.select()} value={issued.code}/>:<p>已有有效配对码，原码仅在生成的页面可见。</p>}
+            <Button disabled={busy} onClick={async()=>{if(await run({op:'cancel'})){setIssued(undefined);close()}}}>取消配对码</Button></>:<p>配对码已失效或已使用。</p>}
+          <Button disabled={busy} onClick={()=>setModal('pair')}>重新生成配对码</Button>
+        </div>}
+        {modal==='profile'&&local&&<form className="wb-form" onSubmit={async e=>{
+          e.preventDefault();if(await run({op:'rename',name:name.trim()}))close();
+        }}>
+          <div className="k-line"><b>{rank(local)}</b><span>№ {badgeNo(local.badge)}</span></div>
+          <label>设备名称<input required maxLength={40} value={name} onChange={e=>setName(e.target.value)}/></label>
+          <p>{local.primary?'可直接修改所有团队账号的编号或从团队移除，无需先接管。可审批认领、配对和移除设备、管理权限与合同。':local.end?'合同至 '+formatDate(local.end,true)+'，可使用团队账号、查看工牌及申请认领。':'可使用团队账号、查看工牌、审批认领。仅可改号或移除本机管理的团队账号。'}</p>
+          <div className="wb-actions"><Button onClick={close}>取消</Button>
+            <Button type="submit" kind="primary" disabled={busy||!name.trim()||name.trim()===local.name}><Check size={15}/>保存名称</Button></div>
+        </form>}
+      </div>
+    </Modal>}
+    {!settings?badges:
+    !ready?<div className="device-grid"><section className="device-box device-intro">
+      <div className="device-personal"><h2><Laptop size={20}/>个人空间</h2><span className="k-indicator k-inactive">待连接</span></div>
+      <p>本机有 {book.accounts.length} 个账号。连接只会接收已有团队账号，本机账号由你逐项选择后再上传。</p>
+      <form autoComplete="off" onSubmit={async e=>{
+          e.preventDefault();
+          if(!consent||busy)return;
+          const reply=await run({op:join?'join':'create',server:server.trim(),name:name.trim(),code:code.trim()});
+          if(reply){setCode('');setConsent(false);setConnection(false);}
+        }}>
+          <div className="device-tabs">{['设为主设备','加入已有空间'].map((label,i)=><button key={i} type="button" aria-pressed={join===!!i} onClick={()=>{setJoin(!!i);setCode('');setConsent(false);}}>{label}</button>)}</div>
+          <p>{join?'输入主设备显示的配对码，有效期为 5 分钟。':'首次创建需要服务端开通码。请在常用、可信的电脑上进行。'}</p>
+          <label>服务地址<input type="url" placeholder="https://sync.example.com" required value={server} onChange={e=>setServer(e.target.value)}/></label>
+          <label>设备名称<input placeholder="例如，书房电脑" maxLength={40} required value={name} onChange={e=>setName(e.target.value)}/></label>
+          <label>{join?'一次性配对码':'服务端开通码'}<input type="password" autoComplete="new-password" required value={code} onChange={e=>setCode(e.target.value)}/></label>
+          <label className="device-accept"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我确认这些设备都归本人使用，同意同步团队账号的加密资料和工牌用量汇总。</label>
+          <Button type="submit" kind="primary" disabled={busy||!code.trim()||!name.trim()||!server.trim()||!consent||!!space?.error}>{join?'连接设备':'创建团队空间'}<ArrowRight size={15}/></Button>
+        </form>
+    </section><Scope/></div>:<>
+      <div hidden={connection}>
+        <Workbench book={book} space={space} sync={sync} publishLocal={publishLocal} deviceAction={deviceAction}
+          pair={space.primary&&<Button kind="ghost" disabled={busy} onClick={()=>setModal(active?'ticket':'pair')}>
+            <KeyRound size={14}/>{active?'查看配对码':'配对新设备'}
+          </Button>}/>
+      </div>
+      {connection&&<div className="device-grid wb-connect"><section className="k-panel wb-form">
+          <h3><Cloud size={18}/>本机连接 <span className="k-indicator">{error?'同步异常':busy?'同步中':'已配对'}</span></h3>
+          <div className="k-line"><span>本机</span><b>{local?.name} · K{local&&grade(local)}</b></div>
+          <div className="k-line"><span>服务地址</span><b>{space.server}</b></div>
+          <div className="k-line"><span>最近同步</span><b>{formatDate(space.last,true)} · v{space.version}</b></div>
+          <p>解锁后每 30 秒同步一次。并发编辑时，冲突副本保存在本机。</p>
+          {!space.primary&&<>{confirm?<><p>断开后返回个人空间，仅保留本机账号。团队设备库仍保留原记录。离线断开后，主设备仍需移除旧设备。</p>
+            <div className="wb-actions"><Button onClick={()=>ask(false)}>取消</Button>
+              <Button kind="danger" disabled={busy} onClick={()=>void run({op:'detach'})}>确认断开</Button></div></>:
+            <Button disabled={busy} onClick={()=>ask(true)}><Unplug size={15}/>断开连接</Button>}</>}
+        </section><Scope/></div>}
+    </>}
+  </div>
+}

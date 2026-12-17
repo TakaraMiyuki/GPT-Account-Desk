@@ -21,10 +21,10 @@ export function TeamAdvanced({value,change,disabled,hasKey,children}:{
   }
   return <details className="team-advanced">
     <summary><ChevronRight size={14} aria-hidden="true"/>高级设置</summary>
-    {option('shareUsage','同步我的登录标记','绑定成功或桌面账号核验通过后，团队成员可以看到你的选择。关闭后停止上报，已有标记保留。')}
-    {option('shareAll','共享全部账号','已关联账号同步状态与额度，新账号先预览再发布。关闭后已共享的记录仍会保留。')}
+    {option('shareUsage','同步我的登录标记','仅通过团队页成功登录后上报。个人登录和本机检测不发送标记。')}
+    {option('shareAll','允许手动发布账号','仅发布在团队页勾选并确认的资料。个人修改不会跟随上传。')}
     {option('uploadSecrets','发送加密凭据',!value.shareAll
-      ? '共享全部账号已关闭，暂停发送凭据。'
+      ? '允许手动发布账号已关闭，暂停发送凭据。'
       : '仅加密上传在团队页确认发布的账号。关闭不会撤回已共享的副本。')}
     {option('autoImport','按需访问团队凭据',hasKey
       ? '经授权后可一键登录或按需复制，凭据不会自动导入个人库。'

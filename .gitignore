@@ -12,6 +12,9 @@ playwright-report/
 .env.*
 !.env.example
 *.vault
+consumption-*.ledger
+usage-index.cache
+health-*.cache
 trusted-device.dat
 codex-path.txt
 auth.json

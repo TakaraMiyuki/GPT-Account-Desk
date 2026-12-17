@@ -1,7 +1,6 @@
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { accountValue } from './account-value';
 import { formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
-import { UsageBadge } from './team-usage';
 import { QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { Button } from './ui';
 import { LocalLoginBadge } from './local-login';
@@ -43,7 +42,6 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
   </Button>;
   const identity = (account: Account) => <><strong>{account.number}</strong>
     <LocalLoginBadge account={account}/>
-    <UsageBadge usage={account.teamUsage}/>
     <QuotaUseBadge at={usedAt.get(account.id)} now={now}/>
     <small className="value-email" title={account.email}>{account.email}</small></>;
   const states = [
@@ -52,7 +50,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
   ];
 
   return <div className="ranking-layout">
-    <header className="value-podium"><h1>使用价值</h1><p>同套餐按优先使用顺序排列，点账号查看档案。</p></header>
+    <header className="page-header value-podium"><h1>使用价值</h1><p>同套餐按优先使用顺序排列，点账号查看档案。</p></header>
     <section className="usage-panel">
       <div className="usage-toolbar">
         <div className="usage-heading"><h2>按套餐比较</h2></div>
@@ -107,7 +105,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
           <thead><tr><th>账号</th><th>原因</th><th>上次成功核验</th><th>剩余寿命</th><th><span className="sr-only">详情</span></th></tr></thead>
           <tbody>{rows.map(({account, reason}) => <tr key={account.id} onClick={event=>{if(!(event.target as Element).closest('button')) onOpen(account.id);}}>
             <td>{identity(account)}</td><td>{reason}</td>
-            <td>{formatDate(account.observed?.onlineVerifiedAt, !account.teamQuotaSource)}</td><td><Lifetime account={account} now={now}/></td><td>{openButton(account)}</td>
+            <td>{formatDate(account.observed?.onlineVerifiedAt, true)}</td><td><Lifetime account={account} now={now}/></td><td>{openButton(account)}</td>
           </tr>)}</tbody>
         </table></div>
       </section>;

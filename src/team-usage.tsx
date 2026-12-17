@@ -1,4 +1,4 @@
-import { connectionLabels, formatDate, statusFilterLabels, type DirectoryEntry, type TeamAccount, type TeamObservation, type TeamQuota, type TeamView, type Account } from './domain';
+import { connectionLabels, statusFilterLabels, type DirectoryEntry, type TeamAccount, type TeamObservation, type TeamQuota, type TeamView } from './domain';
 
 export interface QuotaWindowMetric {
   remaining: number;
@@ -110,7 +110,9 @@ export function observationStatus(observation: TeamObservation | null): {label: 
   return observation.quota ? {label: 'Codex 可用', tone: 'good'} : {label: '已连接', tone: 'good'};
 }
 
-export function usageSummary(team: TeamView, remoteId?: string, hideLocal=false, nowSec=Math.floor(Date.now()/1000)): Account['teamUsage'] {
+type Usage = {count?: number; label: string; detail: string; others: string};
+
+export function usageSummary(team: TeamView, remoteId?: string, hideLocal=false, nowSec=Math.floor(Date.now()/1000)): Usage | undefined {
   if (!remoteId || !team.enabled || !team.usageSupported || !team.connected) return;
   const ws = team.workspace;
   if (ws) {
@@ -154,76 +156,7 @@ export function usageSummary(team: TeamView, remoteId?: string, hideLocal=false,
   };
 }
 
-export function withTeamUsage(accounts: Account[], team: TeamView): Account[] {
-  if (!team.enabled) return accounts;
-  const shared = new Map(team.accounts.map(row => [row.remoteId, row]));
-  return accounts.map(account => {
-    if (account.pendingDisconnect || team.excluded.includes(account.id)) return account;
-    const remote = team.usageLinks[account.id] ?? account.team?.remoteId ?? account.teamUsageId
-      ?? team.conflicts.find(conflict => conflict.localId === account.id)?.remoteId;
-    const teamUsage = usageSummary(team, remote, true);
-    // Manual usage links coordinate switches only. Never derive a quota from one.
-    const id = account.team?.remoteId ?? account.teamUsageId;
-    const record = id ? shared.get(id) : undefined;
-    const report = record?.latest;
-    const conflict = !!account.teamConflict || team.conflicts.some(item => item.localId === account.id);
-    const row: Account = {...account, teamUsage, team: record, teamOffline: !team.connected,
-      teamMeta: id ? team.workspace?.directory[id] : undefined,
-      teamConflict: conflict, teamReport: report ?? undefined};
-    if (account.availability === 'unavailable' || !report || !report.quota || !report.onlineVerifiedAt ||
-        report.availability === 'unavailable' || report.state !== 'connected' ||
-        account.observed?.state === 'identityMismatch' ||
-        (account.linkedEmail && account.linkedEmail.toLowerCase() !== account.email.toLowerCase()) ||
-        conflict ||
-        (account.observed?.onlineVerifiedAt ?? 0) >= report.onlineVerifiedAt) return row;
-    const source = report.sourceUser || '团队成员';
-    // A teammate's quota does not restore this device's authorization.
-    if (account.observed?.state === 'reauth') {
-      const local = account.observed;
-      return {...row, teamQuotaSource: source, observed: {
-        ...local, quota: report.quota, onlineVerifiedAt: report.onlineVerifiedAt,
-        detail: (local.detail || '本机需重新登录，请重新连接此账号。') + ' 当前额度来自团队成员 ' + source + '。',
-      }};
-    }
-    return {...row, teamQuotaSource: source, observed: {
-      state: report.state === 'connected' ? 'connected' : 'unreachable',
-      checkedAt: report.observedAt, lastSuccessAt: report.onlineVerifiedAt,
-      onlineVerifiedAt: report.onlineVerifiedAt, email: null, plan: report.plan,
-      detail: '团队额度 · ' + source, quota: report.quota,
-    }};
-  });
-}
-
-export function teamDetail(account: Account) {
-  const report = account.teamReport;
-  const parts = [
-    account.teamOffline ? '离线缓存' : '',
-    account.teamConflict ? '凭据待处理' : '',
-    account.team ? `共享者 ${account.team.owner} · ${account.team.hasSecret ? '凭据已加密' : '仅状态'}` : '',
-    report ? `${observationStatus(report).label} · 来源 ${report.sourceUser} · ${formatDate(report.observedAt)}` : '',
-    account.teamUsage?.detail,
-  ];
-  return parts.filter(Boolean).join(' · ');
-}
-
-export function HubTeamInfo({account}: {account: Account}) {
-  const {team, teamUsage, teamReport} = account;
-  if (!team && !teamUsage && !account.teamConflict) return null;
-  return <span className="hub-team" title={teamDetail(account)}>
-    <UsageBadge usage={teamUsage}/>
-    {account.teamMeta?.tag && <span className="crew-tag-pill" title="团队标记（云端同步）">{account.teamMeta.tag}</span>}
-    {account.teamMeta?.maintenance && <span className="team-link-badge team-usage">维护中</span>}
-    {account.teamConflict ? <span className="team-link-badge">凭据待处理</span> :
-      team && <span className="team-link-badge">{account.teamOffline ? '离线缓存' : account.teamMeta ? '团队 '+String(account.teamMeta.number).padStart(3,'0') : team.hasSecret ? '团队 · 加密' : '团队 · 仅状态'}</span>}
-    {team && <span className="hub-source">{teamReport ? observationStatus(teamReport).label + ' · ' + teamReport.sourceUser : team.owner}</span>}
-  </span>;
-}
-
-export function UsageBadge({usage}: {usage?: Account['teamUsage']}) {
-  return usage ? <span className="team-link-badge team-usage" title={usage.detail}>{usage.label}</span> : null;
-}
-
-export function UsageWarning({account}: {account: Pick<Account, 'teamUsage'>}) {
+export function UsageWarning({account}: {account: {teamUsage?: Usage}}) {
   const usage = account.teamUsage;
   return usage?.others ? <p className="team-usage-warning" role="status">
     其他成员近期选择或登录过此账号，当前任务状态未知，请核对后再继续。<br/><small>{usage.detail}</small>

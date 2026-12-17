@@ -147,13 +147,13 @@ export async function verify(page,data,master) {
   assert.deepEqual(events('initialize').sort(),[0,1,2,3]);
   await page.keyboard.press('Escape');
   await button('仪表盘').click();
-  const serial = page.locator('.pass-mount .pass-id small');
+  const serial = page.locator('.pass-mount .pass-front .pass-id small');
   await serial.waitFor();
   for(let i=0;i<start.accounts.length && await serial.textContent()!=='GPT-001';i++) {
-    await button('下一张通行证').click();
+    await button('下一张账号卡').click();
   }
   assert.equal(await serial.textContent(),'GPT-001');
-  await button('翻转通行证').focus();
+  await button('翻转账号卡').focus();
   await page.keyboard.press('Space');
   const quick = button('快捷切换账号');
   await quick.waitFor();

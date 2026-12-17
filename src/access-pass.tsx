@@ -1,15 +1,11 @@
+import { useCardGesture } from './card-gesture';
 import { ProductMark } from './product-mark';
 import { LocalLoginBadge } from './local-login';
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
-import { ArrowUpRight, ChevronLeft, ChevronRight, Fingerprint, PictureInPicture2, RotateCw } from 'lucide-react';
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, ChevronLeft, ChevronRight, Fingerprint, PictureInPicture2, Nfc, Star } from 'lucide-react';
 import { accountValue } from './account-value';
 import { QuotaMeter } from './quota-ui';
 import { desktopSwitchBlock, planGroup, plans, type Account } from './domain';
-
-type Gesture = {pointer: number; startX: number; startY: number; moved: boolean};
-function atDropZone(x: number, y: number) {
-  return Math.abs(x-innerWidth/2) <= innerWidth*.23 && Math.abs(y-innerHeight/2) <= innerHeight*.23;
-}
 
 /* A luminous folded surface, rendered locally at the card's native resolution. */
 export function PassLight({seed}: {seed: string}) {
@@ -63,146 +59,187 @@ export function usePassDeck(accounts: Account[], now: number, selectedId: string
 }
 
 function RecommendationStamp() {
-  return <span className="pass-stamp" title="高使用价值账号" aria-label="推荐账号">推荐</span>;
+  return <span className="pass-stamp" title="高使用价值账号" aria-label="推荐账号"><Star size={11} fill="currentColor"/>推荐</span>;
 }
 
-export function AccessPass({accounts = [], now = 0, onOpen, onSwitch, switchBusy, initialId = '', onCompact, refreshing = false, locked = false}: {
-  initialId?: string; onCompact?: (id?: string) => void; accounts?: Account[]; now?: number; onOpen?: (id: string, origin: DOMRect) => void; refreshing?: boolean; locked?: boolean; onSwitch?: (id:string)=>void; switchBusy?:boolean;
+function CardFront({account, recommended, pending, details}: {account?: Account; recommended: boolean; pending?: boolean; details?: boolean}) {
+  return <>
+    <PassLight seed={account?.id ?? 'workspace'}/>
+    <span className="pass-top"><ProductMark flat size={22}/>ACCOUNT DESK
+      {recommended && <RecommendationStamp/>}
+    </span>
+    <span className="pass-word">Codex</span>
+    <span className="card-chip" aria-hidden="true" title={details ? "点击芯片查看账号详情" : undefined}>
+      <svg viewBox="0 0 46 35" fill="none" stroke="currentColor">
+        <path d="M0 10H14L17 7H29L32 10H46M0 25H14L17 28H29L32 25H46M14 10V25M32 10V25M0 17.5H14M32 17.5H46M19 0V7M27 28V35"/>
+      </svg>
+      <Nfc strokeWidth={1.65}/>
+    </span>
+    <span className="pass-id">
+      <small>{pending ? '正在评分…' : account?.number ?? 'LOCAL VAULT'}</small>
+      <b>{account ? plans[planGroup(account)] : 'AI Workspace'}</b>
+    </span>
+  </>;
+}
+
+function CardBack({account, now, score, empty}: {account?: Account; now: number; score: string; empty?: string}) {
+  return <>
+    <span className="card-back-id"><Fingerprint size={24}/><strong>{account?.number ?? 'Codex'}</strong>
+      <b className="back-score" title="账号使用价值分">{score}</b></span>
+    {account ? <QuotaMeter account={account} now={now} compact dashboard/> : <small>{empty}</small>}
+  </>;
+}
+
+const drawDurationMs = 430;
+type Draw = {account: Account; score: string; direction: number; flipped: boolean; quick: boolean};
+
+export function AccountDeck({accounts = [], now = 0, onOpen, onSwitch, switchBusy, initialId = '', onCompact, refreshing = false, locked = false}: {
+  initialId?: string; onCompact?: (id?: string) => void; accounts?: Account[]; now?: number;
+  onOpen?: (id: string, origin: DOMRect) => void; refreshing?: boolean; locked?: boolean;
+  onSwitch?: (id:string)=>void; switchBusy?:boolean;
 }) {
   const [selectedId, select] = useState(initialId);
   const [flipped, flip] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
   const mount = useRef<HTMLDivElement>(null);
-  const strap = useRef<SVGPathElement>(null);
-  const gesture = useRef<Gesture | null>(null);
-  const motion = useRef({x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0});
-  const wake = useRef<() => void>(() => {});
+  const incoming = useRef<HTMLDivElement>(null);
+  const outgoing = useRef<HTMLDivElement>(null);
   const {ordered, index, value, account, awaitingScore} = usePassDeck(accounts, now, selectedId, refreshing);
-  function openPass() {
-    if (account && mount.current) onOpen?.(account.id, mount.current.getBoundingClientRect());
-  }
-  const [dragging, setDragging] = useState(false);
-  const [departing, setDeparting] = useState<{account: Account; direction: number; flipped: boolean; key: number}>();
-  const changes = useRef(0);
-  const ranked = ordered.filter(item=>item.value.kind === 'ranked');
+  const canTurn = !!account && ordered.length > 1;
+  const gesture = useCardGesture(mount,account?.id);
+  const [departing, setDeparting] = useState<Draw>();
+  const score = value?.kind==='ranked' ? Number(value.score.toFixed(1))+' 分' : '待评分';
+  const quick = !!(account && onSwitch);
+  const switchDisabled = switchBusy || !!(account && desktopSwitchBlock(account));
+  const openDetails = () => {
+    if (account && mount.current) onOpen?.(account.id,mount.current.getBoundingClientRect());
+  };
+  const ranked = ordered.filter(item => item.value.kind === 'ranked');
   const cutoff = ranked[Math.ceil(ranked.length / 5) - 1]?.value;
   const minimumScore = cutoff?.kind === 'ranked' ? Math.max(40, cutoff.score) : Infinity;
   const recommendedIds = new Set(ranked.filter(({value}) => value.kind === 'ranked' && value.score >= minimumScore)
     .map(({row}) => row.id));
-  const plan = account ? plans[planGroup(account)] : 'AI Workspace';
-  const turn = (step: number) => {
-    if (!accounts.length) return;
-    if (account && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      setDeparting({account, direction: step, flipped, key: ++changes.current});
-      motion.current.x = step * (mount.current?.offsetWidth ?? 170) * .83;
-      motion.current.vx = -step * 3;
-    }
-    select(ordered[(index + step + ordered.length) % ordered.length].row.id);
-    flip(false);
+  const byOffset = (step: number) => ordered[(index + step + ordered.length) % ordered.length].row;
 
-    wake.current();
-  };
+  function turn(step: number) {
+    if (!canTurn) return;
+    gesture.cancel();
+    setDeparting(matchMedia('(prefers-reduced-motion: reduce)').matches ? undefined
+      : {account, direction:step, flipped, score, quick:quick && !switchDisabled});
+    select(byOffset(step).id);
+  }
+
+  useLayoutEffect(() => {
+    if (!departing || !incoming.current || !outgoing.current) return;
+    const d = departing.direction;
+    // The old card slides back as the new one clears the stack, then settles.
+    // Keep both cards opaque. At the lift, the old card passes underneath,
+    // so its numbers never show through the new card's quota bars.
+    const back = outgoing.current.animate([
+      {transform:'none', zIndex:2, easing:'cubic-bezier(.25,.1,.3,1)'},
+      {transform:'translate('+(-6*d)+'%, 6%) rotate('+(-3*d)+'deg) scale(.98)', zIndex:2, offset:.21},
+      {transform:'translate('+(-6*d)+'%, 6%) rotate('+(-3*d)+'deg) scale(.98)', zIndex:0, offset:.22},
+      {transform:'translate('+(-8*d)+'%, 8%) rotate('+(-4*d)+'deg) scale(.97)', zIndex:0, offset:.39, easing:'ease-in-out'},
+      {transform:'translateY(2%) scale(.96)', zIndex:0, offset:.83},
+      {transform:'scale(.94)', zIndex:0},
+    ], {duration:drawDurationMs,fill:'both'});
+    const draw = incoming.current.animate([
+      {transform:'translateY(4%) scale(.98)', easing:'cubic-bezier(.24,.54,.29,1)'},
+      {transform:'translate('+(10*d)+'%,-23%) rotate('+(6*d)+'deg) scale(1.02)',
+        offset:.4, easing:'cubic-bezier(.48,.02,.22,1)'},
+      {transform:'translate('+(-.6*d)+'%,1.3%) rotate('+(-.6*d)+'deg)', offset:.83, easing:'ease-out'},
+      {transform:'none'},
+    ], {duration:drawDurationMs,fill:'both'});
+    draw.onfinish = () => setDeparting(current => current === departing ? undefined : current);
+    return () => { back.cancel(); draw.cancel(); };
+  }, [departing]);
+
+  const turnWheel = useEffectEvent((step: number) => {
+    if (departing) return false;
+    turn(step);
+    return true;
+  });
   useEffect(() => {
-    const node = stage.current!, badge = mount.current!, ribbon = strap.current!;
-    const m = motion.current;
-    const preference = matchMedia('(prefers-reduced-motion: reduce)');
-    let frame = 0, previous = 0;
-    function draw(at: number) {
-      frame = 0;
-      const dt = Math.min(2, Math.max(.1, (at - previous) / 16.667 || 1));
-      previous = at;
-      const held = !!gesture.current;
-      const k = held ? .16 : .034;
-      const drag = Math.pow(held ? .65 : .89, dt);
-      m.vx = (m.vx + (m.tx - m.x) * k * dt) * drag;
-      m.vy = (m.vy + (m.ty - m.y) * k * dt) * drag;
-      m.x += m.vx * dt; m.y += m.vy * dt;
-      if (preference.matches) { m.x = m.tx; m.y = m.ty; m.vx = m.vy = 0; }
-      const angle = preference.matches ? 0 : Math.max(-16,Math.min(16,-m.x*.035+m.vx*.08));
-      badge.style.transform = `translate(-50%, 0) translate(${m.x}px,${m.y}px) rotate(${angle}deg)`;
-      const x = node.clientWidth / 2, h = badge.offsetTop + 3;
-      ribbon.setAttribute('d', `M ${x-10},-5 C ${x-9},${h*.35} ${x+m.x*.44},${h*.75+m.y*.5} ${x+m.x},${h+m.y}`);
-      if (Math.abs(m.tx-m.x)+Math.abs(m.ty-m.y)+Math.abs(m.vx)+Math.abs(m.vy) > .05) frame = requestAnimationFrame(draw);
+    const node = stage.current;
+    if (!node || !canTurn) return;
+    let distance = 0, last = -Infinity, switched = -Infinity;
+    function wheel(event: WheelEvent) {
+      if (event.ctrlKey || event.metaKey || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      event.preventDefault();
+      const at = performance.now();
+      const dy = event.deltaY * (event.deltaMode === 1 ? 20 : event.deltaMode === 2 ? 120 : 1);
+      if (at - last > 160 || distance * dy < 0) distance = 0;
+      last = at;
+      // Drop extra ticks during a draw so momentum cannot skip cards or queue turns.
+      if (at - switched < drawDurationMs) return;
+      distance += dy;
+      if (Math.abs(distance) < 38) return;
+      if (turnWheel(Math.sign(distance))) switched = at;
+      distance = 0;
     }
-    wake.current = () => { if (!frame) { previous = performance.now()-16; frame = requestAnimationFrame(draw); } };
-    if (!preference.matches) { m.x = -24; m.vx = 2; }
-    const observer = new ResizeObserver(() => wake.current());
-    observer.observe(node); observer.observe(badge);
-    const reduced = () => wake.current();
-    preference.addEventListener('change', reduced);
-    wake.current();
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); preference.removeEventListener('change', reduced); wake.current = () => {}; };
-  }, []);
-  function start(event: PointerEvent<HTMLButtonElement>) {
-    if (event.button || !event.isPrimary) return;
-    if (account) select(account.id);
-    gesture.current = {pointer:event.pointerId,startX:event.clientX,startY:event.clientY,moved:false};
-    event.currentTarget.setPointerCapture(event.pointerId);
-  }
-  function move(event: PointerEvent<HTMLButtonElement>) {
-    const g = gesture.current;
-    if (!g || g.pointer !== event.pointerId) return;
-    const dx = event.clientX-g.startX, dy = event.clientY-g.startY;
-    g.moved ||= Math.hypot(dx,dy) > 5;
-    motion.current.tx = dx;
-    motion.current.ty = dy;
-    if (g.moved) setDragging(true);
-    wake.current();
-  }
-  function release(event: PointerEvent<HTMLButtonElement>, cancelled = false) {
-    const g = gesture.current;
-    if (!g || g.pointer !== event.pointerId) return;
-    gesture.current = null;
-    setDragging(false);
-    if (!cancelled && account && g.moved && atDropZone(event.clientX,event.clientY)) openPass();
-    motion.current.tx = motion.current.ty = 0;
-    wake.current();
-    if (!cancelled && !g.moved) flip(value => !value);
-  }
-  return <div className="access-exhibit" data-dragging={dragging} role="group" aria-label="Codex 通行证">
+    node.addEventListener('wheel', wheel, {passive:false});
+    return () => node.removeEventListener('wheel', wheel);
+  }, [canTurn]);
+
+  return <div className="access-exhibit" role="group" aria-label="Codex 账号卡包" data-locked={locked}
+    onKeyDown={event=>{
+      if (!canTurn || !['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      turn(event.key==='ArrowLeft' || event.key==='ArrowUp' ? -1 : 1);
+    }}>
     <div className="pass-stage" ref={stage}>
-      {!awaitingScore && ordered.length>1 && [-1,1].map(step=>{
-        const neighbor=ordered[(index+step+ordered.length)%ordered.length].row;
-        return <div key={step} className={'neighbor-pass '+(step<0?'previous':'next')} aria-hidden="true">
-          <ProductMark size={14}/>{recommendedIds.has(neighbor.id) && <RecommendationStamp/>}<b>Codex</b><PassLight seed={neighbor.id}/><small>{plans[planGroup(neighbor)]} · {neighbor.number}</small></div>;
-      })}
-      {!awaitingScore && accounts.length > 1 && <button className="pass-arrow previous" type="button" aria-label="上一张通行证" onClick={()=>turn(-1)}><ChevronLeft size={15}/></button>}
-      {!awaitingScore && accounts.length > 1 && <button className="pass-arrow next" type="button" aria-label="下一张通行证" onClick={()=>turn(1)}><ChevronRight size={15}/></button>}
-      {departing && <div key={departing.key} className="outgoing-pass" data-direction={departing.direction} aria-hidden="true"
-        onAnimationEnd={event=>{if (event.target===event.currentTarget) setDeparting(undefined);}}>
-        <ProductMark size={17}/>
-        {departing.flipped ? <><Fingerprint size={32}/><b>{departing.account.number}</b><QuotaMeter account={departing.account} now={now} compact/></>
-          : <>{recommendedIds.has(departing.account.id) && <RecommendationStamp/>}<b>Codex</b><PassLight seed={departing.account.id}/><small>{departing.account.number}</small></>}
-      </div>}
-      <svg className="pass-ribbon" aria-hidden="true"><path ref={strap}/></svg>
-      <div className="pass-mount" ref={mount}><i className="pass-clip" aria-hidden="true"/>
-        {account && <LocalLoginBadge account={account}/>}
-        <button type="button" className="physical-pass" aria-pressed={flipped} aria-label="翻转通行证" onPointerDown={start} onPointerMove={move}
-          onPointerUp={e=>release(e)} onPointerCancel={e=>release(e,true)} onLostPointerCapture={e=>release(e,true)}
-          onClick={e=>{ if (e.detail === 0) { if (account) select(account.id); flip(value=>!value); } }}>
-          <span className="pass-rotor" data-flipped={flipped}>
-            <span className="pass-face pass-front" aria-hidden={flipped}>
-              <span className="pass-top"><ProductMark size={17}/> ACCOUNT DESK {account && recommendedIds.has(account.id) && <RecommendationStamp/>}</span>
-              <span className="pass-word">Codex<span title={account?.teamUsage?.detail}>{account?.teamUsage ? '团队已标记' : 'Access Pass'}</span></span>
-              <PassLight seed={account?.id ?? 'workspace'}/>
-              <span className="pass-id" key={account?.id}><b>{plan}</b><small>{awaitingScore ? '正在评分…' : account?.number ?? 'LOCAL VAULT'}</small></span>
-            </span>
-            <span className="pass-face pass-back" aria-hidden={!flipped}><Fingerprint size={32}/>
-              <b className="back-score" title="账号使用价值分">{value?.kind==='ranked' ? Number(value.score.toFixed(1))+' 分' : '待评分'}</b>
-              <strong>{account?.number ?? 'Codex'}</strong>
-              {account ? <QuotaMeter account={account} now={now} compact/> : <small>{locked?'解锁后查看额度':awaitingScore?'正在评分…':'暂无账号'}</small>}
-            </span>
-          </span>
-        </button>
-        {flipped && account && onSwitch && <button className="pass-switch" type="button" disabled={switchBusy || !!desktopSwitchBlock(account)}
-          title={desktopSwitchBlock(account) ?? '自动切换 Codex 账号'} onClick={()=>onSwitch(account.id)}>快捷切换账号 <ArrowUpRight size={13}/></button>}
+      {canTurn && <>
+        <button className="pass-arrow previous" type="button" aria-label="上一张账号卡" onClick={()=>turn(-1)}><ChevronLeft size={16}/></button>
+        <button className="pass-arrow next" type="button" aria-label="下一张账号卡" onClick={()=>turn(1)}><ChevronRight size={16}/></button>
+      </>}
+      <div className="pass-mount" ref={mount}>
+        {canTurn && (ordered.length>2 ? [-1,1] : [1]).map(step=>{
+          const neighbor = byOffset(step);
+          return <div key={step} className={'neighbor-pass pass-face '+(step<0?'previous':'next')} aria-hidden="true" inert>
+            <CardFront account={neighbor} recommended={recommendedIds.has(neighbor.id)}/>
+          </div>;
+        })}
+        {departing && <div ref={outgoing} className={'outgoing-pass pass-face'+(departing.flipped?' card-reverse':'')} aria-hidden="true" inert>
+          {departing.flipped ? <>
+            <CardBack account={departing.account} score={departing.score} now={now}/>
+            {onSwitch && <span className="pass-switch" data-disabled={!departing.quick}>快捷切换账号 <ArrowUpRight size={13}/></span>}
+          </> : <CardFront account={departing.account} recommended={recommendedIds.has(departing.account.id)}/>}
+        </div>}
+        <div className="deck-draw" ref={incoming}>
+          <div className="card-surface">
+            <div className="pass-rotor" data-flipped={flipped}>
+              {account && <LocalLoginBadge account={account}/>}
+              <button type="button" className="physical-pass" draggable={false} aria-pressed={flipped} aria-label="翻转账号卡"
+                {...gesture.events} onDragStart={event=>event.preventDefault()}
+                onClick={event=>{
+                  const action = gesture.action(event);
+                  if (action === 'ignore') return;
+                  setDeparting(undefined);
+                  if (action === 'details') { openDetails(); return; }
+                  if (account) select(account.id);
+                  flip(state=>!state);
+                }}>
+                <span className="pass-face pass-front" aria-hidden={flipped}>
+                  <CardFront account={account} pending={awaitingScore} recommended={!!account && recommendedIds.has(account.id)}
+                    details={!!account && !!onOpen && !flipped}/>
+                </span>
+                <span className="pass-face pass-back card-reverse" aria-hidden={!flipped}>
+                  <CardBack account={account} now={now} score={score}
+                    empty={locked?'解锁后查看额度':awaitingScore?'正在评分…':'暂无账号'}/>
+                </span>
+              </button>
+              {account && onSwitch && <button className="pass-switch" type="button" disabled={switchDisabled}
+                inert={!flipped} aria-hidden={!flipped} title={desktopSwitchBlock(account) ?? '自动切换 Codex 账号'}
+                onClick={()=>onSwitch(account.id)}>快捷切换账号 <ArrowUpRight size={13}/></button>}
+            </div>
+          </div>
+        </div>
       </div>
     </div>
     <div className="exhibit-controls">
-      <span>{account ? `${index+1} / ${accounts.length} · 点按翻面 · 拖至中央查看` : 'Codex · 点按翻面'}</span>
-      {account && onOpen && <button type="button" aria-label="打开通行证对应账号" onClick={openPass}><ArrowUpRight size={16}/></button>}
-      {onCompact && <button className="compact-entry" type="button" aria-label="进入紧凑模式" title="缩成置顶通行证" onClick={()=>onCompact(account?.id)}><PictureInPicture2 size={14}/> 紧凑模式</button>}
-      {!account && <RotateCw size={12} aria-hidden="true"/>}
+      {account && onOpen && <button type="button" onClick={openDetails}>
+        账号详情<ArrowUpRight size={14}/></button>}
+      {onCompact && <button className="compact-entry" type="button" aria-label="进入紧凑模式" title="缩成置顶账号卡" onClick={()=>onCompact(account?.id)}><PictureInPicture2 size={14}/> 紧凑模式</button>}
     </div>
   </div>;
 }

@@ -81,7 +81,8 @@ pub fn pin(row: &mut Account, verified: &Observation) {
     let (Some(user), Some(confirmed_at)) = (&verified.user_id, verified.online_verified_at) else {
         return;
     };
-    if !matches!(verified.state, ConnectionState::Connected)
+    if verified.identity_unverified
+        || !matches!(verified.state, ConnectionState::Connected)
         || !verified
             .email
             .as_ref()
@@ -98,6 +99,36 @@ pub fn pin(row: &mut Account, verified: &Observation) {
         owner.workspace_id = verified.workspace_id.clone();
         owner.confirmed_at = confirmed_at;
     }
+    if owner.user_id == *user && owner.workspace_id == verified.workspace_id {
+        if let Some(pair) = crate::usage::reset_pair(verified) {
+            if !row.desktop_windows.contains(&pair) {
+                row.desktop_windows.push(pair);
+            }
+        }
+    }
+}
+
+// Older clients used the rolling chart as the only record of managed reset
+// pairs. Preserve its remaining evidence before the next refresh prunes it.
+pub fn retain_usage_windows(row: &mut Account) {
+    let (Some(link), Some(owner)) = (&row.link, &row.owner) else {
+        return;
+    };
+    let obs = &link.observation;
+    if link.pending_disconnect.is_some()
+        || !link.email.eq_ignore_ascii_case(&row.info.email)
+        || obs.identity_unverified
+        || matches!(obs.state, ConnectionState::IdentityMismatch)
+        || obs.user_id.as_ref() != Some(&owner.user_id)
+        || obs.workspace_id != owner.workspace_id
+    {
+        return;
+    }
+    row.desktop_windows
+        .extend(link.quota_history.iter().filter_map(|s| Some((s.2?, s.4?))));
+    row.desktop_windows.extend(crate::usage::reset_pair(obs));
+    row.desktop_windows.sort_unstable();
+    row.desktop_windows.dedup();
 }
 
 // Migrate legacy encrypted records in memory. Do not write until the user

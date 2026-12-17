@@ -176,7 +176,7 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
   const position = low !== null && high !== null && quote.value !== null
     ? high === low ? 50 : Math.max(0,Math.min(100,100*(quote.value-low)/(high-low))) : null;
   return <div className="usage-layout price-layout exchange">
-    <header className="quote-board">
+    <header className="page-header quote-board">
       <div className="quote-name"><h1>价格监控</h1><p>ChatGPT Plus <span>/</span> 人民币行情</p></div>
       <div className="quote-range"><div><span>区间价格位置</span><small>{windowDays===1 ? '24 小时' : '7 天'}</small></div>
         <div className="range-rail">{position!==null && <i style={{left:position+'%'}}/>}</div>

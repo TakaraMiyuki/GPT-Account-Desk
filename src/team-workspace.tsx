@@ -2,14 +2,10 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Activity,
-  ChevronDown,
-  ChevronUp,
   Copy,
   LogIn,
-  RefreshCw,
   ShieldAlert,
   ShieldCheck,
-  Star,
   Tag,
   Trash2,
   Upload,
@@ -17,7 +13,7 @@ import {
   Users,
 } from 'lucide-react';
 import { Button, Modal, Pill } from './ui';
-import { formatDate, planName, type Account, type TeamAccount, type TeamView } from './domain';
+import { formatDate, planName, type TeamCandidate, type TeamAccount, type TeamView } from './domain';
 import {
   UsageWarning,
   accountQuickState,
@@ -28,7 +24,7 @@ import {
   usageSummary,
 } from './team-usage';
 import './team-workspace.css';
-import { QuotaBarsMini, TeamDirectory, describeAuditAction, planBadgeClass, roles } from './team-directory';
+import { TeamDirectory, describeAuditAction, planBadgeClass, roles } from './team-directory';
 
 const levels = ['隐藏', '仅查看状态', '可上报状态', '可读取凭据', '可维护账号', '可维护和删除'];
 const planOptions: [string, string][] = [
@@ -77,21 +73,12 @@ type Props = {
   switchAccount: (selection: TeamSwitch) => void;
   switchBusy: boolean;
   team: TeamView;
-  accounts: Account[];
+  accounts: TeamCandidate[];
   now: number;
   changed: () => void;
   deleteAccount?: (remoteId: string) => void;
-  syncTeam?: () => void;
   syncing?: boolean;
-  isFav?: (remoteId: string) => boolean;
-  toggleFav?: (remoteId: string) => void;
-  favOnly?: boolean;
-  showAllTeam?: boolean;
-  groupByMark?: boolean;
-  onHubCountChange?: (count: number) => void;
-  hub?: boolean;
   settings?: boolean;
-  query?: string;
   detail?: (row: TeamAccount) => ReactNode;
 };
 
@@ -110,19 +97,10 @@ export function WorkspacePanel({
   now,
   changed,
   deleteAccount,
-  syncTeam,
   syncing = false,
-  isFav,
-  toggleFav,
-  favOnly = false,
-  showAllTeam = false,
-  groupByMark = false,
-  onHubCountChange,
   switchAccount,
   switchBusy,
-  hub,
   settings,
-  query = '',
   detail,
 }: Props) {
   const [tab, setTab] = useState(0);
@@ -134,39 +112,10 @@ export function WorkspacePanel({
   const [pending, confirm] = useState<{ items: Action[]; text: string; danger?: boolean } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TeamAccount | null>(null);
   const [login, setLogin] = useState<TeamSwitch | null>(null);
-  const [hubOpen, setHubOpen] = useState(true);
-  const [hubFilter, setHubFilter] = useState<'all' | 'mine' | 'free'>('all');
-  const [hubSort, setHubSort] = useState<'quota' | 'number' | 'mark'>('quota');
   // Preserve the revision that was visible when the user started typing.
   const [tagEdit, setTagEdit] = useState<{id: string; version: number; text: string} | null>(null);
   const ws = team.workspace;
   useEffect(() => { setTagEdit(null); }, [selected]);
-  const shownCount = hub && ws ? (() => {
-    const d = ws.directory;
-    const allRows = team.accounts.filter((row) => d[row.remoteId]);
-    const linked = new Set(accounts.map((row) => row.team?.remoteId ?? row.teamUsageId));
-    const pool = showAllTeam ? allRows : allRows.filter((row) => !linked.has(row.remoteId));
-    const q = query.trim().toLowerCase();
-    const memberIdSet = new Set(ws.members.map((m) => m.id));
-    return pool.filter((row) => {
-      const id = row.remoteId;
-      const entryRow = d[id];
-      const ownerId = entryRow?.assignee && memberIdSet.has(entryRow.assignee) ? entryRow.assignee : null;
-      if (favOnly && !isFav?.(id)) return false;
-      if (hubFilter === 'mine' && ownerId !== team.userId) return false;
-      if (hubFilter === 'free' && !accountQuickState(row, entryRow, team, now).usable) return false;
-      if (!q) return true;
-      const numLabel = entryRow ? 'gpt-' + String(entryRow.number).padStart(3, '0') : '';
-      const ownerName = ownerId ? ws.members.find((m) => m.id === ownerId)?.name ?? '' : '';
-      return [row.owner, numLabel, row.label, row.plan, entryRow?.tag ?? '', ownerName].some((s) =>
-        s.toLowerCase().includes(q),
-      );
-    }).length;
-  })() : null;
-  useEffect(() => {
-    if (hub && shownCount != null) onHubCountChange?.(shownCount);
-  }, [hub, shownCount, onHubCountChange]);
-
   if (!ws) return null;
 
   const dir = ws.directory;
@@ -212,50 +161,9 @@ export function WorkspacePanel({
     );
   };
 
-  const linked = new Set(accounts.map((a) => a.team?.remoteId ?? a.teamUsageId));
   const all = team.accounts
     .filter((r) => dir[r.remoteId])
     .sort((a, b) => dir[a.remoteId].number - dir[b.remoteId].number);
-
-  const hubPool = hub ? (showAllTeam ? all : all.filter((r) => !linked.has(r.remoteId))) : [];
-  const linkedCount = hub && !showAllTeam ? all.length - hubPool.length : 0;
-  const hubMineCount = hub ? hubPool.filter((r) => !!me && effectiveOwner(r.remoteId) === me).length : 0;
-  const hubQuery = query.trim().toLowerCase();
-  const effectiveHubSort = groupByMark && hubSort === 'mark' ? 'quota' : hubSort;
-  const shown = hub
-    ? hubPool
-        .filter((r) => {
-          const d = dir[r.remoteId];
-          const quick = accountQuickState(r, d, team, now);
-          if (favOnly && !(isFav?.(r.remoteId) ?? false)) return false;
-          if (hubFilter === 'mine' && (!me || effectiveOwner(r.remoteId) !== me)) return false;
-          if (hubFilter === 'free' && !quick.usable) return false;
-          if (
-            hubQuery &&
-            ![r.owner, num(r.remoteId), r.label, r.plan, d.tag ?? '', name(effectiveOwner(r.remoteId))].some((s) =>
-              s.toLowerCase().includes(hubQuery),
-            )
-          ) {
-            return false;
-          }
-          return true;
-        })
-        .sort((a, b) => {
-          if (groupByMark || effectiveHubSort === 'mark') {
-            const rank = (row: TeamAccount) =>
-              isFav?.(row.remoteId) ? 0 : dir[row.remoteId]?.tag?.trim() ? 2 : 1;
-            const ra = rank(a);
-            const rb = rank(b);
-            if (ra !== rb) return ra - rb;
-          }
-          if (effectiveHubSort === 'quota') {
-            const sa = accountQuickState(a, dir[a.remoteId], team, now).score;
-            const sb = accountQuickState(b, dir[b.remoteId], team, now).score;
-            if (sb !== sa) return sb - sa;
-          }
-          return dir[a.remoteId].number - dir[b.remoteId].number;
-        })
-    : [];
 
   const active = all.find((r) => r.remoteId === selected);
   const entry = dir[selected];
@@ -274,9 +182,9 @@ export function WorkspacePanel({
 
   const stats = team.diagnostics;
   const summary = accounts.map((a) => {
-    const remote = a.team?.remoteId ?? a.teamUsageId;
+    const remote = a.remoteId;
     const excluded = team.excluded.includes(a.id);
-    const conflict = team.conflicts.some((c) => c.localId === a.id) || !!a.teamConflict;
+    const conflict = a.conflict;
     const unresolved = !!remote && !dir[remote];
     const reason = excluded
       ? '已排除'
@@ -284,9 +192,7 @@ export function WorkspacePanel({
         ? '待核实'
         : remote
           ? '已关联'
-          : a.teamReviewed
-            ? '等待同步'
-            : '拟新增';
+          : '拟新增';
     return {
       a,
       reason,
@@ -348,15 +254,10 @@ export function WorkspacePanel({
     version: entry?.version,
   });
 
-  if (hub && !hubPool.length && !showAllTeam && !active && !login) return null;
 
   const diagnostics = stats && [
-    ['桌面额度检查', stats.desktop],
-    ['独立配置检查', stats.profiles],
-    ['检查异常', stats.failures],
     ['同步轮次', stats.syncs],
     ['目录读取', stats.snapshots],
-    ['观测提交', stats.reports],
   ];
   const stale = all.filter(
     (row) => !row.latest?.quota || row.latest.quota.windows.some((w) => w.resetsAt && w.resetsAt <= now),
@@ -365,195 +266,9 @@ export function WorkspacePanel({
   const activeQuick = active && entry ? accountQuickState(active, entry, team, now) : null;
   const activeMetrics = active ? quotaWindowMetrics(active.latest?.quota, now) : { short: null, week: null };
 
-  const renderTile = (row: TeamAccount) => {
-    const id = row.remoteId;
-    const d = dir[id];
-    const ownerId = effectiveOwner(id);
-    const quick = accountQuickState(row, d, team, now);
-    return (
-      <div key={id} className="ws-tile">
-        <button
-          type="button"
-          onClick={() => {
-            setSelected(id);
-            message('');
-          }}
-          className="ws-tile-info"
-          aria-label={'团队账号 ' + num(id)}
-        >
-          <span className="ws-tile-top">
-            <span className="ws-tile-num">
-              <strong>{num(id)}</strong>
-              {row.plan && <span className={planBadgeClass(row.plan)}>{planName(row.plan)}</span>}
-            </span>
-            <em className={`crew-status ${quick.tone}`}>{quick.label}</em>
-          </span>
-          <QuotaBarsMini quota={row.latest?.quota} now={now} />
-          <span className="ws-tile-sub">
-            <span>归属 · {name(ownerId)}</span>
-            {d.tag ? (
-              <span className="crew-tag-pill" title="团队标记（云端同步）">
-                <Tag size={10} /> {d.tag}
-              </span>
-            ) : (
-              ownerId !== d.author && <span>由 {row.owner} 上传</span>
-            )}
-          </span>
-        </button>
-        {toggleFav && (
-          <button
-            type="button"
-            className={'crew-star-btn' + (isFav?.(id) ? ' active' : '')}
-            aria-label={(isFav?.(id) ? '取消喜爱 ' : '标记喜爱 ') + num(id)}
-            aria-pressed={!!isFav?.(id)}
-            title={isFav?.(id) ? '取消喜爱' : '标记喜爱'}
-            onClick={() => toggleFav(id)}
-          >
-            <Star size={14} fill={isFav?.(id) ? 'currentColor' : 'none'} />
-          </button>
-        )}
-        {hub && canLogin(row) && (
-          <button
-            type="button"
-            className="ws-tile-login"
-            disabled={disabled || switchBusy}
-            aria-label={'一键登录 ' + num(id)}
-            onClick={() => offerLogin(row)}
-          >
-            <LogIn size={14} /> 一键登录
-          </button>
-        )}
-      </div>
-    );
-  };
-
-  const useMarkGroups = hub && (groupByMark || hubSort === 'mark');
-  const markBuckets = useMarkGroups
-    ? [
-        {
-          key: 'fav',
-          label: '喜爱账号',
-          pillClass: 'mark-fav',
-          items: shown.filter((r) => isFav?.(r.remoteId)),
-        },
-        {
-          key: 'unmarked',
-          label: '未标记账号',
-          pillClass: 'mark-unmarked',
-          items: shown.filter((r) => !isFav?.(r.remoteId) && !dir[r.remoteId]?.tag?.trim()),
-        },
-        {
-          key: 'tagged',
-          label: '团队标记账号',
-          pillClass: 'mark-tagged',
-          items: shown.filter((r) => !isFav?.(r.remoteId) && !!dir[r.remoteId]?.tag?.trim()),
-        },
-      ].filter((bucket) => bucket.items.length > 0)
-    : [];
-
-  const cards = useMarkGroups ? (
-    <div className="ws-hub-groups">
-      {markBuckets.map((bucket) => (
-        <div key={bucket.key} className="ws-hub-group" aria-label={bucket.label}>
-          <div className="ws-hub-group-head">
-            <span className={`pill ${bucket.pillClass}`}>{bucket.label}</span>
-            <small>{bucket.items.length} 个账号</small>
-          </div>
-          <div className="ws-cards">{bucket.items.map(renderTile)}</div>
-        </div>
-      ))}
-    </div>
-  ) : (
-    <div className="ws-cards">{shown.map(renderTile)}</div>
-  );
-
   return (
-    <div className={'ws ' + (hub ? 'ws-hub' : settings ? 'crew-admin' : 'crew-workspace')}>
-      {hub ? (
-        <section aria-label="团队同步账号">
-          <div className="ws-hub-head">
-            <div className="ws-hub-title">
-              <h3>
-                <Users size={15} /> 团队同步账号
-              </h3>
-              <span className="crew-count">{shown.length}</span>
-              <span className="ws-hub-badge">
-                <ShieldCheck size={12} /> 虚拟视图 · 不写入个人库
-              </span>
-            </div>
-            <div className="ws-hub-controls">
-              <div role="group" aria-label="团队账号筛选" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 6 }}>
-                <button
-                  type="button"
-                  className="crew-pill-btn"
-                  aria-pressed={hubFilter === 'all'}
-                  onClick={() => setHubFilter('all')}
-                >
-                  全部 {hubPool.length}
-                </button>
-                {me && (
-                  <button
-                    type="button"
-                    className="crew-pill-btn"
-                    aria-pressed={hubFilter === 'mine'}
-                    onClick={() => setHubFilter((prev) => (prev === 'mine' ? 'all' : 'mine'))}
-                  >
-                    归属我的 {hubMineCount}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="crew-pill-btn"
-                  aria-pressed={hubFilter === 'free'}
-                  onClick={() => setHubFilter((prev) => (prev === 'free' ? 'all' : 'free'))}
-                >
-                  空闲可用
-                </button>
-              </div>
-              <select
-                aria-label="团队账号排序"
-                value={effectiveHubSort}
-                onChange={(e) =>
-                  setHubSort(
-                    e.target.value === 'number'
-                      ? 'number'
-                      : e.target.value === 'mark'
-                        ? 'mark'
-                        : 'quota',
-                  )
-                }
-              >
-                <option value="quota">按可用额度优先</option>
-                <option value="number">按账号编号</option>
-                {!groupByMark && <option value="mark">按标记状态</option>}
-              </select>
-              {syncTeam && (
-                <Button disabled={syncing || switchBusy} onClick={syncTeam}>
-                  <RefreshCw size={13} className={syncing ? 'spin' : ''} />
-                  {syncing ? '同步中…' : '一键同步团队账号'}
-                </Button>
-              )}
-              <Button kind="ghost" aria-expanded={hubOpen} onClick={() => setHubOpen((prev) => !prev)}>
-                {hubOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                {hubOpen ? '收起' : '展开'}
-              </Button>
-            </div>
-          </div>
-          {linkedCount > 0 && (
-            <p className="ws-hub-sub">
-              另有 {linkedCount} 个团队账号已自动关联到下方个人账号列表；此处展示仅团队提供的共享账号，离队后自动隐藏。
-            </p>
-          )}
-          {hubOpen &&
-            (shown.length ? (
-              cards
-            ) : (
-              <p className="crew-empty">没有符合当前筛选条件的团队同步账号。</p>
-            ))}
-        </section>
-      ) : (
-        <>
-          {settings ? (
+    <div className={'ws ' + (settings ? 'crew-admin' : 'crew-workspace')}>
+      {settings ? (
             <section className="crew-management">
               <div className="crew-heading">
                 <h2>{team.teamName || '我的团队'}</h2>
@@ -606,8 +321,6 @@ export function WorkspacePanel({
               }}
               canPublish={canShare}
               newCount={qty('拟新增')}
-              isFav={isFav}
-              toggleFav={toggleFav}
               batch={(ids, target, instant) => {
                 const items = ids.map((id) => ({
                   kind: admin ? 'assign' : 'claim',
@@ -781,7 +494,7 @@ export function WorkspacePanel({
                       {qty('已排除')}
                     </h3>
                     <p>
-                      本机旧库不会自动归属或删除。已关联账号可同步额度。只勾选你有权发布的个人账号，来源不明时先与管理员核实。修改后需重新确认。
+                      仅在确认时发布勾选的个人账号。个人库的编辑、登录、状态和额度刷新都不会自动上传。
                     </p>
                     {!canShare && <p>当前角色或设置仅允许查看匹配结果。</p>}
                     <div className="ws-actions">
@@ -804,11 +517,14 @@ export function WorkspacePanel({
                               selectedRows.length +
                               ' 个账号？' +
                               (team.uploadSecrets && team.credentialsConfigured
-                                ? '包括加密的邮箱、密码、验证器密钥、备注和标签。'
-                                : '仅发布掩码和状态。'),
+                                ? '包括掩码邮箱、套餐和加密的邮箱、密码、验证器密钥、备注和标签。'
+                                : '仅发布掩码邮箱和套餐，不含本机额度。'),
                             {
                               kind: 'approve',
+                              includeSecrets: team.uploadSecrets && team.credentialsConfigured,
+                              device: ws.device,
                               ids: selectedRows.map((i) => i.a.id),
+                              targets: Object.fromEntries(selectedRows.map(({a}) => [a.id, a.remoteId ?? null])),
                               versions: Object.fromEntries(
                                 selectedRows.map((i) => [i.a.id, i.a.editVersion]),
                               ),
@@ -817,17 +533,6 @@ export function WorkspacePanel({
                         }
                       >
                         确认发布 {selectedRows.length}
-                      </Button>
-                      <Button
-                        disabled={disabled || !selectedRows.length}
-                        onClick={() =>
-                          request('暂停所选账号的资料更新？已共享的记录和额度上报保留。', {
-                            kind: 'unpublish',
-                            ids: selectedRows.map((i) => i.a.id),
-                          })
-                        }
-                      >
-                        暂停资料更新
                       </Button>
                     </div>
                     {summary.map(({ a, reason, remote, eligible }) => (
@@ -848,7 +553,6 @@ export function WorkspacePanel({
                           {a.number} · {a.email}
                         </span>
                         <span>
-                          {a.teamReviewed ? '已确认 · ' : ''}
                           {reason} {remote && num(remote)}
                         </span>
                       </label>
@@ -870,16 +574,6 @@ export function WorkspacePanel({
                         </Pill>
                       ))}
                     </div>
-                    {stats && (
-                      <p>
-                        本机今天（UTC，本次运行内）异常 {stats.today} 次 · 授权相关 {stats.authorization}{' '}
-                        次 · 网络或超时 {stats.connectivity} 次 · 每百次桌面额度检查失败{' '}
-                        {stats.desktop
-                          ? ((100 * stats.quotaErrors) / stats.desktop).toFixed(1) + ' 次'
-                          : '暂无样本'}{' '}
-                        · 待核验占比 {all.length ? Math.round((100 * stale) / all.length) + '%' : '暂无样本'}
-                      </p>
-                    )}
                     <p>
                       同步游标 {ws.cursor} · 最近成功 {stamp(team.lastSyncAt)} · 待处理申请{' '}
                       {all.reduce((n, r) => n + dir[r.remoteId].claims.length, 0)}
@@ -941,8 +635,6 @@ export function WorkspacePanel({
               </div>
             </Modal>
           )}
-        </>
-      )}
 
       {notice && tab === 0 && !active && <p role="status">{notice}</p>}
 
@@ -1013,17 +705,6 @@ export function WorkspacePanel({
                   )}
                 </div>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  {toggleFav && (
-                    <Button
-                      className={'crew-fav-toggle' + (isFav?.(active.remoteId) ? ' active' : '')}
-                      aria-pressed={!!isFav?.(active.remoteId)}
-                      title="仅保存在本机，不会同步给其他成员"
-                      onClick={() => toggleFav(active.remoteId)}
-                    >
-                      <Star size={13} fill={isFav?.(active.remoteId) ? 'currentColor' : 'none'} />
-                      {isFav?.(active.remoteId) ? '已喜爱' : '标记喜爱'}
-                    </Button>
-                  )}
                   {active.hasSecret ? (
                     <Pill tone="blue">
                       <ShieldCheck size={11} /> 加密凭据

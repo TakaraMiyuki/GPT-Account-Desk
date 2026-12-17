@@ -1,5 +1,5 @@
 use super::protocol::SecretEnvelope;
-use crate::model::{Account, AccountInput, Availability, Plan, Rebind, TwoFactor};
+use crate::model::{Account, Availability, Plan, Rebind, TwoFactor};
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
@@ -258,50 +258,22 @@ impl SecretBundle {
         legacy.fingerprint().is_ok_and(|old| old == baseline)
     }
 
-    pub fn to_account(
-        &self,
-        number: String,
-        previous: Option<&Account>,
-    ) -> Result<Account, String> {
-        let input = AccountInput {
-            id: None,
-            number,
-            email: self.email.clone(),
-            previous_email: self.previous_email.clone(),
-            plan: self.plan,
-            availability: self.availability,
-            rebind: self.rebind,
-            rebind_date: self.rebind_date.clone(),
-            subscription_purchase_date: self.subscription_purchase_date.clone(),
-            subscription_purchase_time: self.subscription_purchase_time.clone(),
-            two_factor: self.two_factor,
-            notes: self.notes.clone(),
-            tags: self.tags.clone(),
-            verified_at: self.verified_at,
-            password: Some(self.password.clone()),
-            totp: Some(self.totp.clone()),
-        };
-        let mut row = input.into_account(previous)?;
-        match self.availability {
-            Availability::Unavailable => {
-                // For older bundles prefer the existing start of the same outage,
-                // then the sender's verification/update time over the import time.
-                let ongoing = previous.filter(|a| a.info.availability == Availability::Unavailable);
-                let since = self
-                    .unavailable_since
-                    .or_else(|| ongoing.and_then(|a| a.info.unavailable_since))
-                    .or(self.verified_at)
-                    .unwrap_or(self.updated_at);
-                row.info.unavailable_since = Some(since.min(row.info.updated_at));
-            }
-            Availability::Available => {
-                if let Some(confirmed) = self.review_confirmed {
-                    row.info.review_confirmed = confirmed;
-                }
-            }
-            Availability::Unchecked => {}
-        }
-        Ok(row)
+    // Keep the v1 wire shape readable by older clients. Never copy personal
+    // history or local verification state into a team login credential.
+    pub fn for_publication(mut self) -> Self {
+        self.number.clear();
+        self.previous_email.clear();
+        self.availability = Availability::Unchecked;
+        self.unavailable_since = None;
+        self.review_confirmed = None;
+        self.rebind = Rebind::Unchanged;
+        self.rebind_date.clear();
+        self.subscription_purchase_date.clear();
+        self.subscription_purchase_time.clear();
+        self.two_factor = TwoFactor::Unknown;
+        self.verified_at = None;
+        self.updated_at = 0;
+        self
     }
 }
 
@@ -352,43 +324,18 @@ mod tests {
     }
 
     #[test]
-    fn manual_status_survives_import_and_legacy_bundles_still_open() {
+    fn legacy_bundles_with_and_without_manual_status_still_open() {
         let mut current = bundle();
-        let confirmed = current.to_account("001".into(), None).unwrap();
-        assert!(confirmed.info.review_confirmed);
         current.availability = Availability::Unavailable;
         current.unavailable_since = Some(86_400);
-        current.verified_at = Some(172_800);
-        current.updated_at = 259_200;
-        current.review_confirmed = Some(false);
-        let disabled = current.to_account("002".into(), None).unwrap();
-        assert_eq!(disabled.info.unavailable_since, Some(86_400));
-        assert!(!disabled.info.review_confirmed);
         let mut data = serde_json::to_value(&current).unwrap();
         let fields = data.as_object_mut().unwrap();
         fields.remove("unavailableSince");
         fields.remove("reviewConfirmed");
         let old: SecretBundle = serde_json::from_value(data).unwrap();
-        let legacy = old.to_account("003".into(), None).unwrap();
-        assert_eq!(legacy.info.unavailable_since, Some(172_800));
-        assert_eq!(
-            old.to_account("002".into(), Some(&disabled))
-                .unwrap()
-                .info
-                .unavailable_since,
-            Some(86_400)
-        );
+        assert_eq!(old.password, current.password);
         assert!(
             current.matches_baseline(&current.fingerprint().unwrap(), &old.fingerprint().unwrap())
-        );
-        let mut updated = bundle();
-        updated.review_confirmed = Some(false);
-        assert!(
-            !updated
-                .to_account("001".into(), Some(&confirmed))
-                .unwrap()
-                .info
-                .review_confirmed
         );
     }
 

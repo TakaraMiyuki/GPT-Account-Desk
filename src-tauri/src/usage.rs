@@ -1,3 +1,6 @@
+mod ledger;
+pub(crate) use ledger::{BadgeUsage, Ledger};
+
 use chrono::{DateTime, Datelike, Local, Timelike};
 use serde::{
     de::{self, DeserializeSeed, MapAccess, Visitor},
@@ -82,6 +85,8 @@ impl Tokens {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
+    #[serde(skip)]
+    ledger_id: [u8; 16],
     time: i64,
     model: String,
     account_id: Option<Uuid>,
@@ -95,7 +100,7 @@ struct Request {
 fn estimate(model: &str, tokens: Tokens) -> Option<f64> {
     // Standard public API reference rates in USD per million tokens.
     let (input, cached, output, long_threshold): (f64, f64, f64, Option<u64>) = match model {
-        "gpt-6.2-astra" => (8.0, 0.4, 40.0, Some(272_000)),
+        "gpt-6.3-astra" | "gpt-6.2-astra" => (8.0, 0.4, 40.0, Some(272_000)),
         "gpt-6.2-sol" | "gpt-6.1-sol" => (2.0, 0.1, 10.0, Some(272_000)),
         "gpt-6-astra" => (10.0, 1.0, 50.0, Some(272_000)),
         "gpt-6.1-terra" => (1.0, 0.05, 5.0, Some(272_000)),
@@ -125,6 +130,7 @@ impl Request {
     fn new(time: i64, model: String, account_id: Option<Uuid>, tokens: Tokens) -> Self {
         Self {
             time,
+            ledger_id: [0; 16],
             estimated_cost: estimate(&model, tokens),
             model,
             account_id,
@@ -1779,6 +1785,21 @@ struct DiscoveredFile {
 }
 
 impl Index {
+    pub(crate) fn last_by_account(&self) -> std::collections::BTreeMap<Uuid, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        for r in self.requests.iter().rev() {
+            if let Some(id) = r.account_id {
+                let at = r.time.max(0) as u64 / 1000;
+                let prev = out.entry(id).or_insert(0);
+                *prev = at.max(*prev);
+            }
+        }
+        out
+    }
+    pub fn has_event_keys(&self) -> bool {
+        !self.identities_fingerprint.is_empty()
+    }
+
     pub fn is_recent(&self, max_age: Duration) -> bool {
         let age = Local::now()
             .timestamp_millis()
@@ -1786,6 +1807,7 @@ impl Index {
         age >= 0 && (age as u128) < max_age.as_millis()
     }
 
+    #[cfg(test)]
     pub fn account_totals(&self) -> BTreeMap<Uuid, Totals> {
         let mut totals_map = HashMap::<Uuid, Totals>::new();
         let mut last: Option<(Uuid, Totals)> = None;
@@ -2023,7 +2045,16 @@ impl Index {
                 insert_request(&mut requests, key.as_str(), req.clone());
             }
         }
-        let mut requests: Vec<_> = requests.into_values().collect();
+        let mut requests: Vec<_> = requests
+            .into_iter()
+            .map(|(key, mut request)| {
+                // Only hash after resolving conflicting owners across all sources.
+                request
+                    .ledger_id
+                    .copy_from_slice(&Sha256::digest(key.as_bytes())[..16]);
+                request
+            })
+            .collect();
         requests.sort_unstable_by(|a, b| {
             b.time
                 .cmp(&a.time)
@@ -2322,6 +2353,13 @@ pub struct Query {
     pub model: Option<String>,
     pub hourly: bool,
     pub page: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptSummary {
+    accounts: BTreeMap<Uuid, Totals>,
+    unassigned: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

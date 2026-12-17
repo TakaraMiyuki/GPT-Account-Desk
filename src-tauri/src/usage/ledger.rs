@@ -1,0 +1,413 @@
+use super::{Index, ReceiptSummary, Request, Totals};
+use crate::vault::UsageCacheKey;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{hash_map::Entry, BTreeMap, HashMap},
+    path::Path,
+};
+use uuid::Uuid;
+
+// Compact encrypted records. No session paths, request text, response IDs,
+// model names or credentials. Cost is frozen in nanodollars at first pricing.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Charge(Option<Uuid>, i64, u64, u64, u64, Option<u128>);
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct Ledger {
+    charges: HashMap<String, Charge>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BadgeDay {
+    date: String,
+    tokens: u64,
+    micros: u64,
+    priced: u64,
+    unpriced: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BadgeUsage {
+    micros: u64,
+    priced: u64,
+    unpriced: u64,
+    days: [BadgeDay; 7],
+}
+
+impl Ledger {
+    pub fn load(key: &UsageCacheKey, path: &Path) -> Result<Self, String> {
+        match path.try_exists() {
+            Ok(false) => Ok(Self::default()),
+            Ok(true) => key
+                .read(path)
+                .ok_or_else(|| "消费账本无法解密或已损坏，已保留原文件。".into()),
+            Err(_) => Err("无法访问消费账本。".into()),
+        }
+    }
+
+    pub fn ingest(&mut self, index: &Index) -> bool {
+        // A persisted analytics index omits deduplication IDs. Only a fresh
+        // scan can add charges. Its requests have already been deduplicated.
+        if !index.has_event_keys() {
+            return false;
+        }
+        let mut changed = false;
+        for request in index.requests.iter() {
+            changed |= self.post(request);
+        }
+        changed
+    }
+
+    fn post(&mut self, request: &Request) -> bool {
+        let id = data_encoding::BASE64URL_NOPAD.encode(&request.ledger_id);
+        let nanos = request
+            .estimated_cost
+            .map(|cost| (cost * 1_000_000_000.0).round() as u128);
+        self.upsert(
+            id,
+            Charge(
+                request.account_id,
+                request.time,
+                request.input,
+                request.cached_input,
+                request.output,
+                nanos,
+            ),
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.charges.is_empty()
+    }
+
+    pub fn merge_backup(&mut self, backup: Self) -> bool {
+        let mut changed = false;
+        for (id, charge) in backup.charges {
+            changed |= self.upsert(id, charge);
+        }
+        changed
+    }
+
+    // Live ingestion and backup imports use the same event identity. Never
+    // overwrite confirmed local ownership, quantities, timestamps or prices.
+    fn upsert(&mut self, id: String, incoming: Charge) -> bool {
+        match self.charges.entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert(incoming);
+                true
+            }
+            Entry::Occupied(mut slot) => {
+                let Charge(owner, _, input, cached, output, cost) = slot.get_mut();
+                let Charge(other, _, new_input, new_cached, new_output, price) = incoming;
+                if (*input, *cached, *output) != (new_input, new_cached, new_output) {
+                    return false;
+                }
+                let before = (*owner, *cost);
+                *owner = owner.or(other);
+                *cost = cost.or(price);
+                before != (*owner, *cost)
+            }
+        }
+    }
+
+    pub fn receipt_summary(&self) -> ReceiptSummary {
+        let mut accounts = BTreeMap::<Uuid, Totals>::new();
+        let mut unassigned = 0;
+        for &Charge(owner, _, input, cached, output, cost) in self.charges.values() {
+            let Some(id) = owner else {
+                unassigned += 1;
+                continue;
+            };
+            accounts.entry(id).or_default().merge(&Totals {
+                requests: 1,
+                tokens: input.saturating_add(output),
+                input,
+                cached_input: cached,
+                cost_nanos: cost.unwrap_or_default(),
+                priced_requests: u64::from(cost.is_some()),
+            });
+        }
+        ReceiptSummary {
+            accounts,
+            unassigned,
+        }
+    }
+
+    // Group by calendar date on the reporting device, including across DST changes.
+    pub fn badge_usage(&self, now: chrono::DateTime<chrono::Local>) -> BadgeUsage {
+        let first = now.date_naive() - chrono::Duration::days(6);
+        let mut stats = BadgeUsage::default();
+        for (i, day) in stats.days.iter_mut().enumerate() {
+            day.date = (first + chrono::Duration::days(i as i64)).to_string();
+        }
+        let mut total = 0u128;
+        let mut daily = [0u128; 7];
+        let until = now.timestamp_millis();
+        for &Charge(_, time, input, _, output, cost) in self.charges.values() {
+            if time > until {
+                continue;
+            }
+            if let Some(nanos) = cost {
+                total = total.saturating_add(nanos);
+                stats.priced += 1;
+            } else {
+                stats.unpriced += 1;
+            }
+            if time < until - 8 * 86_400_000 {
+                continue;
+            }
+            let Some(at) = chrono::DateTime::from_timestamp_millis(time) else {
+                continue;
+            };
+            let offset = (at.with_timezone(&chrono::Local).date_naive() - first).num_days();
+            let Some(day) = stats.days.get_mut(offset as usize) else {
+                continue;
+            };
+            day.tokens = day.tokens.saturating_add(input).saturating_add(output);
+            if let Some(nanos) = cost {
+                let sum = &mut daily[offset as usize];
+                *sum = sum.saturating_add(nanos);
+                day.priced += 1;
+            } else {
+                day.unpriced += 1;
+            }
+        }
+        let micros = |nanos: u128| (nanos / 1000).min(u64::MAX as u128) as u64;
+        stats.micros = micros(total);
+        for (day, nanos) in stats.days.iter_mut().zip(daily) {
+            day.micros = micros(nanos);
+        }
+        stats
+    }
+
+    pub fn team_cost_micros(&self, joined: i64) -> u64 {
+        let from = joined.saturating_mul(1000);
+        let now = chrono::Utc::now().timestamp_millis();
+        let nanos = self
+            .charges
+            .values()
+            .filter(|charge| (from..=now).contains(&charge.1))
+            .filter_map(|charge| charge.5)
+            .fold(0u128, u128::saturating_add);
+        (nanos / 1000).min(u64::MAX as u128) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::Vault;
+
+    fn entry(time: i64, cost: Option<f64>) -> Request {
+        Request {
+            ledger_id: (time as i128).to_le_bytes(),
+            time,
+            model: "fixture".into(),
+            account_id: None,
+            input: 111,
+            cached_input: 0,
+            cache_write: 0,
+            output: 22,
+            estimated_cost: cost,
+        }
+    }
+
+    fn posted(rows: &[(i64, Option<Uuid>, Option<f64>)]) -> Ledger {
+        let mut ledger = Ledger::default();
+        for &(time, owner, cost) in rows {
+            let mut req = entry(time, cost);
+            req.account_id = owner;
+            ledger.post(&req);
+        }
+        ledger
+    }
+
+    #[test]
+    fn badge_distinguishes_lifetime_week_unpriced_and_future() {
+        use chrono::{Local, TimeZone};
+        let now = Local.with_ymd_and_hms(2026, 12, 17, 12, 0, 0).unwrap();
+        let first = Local
+            .with_ymd_and_hms(2026, 12, 11, 0, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let today = now.timestamp_millis();
+        let report = posted(&[
+            (first - 1, None, Some(0.5)),
+            (first, None, Some(0.2)),
+            (today - 1, None, None),
+            (today, Some(Uuid::new_v4()), Some(0.1)),
+            (today + 1, None, Some(9.0)),
+        ])
+        .badge_usage(now);
+        assert_eq!(
+            (report.micros, report.priced, report.unpriced),
+            (800000, 3, 1)
+        );
+        assert_eq!(report.days[0].date, "2026-12-11");
+        assert_eq!(report.days[0].tokens, 133);
+        assert_eq!(report.days[1].tokens, 0);
+        assert_eq!(
+            (
+                report.days[6].tokens,
+                report.days[6].micros,
+                report.days[6].unpriced
+            ),
+            (266, 100000, 1)
+        );
+    }
+
+    #[test]
+    fn single_file_backup_restores_on_a_clean_device_and_merges_under_a_different_key() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source_path = source_dir.path().join("accounts.vault");
+        let dest = target_dir.path().join("accounts.vault");
+        let portable = target_dir.path().join("transfer.vault");
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let src = Vault::new("synthetic-source").unwrap();
+        let history = posted(&[
+            (1, Some(b), Some(9.)),
+            (2, Some(a), Some(0.02)),
+            (3, Some(a), Some(0.03)),
+        ]);
+        let (key, path) = src.ledger_store(&source_path).unwrap();
+        key.write(&path, &history).unwrap();
+        src.export_backup(&source_path, &portable).unwrap();
+        assert!(src.export_backup(&source_path, &path).is_err());
+        drop(source_dir);
+        let (mut incoming, records) = Vault::open_backup(&portable, "synthetic-source").unwrap();
+        assert!(history == records);
+        let clean_dir = tempfile::tempdir().unwrap();
+        let clean = clean_dir.path().join("accounts.vault");
+        let book = std::mem::take(&mut incoming.book);
+        incoming
+            .restore_book(&clean, book, records.clone())
+            .unwrap();
+        let reopened = Vault::from_file(&clean, "synthetic-source").unwrap();
+        let (key, file) = reopened.ledger_store(&clean).unwrap();
+        assert!(Ledger::load(&key, &file).unwrap() == history);
+
+        let mut local = Vault::new("synthetic-target").unwrap();
+        let original = posted(&[
+            (1, Some(a), Some(0.01)),
+            (2, None, None),
+            (4, Some(b), Some(0.04)),
+        ]);
+        let (key, file) = local.ledger_store(&dest).unwrap();
+        key.write(&file, &original).unwrap();
+        local
+            .restore_book(&dest, Default::default(), records.clone())
+            .unwrap();
+        let mut local = Vault::from_file(&dest, "synthetic-target").unwrap();
+        let (key, file) = local.ledger_store(&dest).unwrap();
+        let merged = Ledger::load(&key, &file).unwrap();
+        assert_eq!(merged.charges.len(), 4);
+        let report = merged.receipt_summary();
+        assert_eq!(report.accounts[&a].cost_nanos, 60_000_000);
+        assert_eq!(report.accounts[&b].cost_nanos, 40_000_000);
+        assert_eq!(report.unassigned, 0);
+        let before = std::fs::read(&file).unwrap();
+        local
+            .restore_book(&dest, Default::default(), records)
+            .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let legacy = target_dir.path().join("legacy.vault");
+        src.write(&legacy, &src.book).unwrap();
+        let (old, empty) = Vault::open_backup(&legacy, "synthetic-source").unwrap();
+        assert!(empty.is_empty());
+        local.restore_book(&dest, old.book, empty).unwrap();
+        assert_eq!(local.ledger_store(&dest).unwrap().1, file);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        let mut damaged = std::fs::read(&portable).unwrap();
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(&portable, damaged).unwrap();
+        assert!(Vault::open_backup(&portable, "synthetic-source").is_err());
+    }
+
+    #[test]
+    fn failed_restore_does_not_switch_the_live_ledger_or_overwrite_corrupt_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new("synthetic-rollback").unwrap();
+        let blocked = dir.path().join("directory.vault");
+        std::fs::create_dir(&blocked).unwrap();
+        let before = posted(&[(1, None, Some(0.01))]);
+        let extra = posted(&[(2, None, Some(0.02))]);
+        let (key, path) = vault.ledger_store(&blocked).unwrap();
+        key.write(&path, &before).unwrap();
+        assert!(vault
+            .restore_book(&blocked, Default::default(), extra.clone())
+            .is_err());
+        assert_eq!(vault.ledger_store(&blocked).unwrap().1, path);
+        assert!(Ledger::load(&key, &path).unwrap() == before);
+        let target = dir.path().join("accounts.vault");
+        vault.write(&target, &vault.book).unwrap();
+        let original = std::fs::read(&target).unwrap();
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert!(vault
+            .restore_book(&target, Default::default(), extra)
+            .is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        assert_eq!(std::fs::read(path).unwrap(), b"corrupt");
+    }
+
+    #[test]
+    fn team_estimate_only_aggregates_post_join_usage() {
+        let joined = chrono::Utc::now().timestamp() - 60;
+        let mut ledger = Ledger::default();
+        for (offset, cost) in [
+            (-1, Some(100.0)),
+            (0, Some(0.001)),
+            (30_000, Some(0.008)),
+            (40_000, None),
+            (600_000, Some(100.0)),
+        ] {
+            assert!(ledger.post(&entry(joined * 1000 + offset, cost)));
+        }
+        assert_eq!(ledger.team_cost_micros(joined), 9000);
+        assert_eq!(ledger.team_cost_micros(joined + 1), 8000);
+    }
+
+    #[test]
+    fn unknown_owner_and_price_resolve_once_without_reposting() {
+        let mut ledger = Ledger::default();
+        let mut req = entry(10, None);
+        let id = Uuid::new_v4();
+        assert!(ledger.post(&req));
+        assert_eq!(ledger.receipt_summary().unassigned, 1);
+        req.account_id = Some(id);
+        assert!(ledger.post(&req));
+        assert_eq!(ledger.receipt_summary().accounts[&id].priced_requests, 0);
+        req.estimated_cost = Some(0.001);
+        assert!(ledger.post(&req));
+        req.account_id = Some(Uuid::new_v4());
+        req.estimated_cost = Some(0.002);
+        assert!(!ledger.post(&req));
+        let summary = ledger.receipt_summary();
+        assert_eq!(summary.unassigned, 0);
+        assert_eq!(summary.accounts.len(), 1);
+        assert_eq!(summary.accounts[&id].cost_nanos, 1_000_000);
+        assert_eq!(summary.accounts[&id].tokens, 133);
+    }
+
+    #[test]
+    fn encrypted_ledger_survives_index_loss_and_refuses_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new("example-passphrase").unwrap();
+        let (key, path) = vault.ledger_store(&dir.path().join("book")).unwrap();
+        let mut ledger = Ledger::load(&key, &path).unwrap();
+        let mut req = entry(10, Some(0.001));
+        let id = Uuid::new_v4();
+        req.account_id = Some(id);
+        assert!(ledger.post(&req));
+        key.write(&path, &ledger).unwrap();
+        assert!(vault.usage_cache_key().read::<Ledger>(&path).is_none());
+        let mut loaded = Ledger::load(&key, &path).unwrap();
+        assert!(!loaded.post(&req));
+        assert_eq!(loaded.receipt_summary().accounts[&id].tokens, 133);
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(Ledger::load(&key, &path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"invalid");
+    }
+}

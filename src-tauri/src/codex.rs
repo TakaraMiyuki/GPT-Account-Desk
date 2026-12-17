@@ -687,6 +687,11 @@ async fn refresh_quota(
     let response = server
         .request("account/rateLimits/read", Value::Null)
         .await?;
+    if quota::contradictory_empty_usage(&response) {
+        return Err(Failure::Request(
+            "Codex 同一额度周期的两份读数不一致，本次未覆盖上次记录。",
+        ));
+    }
     let report = quota::read(&response).ok_or(Failure::Unsupported)?;
     let verified = now();
     outcome.checked_at = verified;

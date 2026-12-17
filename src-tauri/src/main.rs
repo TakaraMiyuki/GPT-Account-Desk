@@ -9,7 +9,9 @@ mod compact_window;
 mod credential_window;
 mod desktop_switch;
 mod device;
+mod device_book;
 mod disconnect;
+mod health;
 mod import;
 mod login;
 mod model;
@@ -17,6 +19,7 @@ mod ownership;
 mod prices;
 mod quota;
 mod radar;
+#[allow(dead_code)]
 mod team;
 mod updater;
 mod usage;
@@ -83,9 +86,11 @@ struct AppState {
     login_attempt: Mutex<Option<PendingLogin>>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
     usage_scan: Mutex<()>,
+    health_scan: Mutex<health::Scanner>,
     prices: prices::PriceStore,
     radar: radar::RadarStore,
     team: team::TeamSync,
+    devices: tokio::sync::Mutex<()>,
     clipboard: Mutex<Clipboard>,
     _instance: File,
 }
@@ -147,9 +152,11 @@ impl AppState {
             login_attempt: Mutex::new(None),
             usage_cache: Mutex::new(None),
             usage_scan: Mutex::new(()),
+            health_scan: Mutex::new(health::Scanner::default()),
             prices: prices::PriceStore::new(directory.join("priceai-snapshots.json")),
             radar: radar::RadarStore::new(directory.join("prodclub-radar.json")),
             team: team::TeamSync::new(directory),
+            devices: tokio::sync::Mutex::new(()),
             clipboard: Mutex::new(Clipboard::default()),
             _instance: file,
         })
@@ -167,36 +174,15 @@ impl AppState {
             .map(|path| path.to_string_lossy());
         match &inner.current {
             Some(vault) => {
-                self.team.load(vault, inner.generation);
-                let team_config = self.team.config();
+                let devices = device_book::summary(vault, &self.path);
                 let accounts: Vec<Value> = vault
                     .book
                     .accounts
                     .iter()
                     .map(|account| {
                         let mut value = serde_json::to_value(account.view()).unwrap_or(Value::Null);
-                        if team_config.enabled {
-                            value["teamReviewed"] = json!(self.team.reviewed(account));
-                        }
+                        device_book::annotate(&devices, account, &mut value);
                         value["editVersion"] = json!(vault.edit_version(account).ok());
-                        if team_config.enabled
-                            && !team_config.excluded.contains(&account.info.id)
-                            && self.team.identity_conflict(account)
-                        {
-                            value["teamConflict"] = json!(true);
-                        } else if let Some(link) = self.team.link_for(account.info.id) {
-                            if let (Value::Object(map), Ok(link)) =
-                                (&mut value, serde_json::to_value(link))
-                            {
-                                map.insert("team".into(), link);
-                            }
-                        } else if team_config.enabled
-                            && !team_config.excluded.contains(&account.info.id)
-                        {
-                            if let Some(remote) = self.team.automatic_usage_id(account) {
-                                value["teamUsageId"] = Value::String(remote);
-                            }
-                        }
                         value
                     })
                     .collect();
@@ -205,7 +191,7 @@ impl AppState {
                     "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
                     "proxyReport": vault.book.settings.codex_proxy.report(),
                     "usageSources": usage_commands::selected_sources(&vault.book), "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
-                    "team": self.team.view()
+                    "team": self.team.view(), "devices":devices
                 })
             }
             None => json!({
@@ -365,20 +351,17 @@ async fn local_codex_identity(
         Ok(Some(session)) => session,
         Ok(None) => {
             validate(&mut *state.guard()?)?;
-            team::workspace::schedule(&app, &state, "logout", None);
             return Ok(None);
         }
         Err(reason) => {
             validate(&mut *state.guard()?)?;
-            state.team.metrics.failure(&reason, false);
-            team::workspace::schedule(&app, &state, "uncertain", None);
             return Ok(Some(
                 json!({"status": reason.status(), "message": reason.message()}),
             ));
         }
     };
     let mut error = None;
-    let (matched, target, remote) = {
+    let target = {
         let mut inner = state.guard()?;
         validate(&mut inner)?;
         let accounts = &inner.vault()?.book.accounts;
@@ -386,88 +369,60 @@ async fn local_codex_identity(
             error = Some(reason);
             None
         });
-        // Conflicting, excluded or disabled personal profiles must never fall
-        // through to a remote-only match.
-        let remote = if accounts
-            .iter()
-            .any(|a| a.info.email.eq_ignore_ascii_case(&identity.email))
-        {
-            None
-        } else {
-            state.team.desktop_remote(&identity.email)
-        };
-        let matched = account.map(|a| a.info.id);
-        let changed = state.team.desktop_id.lock().is_ok_and(|id| *id != matched);
-        (
-            matched,
-            account
-                .filter(|row| {
-                    if changed {
-                        return true;
-                    }
-                    force.unwrap_or(false)
-                        || row
-                            .desktop
-                            .as_ref()
-                            .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
-                })
-                .map(|row| row.info.id),
-            remote,
-        )
+        account
+            .filter(|row| {
+                force.unwrap_or(false)
+                    || row
+                        .desktop
+                        .as_ref()
+                        .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
+            })
+            .map(|row| row.info.id)
     };
+    // Only the explicit title-bar check enters this path. Managed CLI
+    // refreshes, switches and background reconciliation never call it.
     let mut verified = None;
-    let mut verified_team: Option<String> = None;
-    if target.is_some() || remote.is_some() {
-        state
-            .team
-            .metrics
-            .desktop
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut quota = None;
+    if target.is_some() {
         let result = codex::desktop_quota(server, &identity).await;
         let mut inner = state.guard()?;
         validate(&mut inner)?;
         let vault = inner.vault()?;
         match result {
-            Ok(observation) if remote.is_some() => {
-                if let Some(remote_id) = remote.as_ref().filter(|id| {
-                    !observation.identity_unverified
-                        && observation.user_id.is_some()
-                        && state.team.desktop_remote(&identity.email).as_ref() == Some(*id)
-                        && !vault
-                            .book
-                            .accounts
-                            .iter()
-                            .any(|a| a.info.email.eq_ignore_ascii_case(&identity.email))
-                }) {
-                    team::desktop::report_desktop(&app, &state, remote_id.clone(), &observation);
-                    verified_team = Some(remote_id.clone());
-                }
-            }
             Ok(observation) => {
-                let id = target.ok_or("本机账号已更改。")?;
-                if desktop_account(&vault.book.accounts, &identity)?.is_some_and(|row| {
-                    row.info.id == id
-                        && row.observation().is_none_or(|old| {
-                            old.online_verified_at <= observation.online_verified_at
-                        })
-                }) {
-                    let mut book = vault.book.clone();
-                    let row = get_account_mut(&mut book.accounts, id)?;
-                    ownership::pin(row, &observation);
-                    row.record_desktop(observation);
-                    vault.commit(&state.path, book)?;
-                    if identity.user_id.is_some() {
-                        verified = Some(id);
-                    } else {
-                        error = Some(ownership::NO_ID);
+                if !matches!(observation.state, ConnectionState::Connected) {
+                    return Err("未核验登录身份，未同步。".into());
+                }
+                // A unique email can still show an unverified local observation.
+                // It cannot pin ownership, earn a login badge or feed a team report.
+                let identified = !observation.identity_unverified && identity.user_id.is_some();
+                if identified {
+                    quota = observation.quota.clone();
+                }
+                if let Some(id) = target {
+                    if desktop_account(&vault.book.accounts, &identity)?.is_some_and(|row| {
+                        row.info.id == id
+                            && row.observation().is_none_or(|old| {
+                                old.online_verified_at <= observation.online_verified_at
+                            })
+                    }) {
+                        let mut book = vault.book.clone();
+                        let row = get_account_mut(&mut book.accounts, id)?;
+                        if identified {
+                            ownership::pin(row, &observation);
+                        }
+                        row.record_desktop(observation);
+                        vault.commit(&state.path, book)?;
+                        if identified {
+                            verified = Some(id);
+                        } else {
+                            error = Some(ownership::NO_ID);
+                        }
+                        let _ = app.emit("personal-changed", ());
                     }
-                    state.team.account_changed();
-                    let _ = app.emit("team-changed", ());
                 }
             }
-            Err(reason @ codex::Failure::IdentityChanged) => {
-                state.team.metrics.failure(&reason, true);
-                team::workspace::schedule(&app, &state, "uncertain", None);
+            Err(codex::Failure::IdentityChanged) => {
                 // Do not return the initial identity as a verified desktop login.
                 return Ok(Some(json!({
                     "identityChanged": true,
@@ -475,8 +430,6 @@ async fn local_codex_identity(
                 })));
             }
             Err(reason) => {
-                state.team.metrics.failure(&reason, true);
-                team::workspace::schedule(&app, &state, "uncertain", None);
                 return Ok(Some(
                     json!({"status":reason.status(),"message":reason.message(),
                     "email":identity.email,"userId":identity.user_id,"quotaError":reason.message(),"verifiedAccount":null}),
@@ -484,25 +437,28 @@ async fn local_codex_identity(
             }
         }
     }
-    {
-        let mut inner = state.guard()?;
-        validate(&mut inner)?;
-        if error.is_some() {
-            team::workspace::schedule(&app, &state, "uncertain", None);
-        } else if remote.is_none()
-            && desktop_account(&inner.vault()?.book.accounts, &identity)?.map(|a| a.info.id)
-                == matched
-        {
-            team::workspace::schedule(
-                &app,
-                &state,
-                if matched.is_some() { "login" } else { "logout" },
-                matched,
-            );
+    validate(&mut *state.guard()?)?;
+    if let Some(id) = verified {
+        health::verified(&state, generation, id);
+    }
+    let mut team_error = None;
+    let mut team_checked = false;
+    if force == Some(true) {
+        if let (Some(id), Some(verified_quota)) = (verified, quota) {
+            match device_book::report(&state, generation, id, verified_quota).await {
+                Ok(sent) => team_checked = sent,
+                Err(reason) => {
+                    if device_book::ended(&reason) {
+                        device_book::notify_disconnect(&app, &reason);
+                    }
+                    team_error = Some(reason);
+                }
+            }
         }
     }
+    validate(&mut *state.guard()?)?;
     Ok(Some(
-        json!({"email": identity.email, "userId": identity.user_id, "quotaError": error, "verifiedAccount": verified, "verifiedTeamAccount": verified_team}),
+        json!({"email": identity.email, "userId": identity.user_id, "quotaError": error, "verifiedAccount": verified,"teamNumber":null,"teamChecked":team_checked,"teamError":team_error}),
     ))
 }
 
@@ -628,7 +584,8 @@ fn import_accounts(
 ) -> Result<Value, String> {
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
-    let (rows, issues) = import::plan(&input, &vault.book.accounts, &options.unwrap_or_default())?;
+    let personal = device_book::personal_for_import(vault, &state.path)?;
+    let (rows, issues) = import::plan(&input, &personal.accounts, &options.unwrap_or_default())?;
     let count = rows.len();
     let mut ids = Vec::new();
     if commit && count > 0 {
@@ -636,7 +593,6 @@ fn import_accounts(
         let mut book = vault.book.clone();
         book.accounts.extend(rows);
         vault.commit(&state.path, book)?;
-        state.team.account_changed();
     }
     vault.activity();
     Ok(
@@ -653,9 +609,16 @@ fn update_import_batch(
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
-    import::update_batch(&mut book.accounts, &ids, &options)?;
+    let mut personal = device_book::personal_for_import(vault, &state.path)?;
+    import::update_batch(&mut personal.accounts, &ids, &options)?;
+    let devices = device_book::summary(vault, &state.path);
+    for id in ids {
+        if !devices["accounts"][id.to_string()].is_null() {
+            return Err("账号已加入团队，请在设备工作台修改团队编号。".into());
+        }
+        *get_account_mut(&mut book.accounts, id)? = get_account(&personal.accounts, id)?.clone();
+    }
     vault.commit(&state.path, book)?;
-    state.team.account_changed();
     vault.activity();
     Ok(state.view(&inner))
 }
@@ -700,11 +663,13 @@ fn save_account(
         vault.check_edit_version(current, edit_version.as_deref())?;
     }
     let updated = account.into_account(existing)?;
-    if book.accounts.iter().any(|row| {
-        row.info.id != updated.info.id && row.info.number.eq_ignore_ascii_case(&updated.info.number)
-    }) {
-        return Err("该账号编号已存在。".into());
-    }
+    device_book::guard_email(vault, &state.path, &updated)?;
+    device_book::guard_number(
+        vault,
+        &state.path,
+        updated.info.id,
+        Some(&updated.info.number),
+    )?;
     let id = updated.info.id;
     let unavailable = updated.is_manually_unavailable();
     if let Some(row) = book.accounts.iter_mut().find(|e| e.info.id == id) {
@@ -713,7 +678,6 @@ fn save_account(
         book.accounts.push(updated);
     }
     vault.commit(&state.path, book)?;
-    state.team.account_changed();
     vault.activity();
     if unavailable {
         state.cancel_active_login(Some(&[id]));
@@ -747,7 +711,6 @@ fn mark_accounts(
         row.info.updated_at = time;
     }
     vault.commit(&state.path, book)?;
-    state.team.account_changed();
     vault.activity();
     if matches!(availability, Availability::Unavailable) {
         state.cancel_active_login(Some(&ids));
@@ -788,6 +751,7 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         let exe = inner.codex_exe.clone();
         let vault = inner.vault()?;
         let mut book = vault.book.clone();
+        device_book::guard_number(vault, &state.path, id, None)?;
         get_account(&book.accounts, id)?.require_stable_link()?;
         let profile = get_account(&book.accounts, id)?
             .link
@@ -810,11 +774,6 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         }
         vault.commit(&state.path, book)?;
         vault.activity();
-        if let Some(remote) = state.team.conflict_remote(id) {
-            state.team.mark_deleted(&remote.remote_id);
-        }
-        state.team.clear_conflict(id);
-        state.team.invalidate();
         (profile, exe, vault.book.settings.codex_proxy)
     };
     let warning = match profile {
@@ -973,7 +932,7 @@ async fn recover_codex(app: AppHandle) {
         );
         inner.codex_exe = Some(executable);
         drop(inner);
-        let _ = app.emit("team-changed", ());
+        let _ = app.emit("personal-changed", ());
     }
 }
 
@@ -1044,21 +1003,10 @@ async fn export_backup(app: AppHandle) -> Result<bool, String> {
         let Some(path) = selection else {
             return Ok(false);
         };
-        if path == state.path
-            || fs::canonicalize(&path)
-                .ok()
-                .zip(fs::canonicalize(&state.path).ok())
-                .is_some_and(|(destination, original)| {
-                    destination
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&original.to_string_lossy())
-                })
-        {
-            return Err("请选择与当前加密库不同的保存位置。".into());
-        }
+        let _scan = state.usage_scan.lock().map_err(|_| "无法锁定消费账本。")?;
         let mut inner = state.guard()?;
         let vault = inner.vault()?;
-        vault.export_backup(&path)?;
+        vault.export_backup(&state.path, &path)?;
         vault.activity();
         Ok(true)
     })
@@ -1088,7 +1036,8 @@ async fn restore_backup(
         let Some(path) = selection else {
             return Ok(None);
         };
-        let mut incoming = Vault::from_file(&path, &password)?;
+        let (mut incoming, history) = Vault::open_backup(&path, &password)?;
+        let _scan = state.usage_scan.lock().map_err(|_| "无法锁定消费账本。")?;
         let mut inner = state.guard()?;
         inner.expire();
         if generation != inner.generation {
@@ -1101,10 +1050,11 @@ async fn restore_backup(
             generation,
         )?;
         if let Some(vault) = inner.current.as_mut() {
-            vault.commit(&state.path, std::mem::take(&mut incoming.book))?;
+            vault.restore_book(&state.path, std::mem::take(&mut incoming.book), history)?;
             vault.activity();
         } else if !state.path.exists() {
-            incoming.write(&state.path, &incoming.book)?;
+            let book = std::mem::take(&mut incoming.book);
+            incoming.restore_book(&state.path, book, history)?;
             incoming.activity();
             inner.current = Some(incoming);
             inner.notify_lock = false;
@@ -1112,6 +1062,7 @@ async fn restore_backup(
             return Err(LOCKED.into());
         }
         inner.generation += 1;
+        state.clear_usage_cache();
         Ok(Some(state.view(&inner)))
     })
     .await
@@ -1271,7 +1222,6 @@ async fn connect_codex(
         });
         row.info.tracked_quota = row.tracked_quota();
         vault.commit(&state.path, book)?;
-        state.team.account_changed();
         vault.activity();
         Ok(())
     })();
@@ -1325,11 +1275,6 @@ async fn refresh_accounts(
     automatic: Option<bool>,
 ) -> Result<Value, String> {
     let automatic = automatic.unwrap_or(false);
-    // Team sync is separate from managed authorization. Even a stale timer
-    // or a bulk IPC request must not launch all personal profiles.
-    if state.team.config().enabled && (automatic || ids.as_ref().is_none_or(|ids| ids.len() != 1)) {
-        return Ok(state.view(&*state.guard()?));
-    }
     let _job = state
         .codex_jobs
         .try_lock()
@@ -1340,6 +1285,9 @@ async fn refresh_accounts(
         let exe = inner.codex_exe.clone();
         let generation = inner.generation;
         let vault = inner.vault()?;
+        if automatic && device_book::configured(vault, &state.path) {
+            return Ok(state.view(&inner));
+        }
         let requested = ids.map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>());
         let time = now();
         let connections = vault
@@ -1383,13 +1331,10 @@ async fn refresh_accounts(
             vault.book.settings.codex_proxy,
         )
     };
-    state.team.metrics.profiles.fetch_add(
-        connections.len() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     let mut connections = connections.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = HashMap::new();
+    let mut checked = Vec::new();
     loop {
         // Each CLI also opens several connections for workspace and model discovery.
         while tasks.len() < 3 {
@@ -1449,6 +1394,7 @@ async fn refresh_accounts(
             break;
         };
         let (id, email, profile, observation) = result.map_err(|_| "Codex 检查进程中断。")?;
+        checked.push((id, profile));
         let rejected = matches!(observation.state, ConnectionState::Reauth);
         let mut inner = state.guard()?;
         inner.expire();
@@ -1475,7 +1421,11 @@ async fn refresh_accounts(
         return Err(LOCKED.into());
     }
     commit_refresh_results(&state, inner.vault()?, results)?;
-    Ok(state.view(&inner))
+    // Return the exact managed profiles that completed a check. A full snapshot
+    // also contains paused, desktop-only and unrequested records.
+    let mut snapshot = state.view(&inner);
+    snapshot["checkedProfiles"] = json!(checked);
+    Ok(snapshot)
 }
 
 fn commit_refresh_results(
@@ -1551,7 +1501,6 @@ fn commit_refresh_results(
             }
         }
         vault.commit(&state.path, book)?;
-        state.team.account_changed();
     }
     Ok(())
 }
@@ -1591,10 +1540,6 @@ fn main() {
                         .await;
                 }
             });
-            let team_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                team::run(team_handle).await;
-            });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -1627,6 +1572,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            health::read_history,
+            health::label_history,
             local_codex_identity,
             unlock,
             unlock_device,
@@ -1682,26 +1629,7 @@ fn main() {
             usage_commands::account_usage_totals,
             disconnect::disconnect_codex,
             refresh_accounts,
-            team::usage::mark_team_usage,
-            team::workspace::workspace_action,
-            team::workspace::workspace_copy,
-            team::desktop::switch_team_desktop_account,
-            team::invites::create_team_invite,
-            team::invites::list_team_invites,
-            team::invites::revoke_team_invite,
-            team::invites::preview_team_invite,
-            team::invites::copy_team_invite,
-            team::invites::join_team,
-            team::usage::set_team_usage_link,
-            team::read_team,
-            team::save_team_config,
-            team::test_team_connection,
-            team::sync_team_now,
-            team::set_team_exclusion,
-            team::resolve_team_conflict,
-            team::copy_team_key,
-            team::delete_team_account,
-            team::update_team_display_name
+            device_book::device_action
         ])
         .build(tauri::generate_context!());
     match app {

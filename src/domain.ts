@@ -116,16 +116,6 @@ export interface TeamLink {
   hasSecret: boolean;
 }
 
-export interface TeamConflict {
-  localId: string;
-  remoteId: string;
-  label: string;
-  reason: 'local_changed' | 'different_credentials' | string;
-  remoteRevision: number;
-  remoteKeyVersion: number | null;
-  resolution: 'local' | null;
-}
-
 export interface UsageMark {
   userId: string;
   userName: string;
@@ -138,6 +128,7 @@ export interface DirectoryEntry {
   maintenance:boolean; tag?:string|null; claims:string[]; grants:Record<string,number>;
 }
 export interface Workspace {
+  gradesAvailable?:boolean;
   device:string; time:number; cursor:number;
   directory: Record<string, DirectoryEntry>;
   members: {id:string; name:string; role:string; seen:number|null; devices:number}[];
@@ -148,11 +139,10 @@ export interface Workspace {
 }
 export interface TeamView {
   workspace?:Workspace|null;
-  diagnostics?:{today:number;quotaErrors:number;authorization:number;connectivity:number;desktop:number;profiles:number;failures:number;syncs:number;snapshots:number;reports:number};
+  diagnostics?: {syncs: number; snapshots: number};
   userId: string | null;
   role: string;
   usage: UsageMark[];
-  usageLinks: Record<string,string>;
   usageSupported: boolean;
   retryAt?: number | null;
   syncMs?: number | null;
@@ -177,12 +167,53 @@ export interface TeamView {
   userName: string | null;
   accounts: TeamAccount[];
   events: TeamEvent[];
-  conflicts: TeamConflict[];
 }
 
+export interface TeamCandidate {
+  source: string;
+  id: string;
+  number: string;
+  email: string;
+  editVersion: string;
+  remoteId: string | null;
+  conflict: boolean;
+}
+
+export interface Reading {device:string;at:number;quota:Quota}
+export interface DevicePerformance {
+  micros:number;priced:number;unpriced:number;
+  days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
+}
+export interface Machine {performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null}
+export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
+export interface DeviceState {
+  protocol?:number;
+  primaryAccountControl?:boolean;
+  retainManager?:boolean;
+  devicePass?:boolean;
+  end?:number|null;
+  enabled:boolean;
+  error?:string;
+  device:string;
+  server:string;
+  primary:boolean;
+  version:number;
+  expires?:number;
+  last:number;
+  devices:Machine[];
+  accounts:Record<string,{
+    origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
+    candidate?:string;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
+    activity?:Record<string,number>;
+    claim?:{pending:string[];approved?:string[];steward:string|null;history?:SpaceEvent[];introduced?:number}|null
+  }>;
+}
 export interface Account {
-  teamReviewed?:boolean;
-  teamMeta?:DirectoryEntry;
+  numberLocked?:boolean;
+  deleteLocked?:boolean;
+  deviceName?:string;
+  deviceReading?:Reading & {name:string};
+
   id: string;
   editVersion?: string;
   number: string;
@@ -192,13 +223,6 @@ export interface Account {
   availability: Availability;
   unavailableSince?: number;
   reviewConfirmed?: boolean;
-  team?: TeamLink;
-  teamUsageId?: string;
-  teamQuotaSource?: string;
-  teamReport?: TeamObservation;
-  teamOffline?: boolean;
-  teamConflict?: boolean;
-  teamUsage?: {count?:number; label: string; detail: string; others: string};
   rebind: Rebind;
   rebindDate: string;
   subscriptionPurchaseDate?: string;
@@ -213,12 +237,13 @@ export interface Account {
   hasPassword: boolean;
   hasTotp: boolean;
   observed: Observation | null;
+  observedOnDesktop?: boolean;
   linkedEmail: string | null;
   linkProfile: string | null;
   pendingDisconnect?: string | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'team'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -258,6 +283,7 @@ export interface Unlocked {
   settings: Settings;
   accountFilters: AccountFilters;
   team: TeamView;
+  devices?:DeviceState|null;
   codexPath: string | null;
   proxyReport: {
     source: 'process' | 'user' | 'off';
@@ -368,6 +394,14 @@ export function activeObservation(account: Account): Observation | null {
   return account.observed;
 }
 
+// Synced measurements are for display only. They never imply a local login.
+export function displayObservation(account:Account):Observation|null {
+  const local=activeObservation(account), other=account.deviceReading;
+  if(!other || isManuallyUnavailable(account) || account.pendingDisconnect || connectionState(account)==='identityMismatch' || (local?.onlineVerifiedAt??0)>=other.at)return local;
+  return {state:'connected',checkedAt:other.at,onlineVerifiedAt:other.at,lastSuccessAt:null,email:null,plan:null,
+    detail:other.name+' 核验',quota:other.quota};
+}
+
 export function detectedPlan(account: Account) {
   const plan = connectionState(account) === 'identityMismatch' ? null : account.observed?.plan;
   return plan && plan.toLowerCase() !== 'unknown' ? plan : null;
@@ -378,6 +412,7 @@ export function planGroup(account: Account): Plan {
   if (!key) return account.plan;
   return reportedPlanGroup(key);
 }
+export const hasDashboardShortWindow=(plan:Plan)=>plan==='plus'||plan==='team';
 
 function reportedPlanGroup(key: string): Plan {
   if (key === 'pro') return 'pro200';
@@ -385,16 +420,20 @@ function reportedPlanGroup(key: string): Plan {
   return Object.hasOwn(additionalPlans, key) ? additionalPlans[key].group : 'other';
 }
 
+// A verified reading remains the last known balance until the corresponding
+// window resets. Elapsed wall-clock time alone tells us nothing about usage.
+export function windowEnded(reset: number | null, time: number) {
+  return reset !== null && reset <= time;
+}
+
 export function quotaStale(observation: Observation, time: number) {
-  const verified = observation.onlineVerifiedAt ?? 0;
-  return observation.state !== 'connected' || time - verified >= 3600 ||
-    !!observation.quota?.windows.some(window => window.resetsAt && window.resetsAt <= time);
+  return observation.state !== 'connected' || !observation.onlineVerifiedAt ||
+    !!observation.quota?.windows.some(window => windowEnded(window.resetsAt, time));
 }
 
 export function cardsStale(observation: Observation, time: number) {
-  const verified = observation.onlineVerifiedAt ?? 0;
   const expiry = observation.quota?.nextCardExpiry;
-  return observation.state !== 'connected' || time - verified >= 3600 || !!(expiry && expiry <= time);
+  return observation.state !== 'connected' || !observation.onlineVerifiedAt || !!(expiry && expiry <= time);
 }
 
 export function positiveResetCards(account: Account) {
@@ -406,7 +445,8 @@ export type AccountStatus = {label: string; kind: StatusFilter; tone: 'good' | '
 export function effectiveStatus(account: Account, time: number): AccountStatus {
   if (account.pendingDisconnect) return {label: '断开待核对', kind: 'unchecked', tone: 'warm'};
   const connection = connectionState(account);
-  if (isManuallyUnavailable(account) || !connection) {
+  const shown=displayObservation(account);
+  if (isManuallyUnavailable(account) || (!connection && !shown)) {
     const value = account.availability;
     return {label: availabilityLabels[value], kind: value,
       tone: value === 'available' ? 'good' : value === 'unavailable' ? 'bad' : 'warm'};
@@ -416,22 +456,28 @@ export function effectiveStatus(account: Account, time: number): AccountStatus {
     case 'unreachable': return {label: '暂无法核验', kind: 'unchecked', tone: 'warm'};
     case 'identityMismatch': return {label: '账号待确认', kind: 'unchecked', tone: 'warm'};
   }
-  const observation = account.observed!;
+  const observation = shown!;
   if (observation.identityUnverified) return {label: '仅匹配邮箱', kind: 'unchecked', tone: 'warm'};
   const quota = observation.quota;
-  if (!quota || quotaStale(observation, time)) return {label: '额度待刷新', kind: 'unchecked', tone: 'warm'};
+  if (!quota) return {label: '未返回额度', kind: 'unchecked', tone: 'warm'};
+  if (!observation.onlineVerifiedAt) return {label: '尚未核验', kind: 'unchecked', tone: 'warm'};
+  if (quota.status === 'workspaceLimited') return {label: statusFilterLabels.workspaceLimited, kind: 'workspaceLimited', tone: 'bad'};
+  const active = quota.windows.filter(window => !windowEnded(window.resetsAt, time));
+  if (!active.length && quota.windows.length) return {label: '周期已结束', kind: 'unchecked', tone: 'warm'};
+  if (quota.status === 'limitReached' && active.length < quota.windows.length && !active.some(w => w.usedPercent >= 100)) {
+    return {label: '限额周期结束', kind: 'unchecked', tone: 'warm'};
+  }
   switch (quota.status) {
     case 'available': {
-      const low = quota.windows.some(window => {
+      const low = active.some(window => {
         const remaining = 100 - window.usedPercent;
         return (window.durationMinutes === 300 && remaining < 10) ||
           (window.durationMinutes === 10080 && remaining < 5);
       });
       return low ? {label: '额度不足', kind: 'available', tone: 'warm'} :
-        {label: 'Codex 可用', kind: 'available', tone: 'good'};
+        {label: observation!==account.observed?'设备额度可用':'Codex 可用', kind: 'available', tone: 'good'};
     }
-    case 'limitReached':
-    case 'workspaceLimited': return {label: statusFilterLabels[quota.status], kind: quota.status, tone: 'bad'};
+    case 'limitReached': return {label: statusFilterLabels[quota.status], kind: quota.status, tone: 'bad'};
     default: return {label: '待确认', kind: 'unchecked', tone: 'warm'};
   }
 }

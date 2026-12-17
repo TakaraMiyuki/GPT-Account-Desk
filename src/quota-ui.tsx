@@ -1,6 +1,6 @@
 import { Ticket } from 'lucide-react';
 import { recentUseSeconds } from './account-value';
-import { Account, activeObservation, cardsStale, formatDate, isManuallyUnavailable, quotaStale } from './domain';
+import { Account, displayObservation, cardsStale, formatDate, isManuallyUnavailable, windowEnded, hasDashboardShortWindow, planGroup } from './domain';
 
 export function QuotaUseBadge({at, now}: {at: number | undefined; now: number}) {
   if (!at || now >= at + recentUseSeconds) return null;
@@ -11,7 +11,7 @@ export function QuotaUseBadge({at, now}: {at: number | undefined; now: number}) 
   </span>;
 }
 
-function duration(minutes: number | null, index: number, compact: boolean) {
+export function duration(minutes: number | null, index: number, compact: boolean) {
   if (!minutes) return index ? '次级' : '主要';
   if (minutes === 10080) return compact ? '7d' : '每周';
   if (minutes % 1440 === 0) return compact ? minutes / 1440 + 'd' : minutes / 1440 + ' 天';
@@ -21,7 +21,7 @@ function duration(minutes: number | null, index: number, compact: boolean) {
 
 function until(time: number | null, now: number, compact: boolean) {
   if (!time) return '—';
-  if (time <= now) return '待刷新';
+  if (time <= now) return compact ? '上周期' : '周期已结束';
   const minutes = Math.max(1, Math.ceil((time - now) / 60));
   if (minutes >= 1440) {
     const days = Math.floor(minutes / 1440);
@@ -36,26 +36,33 @@ function until(time: number | null, now: number, compact: boolean) {
   return compact ? minutes + 'm' : minutes + ' 分钟';
 }
 
-export function QuotaMeter({account, now, compact = false}: {account: Account; now: number; compact?: boolean}) {
+export function remainingPercent(used: number) {
+  const remaining = Math.min(100, Math.max(0, 100 - used));
+  return remaining>99.9 && remaining<100 ? '>99.9' : remaining>0 && remaining<.1 ? '<0.1' : String(Math.round(remaining*10)/10);
+}
+
+export function QuotaMeter({account, now, compact = false, dashboard=false}: {account: Account; now: number; compact?: boolean;dashboard?:boolean}) {
   if (isManuallyUnavailable(account)) return <span className="quota-empty">—</span>;
-  const observation = activeObservation(account);
-  const windows = observation?.quota?.windows ?? [];
+  const observation = displayObservation(account);
+  const raw = observation?.quota?.windows ?? [];
+  const windows=dashboard&&!hasDashboardShortWindow(planGroup(account))?raw.filter(w=>w.durationMinutes===10080):raw;
   if (!windows.length) return <span className="quota-empty" title={observation?.detail ?? undefined}>
     {!account.observed ? '—' : !observation ? '待确认账号' : observation.state === 'reauth' ? '待重新登录'
-      : observation.state === 'unreachable' ? '读取失败' : observation.quota ? '未返回额度' : '待刷新'}
+      : observation.state === 'unreachable' ? '读取失败' : '未返回额度'}
   </span>;
-  const stale = observation !== null && quotaStale(observation, now);
+  const stale = observation?.state !== 'connected' || !observation.onlineVerifiedAt;
   return <span className={`quota-meter ${compact ? 'quota-compact' : 'quota-full'} ${stale ? 'quota-stale' : ''}`}>
     {windows.map((window, index) => {
-      const remaining = Math.round((100 - window.usedPercent) * 10) / 10;
+      const remaining = Math.min(100, Math.max(0, 100 - window.usedPercent));
+      const display=remainingPercent(window.usedPercent);
       const label = duration(window.durationMinutes, index, false);
       const reset = until(window.resetsAt, now, compact);
-      return <span className="quota-line" key={index}
-        title={`${account.teamQuotaSource ? `团队额度 · ${account.teamQuotaSource} · ` : ''}${label} · 已用 ${Math.round(window.usedPercent * 10) / 10}% · 剩余 ${remaining}%${window.resetsAt ? ` · 重置 ${formatDate(window.resetsAt, true)}` : ''}`}>
+      return <span className="quota-line" data-ended={windowEnded(window.resetsAt, now)} key={index}
+        title={`${observation!==account.observed ? observation?.detail : account.observedOnDesktop ? '本机 Codex' : '托管 Codex'} · ${formatDate(observation?.onlineVerifiedAt,true)} · ${label} · 已用 ${window.usedPercent}% · 剩余 ${display}%${window.resetsAt ? ` · 重置 ${formatDate(window.resetsAt, true)}` : ''}`}>
         <span className="quota-duration">{duration(window.durationMinutes, index, compact)}</span>
         <progress className={remaining <= 10 ? 'quota-low' : remaining <= 25 ? 'quota-warm' : ''}
-          aria-label={`${label}剩余 ${remaining}%`} max={100} value={remaining}/>
-        <strong>{remaining}%</strong>
+          aria-label={`${label}剩余 ${display}%`} max={100} value={remaining}/>
+        <strong>{display}%</strong>
         <span className="quota-reset">{!compact && window.resetsAt && window.resetsAt > now ? reset + '后重置' : reset}</span>
       </span>;
     })}
@@ -64,7 +71,7 @@ export function QuotaMeter({account, now, compact = false}: {account: Account; n
 }
 
 export function ResetCard({account, now}: {account: Account; now: number}) {
-  const observation = activeObservation(account);
+  const observation = displayObservation(account);
   const quota = observation?.quota;
   const count = quota?.resetCards;
   if (!observation || !quota || typeof count !== 'number' || count <= 0) return null;
