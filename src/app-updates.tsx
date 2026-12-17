@@ -54,7 +54,7 @@ export function useAppUpdates(enabled: boolean) {
       setInstalling(false);
     }
   };
-  const openReleasePage = () => void invoke('open_update_page').catch(reason => setError(errorText(reason)));
+  const openReleasePage = () => void invoke('open_update_page', {version:info?.available?.version??null}).catch(reason => setError(errorText(reason)));
   const reminder = enabled && info?.available?.version !== dismissed ? info?.available : null;
   const dismissReminder = () => {
     if (!info?.available) return;
@@ -83,9 +83,9 @@ export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppU
   const current = update.info?.currentVersion ?? version;
   return <section id="pref-5" className="settings-card settings-update" aria-label="应用更新">
     <div className="settings-heading"><div className="section-icon"><Download size={19}/></div>
-      <div><h3>应用更新</h3><p>当前版本 v{current}</p></div></div>
-    <p className="usage-note">{update.checking ? '正在通过 GitHub CLI 检查私有仓库更新…'
-      : update.info ? '已通过 GitHub CLI 验证私有仓库访问权限。'
+      <div><h3>应用更新</h3><p>当前版本 v{current}{current.includes('-beta.')?' · 接收 Beta 和正式版更新':''}</p></div></div>
+    <p className="usage-note">{update.checking ? '正在通过 GitHub CLI 检查更新…'
+      : update.info ? '已通过 GitHub CLI 检查发布版本。'
       : <>自动使用 GitHub CLI 当前账号。尚未登录时，请运行 <code>gh auth login --hostname github.com</code>。</>}</p>
     <div className="settings-row">
       <span role="status">{update.checking ? '正在检查更新…' : available ? '发现新版本 v' + available.version
