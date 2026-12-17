@@ -72,7 +72,7 @@ fn known_browser(name: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-fn selected_browser(preference: &str) -> Option<PathBuf> {
+pub(crate) fn selected_browser(preference: &str) -> Option<PathBuf> {
     if preference == "system" {
         return default_browser();
     }

@@ -90,6 +90,7 @@ pub fn close_requested(window: &Window, api: &CloseRequestApi) {
         }
     }
     credential_window::close_all(app);
+    crate::inbox::close_all(app);
 }
 
 fn hide_to_tray(window: &Window) -> tauri::Result<()> {

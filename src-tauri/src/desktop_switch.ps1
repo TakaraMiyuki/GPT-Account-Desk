@@ -47,19 +47,6 @@ function Find-Control($root, [string]$name, $types) {
     })
     if ($matchesFound.Count -eq 1) { $matchesFound[0] }
 }
-function Invoke-Control($control) {
-    if ($null -eq $control) { return $false }
-    $pattern = $null
-    if ($control.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-        $pattern.Invoke()
-        return $true
-    }
-    if ($control.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
-        $pattern.Select()
-        return $true
-    }
-    $false
-}
 function Open-ProfileMenu($root) {
     $profile = Find-Control $root $profileName $button
     if (!$profile) { return $false }
@@ -71,12 +58,6 @@ function Open-ProfileMenu($root) {
         return $true
     }
     Invoke-Control $profile
-}
-function Get-ValuePattern($control) {
-    $pattern = $null
-    if ($control -and $control.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
-        $pattern
-    }
 }
 function Get-Root($process) {
     try {
@@ -235,12 +216,7 @@ function Get-LoginAction {
         if (!$fields.Count -and $step -eq 'otp' -and $mfaPage) {
             $fields = @(Find-Controls $view.Root $edit)
         }
-        if ($step -eq 'password' -and $fields.Count -gt 1) {
-            $fields = @($fields | Where-Object {
-                $_.Current.Name -match '^(?:Password|Your password|Enter (?:your )?password|密码|账户密码|账号密码|请输入密码|输入密码)[\s*：:]*$' -or
-                    $_.Current.AutomationId -in @('password','password-input','current-password')
-            })
-        }
+        if ($step -eq 'password') { $fields = @(Select-LoginPasswordField $fields) }
         if ($fields.Count -ne 1 -and ($step -ne 'otp' -or $fields.Count -ne 6)) { continue }
         $values = @(foreach ($field in $fields) {
             $pattern = Get-ValuePattern $field
@@ -259,22 +235,6 @@ function Get-CurrentLoginAction($action, [string]$documentKey) {
     $candidate = Get-LoginAction
     if ($candidate -and $candidate.Step -eq $action.Step -and $candidate.View.Window -eq $action.View.Window -and
         (!$documentKey -or $candidate.View.Key -ceq $documentKey)) { $candidate }
-}
-function Find-LoginSubmit($root, [string]$step) {
-    $names = if ($step -eq 'password') { $passwordContinueName } else { $continueName }
-    $candidates = @(Find-Controls $root $button | Where-Object { ([string]$_.Current.Name).Trim() -match $names })
-    if ($candidates.Count -gt 1 -and $step -eq 'password') {
-        $preferred = @($candidates | Where-Object { ([string]$_.Current.Name).Trim() -match $passwordSignInName })
-        if ($preferred.Count) { $candidates = $preferred }
-    }
-    if ($candidates.Count -gt 1) {
-        $focusable = @($candidates | Where-Object { $_.Current.IsKeyboardFocusable })
-        if ($focusable.Count) { $candidates = $focusable }
-    }
-    if ($candidates.Count) {
-        $label = ([string]$candidates[0].Current.Name).Trim()
-        if (!($candidates | Where-Object { ([string]$_.Current.Name).Trim() -ne $label })) { $candidates[0] }
-    }
 }
 function Get-LoginSubmission($action, [string]$documentKey) {
     $visible = @(Get-LoginViews)
@@ -317,9 +277,6 @@ $textType = [System.Windows.Automation.ControlType]::Text
 $heading = [System.Windows.Automation.ControlType]::Header
 $profileName = '^(Open profile menu|打开个人资料菜单|打开个人档案菜单|打开个人信息菜单)$'
 $logoutName = '^(Log out|Sign out|退出登录|退出登入|注销|登出)$'
-$continueName = '^(Continue|Log ?in|Sign ?in|Next|Verify|Submit|Confirm|继续|下一步|登录|登入|验证|提交|确认)[\s…：:]*$'
-$passwordSignInName = '^(Log ?in|Sign ?in|登录|登入|确认登录|登录账号)[\s…：:]*$'
-$passwordContinueName = "$continueName|$passwordSignInName"
 
 try {
     $target = [Console]::ReadLine() | ConvertFrom-Json
@@ -399,17 +356,12 @@ try {
                         exit
                     }
                     $documentKey = $current.View.Key
-                    if ($current.Values.Count -eq 6) {
-                        if ($value -notmatch '^\d{6}$') { Send-Step 'challenge'; exit }
-                        for ($index = 0; $index -lt 6; $index++) {
-                            $current = Get-CurrentLoginAction $action $documentKey
-                            if (!$current -or $current.Values.Count -ne 6) {
-                                Send-Step 'challenge'; exit
-                            }
-                            $current.Values[$index].SetValue([string]$value[$index])
-                        }
+                    if ($action.Step -eq 'otp') {
+                        if (!(Set-LoginOtp $value $current.Values.Count {
+                            (Get-CurrentLoginAction $action $documentKey).Values
+                        })) { Send-Step 'challenge'; exit }
                     } else {
-                        $current.Values[0].SetValue([string]$value)
+                        Set-LoginValue $current.Values[0] $value
                     }
                     $value = $null
                     $next = Wait-For 8 { Get-LoginSubmission $action $documentKey }

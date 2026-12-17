@@ -4,12 +4,12 @@ $ErrorActionPreference = 'Stop'
 $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src-tauri/src/desktop_switch.ps1'
 $tokens = $null
 $parseErrors = $null
-$text = [IO.File]::ReadAllText($source, [Text.Encoding]::UTF8)
+$text = [IO.File]::ReadAllText((Join-Path (Split-Path $source) 'login_field.ps1')) + "`n" + [IO.File]::ReadAllText($source, [Text.Encoding]::UTF8)
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors.Message -join "`n") }
 
 # Load the actual selection logic without running the script or opening any apps.
-$functions = @('Find-Control', 'Get-SignInButton', 'Get-LoginAction', 'Get-CurrentLoginAction',
+$functions = @('Select-LoginPasswordField', 'Find-Control', 'Get-SignInButton', 'Get-LoginAction', 'Get-CurrentLoginAction',
     'Find-LoginSubmit', 'Get-LoginSubmission', 'Confirm-Target', 'Get-DesktopLoginResult',
     'Test-PrivateWindow', 'Test-NewLoginView')
 foreach ($definition in $ast.FindAll({

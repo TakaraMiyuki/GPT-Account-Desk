@@ -161,7 +161,14 @@ pub async fn fill_browser_login(
         ])
         .env(
             "ACCOUNT_DESK_SWITCH_SOURCE",
-            data_encoding::BASE64.encode(include_bytes!("desktop_switch.ps1")),
+            data_encoding::BASE64.encode(
+                concat!(
+                    include_str!("login_field.ps1"),
+                    "\n",
+                    include_str!("desktop_switch.ps1")
+                )
+                .as_bytes(),
+            ),
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

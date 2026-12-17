@@ -11,6 +11,7 @@ import {
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
+import { InboxButton, RebindEmail } from './rebind';
 import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
 import { AccountAvatar } from './account-avatar';
 import { LocalAccount, LocalLoginBadge, useLocalLogin } from './local-login';
@@ -136,7 +137,7 @@ function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [receiptId, setReceiptId] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
-  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | null>(null);
+  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [refreshing, setRefreshing] = useState(false);
@@ -787,6 +788,7 @@ function App() {
         {page === 'accounts' && <header className="page-header account-directory"><h1>账号枢纽</h1>
           <div className="page-actions"><Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
             <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
+            <InboxButton/>
             {current.devices?.enabled&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
           <section aria-label="账号概览" className="stats-grid">
           {stats.map(({label, count, icon: Icon, tone, action}) => {
@@ -928,7 +930,7 @@ function App() {
       ledger={ledger} connected={!!usageKey}/>}
     {active && editing === null && !confirmation && <Detail key={active.id} account={active} autoRefresh={refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
-      remove={() => setConfirmation('remove')} copy={kind => void copy(active.id, kind)}
+      remove={() => setConfirmation('remove')} rebind={() => setConfirmation('rebind')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}
       switchDesktop={() => setConfirmation('switch-desktop')}
       reveal={() => invoke('reveal_password', {id: active.id})}
@@ -938,6 +940,17 @@ function App() {
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
       refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
       />}
+    {confirmation === 'rebind' && active && <RebindEmail key={active.id} account={active}
+      close={() => setConfirmation(null)} save={async (source, email) => {
+        const result = await perform('rebind', () => invoke<Unlocked>('record_rebind', {
+          id: source.id, email, editVersion: source.editVersion, vaultGeneration: current.vaultGeneration,
+        }));
+        if (result) {
+          applySnapshot(result);
+          setConfirmation(null);
+          setNotice({text: source.linkProfile ? '已更新账号簿，请用新邮箱重新连接 Codex。' : '已更新登录邮箱和改绑记录。'});
+        }
+      }}/>}
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
       inspect={input => quickImport(input, false)} commit={(input, options) => quickImport(input, true, options)}
       updateBatch={updateImportBatch}/>}

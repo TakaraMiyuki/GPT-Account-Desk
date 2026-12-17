@@ -500,6 +500,118 @@ if (mode === 'safety') {
   finally { await browser.close(); }
   process.exit(0);
 }
+if (mode === 'rebind') {
+  const library = join(data,'模拟邮箱.txt');
+  await writeFile(library,'first@hotmail.com----ignore----ignore----ignore\nsecond@icloud.com\nFIRST@hotmail.com');
+  await writeFile(join(data,'mail-library-path.txt'),library);
+  await button('账号枢纽').click();
+  await button('收件箱').click();
+  const list = page.getByLabel('邮箱地址列表');
+  await list.waitFor();
+  assert.equal(await list.locator('option').count(),2);
+  await page.getByLabel('搜索邮箱地址').fill('second');
+  await button('iCloud 收件箱').waitFor();
+  await page.getByLabel('搜索邮箱地址').fill('');
+  await page.getByLabel('邮箱分组').selectOption('Hotmail');
+  await button('Hotmail / Outlook 收件箱').waitFor();
+  await screenshot('inbox.png');
+  await button('关闭').click();
+  await writeFile(library,'ATLAS@example.com\nfirst@hotmail.com\nsecond@icloud.com\nFIRST@HOTMAIL.COM\nlumen@example.com');
+  await page.evaluate(() => {window.realRandom = Math.random; Math.random = () => 0.88;});
+  await button('查看 GPT-001 详情').click();
+  await button('换绑').click();
+  const email = page.getByLabel('新邮箱',{exact:true});
+  await page.evaluate(() => {
+    const fetch = window.fetch.bind(window);
+    window.testPages = [];
+    window.fetch = async (url, options) => {
+      if (String(url).endsWith('/cancel_chatgpt_page')) {
+        if (JSON.parse(options.body).requestId !== window.testPages.at(-1).requestId) throw Error('wrong request');
+        window.cancelPage();
+        return new Response('null', {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+      }
+      if (String(url).endsWith('/open_chatgpt_page')) {
+        const action = JSON.parse(options.body);
+        window.testPages.push(action);
+        if (window.testPages.length === 3) {
+          await new Promise(resolve => { window.cancelPage = resolve; });
+          return new Response('"cancelled"', {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+        }
+        return new Response(JSON.stringify(window.testPages.length === 1 ? 'continued' : 'manual'),
+          {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+      }
+      return fetch(url,options);
+    };
+  });
+  assert.equal(await button('登录 ChatGPT 网页版').count(),0);
+  const privacy = page.getByLabel('使用无痕窗口',{exact:true});
+  assert(await privacy.isChecked());
+  await button('随机').waitFor();
+  assert.equal(await page.getByLabel('可用邮箱顺位').locator('option').count(),2);
+  await button('打开邮箱设置').click();
+  await page.getByText(/已填写登录邮箱并点击「继续」/).waitFor();
+  await button('打开邮箱设置').click();
+  await page.getByText(/未找到唯一匹配/).waitFor();
+  const pages = await page.evaluate(() => window.testPages);
+  assert.equal(pages.length,2);
+  assert(pages.every(p => p.id && p.editVersion && p.privateWindow === true && p.requestId && p.targetEmail === "second@icloud.com"));
+  await button('打开邮箱设置').click();
+  const stopButton = page.locator('.mail-choices').getByRole('button',{name:'取消',exact:true});
+  await stopButton.waitFor();
+  await page.mouse.move(1,1);
+  assert.equal(await button('打开邮箱设置').count(),0);
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('.mail-stop')).backgroundColor === 'rgb(224, 0, 60)',null,{timeout:3000});
+  await stopButton.click();
+  await page.getByText(/已取消自动操作/).waitFor();
+  assert(await button('打开邮箱设置').isEnabled());
+  assert.equal(await email.inputValue(),'second@icloud.com');
+  await privacy.uncheck();
+  await page.evaluate(() => {Math.random = () => 0.1;});
+  await screenshot('chatgpt-settings.png');
+  const save = button('更新账号簿');
+  const check = page.getByRole('checkbox',{name:/我已在 ChatGPT/});
+  assert(await save.isDisabled());
+  await email.fill('ATLAS@example.com');
+  assert(await check.isDisabled());
+  await page.evaluate(() => {
+    const fetch = window.fetch.bind(window);
+    window.fetch = async (url, options) => {
+      if (String(url).endsWith('/choose_rebind_file')) return new Response(JSON.stringify(['first@hotmail.com','second@icloud.com']),
+        {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+      return fetch(url, options);
+    };
+  });
+  await button('重新选择邮箱库').click();
+  await button('随机').waitFor();
+  await page.waitForFunction(() => document.querySelector('input[type="email"]')?.value === 'first@hotmail.com',null,{timeout:5000});
+  assert.equal(await email.inputValue(),'first@hotmail.com');
+  await screenshot('rebind.png');
+  await button('随机').click();
+  assert.equal(await email.inputValue(),'second@icloud.com');
+  await button('读取本地收件箱').waitFor();
+  await check.check();
+  await email.fill('third@example.com');
+  assert(await save.isDisabled());
+  await button('取消').click();
+  await dialog.getByText('atlas@example.com',{exact:true}).first().waitFor();
+  await button('换绑').click();
+  await button('随机').waitFor();
+  assert(await privacy.isChecked());
+  await page.evaluate(() => {Math.random = window.realRandom;});
+  assert.equal(await email.inputValue(),'first@hotmail.com');
+  await email.fill('third@example.com');
+  await check.check();
+  await save.click();
+  await dialog.getByText('third@example.com',{exact:true}).first().waitFor();
+  const row = await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(a => a.number === 'GPT-001'));
+  assert.equal(row.previousEmail,'atlas@example.com');
+  assert.equal(row.rebind,'changed');
+  assert(row.hasTotp && row.hasPassword && row.rebindDate);
+  await screenshot('updated.png');
+  console.log('PASS: inbox selector, email choice, cancel, explicit confirmation and vault update');
+  await browser.close();
+  process.exit(0);
+}
 if (mode === 'team-live') {
   const snap=await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
   assert(!snap.team.enabled && !snap.devices,'old settings cannot silently pair');
