@@ -279,3 +279,11 @@
  .wb-events li{grid-template-columns:30px minmax(0,1fr)}
  .wb-events time{grid-column:2;padding:0}
 }
+.wb-sync-row{flex-wrap:wrap}
+.wb-sync-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:7px;min-width:0}
+.wb-sync-actions .wb-status{white-space:normal;overflow-wrap:anywhere}
+.wb .wb-number-input{width:118px;min-height:32px;padding:4px 8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--ink);font-size:12px;font-variant-numeric:tabular-nums}
+.wb-color-field:disabled{opacity:.68}
+.wb-color-field button:disabled,.wb-color-field input:disabled{cursor:not-allowed}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row][data-owner-color]{border-left-color:var(--owner-color)}
+[data-page="accounts"] .table-scroller:not([data-cards="true"]) tr[data-row][data-owner-color]>td:first-child{box-shadow:inset 4px 0 0 var(--owner-color)}
