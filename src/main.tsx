@@ -32,7 +32,7 @@ import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from '
 import { DeviceDesk, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
-import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
+import { Brand, Button, ConnectionPill, Detail, Editor, FingerprintPill, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
 import './fluent.css';
 import './workspace.css';
@@ -1012,6 +1012,7 @@ function App() {
                   <LocalLoginBadge account={row}/>
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
                   {row.tags[0] ? ' · ' + row.tags[0] : ''}</small>
+                  <span className="table-fingerprint"><FingerprintPill fingerprint={row.fingerprint}/></span>
                   </span></button></div></td>
               <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
               <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>

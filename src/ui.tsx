@@ -60,6 +60,25 @@ export function ConnectionPill({account}: {account: Account}) {
   return <span className={`plain-indicator text-${tone}`}><i />{connectionLabels[status]}</span>;
 }
 
+export function FingerprintPill({fingerprint}: {fingerprint: Account['fingerprint']}) {
+  if (!fingerprint) return <Pill tone="neutral" title="尚未运行模型指纹测试">指纹未测</Pill>;
+  const stamp = formatDate(fingerprint.detectedAt, true);
+  if (fingerprint.status === 'ok') {
+    const name = fingerprint.predictionName || fingerprint.prediction || '已评分';
+    const percent = fingerprint.probability == null ? '' : ` ${(fingerprint.probability * 100).toFixed(1)}%`;
+    return <Pill tone="good" title={`模型指纹：${name}（${fingerprint.prediction || '—'}）${percent} · 有效样本 ${fingerprint.usedOutputs}/3 · 检测时间 ${stamp}`}>
+      {`指纹 ${name}${percent}`}
+    </Pill>;
+  }
+  if (fingerprint.status === 'overloaded' || fingerprint.status === 'timeout') {
+    const label = fingerprint.status === 'overloaded' ? '疑似满载' : '超时';
+    return <Pill tone="warm" title={`模型指纹：${label}${fingerprint.reason ? ` · ${fingerprint.reason}` : ''} · 检测时间 ${stamp}`}>
+      {`指纹 ${label}`}
+    </Pill>;
+  }
+  return <Pill tone="bad" title={`模型指纹：测试失败${fingerprint.reason ? ` · ${fingerprint.reason}` : ''} · 检测时间 ${stamp}`}>指纹 失败</Pill>;
+}
+
 export const NoticeContext = createContext<ReactNode>(null);
 
 export function Modal({title, children, close, variant = '', onPresent}: {
