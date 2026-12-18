@@ -1982,7 +1982,10 @@ async fn device_claims_can_be_cleared_and_resolving_clears_other_applicants() {
     .await
     .unwrap();
     let mut joined = vec![];
-    for (token, name, ticket) in [("2", "Notebook", "b".repeat(64)), ("3", "Tablet", "c".repeat(64))] {
+    for (token, name, ticket) in [
+        ("2", "Notebook", "b".repeat(64)),
+        ("3", "Tablet", "c".repeat(64)),
+    ] {
         assert_eq!(
             request(
                 "1",
