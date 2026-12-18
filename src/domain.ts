@@ -214,6 +214,32 @@ export interface DeviceState {
     claim?:{pending:string[];approved?:string[];steward:string|null;history?:SpaceEvent[];introduced?:number}|null
   }>;
 }
+export interface FingerprintCandidate {
+  model: string;
+  displayName: string;
+  probability: number | null;
+  score: number | null;
+}
+export interface FingerprintRecord {
+  model: string;
+  effort: string;
+  status: 'ok' | 'overloaded' | 'timeout' | 'failed' | string;
+  prediction: string;
+  predictionName: string;
+  probability: number | null;
+  usedOutputs: number;
+  decision: string | null;
+  reason: string | null;
+  results: FingerprintCandidate[];
+  detectedAt: number;
+}
+export type FingerprintJob = {
+  account: string;
+  model: string;
+  effort: string;
+  cancelling: boolean;
+};
+
 export interface Account {
   numberLocked?:boolean;
   deleteLocked?:boolean;
@@ -248,9 +274,10 @@ export interface Account {
   linkedEmail: string | null;
   linkProfile: string | null;
   pendingDisconnect?: string | null;
+  fingerprint?: FingerprintRecord | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -294,8 +321,8 @@ export interface Unlocked {
   devices?:DeviceState|null;
   codexPath: string | null;
   proxyReport: {
-    source: 'process' | 'user' | 'off';
-    process: string[]; user: string[] | null; effective: string[] | null;
+    source: 'process' | 'user' | 'system' | 'off';
+    process: string[]; user: string[] | null; system?: string[] | null; effective: string[] | null;
     matchesUser: boolean | null;
   };
   deviceTrusted: boolean;

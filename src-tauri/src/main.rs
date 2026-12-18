@@ -12,6 +12,7 @@ mod desktop_switch;
 mod device;
 mod device_book;
 mod disconnect;
+mod fingerprint;
 mod health;
 mod import;
 mod inbox;
@@ -93,6 +94,7 @@ struct AppState {
     codex_jobs: tokio::sync::Mutex<()>,
     desktop_job: tokio::sync::Mutex<()>,
     login_attempt: Mutex<Option<PendingLogin>>,
+    fingerprint_job: Mutex<Option<fingerprint::FingerprintJob>>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
     usage_scan: Mutex<()>,
     health_scan: Mutex<health::Scanner>,
@@ -159,6 +161,7 @@ impl AppState {
             codex_jobs: tokio::sync::Mutex::new(()),
             desktop_job: tokio::sync::Mutex::new(()),
             login_attempt: Mutex::new(None),
+            fingerprint_job: Mutex::new(None),
             usage_cache: Mutex::new(None),
             usage_scan: Mutex::new(()),
             health_scan: Mutex::new(health::Scanner::default()),
@@ -234,6 +237,15 @@ impl AppState {
                 login.attempt.cancel();
             }
         }
+    }
+
+    fn cancel_fingerprint(&self, accounts: Option<&[Uuid]>) -> bool {
+        let Ok(slot) = self.fingerprint_job.lock() else {
+            return false;
+        };
+        slot.as_ref()
+            .filter(|job| accounts.is_none_or(|ids| ids.contains(&job.account)))
+            .is_some_and(|job| job.cancel())
     }
 
     // This guard outlives a vault lock/unlock or a remounted title bar. Managed
@@ -656,6 +668,7 @@ async fn lock(app: AppHandle) -> Result<Value, String> {
         state.view(&inner)
     };
     state.cancel_active_login(None);
+    state.cancel_fingerprint(None);
     state.clear_usage_cache();
     state.clear_clipboard(None);
     credential_window::close_all(&app);
@@ -705,6 +718,7 @@ fn save_account(
     vault.activity();
     if unavailable {
         state.cancel_active_login(Some(&[id]));
+        state.cancel_fingerprint(Some(&[id]));
     }
     Ok(json!({ "id": id, "snapshot": state.view(&inner) }))
 }
@@ -740,6 +754,7 @@ fn mark_accounts(
     vault.activity();
     if availability.blocked() {
         state.cancel_active_login(Some(&ids));
+        state.cancel_fingerprint(Some(&ids));
     }
     Ok(state.view(&inner))
 }
@@ -1585,6 +1600,7 @@ fn main() {
                     });
                     if expired {
                         state.cancel_active_login(None);
+                        state.cancel_fingerprint(None);
                         state.clear_usage_cache();
                         state.clear_clipboard(None);
                         credential_window::close_all(&handle);
@@ -1621,6 +1637,8 @@ fn main() {
             rebind::open_chatgpt_page,
             rebind::prepare_rebind,
             rebind::record_rebind,
+            fingerprint::run_fingerprint_test,
+            fingerprint::cancel_fingerprint_test,
             mark_accounts,
             remove_account,
             save_settings,

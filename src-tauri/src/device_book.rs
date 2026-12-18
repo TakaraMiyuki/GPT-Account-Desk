@@ -92,6 +92,7 @@ impl Portable {
             owner: None,
             desktop: None,
             desktop_windows: vec![],
+            fingerprint: None,
         }
     }
     fn same(&self, other: &Self) -> bool {
