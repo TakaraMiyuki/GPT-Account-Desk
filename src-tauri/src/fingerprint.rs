@@ -2,6 +2,7 @@ use crate::{get_account, AppState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -17,17 +18,15 @@ const SAMPLE_TIMEOUT_SECONDS: &str = "240";
 
 pub struct FingerprintJob {
     id: Uuid,
-    pub account: Uuid,
     cancel: tokio::sync::watch::Sender<bool>,
 }
 
 impl FingerprintJob {
-    fn new(account: Uuid) -> (Self, tokio::sync::watch::Receiver<bool>) {
+    fn new() -> (Self, tokio::sync::watch::Receiver<bool>) {
         let (cancel, receiver) = tokio::sync::watch::channel(false);
         (
             Self {
                 id: Uuid::new_v4(),
-                account,
                 cancel,
             },
             receiver,
@@ -40,15 +39,19 @@ impl FingerprintJob {
 }
 
 struct FingerprintJobGuard<'a> {
-    slot: &'a std::sync::Mutex<Option<FingerprintJob>>,
+    slot: &'a std::sync::Mutex<HashMap<Uuid, FingerprintJob>>,
+    account: Uuid,
     id: Uuid,
 }
 
 impl Drop for FingerprintJobGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.slot.lock() {
-            if slot.as_ref().is_some_and(|job| job.id == self.id) {
-                *slot = None;
+        if let Ok(mut jobs) = self.slot.lock() {
+            if jobs
+                .get(&self.account)
+                .is_some_and(|job| job.id == self.id)
+            {
+                jobs.remove(&self.account);
             }
         }
     }
@@ -450,19 +453,23 @@ pub async fn run_fingerprint_test(
     let effort = validate_token(effort.as_deref().unwrap_or(DEFAULT_EFFORT), "推理强度")?;
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_read()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
-    let (job, mut cancel) = FingerprintJob::new(id);
+    let (job, mut cancel) = FingerprintJob::new();
     let job_id = job.id;
     {
-        let mut slot = state
-            .fingerprint_job
+        let mut jobs = state
+            .fingerprint_jobs
             .lock()
             .map_err(|_| "无法登记指纹测试任务。".to_string())?;
-        *slot = Some(job);
+        if jobs.contains_key(&id) {
+            return Err("此账号正在运行指纹测试，请稍候。".into());
+        }
+        jobs.insert(id, job);
     }
     let _job_guard = FingerprintJobGuard {
-        slot: &state.fingerprint_job,
+        slot: &state.fingerprint_jobs,
+        account: id,
         id: job_id,
     };
     let (executable, profile_home, proxy, generation) = {
@@ -649,7 +656,7 @@ mod tests {
 
     #[test]
     fn fingerprint_job_cancel_notifies_receiver() {
-        let (job, receiver) = FingerprintJob::new(Uuid::new_v4());
+        let (job, receiver) = FingerprintJob::new();
         assert!(!*receiver.borrow());
         assert!(job.cancel());
         assert!(*receiver.borrow());

@@ -140,7 +140,7 @@ pub async fn disconnect_codex(
 ) -> Result<Value, String> {
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let (exe, intent, proxy) = {
         let mut inner = state.guard()?;

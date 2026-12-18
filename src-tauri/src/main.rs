@@ -85,10 +85,10 @@ struct AppState {
     executable_config: PathBuf,
     device_token: PathBuf,
     inner: Mutex<Inner>,
-    codex_jobs: tokio::sync::Mutex<()>,
+    codex_jobs: tokio::sync::RwLock<()>,
     desktop_job: tokio::sync::Mutex<()>,
     login_attempt: Mutex<Option<PendingLogin>>,
-    fingerprint_job: Mutex<Option<fingerprint::FingerprintJob>>,
+    fingerprint_jobs: Mutex<HashMap<Uuid, fingerprint::FingerprintJob>>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
     usage_scan: Mutex<()>,
     health_scan: Mutex<health::Scanner>,
@@ -152,10 +152,10 @@ impl AppState {
                 notify_lock: false,
                 codex_exe,
             }),
-            codex_jobs: tokio::sync::Mutex::new(()),
+            codex_jobs: tokio::sync::RwLock::new(()),
             desktop_job: tokio::sync::Mutex::new(()),
             login_attempt: Mutex::new(None),
-            fingerprint_job: Mutex::new(None),
+            fingerprint_jobs: Mutex::new(HashMap::new()),
             usage_cache: Mutex::new(None),
             usage_scan: Mutex::new(()),
             health_scan: Mutex::new(health::Scanner::default()),
@@ -234,12 +234,16 @@ impl AppState {
     }
 
     fn cancel_fingerprint(&self, accounts: Option<&[Uuid]>) -> bool {
-        let Ok(slot) = self.fingerprint_job.lock() else {
+        let Ok(jobs) = self.fingerprint_jobs.lock() else {
             return false;
         };
-        slot.as_ref()
-            .filter(|job| accounts.is_none_or(|ids| ids.contains(&job.account)))
-            .is_some_and(|job| job.cancel())
+        let mut cancelled = false;
+        for (account, job) in jobs.iter() {
+            if accounts.is_none_or(|ids| ids.contains(account)) && job.cancel() {
+                cancelled = true;
+            }
+        }
+        cancelled
     }
 
     // This guard outlives a vault lock/unlock or a remounted title bar. Managed
@@ -763,7 +767,7 @@ async fn release_profile(
 async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, String> {
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
     let (profile, exe, proxy) = {
         let mut inner = state.guard()?;
@@ -1058,7 +1062,7 @@ async fn restore_backup(
         let state = app.state::<AppState>();
         let _job = state
             .codex_jobs
-            .try_lock()
+            .try_write()
             .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
         let generation = state.guard()?.generation;
         let selection = selected_path(
@@ -1145,7 +1149,7 @@ async fn connect_codex(
     let private_window = private_window || automatic;
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let pending = Arc::new(login::Attempt::new());
     let (exe, expected_email, generation, old_profile, browser, proxy) = {
@@ -1315,7 +1319,7 @@ async fn refresh_accounts(
     let automatic = automatic.unwrap_or(false);
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let (exe, connections, generation, proxy) = {
         let mut inner = state.guard()?;

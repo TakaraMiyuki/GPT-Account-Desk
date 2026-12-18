@@ -320,12 +320,12 @@ function fingerprintStatusLabel(status: string) {
   return '测试失败，未收到有效回复';
 }
 
-export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint}:
+export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
   {account: Account; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
-    cancelLogin: () => void; copyLoginLink: () => void; fingerprintJob: FingerprintJob | null; fingerprintError: string;
+    cancelLogin: () => void; copyLoginLink: () => void; fingerprintJob: FingerprintJob | null; fingerprintOtherBusy: boolean; fingerprintError: string;
     startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
@@ -337,7 +337,6 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
   const ownFingerprintJob = fingerprintJob?.account === account.id ? fingerprintJob : null;
   const fingerprintBusy = !!ownFingerprintJob;
   const fingerprintCancelling = ownFingerprintJob?.cancelling ?? false;
-  const otherFingerprintBusy = !!fingerprintJob && !ownFingerprintJob;
   const busyAny = !!busy;
   const signingIn = busy === 'connect';
   const canCancel = !!loginStage && loginStage !== 'cancelling' && loginStage !== 'committing';
@@ -476,14 +475,14 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
           </label>
           {fingerprintBusy ? <Button disabled={fingerprintCancelling} onClick={cancelFingerprint}>
             <X size={15}/>取消测试
-          </Button> : <Button kind="primary" disabled={busyAny || otherFingerprintBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}>
+          </Button> : <Button kind="primary" disabled={busyAny || fingerprintOtherBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}>
             <Fingerprint size={15}/>发送指纹测试
           </Button>}
-          {fingerprint && !fingerprintBusy && <Button disabled={busyAny || otherFingerprintBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}><RefreshCw size={15}/>重新测试</Button>}
+          {fingerprint && !fingerprintBusy && <Button disabled={busyAny || fingerprintOtherBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}><RefreshCw size={15}/>重新测试</Button>}
         </div>
         {!account.linkProfile && <small>请先连接 Codex CLI 后再运行指纹测试。</small>}
         {fingerprintBusy && <p className="login-progress" role="status">{fingerprintCancelling ? '正在取消指纹测试…' : '正在通过 Dubias CLI 发送 3 个指纹挑战，最多约 4 分钟；超时或满载会返回疑似满载结果并保存。'}</p>}
-        {otherFingerprintBusy && <small>其他账号正在运行指纹测试，仅对应账号可取消。</small>}
+        {fingerprintOtherBusy && <small>其他账号正在运行指纹测试，仅对应账号可取消。</small>}
         {fingerprintError && <p className="form-error" role="alert">{fingerprintError}</p>}
         {fingerprint && <div className="fingerprint-result">
           <div className="fingerprint-meta">

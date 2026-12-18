@@ -76,7 +76,8 @@ const HistoryView = lazy(() => import('./health-view'));
 type Page = 'accounts' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
-type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; currentNumber: string | null; cancelling: boolean};
+type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
+const FINGERPRINT_BATCH_CONCURRENCY = 3;
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
@@ -145,11 +146,11 @@ function App() {
   const refreshingRef = useRef(false);
   const [privateWindow, setPrivateWindow] = useState(true);
   const [login, setLogin] = useState<PendingLogin | null>(null);
-  const [fingerprintJob, setFingerprintJob] = useState<FingerprintJob | null>(null);
-  const fingerprintJobRef = useRef<string | null>(null);
+  const [fingerprintJobs, setFingerprintJobs] = useState<Record<string, FingerprintJob>>({});
+  const fingerprintJobsRef = useRef<Set<string>>(new Set());
   const [fingerprintBatch, setFingerprintBatch] = useState<FingerprintBatch | null>(null);
   const fingerprintBatchRef = useRef<{stop: boolean} | null>(null);
-  const [fingerprintError, setFingerprintError] = useState<{account: string; message: string} | null>(null);
+  const [fingerprintErrors, setFingerprintErrors] = useState<Record<string, string>>({});
   const busyRef = useRef('');
   const [notice, setNotice] = useState<Notice | null>(null);
   const [gateError, setGateError] = useState('');
@@ -672,26 +673,37 @@ function App() {
   }
 
   async function runFingerprintAccount(account: Account, model: string, effort: string): Promise<{result: {fingerprint: FingerprintRecord; snapshot: Snapshot} | null; error: string | null}> {
-    fingerprintJobRef.current = account.id;
-    setFingerprintJob({account: account.id, model, effort, cancelling: false});
-    setFingerprintError(null);
+    if (fingerprintJobsRef.current.has(account.id)) {
+      return {result: null, error: '此账号正在运行指纹测试，请稍候。'};
+    }
+    fingerprintJobsRef.current.add(account.id);
+    setFingerprintJobs(jobs => ({...jobs, [account.id]: {account: account.id, model, effort, cancelling: false}}));
+    setFingerprintErrors(errors => {
+      if (!(account.id in errors)) return errors;
+      const next = {...errors};
+      delete next[account.id];
+      return next;
+    });
     try {
       const result = await invoke<{fingerprint: FingerprintRecord; snapshot: Snapshot} | null>('run_fingerprint_test', {id: account.id, model, effort});
       return {result, error: null};
     } catch (reason) {
       const message = errText(reason);
-      if (fingerprintJobRef.current === account.id) setFingerprintError({account: account.id, message});
+      if (fingerprintJobsRef.current.has(account.id)) setFingerprintErrors(errors => ({...errors, [account.id]: message}));
       return {result: null, error: message};
     } finally {
-      if (fingerprintJobRef.current === account.id) {
-        fingerprintJobRef.current = null;
-        setFingerprintJob(null);
-      }
+      fingerprintJobsRef.current.delete(account.id);
+      setFingerprintJobs(jobs => {
+        if (!(account.id in jobs)) return jobs;
+        const next = {...jobs};
+        delete next[account.id];
+        return next;
+      });
     }
   }
 
   async function startFingerprint(account: Account, model: string, effort: string) {
-    if (fingerprintJobRef.current || fingerprintBatchRef.current) return;
+    if (fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
     const {result, error} = await runFingerprintAccount(account, model, effort);
     if (result) {
       applySnapshot(result.snapshot);
@@ -702,7 +714,7 @@ function App() {
   }
 
   async function startFingerprintBatch() {
-    if (fingerprintJobRef.current || fingerprintBatchRef.current) return;
+    if (fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
     const eligible = accounts.filter(row => row.linkProfile && !row.pendingDisconnect && !isManuallyUnavailable(row) && effectiveStatus(row, quotaNow).kind === 'available');
     const skipped = accounts.length - eligible.length;
     if (!eligible.length) {
@@ -713,29 +725,43 @@ function App() {
     let succeeded = 0;
     let failed = 0;
     let cancelled = 0;
-    setFingerprintBatch({total: eligible.length, done: 0, succeeded: 0, failed: 0, skipped, currentNumber: eligible[0].number, cancelling: false});
+    let done = 0;
+    let next = 0;
+    const running = new Set<string>();
+    const updateBatch = () => setFingerprintBatch(batch => batch ? {
+      ...batch, done, succeeded, failed, running: [...running],
+    } : batch);
+    setFingerprintBatch({total: eligible.length, done: 0, succeeded: 0, failed: 0, skipped, running: [], cancelling: false});
     try {
-      for (let index = 0; index < eligible.length; index++) {
-        if (fingerprintBatchRef.current.stop) break;
-        const account = eligible[index];
-        setFingerprintBatch(batch => batch ? {...batch, done: index, currentNumber: account.number, cancelling: false} : batch);
-        const {result, error} = await runFingerprintAccount(account, 'gpt-6.3-astra', 'low');
-        if (result) {
-          succeeded += 1;
-          applySnapshot(result.snapshot);
-        } else if (error) {
-          failed += 1;
-        } else {
-          cancelled += 1;
+      const workers = Array.from({length: Math.min(FINGERPRINT_BATCH_CONCURRENCY, eligible.length)}, async () => {
+        while (!fingerprintBatchRef.current?.stop) {
+          const account = eligible[next++];
+          if (!account) return;
+          running.add(account.number);
+          updateBatch();
+          try {
+            const {result, error} = await runFingerprintAccount(account, 'gpt-6.3-astra', 'low');
+            if (result) {
+              succeeded += 1;
+              applySnapshot(result.snapshot);
+            } else if (error) {
+              failed += 1;
+            } else {
+              cancelled += 1;
+            }
+          } finally {
+            running.delete(account.number);
+            done += 1;
+            updateBatch();
+          }
         }
-        setFingerprintBatch(batch => batch ? {...batch, done: index + 1, succeeded, failed} : batch);
-        if (fingerprintBatchRef.current.stop) break;
-        await new Promise(resolve => window.setTimeout(resolve, 80));
-      }
+      });
+      await Promise.all(workers);
     } finally {
       const stopped = fingerprintBatchRef.current?.stop ?? false;
       fingerprintBatchRef.current = null;
       setFingerprintBatch(null);
+      refreshSnapshot();
       setNotice({
         text: `${stopped ? '已取消批量指纹测试' : '批量指纹测试完成'}：成功 ${succeeded} 个，失败 ${failed} 个，取消 ${cancelled} 个${skipped ? `，跳过 ${skipped} 个未连接/停用/不可用账号` : ''}。`,
         error: failed > 0,
@@ -747,22 +773,27 @@ function App() {
     if (!fingerprintBatchRef.current || !fingerprintBatch) return;
     fingerprintBatchRef.current.stop = true;
     setFingerprintBatch(batch => batch ? {...batch, cancelling: true} : batch);
-    const current = fingerprintJobRef.current;
-    if (!current) return;
-    setFingerprintJob(job => job?.account === current ? {...job, cancelling: true} : job);
-    try {
-      await invoke<boolean>('cancel_fingerprint_test', {id: current});
-    } catch {}
+    const active = [...fingerprintJobsRef.current];
+    if (!active.length) return;
+    setFingerprintJobs(jobs => {
+      const next = {...jobs};
+      for (const id of active) {
+        if (next[id]) next[id] = {...next[id], cancelling: true};
+      }
+      return next;
+    });
+    await Promise.all(active.map(id => invoke<boolean>('cancel_fingerprint_test', {id}).catch(() => false)));
   }
 
   async function cancelFingerprint(accountId: string) {
-    if (!fingerprintJob || fingerprintJob.account !== accountId || fingerprintJob.cancelling) return;
-    setFingerprintJob(current => current?.account === accountId ? {...current, cancelling: true} : current);
+    const job = fingerprintJobs[accountId];
+    if (!job || job.cancelling) return;
+    setFingerprintJobs(jobs => jobs[accountId] ? {...jobs, [accountId]: {...jobs[accountId], cancelling: true}} : jobs);
     try {
       const accepted = await invoke<boolean>('cancel_fingerprint_test', {id: accountId});
-      if (!accepted) setFingerprintJob(current => current?.account === accountId && current.cancelling ? {...current, cancelling: false} : current);
+      if (!accepted) setFingerprintJobs(jobs => jobs[accountId]?.cancelling ? {...jobs, [accountId]: {...jobs[accountId], cancelling: false}} : jobs);
     } catch (reason) {
-      setFingerprintJob(current => current?.account === accountId && current.cancelling ? {...current, cancelling: false} : current);
+      setFingerprintJobs(jobs => jobs[accountId]?.cancelling ? {...jobs, [accountId]: {...jobs[accountId], cancelling: false}} : jobs);
       setNotice({text: errText(reason), error: true});
     }
   }
@@ -890,14 +921,14 @@ function App() {
       <main key={page} className="main-content" data-page={page}>
         {fingerprintBatch && <div className="fingerprint-batch-bar" role="status">
           <Fingerprint size={16}/>
-          <span>批量指纹测试 {fingerprintBatch.done}/{fingerprintBatch.total} · 当前 {fingerprintBatch.currentNumber ?? '准备中'} · 成功 {fingerprintBatch.succeeded} / 失败 {fingerprintBatch.failed}{fingerprintBatch.skipped ? ` · 跳过 ${fingerprintBatch.skipped}` : ''}</span>
+          <span>批量指纹测试 {fingerprintBatch.done}/{fingerprintBatch.total} · 运行中 {fingerprintBatch.running.length}{fingerprintBatch.running.length ? `（${fingerprintBatch.running.join('、')}）` : ''} · 成功 {fingerprintBatch.succeeded} / 失败 {fingerprintBatch.failed}{fingerprintBatch.skipped ? ` · 跳过 ${fingerprintBatch.skipped}` : ''}</span>
           <Button onClick={() => void cancelFingerprintBatch()} disabled={fingerprintBatch.cancelling}><X size={14}/>{fingerprintBatch.cancelling ? '正在取消…' : '取消批量测试'}</Button>
         </div>}
         {page === 'accounts' && <header className="page-header account-directory"><h1>账号枢纽</h1>
           <div className="page-actions"><Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
             <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
             <InboxButton/>
-            <Button onClick={() => void startFingerprintBatch()} disabled={!installReady || !batchReady || !!fingerprintJob || !!fingerprintBatch}>
+            <Button onClick={() => void startFingerprintBatch()} disabled={!installReady || !batchReady || Object.keys(fingerprintJobs).length > 0 || !!fingerprintBatch}>
               <Fingerprint size={16}/>{fingerprintBatch ? `批量指纹 ${fingerprintBatch.done}/${fingerprintBatch.total}` : '批量指纹测试'}
             </Button>
             {current.devices?.enabled&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
@@ -1051,7 +1082,9 @@ function App() {
       loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
       refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
-      fingerprintJob={fingerprintJob} fingerprintError={fingerprintError?.account === active.id ? fingerprintError.message : ''}
+      fingerprintJob={fingerprintJobs[active.id] ?? null}
+      fingerprintOtherBusy={Object.keys(fingerprintJobs).some(id => id !== active.id) || (!!fingerprintBatch && !fingerprintJobs[active.id])}
+      fingerprintError={fingerprintErrors[active.id] ?? ''}
       startFingerprint={(model, effort) => void startFingerprint(active, model, effort)}
       cancelFingerprint={() => void cancelFingerprint(active.id)}
       />}
