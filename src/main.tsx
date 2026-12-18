@@ -1009,10 +1009,10 @@ function App() {
                   onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
                 <AccountAvatar account={row}/>
                 <span className="table-id"><strong>{row.email}</strong><small>{page==='accounts'?<span className={"account-number "+(row.deviceName?"team-number":"personal-number")} title={labelOf(row)}>{labelOf(row)} {row.number}</span>:row.number}
+                  <span className="table-fingerprint"><FingerprintPill fingerprint={row.fingerprint}/></span>
                   <LocalLoginBadge account={row}/>
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
                   {row.tags[0] ? ' · ' + row.tags[0] : ''}</small>
-                  <span className="table-fingerprint"><FingerprintPill fingerprint={row.fingerprint}/></span>
                   </span></button></div></td>
               <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
               <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>

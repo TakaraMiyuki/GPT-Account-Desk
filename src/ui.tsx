@@ -64,10 +64,13 @@ export function FingerprintPill({fingerprint}: {fingerprint: Account['fingerprin
   if (!fingerprint) return <Pill tone="neutral" title="尚未运行模型指纹测试">指纹未测</Pill>;
   const stamp = formatDate(fingerprint.detectedAt, true);
   if (fingerprint.status === 'ok') {
-    const name = fingerprint.predictionName || fingerprint.prediction || '已评分';
+    const raw = fingerprint.prediction || fingerprint.predictionName || '';
+    const family = raw.split(/[\s-]+/).filter(Boolean).pop() || raw;
+    const label = family ? family.charAt(0).toUpperCase() + family.slice(1).toLowerCase() : (fingerprint.predictionName || '已评分');
     const percent = fingerprint.probability == null ? '' : ` ${(fingerprint.probability * 100).toFixed(1)}%`;
-    return <Pill tone="good" title={`模型指纹：${name}（${fingerprint.prediction || '—'}）${percent} · 有效样本 ${fingerprint.usedOutputs}/3 · 检测时间 ${stamp}`}>
-      {`指纹 ${name}${percent}`}
+    const tone = /astra/i.test(raw) ? 'purple' : /luna/i.test(raw) ? 'bad' : 'good';
+    return <Pill tone={tone} title={`模型指纹：${fingerprint.predictionName || label}（${fingerprint.prediction || '—'}）${percent} · 有效样本 ${fingerprint.usedOutputs}/3 · 检测时间 ${stamp}`}>
+      {`指纹 ${label}${percent}`}
     </Pill>;
   }
   if (fingerprint.status === 'overloaded' || fingerprint.status === 'timeout') {
