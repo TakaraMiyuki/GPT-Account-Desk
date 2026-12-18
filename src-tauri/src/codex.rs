@@ -94,8 +94,11 @@ fn identity_field(result: &Value, name: &str) -> RpcResult<Option<String>> {
 }
 
 fn workspace_field(result: &Value) -> RpcResult<Option<String>> {
-    let mut workspace =
-        identity_field(result, "workspaceId")?.or(identity_field(result, "accountId")?);
+    let routing = &result["workspaceRouting"];
+    let mut workspace = identity_field(result, "workspaceId")?
+        .or(identity_field(result, "accountId")?)
+        .or(identity_field(routing, "chatgptAccountId")?)
+        .or(identity_field(routing, "workspaceId")?);
     for list in [&result["workspaces"], &result["account"]["workspaces"]] {
         if list.is_null() {
             continue;
@@ -824,6 +827,13 @@ mod tests {
                 .flatten()
                 .as_deref(),
             Some("two")
+        );
+        assert_eq!(
+            workspace_field(&json!({"workspaceRouting":{"chatgptAccountId":"acct-one"}}))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("acct-one")
         );
         for (user, scope) in [
             (None, Some("one")),
