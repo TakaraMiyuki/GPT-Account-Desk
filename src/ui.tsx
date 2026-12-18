@@ -362,6 +362,11 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
   </Modal>;
 }
 
+const fingerprintModels = [
+  'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol',
+  'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-reserve',
+];
+const fingerprintEfforts = ['low', 'medium', 'high', 'xhigh', 'minimal', 'none'];
 function fingerprintStatusLabel(status: string) {
   if (status === 'ok') return '测试完成';
   if (status === 'overloaded') return '疑似满载，未收到有效回复';
@@ -378,17 +383,19 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
   return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
 }
 
-export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintError, cancelFingerprint}:
+export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
   {account: Account; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
-    cancelLogin: () => void; copyLoginLink: () => void; fingerprintJob: FingerprintJob | null; fingerprintError: string;
-    cancelFingerprint: () => void;}) {
+    cancelLogin: () => void; copyLoginLink: () => void; fingerprintJob: FingerprintJob | null; fingerprintOtherBusy: boolean; fingerprintError: string;
+    startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
   const [error, setError] = useState('');
+  const [fingerprintModel, setFingerprintModel] = useState(account.fingerprint?.model || 'gpt-6.3-astra');
+  const [fingerprintEffort, setFingerprintEffort] = useState(account.fingerprint?.effort || 'low');
   const fingerprint = account.fingerprint ?? null;
   const ownFingerprintJob = fingerprintJob?.account === account.id ? fingerprintJob : null;
   const fingerprintBusy = !!ownFingerprintJob;
@@ -515,12 +522,30 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
       </div>
       <div className="detail-section fingerprint-section">
         <h4><Fingerprint size={16}/> 模型指纹测试</h4>
-        <p className="connection-note">在账号枢纽左侧勾选账号后点击「批量指纹测试」发送；结果和检测时间会保存在账号详情中。</p>
-        {fingerprintBusy && <div className="fingerprint-controls">
-          <Button disabled={fingerprintCancelling} onClick={cancelFingerprint}><X size={15}/>取消测试</Button>
-        </div>}
+        <p className="connection-note">使用此账号的托管 Codex profile 调用 Dubias CLI；结果和检测时间会保存在账号详情中。</p>
+        <div className="fingerprint-controls">
+          <label className="field"><span>测试模型</span>
+            <select aria-label="指纹测试模型" disabled={fingerprintBusy} value={fingerprintModel} onChange={event => setFingerprintModel(event.target.value)}>
+              {!fingerprintModels.includes(fingerprintModel) && <option value={fingerprintModel}>{fingerprintModel}</option>}
+              {fingerprintModels.map(model => <option key={model} value={model}>{model}</option>)}
+            </select>
+          </label>
+          <label className="field"><span>推理强度</span>
+            <select aria-label="指纹测试推理强度" disabled={fingerprintBusy} value={fingerprintEffort} onChange={event => setFingerprintEffort(event.target.value)}>
+              {!fingerprintEfforts.includes(fingerprintEffort) && <option value={fingerprintEffort}>{fingerprintEffort}</option>}
+              {fingerprintEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+            </select>
+          </label>
+          {fingerprintBusy ? <Button disabled={fingerprintCancelling} onClick={cancelFingerprint}>
+            <X size={15}/>取消测试
+          </Button> : <Button kind="primary" disabled={busyAny || fingerprintOtherBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}>
+            <Fingerprint size={15}/>发送指纹测试
+          </Button>}
+          {fingerprint && !fingerprintBusy && <Button disabled={busyAny || fingerprintOtherBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}><RefreshCw size={15}/>重新测试</Button>}
+        </div>
+        {!account.linkProfile && <small>请先连接 Codex CLI 后再运行指纹测试。</small>}
         {fingerprintBusy && <p className="login-progress" role="status">{fingerprintCancelling ? '正在取消指纹测试…' : '正在通过 Dubias CLI 发送 3 个指纹挑战，最多约 4 分钟；超时或满载会返回疑似满载结果并保存。'}</p>}
-        {!fingerprint && !fingerprintBusy && <small>尚未进行指纹测试。</small>}
+        {fingerprintOtherBusy && <small>其他账号正在运行指纹测试，仅对应账号可取消。</small>}
         {fingerprintError && <p className="form-error" role="alert">{fingerprintError}</p>}
         {fingerprint && <div className="fingerprint-result">
           <div className="fingerprint-meta">
