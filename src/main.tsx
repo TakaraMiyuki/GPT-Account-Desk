@@ -2,12 +2,12 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
-  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
+  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
 import { FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, formatDate, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
+  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, fingerprintFilterKey, formatDate, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
@@ -32,7 +32,7 @@ import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from '
 import { DeviceDesk, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
-import { Brand, Button, ConnectionPill, Detail, Editor, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
+import { Brand, Button, ConnectionPill, Detail, Editor, FingerprintPill, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
 import './fluent.css';
 import './workspace.css';
@@ -57,7 +57,7 @@ function restoreDetailed(filters: SavedDetailedFilters | null): DetailedFilters 
   const {availabilities, plans, ...detail} = filters;
   const legacyPlans = plans?.flatMap(plan => plan === 'pro' ? ['pro', 'pro100', 'pro200', 'pro500']
     : plan === 'business' ? ['business', 'team'] : [plan]) ?? null;
-  return {...detail, planGroups: detail.planGroups ?? legacyPlans, statuses: detail.statuses ?? restoreStatuses(availabilities)};
+  return {...detail, planGroups: detail.planGroups ?? legacyPlans, statuses: detail.statuses ?? restoreStatuses(availabilities), fingerprints: detail.fingerprints ?? null};
 }
 
 function restoredFilters(filters: AccountFilters) {
@@ -76,6 +76,8 @@ const HistoryView = lazy(() => import('./health-view'));
 type Page = 'accounts' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
+type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
+const FINGERPRINT_BATCH_CONCURRENCY = 3;
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
@@ -146,6 +148,11 @@ function App() {
   const refreshingRef = useRef(false);
   const [privateWindow, setPrivateWindow] = useState(true);
   const [login, setLogin] = useState<PendingLogin | null>(null);
+  const [fingerprintJobs, setFingerprintJobs] = useState<Record<string, FingerprintJob>>({});
+  const fingerprintJobsRef = useRef<Set<string>>(new Set());
+  const [fingerprintBatch, setFingerprintBatch] = useState<FingerprintBatch | null>(null);
+  const fingerprintBatchRef = useRef<{stop: boolean} | null>(null);
+  const [fingerprintErrors, setFingerprintErrors] = useState<Record<string, string>>({});
   const busyRef = useRef('');
   const [notice, setNotice] = useState<Notice | null>(null);
   const [gateError, setGateError] = useState('');
@@ -493,6 +500,7 @@ function App() {
       if (detailed.rebinds && !detailed.rebinds.includes(row.rebind)) return false;
       if (detailed.tags && !(row.tags.length ? row.tags.some(tag => detailed.tags?.includes(tag)) : detailed.tags.includes(''))) return false;
       if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
+      if (detailed.fingerprints && !detailed.fingerprints.includes(fingerprintFilterKey(row.fingerprint))) return false;
       return !needle || [labelOf(row)+' '+row.number, row.email, row.previousEmail, row.notes, ...row.tags]
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
@@ -680,6 +688,124 @@ function App() {
     } catch (reason) { setNotice({text: errText(reason), error: true}); }
   }
 
+  async function runFingerprintAccount(account: Account, model: string, effort: string): Promise<{result: {fingerprint: FingerprintRecord; snapshot: Snapshot} | null; error: string | null}> {
+    if (fingerprintJobsRef.current.has(account.id)) {
+      return {result: null, error: '此账号正在运行指纹测试，请稍候。'};
+    }
+    fingerprintJobsRef.current.add(account.id);
+    setFingerprintJobs(jobs => ({...jobs, [account.id]: {account: account.id, model, effort, cancelling: false}}));
+    setFingerprintErrors(errors => {
+      if (!(account.id in errors)) return errors;
+      const next = {...errors};
+      delete next[account.id];
+      return next;
+    });
+    try {
+      const result = await invoke<{fingerprint: FingerprintRecord; snapshot: Snapshot} | null>('run_fingerprint_test', {id: account.id, model, effort});
+      return {result, error: null};
+    } catch (reason) {
+      const message = errText(reason);
+      if (fingerprintJobsRef.current.has(account.id)) setFingerprintErrors(errors => ({...errors, [account.id]: message}));
+      return {result: null, error: message};
+    } finally {
+      fingerprintJobsRef.current.delete(account.id);
+      setFingerprintJobs(jobs => {
+        if (!(account.id in jobs)) return jobs;
+        const next = {...jobs};
+        delete next[account.id];
+        return next;
+      });
+    }
+  }
+
+  async function startFingerprintBatch(selectedIds?: string[]) {
+    if (fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
+    const manual = !!selectedIds?.length;
+    const chosen = manual ? new Set(selectedIds) : null;
+    const pool = chosen ? accounts.filter(row => chosen.has(row.id)) : accounts;
+    const eligible = pool.filter(row => row.linkProfile && !row.pendingDisconnect && (manual || (!isManuallyUnavailable(row) && effectiveStatus(row, quotaNow).kind === 'available')));
+    const skipped = pool.length - eligible.length;
+    if (!eligible.length) {
+      setNotice({text: manual ? '所选账号没有可测试的（需已连接 Codex CLI 且非待断开）。' : '没有可批量测试的账号（需已连接 Codex CLI、未停用且当前 Codex 可用）。', error: true});
+      return;
+    }
+    fingerprintBatchRef.current = {stop: false};
+    let succeeded = 0;
+    let failed = 0;
+    let cancelled = 0;
+    let done = 0;
+    let next = 0;
+    const running = new Set<string>();
+    const updateBatch = () => setFingerprintBatch(batch => batch ? {
+      ...batch, done, succeeded, failed, running: [...running],
+    } : batch);
+    setFingerprintBatch({total: eligible.length, done: 0, succeeded: 0, failed: 0, skipped, running: [], cancelling: false});
+    try {
+      const workers = Array.from({length: Math.min(FINGERPRINT_BATCH_CONCURRENCY, eligible.length)}, async () => {
+        while (!fingerprintBatchRef.current?.stop) {
+          const account = eligible[next++];
+          if (!account) return;
+          running.add(account.number);
+          updateBatch();
+          try {
+            const {result, error} = await runFingerprintAccount(account, 'gpt-6.3-astra', 'low');
+            if (result) {
+              succeeded += 1;
+              applySnapshot(result.snapshot);
+            } else if (error) {
+              failed += 1;
+            } else {
+              cancelled += 1;
+            }
+          } finally {
+            running.delete(account.number);
+            done += 1;
+            updateBatch();
+          }
+        }
+      });
+      await Promise.all(workers);
+    } finally {
+      const stopped = fingerprintBatchRef.current?.stop ?? false;
+      fingerprintBatchRef.current = null;
+      setFingerprintBatch(null);
+      refreshSnapshot();
+      setNotice({
+        text: `${stopped ? '已取消批量指纹测试' : '批量指纹测试完成'}：成功 ${succeeded} 个，失败 ${failed} 个，取消 ${cancelled} 个${skipped ? `，跳过 ${skipped} 个${manual ? '未连接/待断开' : '未连接/停用/不可用'}账号` : ''}。`,
+        error: failed > 0,
+      });
+    }
+  }
+
+  async function cancelFingerprintBatch() {
+    if (!fingerprintBatchRef.current || !fingerprintBatch) return;
+    fingerprintBatchRef.current.stop = true;
+    setFingerprintBatch(batch => batch ? {...batch, cancelling: true} : batch);
+    const active = [...fingerprintJobsRef.current];
+    if (!active.length) return;
+    setFingerprintJobs(jobs => {
+      const next = {...jobs};
+      for (const id of active) {
+        if (next[id]) next[id] = {...next[id], cancelling: true};
+      }
+      return next;
+    });
+    await Promise.all(active.map(id => invoke<boolean>('cancel_fingerprint_test', {id}).catch(() => false)));
+  }
+
+  async function cancelFingerprint(accountId: string) {
+    const job = fingerprintJobs[accountId];
+    if (!job || job.cancelling) return;
+    setFingerprintJobs(jobs => jobs[accountId] ? {...jobs, [accountId]: {...jobs[accountId], cancelling: true}} : jobs);
+    try {
+      const accepted = await invoke<boolean>('cancel_fingerprint_test', {id: accountId});
+      if (!accepted) setFingerprintJobs(jobs => jobs[accountId]?.cancelling ? {...jobs, [accountId]: {...jobs[accountId], cancelling: false}} : jobs);
+    } catch (reason) {
+      setFingerprintJobs(jobs => jobs[accountId]?.cancelling ? {...jobs, [accountId]: {...jobs[accountId], cancelling: false}} : jobs);
+      setNotice({text: errText(reason), error: true});
+    }
+  }
+
   async function copyLoginLink() {
     if (!login) return;
     try {
@@ -781,6 +907,8 @@ function App() {
     {label: '付费套餐', count: countPaid, icon: KeyRound, tone: 'blue'},
     {label: '待复核', count: attention.length, icon: Hourglass, tone: 'gold', action: () => go('review')},
   ];
+  const batchReady = accounts.some(row => row.linkProfile && !row.pendingDisconnect && !isManuallyUnavailable(row) && effectiveStatus(row, quotaNow).kind === 'available');
+  const selectedBatchReady = accounts.some(row => selected.has(row.id) && row.linkProfile && !row.pendingDisconnect);
 
   return <LocalAccount.Provider value={localLogin.accountId}><NoticeContext.Provider value={alert}>{frame}<div className="shell">
     <header className="studio-bar">
@@ -803,10 +931,18 @@ function App() {
     <div className="workspace">
       {!desktop && <>{updateAction}</>}
       <main key={page} className="main-content" data-page={page}>
+        {fingerprintBatch && <div className="fingerprint-batch-bar" role="status">
+          <Fingerprint size={16}/>
+          <span>批量指纹测试 {fingerprintBatch.done}/{fingerprintBatch.total} · 运行中 {fingerprintBatch.running.length}{fingerprintBatch.running.length ? `（${fingerprintBatch.running.join('、')}）` : ''} · 成功 {fingerprintBatch.succeeded} / 失败 {fingerprintBatch.failed}{fingerprintBatch.skipped ? ` · 跳过 ${fingerprintBatch.skipped}` : ''}</span>
+          <Button onClick={() => void cancelFingerprintBatch()} disabled={fingerprintBatch.cancelling}><X size={14}/>{fingerprintBatch.cancelling ? '正在取消…' : '取消批量测试'}</Button>
+        </div>}
         {page === 'accounts' && <header className="page-header account-directory"><h1>账号枢纽</h1>
           <div className="page-actions"><Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
             <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
             <InboxButton/>
+            <Button onClick={() => void startFingerprintBatch(selected.size > 0 ? [...selected] : undefined)} disabled={!installReady || (selected.size > 0 ? !selectedBatchReady : !batchReady) || Object.keys(fingerprintJobs).length > 0 || !!fingerprintBatch}>
+              <Fingerprint size={16}/>{fingerprintBatch ? `批量指纹 ${fingerprintBatch.done}/${fingerprintBatch.total}` : selected.size > 0 ? `批量指纹测试（已选 ${selected.size}）` : '批量指纹测试'}
+            </Button>
             {current.devices?.enabled&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
           <section aria-label="账号概览" className="stats-grid">
           {stats.map(({label, count, icon: Icon, tone, action}) => {
@@ -879,6 +1015,7 @@ function App() {
                 </select><ChevronDown size={13}/></label>}
           </div>
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
+            <Button disabled={!installReady || !selectedBatchReady || Object.keys(fingerprintJobs).length > 0 || !!fingerprintBatch} onClick={() => void startFingerprintBatch([...selected])}><Fingerprint size={15}/> 批量测试指纹</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'frozen')}>冻结账号</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
@@ -917,9 +1054,10 @@ function App() {
                   onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
                 <AccountAvatar account={row}/>
                 <span className="table-id"><strong>{row.email}</strong><small>{page==='accounts'?<span className={"account-number "+(row.deviceName?"team-number":"personal-number")} title={labelOf(row)}>{labelOf(row)} {row.number}</span>:row.number}
+                  <span className="table-fingerprint"><FingerprintPill fingerprint={row.fingerprint}/></span>
                   <LocalLoginBadge account={row}/>
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
-                  {row.tags[0] ? ' · ' + row.tags[0] : ''}</small>
+                  {row.tags[0] && <span className="account-tag" title={row.tags.join('、')}>· {row.tags[0]}</span>}</small>
                   </span></button></div></td>
               <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
               <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
@@ -959,6 +1097,9 @@ function App() {
       loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
       refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
+      fingerprintJob={fingerprintJobs[active.id] ?? null}
+      fingerprintError={fingerprintErrors[active.id] ?? ''}
+      cancelFingerprint={() => void cancelFingerprint(active.id)}
       />}
     {showReminders && <Modal title="冻结到期提醒" close={()=>setShowReminders(false)} variant="freeze-dialog">
       <div className="modal-body">

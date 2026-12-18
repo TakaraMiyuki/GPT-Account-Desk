@@ -373,7 +373,7 @@ pub async fn install_update(
 
     let _codex = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "Codex 操作尚未完成，请稍后更新。")?;
     launch_helper(&executable, work.path())?;
     let _ = work.keep();

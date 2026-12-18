@@ -168,7 +168,11 @@ tbody tr:last-child td { border-bottom: none; }
 .avatar-unavailable { --plan-ink: #595959; --plan-fill: #e5e5e5; }
 .table-id { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
 .table-id strong { font-weight: 680; color: #26372e; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; }
-.table-id small { color: #687970; font-size: 10.5px; letter-spacing: .025em; overflow: hidden; text-overflow: ellipsis; }
+.table-id small { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; color: #687970; font-size: 10.5px; letter-spacing: .025em; line-height: 1.45; white-space: normal; overflow: visible; }
+.table-id small > * { flex: 0 0 auto; max-width: 100%; }
+.account-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table-fingerprint { display: inline-flex; align-items: center; vertical-align: middle; max-width: 100%; margin-left: 4px; }
+.table-fingerprint .pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; display: inline-flex; padding: 2px 5px; font-size: 9.5px; vertical-align: middle; }
 .pill { display: inline-flex; align-items: center; gap: 5px; border-radius: 6px; font-size: 10.5px; line-height: 1.2;
   font-weight: 700; padding: 4px 7px; white-space: nowrap; color: var(--plan-ink, inherit); background-color: var(--plan-fill, transparent); }
 .pill i, .plain-indicator i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
@@ -701,6 +705,30 @@ button.radar-day:hover, button.radar-day[aria-pressed="true"] { outline: 1px sol
 .value-score dl { margin: 7px 0 2px; font-size: 11px; color: var(--muted); }
 .value-score dl div { display: flex; justify-content: space-between; gap: 13px; }
 .value-score dd { margin: 0; font-variant-numeric: tabular-nums; }
+.fingerprint-section .connection-note strong { color: var(--ink); }
+.fingerprint-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 8px; }
+.fingerprint-batch-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); color: var(--ink); font-size: 13px; }
+.fingerprint-batch-bar > span { flex: 1; }
+.fingerprint-history { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; font-size: 11px; color: var(--muted); }
+.fingerprint-history summary { cursor: pointer; font-weight: 650; color: var(--ink); }
+.fingerprint-history ol { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; max-height: 190px; overflow: auto; }
+.fingerprint-history li { display: grid; gap: 2px; padding: 6px 8px; border-radius: 7px; background: color-mix(in srgb, var(--ink) 3%, transparent); }
+.fingerprint-history li span { color: var(--muted); }
+.fingerprint-history li small { color: var(--ink); font-size: 11px; }
+.fingerprint-controls .field { display: grid; gap: 3px; min-width: 150px; }
+.fingerprint-controls .field span { color: var(--muted); font-size: 11px; }
+.fingerprint-controls select { min-height: 36px; border: 1px solid var(--edge); border-radius: 8px; padding: 0 8px; color: var(--ink); background: var(--paper); }
+.fingerprint-result { display: grid; gap: 10px; margin-top: 10px; padding: 11px; border: 1px solid var(--edge); border-radius: 10px; background: var(--paper); }
+.fingerprint-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; color: var(--muted); font-size: 11px; }
+.fingerprint-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.fingerprint-summary div { display: grid; gap: 2px; min-width: 0; }
+.fingerprint-summary span { color: var(--muted); font-size: 11px; }
+.fingerprint-summary strong { font-size: 13px; overflow-wrap: anywhere; }
+.fingerprint-candidates { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.fingerprint-candidates li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 5px 0; border-top: 1px solid var(--edge); }
+.fingerprint-candidates span { font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.fingerprint-candidates small { color: var(--muted); font-size: 11px; text-align: right; overflow-wrap: anywhere; }
+@media (max-width: 560px) { .fingerprint-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 @media (forced-colors: active) {
   .nav-list .nav-active { border-color: Highlight; }
