@@ -713,12 +713,15 @@ function App() {
     }
   }
 
-  async function startFingerprintBatch() {
+  async function startFingerprintBatch(selectedIds?: string[]) {
     if (fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
-    const eligible = accounts.filter(row => row.linkProfile && !row.pendingDisconnect && !isManuallyUnavailable(row) && effectiveStatus(row, quotaNow).kind === 'available');
-    const skipped = accounts.length - eligible.length;
+    const manual = !!selectedIds?.length;
+    const chosen = manual ? new Set(selectedIds) : null;
+    const pool = chosen ? accounts.filter(row => chosen.has(row.id)) : accounts;
+    const eligible = pool.filter(row => row.linkProfile && !row.pendingDisconnect && (manual || (!isManuallyUnavailable(row) && effectiveStatus(row, quotaNow).kind === 'available')));
+    const skipped = pool.length - eligible.length;
     if (!eligible.length) {
-      setNotice({text: '没有可批量测试的账号（需已连接 Codex CLI、未停用且当前 Codex 可用）。', error: true});
+      setNotice({text: manual ? '所选账号没有可测试的（需已连接 Codex CLI 且非待断开）。' : '没有可批量测试的账号（需已连接 Codex CLI、未停用且当前 Codex 可用）。', error: true});
       return;
     }
     fingerprintBatchRef.current = {stop: false};
@@ -763,7 +766,7 @@ function App() {
       setFingerprintBatch(null);
       refreshSnapshot();
       setNotice({
-        text: `${stopped ? '已取消批量指纹测试' : '批量指纹测试完成'}：成功 ${succeeded} 个，失败 ${failed} 个，取消 ${cancelled} 个${skipped ? `，跳过 ${skipped} 个未连接/停用/不可用账号` : ''}。`,
+        text: `${stopped ? '已取消批量指纹测试' : '批量指纹测试完成'}：成功 ${succeeded} 个，失败 ${failed} 个，取消 ${cancelled} 个${skipped ? `，跳过 ${skipped} 个${manual ? '未连接/待断开' : '未连接/停用/不可用'}账号` : ''}。`,
         error: failed > 0,
       });
     }
@@ -900,6 +903,7 @@ function App() {
     {label: '待复核', count: attention.length, icon: Hourglass, tone: 'gold', action: () => go('review')},
   ];
   const batchReady = accounts.some(row => row.linkProfile && !row.pendingDisconnect && !isManuallyUnavailable(row) && effectiveStatus(row, quotaNow).kind === 'available');
+  const selectedBatchReady = accounts.some(row => selected.has(row.id) && row.linkProfile && !row.pendingDisconnect);
 
   return <LocalAccount.Provider value={localLogin.accountId}><NoticeContext.Provider value={alert}>{frame}<div className="shell">
     <header className="studio-bar">
@@ -928,8 +932,8 @@ function App() {
           <div className="page-actions"><Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
             <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
             <InboxButton/>
-            <Button onClick={() => void startFingerprintBatch()} disabled={!installReady || !batchReady || Object.keys(fingerprintJobs).length > 0 || !!fingerprintBatch}>
-              <Fingerprint size={16}/>{fingerprintBatch ? `批量指纹 ${fingerprintBatch.done}/${fingerprintBatch.total}` : '批量指纹测试'}
+            <Button onClick={() => void startFingerprintBatch(selected.size > 0 ? [...selected] : undefined)} disabled={!installReady || (selected.size > 0 ? !selectedBatchReady : !batchReady) || Object.keys(fingerprintJobs).length > 0 || !!fingerprintBatch}>
+              <Fingerprint size={16}/>{fingerprintBatch ? `批量指纹 ${fingerprintBatch.done}/${fingerprintBatch.total}` : selected.size > 0 ? `批量指纹测试（已选 ${selected.size}）` : '批量指纹测试'}
             </Button>
             {current.devices?.enabled&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
           <section aria-label="账号概览" className="stats-grid">
@@ -1003,6 +1007,7 @@ function App() {
                 </select><ChevronDown size={13}/></label>}
           </div>
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
+            <Button disabled={!installReady || !selectedBatchReady || Object.keys(fingerprintJobs).length > 0 || !!fingerprintBatch} onClick={() => void startFingerprintBatch([...selected])}><Fingerprint size={15}/> 批量测试指纹</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unchecked')}>标记待核验</Button>

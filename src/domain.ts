@@ -268,9 +268,10 @@ export interface Account {
   linkProfile: string | null;
   pendingDisconnect?: string | null;
   fingerprint?: FingerprintRecord | null;
+  fingerprintHistory?: FingerprintRecord[] | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint' | 'fingerprintHistory'> & {
   id: string | null;
   password?: string;
   totp?: string;

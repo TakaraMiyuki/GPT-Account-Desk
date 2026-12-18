@@ -139,6 +139,8 @@ pub struct Account {
     pub desktop_windows: Vec<(u64, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<crate::fingerprint::FingerprintRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fingerprint_history: Vec<crate::fingerprint::FingerprintRecord>,
 }
 
 impl Availability {
@@ -303,6 +305,7 @@ pub struct AccountView<'a> {
     pub quota_history: &'a [crate::quota::QuotaSample],
     pub quota_consumption: Option<crate::quota::QuotaConsumption>,
     pub fingerprint: Option<&'a crate::fingerprint::FingerprintRecord>,
+    pub fingerprint_history: &'a [crate::fingerprint::FingerprintRecord],
 }
 
 impl Account {
@@ -403,6 +406,7 @@ impl Account {
                 .map_or(&[], |link| link.quota_history.as_slice()),
             quota_consumption: self.tracked_quota(),
             fingerprint: self.fingerprint.as_ref(),
+            fingerprint_history: self.fingerprint_history.as_slice(),
         }
     }
 }
@@ -634,6 +638,9 @@ impl AccountInput {
             totp,
             link: existing.and_then(|e| e.link.clone()),
             fingerprint: existing.and_then(|e| e.fingerprint.clone()),
+            fingerprint_history: existing
+                .map(|e| e.fingerprint_history.clone())
+                .unwrap_or_default(),
         })
     }
 }

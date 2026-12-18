@@ -10,7 +10,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage,
-  desktopSwitchBlock, FingerprintJob, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
+  desktopSwitchBlock, FingerprintJob, FingerprintRecord, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
 import { AccountDeck } from './access-pass';
@@ -319,6 +319,15 @@ function fingerprintStatusLabel(status: string) {
   if (status === 'timeout') return '测试超时，未收到有效回复';
   return '测试失败，未收到有效回复';
 }
+function fingerprintRecordSummary(record: FingerprintRecord) {
+  if (record.status === 'ok') {
+    const name = record.predictionName || record.prediction || '已评分';
+    const percent = record.probability == null ? '' : ` · ${(record.probability * 100).toFixed(1)}%`;
+    return `${name}${percent}${record.usedOutputs < 3 ? ` · ${record.usedOutputs}/3 样本` : ''}`;
+  }
+  const label = record.status === 'overloaded' ? '疑似满载' : record.status === 'timeout' ? '超时' : '失败';
+  return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
+}
 
 export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
   {account: Account; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
@@ -505,6 +514,15 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
             {fingerprint.reason && <small>{fingerprint.reason}</small>}
           </> : <p className="form-error" role="alert">{fingerprintStatusLabel(fingerprint.status)}{fingerprint.reason ? `：${fingerprint.reason}` : ''}</p>}
         </div>}
+        {(account.fingerprintHistory?.length ?? 0) > 0 && <details className="fingerprint-history">
+          <summary>历史指纹日志（共 {account.fingerprintHistory!.length} 次）</summary>
+          <ol>
+            {[...account.fingerprintHistory!].reverse().map((record, index) => <li key={`${record.detectedAt}-${index}`}>
+              <span>{formatDate(record.detectedAt, true)} · {record.model} · {record.effort}</span>
+              <small>{fingerprintRecordSummary(record)}</small>
+            </li>)}
+          </ol>
+        </details>}
       </div>
       <ResetCard account={account} now={quotaNow}/>
       <div className="detail-section"><h4><ArchiveRestore size={15}/> 复核与备注</h4>

@@ -57,7 +57,7 @@ impl Drop for FingerprintJobGuard<'_> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FingerprintCandidate {
     pub model: String,
@@ -66,7 +66,7 @@ pub struct FingerprintCandidate {
     pub score: Option<f64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FingerprintRecord {
     pub model: String,
@@ -427,6 +427,18 @@ fn save_record(
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, id)?;
+    let mut history = row.fingerprint_history.clone();
+    if let Some(previous) = row.fingerprint.clone() {
+        if history.last() != Some(&previous) {
+            history.push(previous);
+        }
+    }
+    history.push(record.clone());
+    if history.len() > 50 {
+        let excess = history.len() - 50;
+        history.drain(0..excess);
+    }
+    row.fingerprint_history = history;
     row.fingerprint = Some(record.clone());
     vault.commit(&state.path, book)?;
     vault.activity();
