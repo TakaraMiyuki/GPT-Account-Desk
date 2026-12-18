@@ -67,12 +67,20 @@ pub enum Request {
     Pair {
         ticket: String,
         wrapped: String,
+        #[serde(default)]
+        primary: bool,
         end: Option<i64>,
     },
     Cancel,
     Leave,
+    Suspend {
+        id: String,
+        suspended: bool,
+    },
     Access {
         id: String,
+        #[serde(default)]
+        primary: bool,
         end: Option<i64>,
     },
     Claim {
@@ -167,22 +175,16 @@ pub async fn handle(
                 (id, label(name)?, true, None)
             }
             Request::Join { ticket, name } if proof(ticket) => {
-                let (id, box_,end): (String, String, Option<i64>) = sqlx::query_as(
-                    "SELECT id,wrapped,invitation_end FROM device_books WHERE ticket=? AND expires>? AND (invitation_end IS NULL OR invitation_end>?)",
-                )
-                .bind(hash_token(&state.pepper, ticket)).bind(now)
-                .bind(now)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(ApiError::forbidden)?;
-                sqlx::query(
-                    "UPDATE device_books SET ticket=NULL,wrapped=NULL,expires=NULL,invitation_end=NULL WHERE id=?",
-                )
-                .bind(&id)
-                .execute(&mut *tx)
-                .await?;
+                let hash = hash_token(&state.pepper, ticket);
+                let (id, box_,end,primary): (String,String,Option<i64>,bool)=sqlx::query_as(
+                    "SELECT d.book,i.wrapped,i.deadline,i.principal FROM book_invitations i JOIN book_devices d ON d.id=i.issuer WHERE d.principal=1 AND i.ticket=? AND i.expires>? AND (i.deadline IS NULL OR i.deadline>?)"
+                ).bind(&hash).bind(now).bind(now).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::forbidden)?;
+                sqlx::query("DELETE FROM book_invitations WHERE ticket=?")
+                    .bind(hash)
+                    .execute(&mut *tx)
+                    .await?;
                 wrapped = Some(box_);
-                (id, label(name)?, false, end)
+                (id, label(name)?, primary, end)
             }
             _ => return Err(ApiError::unauthorized()),
         };
@@ -202,15 +204,23 @@ pub async fn handle(
         }
         (device, book, primary)
     };
-    let deadline: Option<i64> = sqlx::query_scalar("SELECT deadline FROM book_devices WHERE id=?")
-        .bind(&device)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (deadline, suspended): (Option<i64>, bool) =
+        sqlx::query_as("SELECT deadline,suspended FROM book_devices WHERE id=?")
+            .bind(&device)
+            .fetch_one(&mut *tx)
+            .await?;
     if deadline.is_some_and(|e| e <= now) {
         return Err(ApiError::new(
             axum::http::StatusCode::GONE,
             "expired",
             "临时设备合同已到期。",
+        ));
+    }
+    if suspended && !matches!(action, Request::Leave) {
+        return Err(ApiError::new(
+            axum::http::StatusCode::LOCKED,
+            "suspended",
+            "团队库访问已冻结。",
         ));
     }
     let (index, raw): (Option<String>, String) =
@@ -233,35 +243,35 @@ pub async fn handle(
             ticket,
             wrapped,
             end,
-        } if principal && proof(&ticket) => {
+            primary,
+        } if principal && proof(&ticket) && !(primary && end.is_some()) => {
             check_end(end, now)?;
             envelope(&wrapped, 512)?;
-            sqlx::query(
-                "UPDATE device_books SET ticket=?,wrapped=?,expires=?,invitation_end=? WHERE id=?",
-            )
-            .bind(hash_token(&state.pepper, &ticket))
-            .bind(wrapped)
-            .bind(now + 300)
-            .bind(end)
-            .bind(&book)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query("INSERT INTO book_invitations(issuer,ticket,wrapped,expires,deadline,principal) VALUES(?,?,?,?,?,?) ON CONFLICT(issuer) DO UPDATE SET ticket=excluded.ticket,wrapped=excluded.wrapped,expires=excluded.expires,deadline=excluded.deadline,principal=excluded.principal")
+                .bind(&device).bind(hash_token(&state.pepper,&ticket)).bind(wrapped).bind(now+300).bind(end).bind(primary)
+                .execute(&mut *tx).await?;
         }
         Request::Cancel if principal => {
-            sqlx::query("UPDATE device_books SET ticket=NULL,wrapped=NULL,expires=NULL,invitation_end=NULL WHERE id=?")
-                .bind(&book)
-                .execute(&mut *tx)
-                .await?;
-        }
-        Request::Leave if !principal => {
-            sqlx::query("DELETE FROM book_devices WHERE book=? AND id=? AND principal=0")
-                .bind(&book)
+            sqlx::query("DELETE FROM book_invitations WHERE issuer=?")
                 .bind(&device)
                 .execute(&mut *tx)
                 .await?;
-            // No book data is returned once this device has given up access.
+        }
+        Request::Leave => {
+            let deleted=sqlx::query("DELETE FROM book_devices WHERE book=? AND id=? AND (principal=0 OR EXISTS(SELECT 1 FROM book_devices WHERE book=? AND principal=1 AND id<>?))")
+                .bind(&book).bind(&device).bind(&book).bind(&device).execute(&mut *tx).await?;
+            if deleted.rows_affected() != 1 {
+                return Err(ApiError::forbidden());
+            }
             tx.commit().await?;
             return Ok(Json(json!({"left":true})));
+        }
+        Request::Suspend { id, suspended } if deadline.is_none() => {
+            let changed=sqlx::query("UPDATE book_devices SET suspended=? WHERE book=? AND id=? AND principal=0 AND deadline>?")
+                .bind(suspended).bind(&book).bind(id).bind(now).execute(&mut *tx).await?;
+            if changed.rows_affected() != 1 {
+                return Err(ApiError::forbidden());
+            }
         }
         Request::Remove { id } if principal => {
             let deleted =
@@ -286,10 +296,10 @@ pub async fn handle(
                 return Err(ApiError::conflict("设备名称已存在。"));
             }
         }
-        Request::Access { id, end } if principal => {
+        Request::Access { id, end, primary } if principal && !(primary && end.is_some()) => {
             check_end(end, now)?;
-            let changed=sqlx::query("UPDATE book_devices SET deadline=? WHERE book=? AND id=? AND principal=0 AND (deadline IS NULL OR deadline>?)")
-            .bind(end).bind(&book).bind(id).bind(now).execute(&mut *tx).await?;
+            let changed=sqlx::query("UPDATE book_devices SET deadline=?,principal=? WHERE book=? AND id=? AND principal=0 AND suspended=0 AND (deadline IS NULL OR deadline>?)")
+            .bind(end).bind(primary).bind(&book).bind(id).bind(now).execute(&mut *tx).await?;
             if changed.rows_affected() != 1 {
                 return Err(ApiError::forbidden());
             }
@@ -522,10 +532,10 @@ pub async fn handle(
         .bind(now - 30)
         .execute(&mut *tx)
         .await?;
-    let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN version!=? AND version>0 THEN payload END,changed,expires FROM device_books WHERE id=?")
-        .bind(known).bind(&book).fetch_one(&mut *tx).await?;
-    let devices=sqlx::query("SELECT id,label,principal,seen,deadline,joined,badge,performance FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,label")
-        .bind(&book).bind(now).fetch_all(&mut *tx).await?.iter().map(|r|json!({"performance":r.get::<Option<String>,_>("performance"),"end":r.get::<Option<i64>,_>("deadline"),"badge":r.get::<i64,_>("badge"),"joined":r.get::<i64,_>("joined"),"id":r.get::<String,_>("id"),"name":r.get::<String,_>("label"),"primary":r.get::<bool,_>("principal"),"seen":r.get::<i64,_>("seen")})).collect::<Vec<_>>();
+    let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN version!=? AND version>0 THEN payload END,changed,(SELECT expires FROM book_invitations WHERE issuer=?) FROM device_books WHERE id=?")
+        .bind(known).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
+    let devices=sqlx::query("SELECT id,label,principal,seen,deadline,joined,badge,performance,suspended FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,badge")
+        .bind(&book).bind(now).fetch_all(&mut *tx).await?.iter().map(|r|json!({"suspended":r.get::<bool,_>("suspended"),"performance":r.get::<Option<String>,_>("performance"),"end":r.get::<Option<i64>,_>("deadline"),"badge":r.get::<i64,_>("badge"),"joined":r.get::<i64,_>("joined"),"id":r.get::<String,_>("id"),"name":r.get::<String,_>("label"),"primary":r.get::<bool,_>("principal"),"seen":r.get::<i64,_>("seen")})).collect::<Vec<_>>();
     let active = |id: &str| devices.iter().any(|d| d["id"] == id);
     let primary_id = devices
         .iter()
@@ -555,7 +565,7 @@ pub async fn handle(
     }
     tx.commit().await?;
     Ok(Json(
-        json!({"protocol":2,"devicePass":true,"retainManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        json!({"protocol":2,"deviceAccess":true,"devicePass":true,"retainManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }

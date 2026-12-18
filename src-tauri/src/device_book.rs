@@ -51,9 +51,29 @@ impl Portable {
     fn local(a: &Account, device: Uuid, old: Option<&Self>) -> Self {
         let mut info = a.info.clone();
         info.tracked_quota = None;
-        let reading = old
+        let mut reading = old
             .filter(|r| r.info.email.eq_ignore_ascii_case(&info.email))
             .and_then(|r| r.reading.clone());
+        if a.is_manually_unavailable() {
+            reading = None;
+        } else if let Some(obs) = a.observation().filter(|o| {
+            matches!(o.state, crate::model::ConnectionState::Connected)
+                && !o.identity_unverified
+                && o.user_id.is_some()
+                && o.email
+                    .as_ref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(&info.email))
+        }) {
+            if let (Some(at), Some(quota)) = (obs.online_verified_at, obs.quota.as_ref()) {
+                if reading.as_ref().is_none_or(|r| at > r.at) {
+                    reading = Some(Reading {
+                        device,
+                        at,
+                        quota: quota.clone(),
+                    });
+                }
+            }
+        }
         Self {
             info,
             password: a.password.clone(),
@@ -87,6 +107,8 @@ struct Machine {
     primary: bool,
     seen: u64,
     #[serde(default)]
+    suspended: bool,
+    #[serde(default)]
     badge: u64,
     #[serde(default)]
     performance: Option<String>,
@@ -119,6 +141,8 @@ struct Local {
     device_pass: bool,
     #[serde(default, rename = "retainManager")]
     retain_manager: bool,
+    #[serde(default, rename = "deviceAccess")]
+    device_access: bool,
     #[serde(default)]
     journal: Option<([u8; 32], Box<Local>)>,
     server: String,
@@ -142,6 +166,9 @@ struct Local {
     receiving: HashSet<Uuid>,
     #[serde(default)]
     leaving: bool,
+    // Kept in the encrypted pairing file while the server refuses team access.
+    #[serde(default)]
+    parked: Option<Vec<Account>>,
     #[serde(default)]
     claims: Value,
     pending: BTreeMap<Uuid, (String, Reading)>,
@@ -240,6 +267,10 @@ impl Local {
         serde_json::from_slice(&data).ok()
     }
     fn view(&self) -> Value {
+        if self.parked.is_some() {
+            let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"primary":false,"suspended":true})).collect();
+            return json!({"protocol":self.protocol,"deviceAccess":true,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"accounts":{}});
+        }
         let devices: Vec<_> = self
             .devices
             .iter()
@@ -264,21 +295,23 @@ impl Local {
                 "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
-        json!({"protocol":self.protocol,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"devicePass":self.device_pass,
+        json!({"protocol":self.protocol,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
     fn update(&mut self, res: &Response) -> Result<()> {
         if res.book != self.book
             || res.device != self.device
-            || res.primary != self.primary
+            || (self.primary && !res.primary)
             || res.version < self.version
             || !res
                 .devices
                 .iter()
-                .any(|d| d.id == self.device && d.primary == self.primary)
+                .any(|d| d.id == self.device && d.primary == res.primary)
         {
             return Err(BAD.into());
         }
+        self.primary = res.primary;
+        self.device_access = res.device_access;
         self.protocol = res.protocol;
         self.device_pass = res.device_pass;
         self.retain_manager = res.retain_manager;
@@ -342,6 +375,9 @@ pub fn summary(v: &Vault, p: &Path) -> Value {
     match load(v, p) {
         Ok(Some(s)) => {
             let mut view = s.view();
+            if s.parked.is_some() {
+                return view;
+            }
             for (id, r) in &s.base {
                 let group = s.group(r);
                 if let Some(i) = s.intents.get(&group) {
@@ -421,6 +457,8 @@ struct Response {
     device_pass: bool,
     #[serde(default, rename = "retainManager")]
     retain_manager: bool,
+    #[serde(default, rename = "deviceAccess")]
+    device_access: bool,
     registry: Option<Registry>,
     claims: Value,
     book: Uuid,
@@ -444,6 +482,15 @@ async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
     match res.status().as_u16() {
         200 => {}
         410 => return Err(EXPIRED.into()),
+        423 if res.content_length().is_some_and(|n| n <= 4096) => {
+            let body = res.bytes().await.map_err(|_| OFFLINE)?;
+            if serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|b| b["error"]["code"] == "suspended")
+            {
+                return Err(SUSPENDED.into());
+            }
+            return Err(OFFLINE.into());
+        }
         401 => {
             // A reverse proxy sign-in page is not evidence of revocation.
             if res.content_length().is_some_and(|n| n <= 4096) {
@@ -569,6 +616,16 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
                 mine.info.number
             ));
         }
+        if edited
+            && changed
+            && other.info.availability.blocked()
+            && !mine.info.availability.blocked()
+        {
+            row.info.availability = other.info.availability;
+            row.info.freeze_until = other.info.freeze_until;
+            row.info.unavailable_since = other.info.unavailable_since;
+            row.info.review_confirmed = false;
+        }
         row.origin = other.origin;
         row.activity = other.activity.clone();
         row.reading = [mine, other]
@@ -588,6 +645,9 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
         }) {
             r.reading = Some(reading.clone());
         }
+    }
+    for r in out.values_mut().filter(|r| r.info.availability.blocked()) {
+        r.reading = None;
     }
     number(&mut out, remote);
     Ok(out)
@@ -793,16 +853,22 @@ fn fold_local(
 fn protected(a: &Account) -> bool {
     a.owner.is_some() || a.link.is_some() || a.desktop.is_some() || !a.desktop_windows.is_empty()
 }
-fn apply(
-    v: &mut Vault,
-    state: &AppState,
-    s: &mut Local,
-    merged: &Rows,
-    local: &Rows,
-    hidden: &HashSet<Uuid>,
+struct SyncResult {
+    merged: Rows,
+    local: Rows,
+    hidden: HashSet<Uuid>,
     version: i64,
     conflicts: Vec<Account>,
-) -> Result<()> {
+}
+
+fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> Result<()> {
+    let SyncResult {
+        merged,
+        local,
+        hidden,
+        version,
+        conflicts,
+    } = result;
     let mut book = v.book.clone();
     let mut changed = false;
     let mut cancel = vec![];
@@ -854,7 +920,7 @@ fn apply(
     // A previous receive may have committed the vault before its final sync
     // state. Replaying it must not append the same ID twice.
     let present: HashSet<_> = book.accounts.iter().map(|a| a.info.id).collect();
-    for (id, r) in merged {
+    for (id, r) in &merged {
         if !present.contains(id) && !s.private_collisions.contains(id) {
             book.accounts.push(r.materialize());
             changed = true;
@@ -900,7 +966,7 @@ fn apply(
             }
         }
     }
-    s.base = merged.clone();
+    s.base = merged;
     s.version = version;
     s.receiving.clear();
     s.pending.clear();
@@ -918,22 +984,21 @@ fn apply(
     store(v, &state.path, s)
 }
 pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
-    if let Some(s) = load(v, path)? {
-        if s.shared(&a.info.id)
-            && !s.base[&a.info.id]
-                .info
-                .email
-                .eq_ignore_ascii_case(&a.info.email)
-        {
-            if !s.can_manage(a.info.id)
-                || s.manager(&s.base[&a.info.id]) != s.device
-                || s.base
-                    .values()
-                    .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email))
-            {
-                return Err("改绑前请确认管理权，并先处理团队中的同名账号。".into());
-            }
-        }
+    let Some(s) = load(v, path)? else {
+        return Ok(());
+    };
+    if !s.shared(&a.info.id) {
+        return Ok(());
+    }
+    let previous = &s.base[&a.info.id];
+    if !previous.info.email.eq_ignore_ascii_case(&a.info.email)
+        && (!s.can_manage(a.info.id)
+            || s.manager(previous) != s.device
+            || s.base
+                .values()
+                .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email)))
+    {
+        return Err("改绑前请确认管理权，并先处理团队中的同名账号。".into());
     }
     Ok(())
 }
@@ -1007,6 +1072,9 @@ fn remember_local(s: &mut Local, accounts: &[Account]) {
 }
 fn personal_book(s: &Local, original: &crate::model::Book) -> crate::model::Book {
     let mut book = original.clone();
+    if let Some(parked) = &s.parked {
+        book.accounts.extend(parked.iter().cloned());
+    }
     let owned = s.owned.as_ref().expect("membership was initialized");
     book.accounts.retain(|a| owned.contains_key(&a.info.id));
     for (id, original) in &s.saved {
@@ -1080,8 +1148,55 @@ pub fn notify_disconnect(app: &tauri::AppHandle, message: &str) {
 pub fn ended(message: &str) -> bool {
     matches!(message, EXPIRED | REMOVED | LEFT)
 }
+const SUSPENDED: &str = "团队库访问已冻结，配对仍然保留。";
+fn park(state: &AppState, g: u64, s: &mut Local, suspend: bool) -> Result<()> {
+    if suspend == s.parked.is_some() {
+        return Ok(());
+    }
+    // Journal removing/restoring rows together with the membership state. No
+    // missing team row can be interpreted as a deletion on the next pull.
+    unlocked(state, g, |v| {
+        let mut prev = load(v, &state.path)?.ok_or(BAD)?;
+        let mut book = v.book.clone();
+        if suspend {
+            let mut rows = Vec::new();
+            book.accounts.retain(|a| {
+                if s.shared(&a.info.id) {
+                    rows.push(a.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            s.parked = Some(rows);
+        } else if let Some(rows) = s.parked.take() {
+            if rows
+                .iter()
+                .any(|r| book.accounts.iter().any(|a| a.info.id == r.info.id))
+            {
+                return Err(CHANGED.into());
+            }
+            book.accounts.extend(rows);
+        }
+        prev.journal = Some((digest(&book.accounts)?, Box::new(s.clone())));
+        store(v, &state.path, &prev)?;
+        v.commit(&state.path, book)?;
+        store(v, &state.path, s)
+    })?;
+    if suspend {
+        state.cancel_active_login(None);
+        state.clear_clipboard(None);
+    }
+    state.clear_usage_cache();
+    Ok(())
+}
 fn expire_on_error<T>(state: &AppState, g: u64, s: &mut Local, result: Result<T>) -> Result<T> {
     if let Err(reason) = &result {
+        if reason == SUSPENDED {
+            // Use the committed membership, even if a push raced a suspension.
+            let mut current = unlocked(state, g, |v| load(v, &state.path))?.ok_or(BAD)?;
+            park(state, g, &mut current, true)?;
+        }
         if !s.primary
             && (reason == REMOVED
                 || reason == EXPIRED
@@ -1123,7 +1238,7 @@ async fn sync_inner(
     resolve: Option<&Resolve>,
 ) -> Result<()> {
     let mut pull = json!({"op":"sync","version":s.version});
-    if s.device_pass {
+    if s.device_pass && s.parked.is_none() {
         let ledger = state
             .usage_cache
             .lock()
@@ -1172,6 +1287,9 @@ async fn sync_inner(
     let mut remote = remap(wire_remote, &inverse)?;
     if resolve.is_some() && s.version != res.version {
         return Err(CHANGED.into());
+    }
+    if s.parked.is_some() {
+        park(state, g, s, false)?;
     }
     let (mut local, protected_ids, initial, candidate) = unlocked(state, g, |v| {
         let mut emails: HashSet<_> = remote
@@ -1402,11 +1520,13 @@ async fn sync_inner(
             v,
             state,
             s,
-            &merged,
-            &original,
-            &hidden,
-            res.version,
-            conflicts,
+            SyncResult {
+                merged,
+                local: original,
+                hidden,
+                version: res.version,
+                conflicts,
+            },
         )
     })
 }
@@ -1421,13 +1541,19 @@ pub async fn report(state: &AppState, g: u64, id: Uuid, quota: Quota) -> Result<
             return Ok(None);
         }
         let row = crate::get_account(&v.book.accounts, id)?;
+        if row.is_manually_unavailable() {
+            return Ok(None);
+        }
+        let Some(at) = row.observation().and_then(|o| o.online_verified_at) else {
+            return Ok(None);
+        };
         s.pending.insert(
             id,
             (
                 row.info.email.clone(),
                 Reading {
                     device: s.device,
-                    at: now(),
+                    at,
                     quota,
                 },
             ),
@@ -1463,9 +1589,17 @@ pub enum Action {
         account: Uuid,
     },
     Pair {
+        #[serde(default)]
+        primary: bool,
         end: Option<u64>,
     },
+    Suspend {
+        id: Uuid,
+        suspended: bool,
+    },
     Access {
+        #[serde(default)]
+        primary: bool,
         id: Uuid,
         end: Option<u64>,
     },
@@ -1507,6 +1641,11 @@ pub async fn device_action(
 ) -> Result<Value> {
     let voluntary = matches!(action, Action::Detach);
     let result = process(&state, action, generation).await;
+    if result.as_ref().is_err_and(|e| e == SUSPENDED) {
+        crate::credential_window::close_all(&app);
+        use tauri::Emitter;
+        let _ = app.emit("personal-changed", ());
+    }
     match &result {
         Ok(_) if voluntary => notify_disconnect(&app, LEFT),
         Err(reason) if ended(reason) => notify_disconnect(&app, reason),
@@ -1546,7 +1685,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 json!({"op":"join","name":name,"ticket":ticket(code)})
             };
             let res = request(&server, &token, body).await?;
-            if res.primary != create {
+            if create && !res.primary {
                 return Err(BAD.into());
             }
             let key = if create {
@@ -1575,6 +1714,8 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 owned: Some(BTreeMap::new()),
                 receiving: HashSet::new(),
                 leaving: false,
+                parked: None,
+                device_access: res.device_access,
                 wire: BTreeMap::new(),
                 saved: BTreeMap::new(),
                 intents: BTreeMap::new(),
@@ -1596,22 +1737,35 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 return Err(LEFT.into());
             }
             if matches!(other, Action::Detach) {
+                let result = crate::team::http_client()?
+                    .post(format!("{}/v1/device-books", s.server))
+                    .bearer_auth(&*s.token)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .header("content-type", "application/json")
+                    .body(r#"{"op":"leave"}"#)
+                    .send()
+                    .await;
+                if let Ok(res) = result {
+                    if res.status().as_u16() == 403 {
+                        return Err("请先保留至少一台其他主设备。".into());
+                    }
+                    if res.status().is_success()
+                        && res.bytes().await.is_ok_and(|b| {
+                            serde_json::from_slice::<Value>(&b).is_ok_and(|v| v["left"] == true)
+                        })
+                    {
+                        disconnect(state, generation, &mut s)?;
+                        return Ok(Value::Null);
+                    }
+                }
                 if s.primary {
-                    return Err("主设备不能自行移除。".into());
+                    return Err("请联网确认其他主设备后再断开。".into());
                 }
-                // A local exit must also succeed when the server is unavailable.
                 disconnect(state, generation, &mut s)?;
-                if let Ok(client) = crate::team::http_client() {
-                    let _ = client
-                        .post(format!("{}/v1/device-books", s.server))
-                        .bearer_auth(&*s.token)
-                        .timeout(std::time::Duration::from_secs(3))
-                        .header("content-type", "application/json")
-                        .body(r#"{"op":"leave"}"#)
-                        .send()
-                        .await;
-                }
                 return Ok(Value::Null);
+            }
+            if s.parked.is_some() && !matches!(other, Action::Sync) {
+                return Err(SUSPENDED.into());
             }
             let body = match other {
                 Action::Publish { versions } if !versions.is_empty() => {
@@ -1629,16 +1783,30 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     .await?;
                     return Ok(s.view());
                 }
-                Action::Pair { end } if s.primary => {
+                Action::Pair { end, primary } if s.primary && (!primary || s.device_access) => {
                     let code = Zeroizing::new(B64.encode(&*random()));
                     let wrapped = seal(&wrap_key(&code), &format!("pair/1/{}", s.book), &*s.key)?;
-                    let body =
+                    let mut body =
                         json!({"op":"pair","end":end,"ticket":ticket(&code),"wrapped":wrapped});
+                    if primary {
+                        body["primary"] = json!(true);
+                    }
                     issued = Some(code);
                     Some(body)
                 }
-                Action::Access { id, end } if s.primary && id != s.device => {
-                    Some(json!({"op":"access","id":id,"end":end}))
+                Action::Access { id, end, primary }
+                    if s.primary && id != s.device && (!primary || s.device_access) =>
+                {
+                    let mut body = json!({"op":"access","id":id,"end":end});
+                    if primary {
+                        body["primary"] = json!(true);
+                    }
+                    Some(body)
+                }
+                Action::Suspend { id, suspended }
+                    if s.device_access && s.end().is_none() && id != s.device =>
+                {
+                    Some(json!({"op":"suspend","id":id,"suspended":suspended}))
                 }
                 Action::Claim {
                     account,
@@ -1785,6 +1953,8 @@ mod tests {
             owned: Some(BTreeMap::new()),
             receiving: HashSet::new(),
             leaving: false,
+            parked: None,
+            device_access: true,
             wire: BTreeMap::new(),
             saved: BTreeMap::new(),
             intents: BTreeMap::new(),
@@ -1856,8 +2026,10 @@ mod tests {
         let mut offline = remote_copy.clone();
         offline.info.id = Uuid::new_v4();
         offline.info.number = "GPT-920".into();
-        let mut test = crate::model::Book::default();
-        test.accounts = vec![remote_copy.clone(), accounts[0].clone(), offline];
+        let mut test = crate::model::Book {
+            accounts: vec![remote_copy.clone(), accounts[0].clone(), offline],
+            ..Default::default()
+        };
         remember_local(&mut s, &test.accounts);
         test.accounts[1].info.number = "GPT-888".into();
         let personal = personal_book(&s, &test);

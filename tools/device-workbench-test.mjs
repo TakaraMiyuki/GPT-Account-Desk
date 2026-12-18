@@ -21,7 +21,7 @@ devices[2].performance={micros:345670000,priced:64,unpriced:1,
  days:[10248,30642,12650,28784,72616,17476,39900].map((tokens,i)=>({tokens,date:'2026-12-'+(11+i),micros:1500000,priced:1,unpriced:i===6?1:0}))};
 const local=devices[8-window.grade];
 const accounts=Array.from({length:grade===8?25:10},(_,i)=>({id:'a'+i,number:'GPT-'+String(i).padStart(3,'0'),email:(i<2?'atlas':'sample'+i)+'@example.com'}));
-const space={protocol:2,devicePass:true,retainManager:true,enabled:true,primaryAccountControl:local.primary,primary:local.primary,devices,device:local.id,end:local.end,version:42,server:'https://sync.example.com',last:now,accounts:Object.fromEntries(accounts.map(({id},i)=>[id,{origin:'d'+i%3,manager:'d'+i%3,canManage:i>1&&(grade===8||grade===7&&i%3===1),claim:i<2?{steward:null,pending:window.grade===6?[]:['d2']}:null}]))};
+const space={protocol:2,deviceAccess:true,devicePass:true,retainManager:true,enabled:true,primaryAccountControl:local.primary,primary:local.primary,devices,device:local.id,end:local.end,version:42,server:'https://sync.example.com',last:now,accounts:Object.fromEntries(accounts.map(({id},i)=>[id,{origin:'d'+i%3,manager:'d'+i%3,canManage:i>1&&(grade===8||grade===7&&i%3===1),claim:i<2?{steward:null,pending:window.grade===6?[]:['d2']}:null}]))};
 delete space.accounts.a3;
 space.accounts.a2.claim={introduced:now-4200,steward:'d1',pending:[],history:[
   {kind:'publish',actor:'d2',at:now-4200},
@@ -51,6 +51,7 @@ window.mockClaims=()=>{
 window.calls=[];
 const sync={busy:false,error:'',run:async action=>{
   calls.push(action);
+  if(action.op==='suspend'){devices.find(d=>d.id===action.id).suspended=action.suspended;render();}
   if(action.op==='resolve'&&space.accounts[action.decision.account].candidate){
     space.version++;
     space.accounts[action.decision.account].claim.pending=[];
@@ -168,6 +169,13 @@ for(const grade of [8,7,6]){
  await page.locator('.wb-target').filter({hasText:'GPT-002'}).click();
  await page.locator('.wb-profile').waitFor();
  assert.equal(await machine('临时设备').getAttribute('aria-pressed'),'true');
+ assert.equal(await btn('冻结团队库访问').count(),grade>=7?1:0);
+ if(grade>=7){
+   await btn('冻结团队库访问').click();
+   assert.deepEqual(await call(),{op:'suspend',id:'d2',suspended:true});
+   await btn('恢复团队库访问').click();
+   assert.deepEqual(await call(),{op:'suspend',id:'d2',suspended:false});
+ }
  assert.equal(await btn('权限与续约').count(),grade===8?1:0);
  if(grade===8){
    await btn('权限与续约').click();await btn('续期 7 天').click();await shot('extend');await btn('保存权限').click();
@@ -175,6 +183,9 @@ for(const grade of [8,7,6]){
    await machine('办公笔记本').click();
    await btn('管理权限').click();await btn('移除设备').click();await btn('确认移除').click();
    assert.deepEqual(await call(),{op:'remove',id:'d1'});
+   await btn('配对新设备').click();await page.getByRole('dialog').getByRole('button',{name:/K8 主设备/}).click();await btn('生成配对码').click();
+   assert.deepEqual(await call(),{op:'pair',primary:true,end:null});
+   await btn('取消配对码').click();
    await btn('配对新设备').click();await page.getByRole('dialog').getByRole('button',{name:/K6 临时设备/}).click();await btn('生成配对码').click();
    assert.equal(await page.getByLabel('配对码',{exact:true}).inputValue(),'qa-only');
    await btn('取消配对码').click();assert.equal((await call()).op,'cancel');

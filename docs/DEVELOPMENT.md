@@ -36,7 +36,7 @@ cd F:\GPT-Account-Desk-example
 
 - `Check` 构建前端、检查 Rust 格式并运行 Rust 测试。首次原生构建可能需要数分钟。
 - `Build` 生成 `src-tauri\target\release\account-desk.exe` 和 `WebView2Loader.dll`。运行时两者放在同一目录。
-- `Smoke` 用独立的模拟库启动发布版，覆盖账号详情、改绑标签、重置卡、页面缩放、用量归属、价格区间与库存筛选。截图和测试库位于 `.qa\desktop-*`。并行运行时可用 `-Port 19747` 指定独立端口。
+- `Smoke` 用独立的模拟库启动发布版，覆盖账号详情、改绑标签、重置卡、页面缩放、用量归属、价格区间与库存筛选。截图和测试库位于 `.qa\desktop-*`。同一目录的 `fixture`、`preload`（仅 Team）和 `verify` 分别保留 Node 的 `.stdout.log` 与 `.stderr.log`。失败时按控制台提示查看对应的错误日志，其中保留了断言和堆栈。并行运行时可用 `-Port 19747` 指定独立端口。
 
 ### 本机客户端验收
 
@@ -55,7 +55,12 @@ cd F:\GPT-Account-Desk-example
 ./tools/update-smoke.ps1
 ./tools/update-smoke.ps1 -SimulateFailure
 ./tools/codex-login-smoke.ps1 -Executable src-tauri/target/release/account-desk.exe -Output .qa/login
+./tools/desktop-switch-smoke.ps1
+./tools/switch-guard-test.ps1
+node tools/edge-email-smoke.mjs
 ```
+
+用 PowerShell 7 运行换号脚本测试。`edge-email-smoke.mjs` 在 `.qa` 使用独立 Edge 配置和本地模拟表单，先后打开两个 InPrivate 窗口，验证只有新窗口提交模拟邮箱，并覆盖首次输入后页面重建输入框的情况。可在命令末尾指定 Edge 可执行文件路径。
 
 `DefaultLogs` 验证从模拟的默认 Codex 目录导入。 `LivePrice` 访问 PriceAI 官方数据源，需要联网。登录取消脚本使用模拟 Codex App Server。旧版升级回归脚本 `windows-smoke.ps1` 和 `quota-smoke.ps1` 需额外提供相应的历史可执行文件。
 

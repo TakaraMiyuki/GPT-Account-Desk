@@ -67,7 +67,7 @@ await mkdir(output,{recursive:true});
 const button = name => page.getByRole('button',{name,exact:true});
 const details = page.getByRole('dialog',{name:'账号详情'});
 const card = details.getByRole('region',{name:'重置卡'});
-const accounts = await readdir(profileRoot);
+const originalProfiles = await readdir(profileRoot);
 
 await page.getByRole('heading',{name:'解锁账号库'}).waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);
@@ -87,30 +87,36 @@ async function waitForRequest() {
   throw new Error('The synthetic callback never started');
 }
 
-await button('查看 GPT-001 详情').click();
+await button('查看 GPT-004 详情').click();
+await details.getByRole('button',{name:'连接 Codex',exact:true}).waitFor();
+const accounts = await readdir(profileRoot);
+assert.equal(accounts.length,originalProfiles.length-1);
 const accountId = email => page.evaluate(async email => {
   const snapshot = await window.__TAURI_INTERNALS__.invoke('snapshot');
   return snapshot.accounts.find(account => account.email === email).id;
 }, email);
-const atlasId = await accountId('atlas@example.com');
-assert(await button('重新连接').isDisabled());
+const blockedId = await accountId('mira@example.com');
+assert(await button('连接 Codex').isDisabled());
 for (const automatic of [false,true]) {
   const error = await page.evaluate(async ({id, automatic}) => {
     try {
       await window.__TAURI_INTERNALS__.invoke('connect_codex', {id,attempt:crypto.randomUUID(),privateWindow:true,automatic});
       return '';
     } catch (reason) { return String(reason); }
-  }, {id:atlasId,automatic});
+  }, {id:blockedId,automatic});
   assert.match(error,/手动标记为不可用/);
 }
 assert.deepEqual((await readdir(profileRoot)).sort(),accounts.sort());
 const paused = await page.evaluate(async id => {
   const snapshot = await window.__TAURI_INTERNALS__.invoke('refresh_accounts', {ids:[id],automatic:false});
   return snapshot.accounts.find(account => account.id === id);
-}, atlasId);
-assert(paused.linkProfile);
-assert.equal(paused.observed.quota,null);
+}, blockedId);
+assert(!paused.linkProfile && !paused.observed);
 await button('确认可用').click();
+await details.getByLabel('用无痕窗口打开授权').waitFor();
+assert(await button('连接 Codex').isEnabled());
+await page.keyboard.press('Escape');
+await button('查看 GPT-001 详情').click();
 await details.getByLabel('用无痕窗口打开授权').waitFor();
 assert(await details.getByLabel('用无痕窗口打开授权').isChecked());
 await details.getByRole('button',{name:'刷新',exact:true}).click();
@@ -188,6 +194,10 @@ await writeFile(join(linkedProfile,'complete-login.txt'),'haven@example.com');
 await details.getByText('已绑定 Codex 账号，请查看额度与连接状态。',{exact:true}).waitFor();
 await details.getByText('已连接',{exact:true}).waitFor();
 
+const savedPlan = () => page.evaluate(async id=>
+  (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.id===id).plan, havenId);
+assert.equal(await savedPlan(),'plus');
+
 // Keep the successful fixture out of the list of new attempts.
 accounts.push((await readdir(profileRoot)).find(name=>join(profileRoot,name)===linkedProfile));
 for (const [flag,notice] of [['reject-replacement',/拒绝刷新授权/],['switch-after-quota',/登录已变化/]]) {
@@ -199,6 +209,7 @@ for (const [flag,notice] of [['reject-replacement',/拒绝刷新授权/],['switc
   const current = await page.evaluate(async id=>
     (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.id===id).linkProfile, havenId);
   assert.equal(join(profileRoot,current),linkedProfile);
+  assert.equal(await savedPlan(),'plus');
   assert.deepEqual((await readdir(profileRoot)).filter(name=>name!=='simulate-automatic-login').sort(),accounts.sort());
 }
 console.log('PASS: rejected and changed replacement authorizations preserve the original profile');

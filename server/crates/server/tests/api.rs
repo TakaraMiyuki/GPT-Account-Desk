@@ -1477,6 +1477,96 @@ b"}),
 }
 
 #[tokio::test]
+async fn independent_primaries_and_reversible_guest_suspension() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let req = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let pair = |t: &str, p: bool, end: Option<i64>| json!({"op":"pair","ticket":t.repeat(64),"primary":p,"wrapped":"A".repeat(96),"end":end});
+    let join = |n: &str| json!({"op":"join","name":n,"ticket":n.repeat(64)});
+    let sync = json!({"op":"sync","version":0});
+    let a: Value = req(
+        "1",
+        json!({"op":"create","name":"one","setup":"a".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(req("1", json!({"op":"leave"})).await.unwrap().status(), 403);
+    assert_eq!(req("1", pair("2", true, None)).await.unwrap().status(), 200);
+    let b: Value = req("2", join("2")).await.unwrap().json().await.unwrap();
+    assert_eq!(b["primary"], true);
+    for op in ["remove", "access", "suspend"] {
+        let mut action = json!({"op":op,"id":a["device"]});
+        if op == "suspend" {
+            action["suspended"] = json!(true);
+        }
+        assert_eq!(req("2", action).await.unwrap().status(), 403);
+    }
+    let end = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 86400;
+    assert_eq!(
+        req("1", pair("3", false, Some(end)))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        req("2", pair("4", false, None)).await.unwrap().status(),
+        200
+    );
+    let c: Value = req("3", join("3")).await.unwrap().json().await.unwrap();
+    let d: Value = req("4", join("4")).await.unwrap().json().await.unwrap();
+    let pause = |id: &Value, suspended: bool| json!({"op":"suspend","id":id,"suspended":suspended});
+    assert_eq!(
+        req("4", pause(&d["device"], true)).await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        req("3", pause(&c["device"], true)).await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        req("4", pause(&c["device"], true)).await.unwrap().status(),
+        200
+    );
+    for op in [
+        sync.clone(),
+        json!({"op":"rename","name":"x"}),
+        json!({"op":"sync","version":0,"payload":"A".repeat(96),"registry":{}}),
+    ] {
+        let denied = req("3", op).await.unwrap();
+        assert_eq!(denied.status(), 423);
+        assert!(denied
+            .json::<Value>()
+            .await
+            .unwrap()
+            .get("devices")
+            .is_none());
+    }
+    assert_eq!(
+        req("1", pause(&c["device"], false)).await.unwrap().status(),
+        200
+    );
+    let restored: Value = req("3", sync).await.unwrap().json().await.unwrap();
+    assert_eq!(restored["device"], c["device"]);
+    assert_eq!(restored["devices"].as_array().unwrap().len(), 4);
+    assert_eq!(req("2", json!({"op":"leave"})).await.unwrap().status(), 200);
+    assert_eq!(req("1", json!({"op":"leave"})).await.unwrap().status(), 403);
+}
+
+#[tokio::test]
 async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
     let s = spawn().await;
     let url = format!("http://{}/v1/device-books", s.addr);
@@ -1746,7 +1836,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 12);
+            assert_eq!(body["databaseVersion"], 13);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }

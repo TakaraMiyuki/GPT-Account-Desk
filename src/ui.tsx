@@ -9,7 +9,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage,
+  Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage, localDateTime,
   desktopSwitchBlock, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
@@ -35,13 +35,16 @@ export function PlanPill({account}: {account: Account}) {
   const detected = detectedPlan(account);
   const group = planGroup(account);
   return <span className={`pill plan-${group}`}
-    title={detected ? 'Codex 检测到的套餐' : '手填套餐'}>{detected ? planName(detected) : plans[account.plan]}</span>;
+    title={detected ? 'Codex 检测到的套餐' : '账号档案中的套餐'}>{detected ? planName(detected) : plans[account.plan]}</span>;
 }
 
 export function StatusPill({account, now}: {account: Account; now: number}) {
   const status = effectiveStatus(account, now);
   const manual = isManuallyUnavailable(account) || !account.observed;
-  return <Pill dot tone={status.tone} title={manual ? '手动状态' : 'Codex 核验状态'}>{status.label}</Pill>;
+  const hint = account.availability==='frozen'
+    ? (account.freezeUntil?freezeDescription(account.freezeUntil,now):'冻结中，需手动解除')
+    : manual ? '手动状态' : 'Codex 核验状态';
+  return <Pill dot tone={status.tone} title={hint}>{status.label}</Pill>;
 }
 
 export function RebindPill({account}: {account: Account}) {
@@ -92,6 +95,55 @@ export function SelectField<T extends string>({label, value, options, onChange}:
     <select aria-label={label} value={value} onChange={event => onChange(event.target.value as T)}>
       {Object.entries(options).map(([id, name]) => <option key={id} value={id}>{String(name)}</option>)}
     </select><ChevronDown size={14}/></span></label>;
+}
+
+function freezeDescription(time:number,now:number) {
+  return (time<=now?'期限已到 · ':'提醒时间 · ')+formatDate(time,true)+'，需手动解除';
+}
+
+function FreezeTime({value,onChange}:{value:string;onChange:(value:string)=>void}) {
+  return <div className="freeze-time">
+    <SelectField label="冻结期限" value={value==='manual'?'manual':'timed'}
+      options={{manual:'不设期限',timed:'到期提醒'}}
+      onChange={mode=>onChange(mode==='manual'?'manual':localDateTime(seconds()+86400))}/>
+    {value!=='manual'&&<><label className="field"><span>提醒时间</span>
+      <input type="datetime-local" required value={value}
+        onChange={event=>onChange(event.target.value)}/></label>
+      <div className="freeze-presets">{[1,5,24,168].map(hours=><Button key={hours}
+        onClick={()=>onChange(localDateTime(seconds()+hours*3600))}>{hours>=24?hours/24+' 天':hours+' 小时'}</Button>)}</div></>}
+    <small>到期仅提醒，账号仍保持冻结中，需手动解除。</small>
+  </div>;
+}
+
+const freezeValue = (account?:Account|null) => account?.freezeUntil?localDateTime(account.freezeUntil):'manual';
+function deadline(value:string) {
+  if(value==='manual')return null;
+  const time = Date.parse(value)/1000;
+  if(!Number.isFinite(time)||time<=seconds()) throw new Error('请选择未来的冻结提醒时间。');
+  return time;
+}
+
+export function FreezeDialog({targets,close,confirm,busy}:{
+  targets:Account[];close:()=>void;confirm:(time:number|null)=>void;busy:boolean;
+}){
+  const [value,change]=useState(()=>freezeValue(targets.length===1?targets[0]:null));
+  const [error,setError]=useState('');
+  const editing=targets.length===1 && targets[0].availability==='frozen';
+  return <Modal title={editing?'调整冻结时间':'冻结账号'} close={close} variant="freeze-dialog">
+    <form onSubmit={event=>{
+      event.preventDefault();
+      try{confirm(deadline(value));}catch(reason){setError((reason as Error).message);}
+    }}>
+      <div className="modal-body">
+        <strong>{targets.length===1?targets[0].number+' · '+targets[0].email:'已选择 '+targets.length+' 个账号'}</strong>
+        <FreezeTime value={value} onChange={next=>{change(next);setError('')}}/>
+        <p>冻结期间暂停额度检查和自动换号，断开独立 CLI，保留桌面登录。解冻后需手动重连 CLI。</p>
+        {error&&<p role="alert">{error}</p>}
+      </div>
+      <div className="modal-footer"><Button onClick={close}>取消</Button>
+        <Button type="submit" kind="primary" disabled={busy}>{editing?'保存时间':'确认冻结'}</Button></div>
+    </form>
+  </Modal>;
 }
 
 export function Gate({create, working, error, trusted, onUnlock, onDevice, onRestore}: {
@@ -182,6 +234,7 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
   const [email, setEmail] = useState(account?.email ?? '');
   const [previousEmail, setPreviousEmail] = useState(account?.previousEmail ?? '');
   const [plan, setPlan] = useState(account?.plan ?? 'unknown');
+  const [freeze, setFreeze] = useState(()=>freezeValue(account));
   const [availability, setAvailability] = useState(account?.availability ?? 'unchecked');
   const [rebind, setRebind] = useState(account?.rebind ?? 'unchanged');
   const [rebindDate, setRebindDate] = useState(account?.rebindDate ?? '');
@@ -215,7 +268,7 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
     setError('');
     try {
       await onSave({
-        id: source.id, editVersion: source.editVersion, number, email, previousEmail, plan, availability, rebind, rebindDate,
+        id: source.id, editVersion: source.editVersion, number, email, previousEmail, plan, availability, freezeUntil:availability!=='frozen'?null:freeze===freezeValue(account)?account?.freezeUntil??null:deadline(freeze), rebind, rebindDate,
         subscriptionPurchaseDate, subscriptionPurchaseTime: subscriptionPurchaseDate ? subscriptionPurchaseTime : '',
         twoFactor: factor, notes, tags: tags.split(/[,，]/), verifiedAt: account?.availability === availability ? account.verifiedAt : null,
         password: removePassword ? '' : password && password !== saved?.password ? password : undefined,
@@ -248,6 +301,7 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
             onChange={e => setEmail(e.target.value)} placeholder="name@example.com"/></label>
           <SelectField label="套餐" value={plan} options={plans} onChange={setPlan}/>
           <SelectField label="手动状态" value={availability} options={availabilityLabels} onChange={setAvailability}/>
+          {availability==='frozen'&&<FreezeTime value={freeze} onChange={setFreeze}/>}
         </div></div>
         <div id="edit-chapter-1" data-chapter="1" className="form-section"><h3>订阅与改绑</h3><div className="field-grid">
           <SelectField label="邮箱改绑" value={rebind} options={rebindLabels} onChange={setRebind}/>
@@ -379,7 +433,7 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
           </> : <>
           <div className="connection-title"><ConnectionPill account={account}/>
             {observation && <span>{stationTime(observation.checkedAt)}</span>}</div>
-          {unavailable ? <p className="connection-note">账号已手动标记为不可用。可在下方「确认可用」后恢复 Codex 连接和额度检查。</p>
+          {unavailable ? <p className="connection-note">已暂停额度检查、自动换号和独立 CLI 授权，保留桌面 Codex 登录。恢复可用后可重新连接 CLI。</p>
             : !observation && <p>使用与本条记录相同的邮箱在浏览器登录 ChatGPT，授权后回到此页面。</p>}
           {observation && <dl>
             <div><dt>授权邮箱</dt><dd>{observation.email || '—'}</dd></div>
@@ -417,7 +471,8 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
       <ResetCard account={account} now={quotaNow}/>
       <div className="detail-section"><h4><ArchiveRestore size={15}/> 复核与备注</h4>
         <dl className="details-list">
-          {observation && <div><dt>手填套餐 / 状态</dt><dd>{plans[account.plan]} · {availabilityLabels[account.availability]}</dd></div>}
+          {observation && <div><dt>已保存套餐 / 状态</dt><dd>{plans[account.plan]} · {availabilityLabels[account.availability]}</dd></div>}
+          {account.availability==='frozen'&&<div><dt>冻结期限</dt><dd>{account.freezeUntil?freezeDescription(account.freezeUntil,quotaNow):'不设期限，需手动解除'}</dd></div>}
           <div><dt>最后人工核验</dt><dd>{formatDate(account.verifiedAt, true)}</dd></div>
           <div><dt>订阅购买日</dt><dd>{account.subscriptionPurchaseDate || '—'}{account.subscriptionPurchaseTime && ` ${account.subscriptionPurchaseTime}`}</dd></div>
           <div><dt>订阅到期日</dt><dd>{subscriptionExpiryDate(account) || '—'}{account.subscriptionPurchaseTime && ` ${account.subscriptionPurchaseTime}`}</dd></div>
@@ -428,7 +483,8 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
         {account.tags.length > 0 && <div className="row-chips wrap">{account.tags.map(tag => <Pill key={tag}>{tag}</Pill>)}</div>}
         <p className="note-text">{account.notes || '暂无备注'}</p>
         <div className="connection-actions">
-          <Button onClick={() => mark('available')} disabled={busyAny}><Check size={16}/> 确认可用</Button>
+          <Button onClick={() => mark('available')} disabled={busyAny}><Check size={16}/> {account.availability==='frozen'?'解除冻结':'确认可用'}</Button>
+          <Button onClick={() => mark('frozen')} disabled={busyAny}>{account.availability==='frozen'?'调整冻结时间':'冻结账号'}</Button>
           <Button onClick={() => mark('unavailable')} disabled={busyAny}><CircleAlert size={16}/> 标记不可用</Button>
         </div>
       </div>
@@ -542,7 +598,11 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
     </section>
     <section id="pref-1" className="settings-card" aria-label="锁定与刷新"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><h3>锁定与刷新</h3></div>
       {select('闲置后自动锁定', 'lockMinutes', [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [30, '30 分钟'], [0, '永不']])}
-      {book.devices?.enabled?<p className="settings-row">多设备同步已启用，暂停本机后台额度检查。点击顶部「本机 Codex」可核验当前登录。</p>:<>
+      <label className="settings-row">
+        <span className="path-info"><strong>监控本机 Codex 额度</strong><small>解锁时每分钟只读查询当前登录账号。失败后逐步延长间隔，不续签授权。</small></span>
+        <input type="checkbox" checked={settings.desktopMonitor} onChange={e=>setSettings({...settings,desktopMonitor:e.target.checked})}/>
+      </label>
+      {book.devices?.enabled?<p className="settings-row">多设备同步期间暂停独立 CLI 的批量自动刷新。本机 Codex 监控单独设置。</p>:<>
       {select('Codex 自动刷新', 'autoRefreshMinutes', [[5, '每 5 分钟'], [10, '每 10 分钟'], [0, '关闭']])}
       <label className="settings-row">
         <span className="path-info"><strong>后台检查范围</strong><small>仅限已连接的本机托管账号。手动刷新不受范围限制。</small></span>
@@ -561,7 +621,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
               onChange={e => setSettings({...settings, autoRefreshAccounts: e.target.checked ?
                 [...selection, row.id].sort() : selection.filter(id => id !== row.id)})}/>
             <span title={row.email}>{row.number} · {row.email}</span>
-            <small>{row.pendingDisconnect ? '断开待核对' : isManuallyUnavailable(row) ? '已停用' :
+            <small>{row.pendingDisconnect ? '断开待核对' : isManuallyUnavailable(row) ? (row.availability==='frozen'?'冻结中':'已停用') :
               row.observed?.state === 'reauth' || row.observed?.state === 'identityMismatch' ? '已暂停' :
               row.linkProfile ? '' : '未连接'}</small>
           </label>)}

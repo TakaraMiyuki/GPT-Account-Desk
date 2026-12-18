@@ -157,19 +157,13 @@ fn head_might_match(head: &[u8]) -> bool {
         let rest = &head[pos..];
         if rest.len() >= 13 {
             match rest[1] {
-                b's' => {
-                    if rest.starts_with(b"\"session_meta\"") {
-                        return true;
-                    }
-                }
-                b't' => {
-                    if rest.starts_with(b"\"token_count\"")
-                        || rest.starts_with(b"\"turn_context\"")
-                        || rest.starts_with(b"\"token_usage_record\"")
-                        || rest.starts_with(b"\"thread_settings_applied\"")
-                    {
-                        return true;
-                    }
+                b's' if rest.starts_with(b"\"session_meta\"") => return true,
+                b't' if rest.starts_with(b"\"token_count\"")
+                    || rest.starts_with(b"\"turn_context\"")
+                    || rest.starts_with(b"\"token_usage_record\"")
+                    || rest.starts_with(b"\"thread_settings_applied\"") =>
+                {
+                    return true
                 }
                 _ => {}
             }
@@ -723,15 +717,11 @@ struct RawRateLimits {
 
 /// Distinguishes JSON `null` (or absent) from any non-null JSON value,
 /// matching `serde_json::Value::is_null()` exactly.
+#[derive(Default)]
 enum RateLimitsField {
+    #[default]
     Null,
     NonNull(Option<RawRateLimits>),
-}
-
-impl Default for RateLimitsField {
-    fn default() -> Self {
-        Self::Null
-    }
 }
 
 impl RateLimitsField {
@@ -1108,9 +1098,9 @@ fn read_rollout_stream(
     state: &mut RolloutState,
     requests: &mut HashMap<String, Request>,
     line: &mut Vec<u8>,
-    ended_with_newline: &mut bool,
-) -> io::Result<()> {
-    while let Some(has_candidate) = read_matching_line(reader, line, ended_with_newline)? {
+) -> io::Result<bool> {
+    let mut ended_with_newline = true;
+    while let Some(has_candidate) = read_matching_line(reader, line, &mut ended_with_newline)? {
         if !has_candidate || line.is_empty() {
             continue;
         }
@@ -1259,7 +1249,7 @@ fn read_rollout_stream(
             _ => {}
         }
     }
-    Ok(())
+    Ok(ended_with_newline)
 }
 
 fn verified_prefix(file: &mut File, len: u64, digest: &[u8; 32]) -> io::Result<Option<Sha256>> {
@@ -1327,14 +1317,13 @@ fn scan_single_file(
             HashMap::new(),
         ),
     };
-    let mut ended_with_newline = true;
     // Hash and validate the on-disk bytes. A changed compressed file must
     // restart at the first frame, even when the old byte prefix is intact.
     let mut raw = HashReader {
         inner: (&mut file).take(stamp.len - start),
         hash,
     };
-    {
+    let ended_with_newline = {
         let mut decoder;
         let input: &mut dyn Read = if compressed {
             decoder = zstd::stream::read::Decoder::new(&mut raw)?;
@@ -1351,9 +1340,8 @@ fn scan_single_file(
             &mut state,
             &mut requests,
             line,
-            &mut ended_with_newline,
-        )?;
-    }
+        )?
+    };
     let consumed = stamp.len - raw.inner.limit();
     let digest = raw.hash.finalize().into();
     stamp.validate_read(&mut file, consumed, &digest)?;
@@ -1652,9 +1640,7 @@ impl DailyRollup {
 
         let mut i = 0usize;
         while i < requests.len() {
-            let Some(range) = local_bucket_for(requests[i].time, false) else {
-                return None;
-            };
+            let range = local_bucket_for(requests[i].time, false)?;
             let block_start = i;
             let mut cells: Vec<DayCell> = Vec::new();
             let mut cell_lookup: HashMap<(Option<Uuid>, u32), usize> = HashMap::new();
@@ -3390,11 +3376,13 @@ fn scoped_records_never_fall_back_to_the_folder_owner() {
             serde_json::from_value(json!({"type":"session_meta","payload":payload})).unwrap();
         owners.scoped_owner(event.payload.as_ref()?)
     }
-    let mut owners = Identities::default();
-    owners.users = BTreeMap::from([
-        ("a".to_owned(), Some((id, Some("one".into())))),
-        ("dup".to_owned(), None),
-    ]);
+    let owners = Identities {
+        users: BTreeMap::from([
+            ("a".to_owned(), Some((id, Some("one".into())))),
+            ("dup".to_owned(), None),
+        ]),
+        ..Default::default()
+    };
     for creator in [
         Value::Null,
         json!(""),

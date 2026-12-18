@@ -4,7 +4,11 @@ export const plans = {
   enterprise: 'Enterprise', edu: 'Edu', other: '其他', unknown: '未知',
 } as const;
 export const planOrder = Object.keys(plans) as Plan[];
-export const availabilityLabels = { unchecked: '待核验', available: '可用', unavailable: '不可用' } as const;
+export function localDateTime(seconds:number){
+  const date = new Date(seconds*1000);
+  return new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+}
+export const availabilityLabels = { unchecked: '待核验', available: '可用', frozen: '冻结中', unavailable: '不可用' } as const;
 export const rebindLabels = { unchanged: '未改绑', changed: '已改绑', native: '原生' } as const;
 export const factorLabels = { unknown: '未记录', none: '未启用', authenticator: '验证器', other: '其他方式' } as const;
 export const connectionLabels = {
@@ -77,7 +81,7 @@ export interface TeamQuota {
 export interface TeamObservation {
   observedAt: number;
   plan: string;
-  availability: 'unchecked' | 'available' | 'unavailable';
+  availability: Availability;
   state: 'connected' | 'reauth' | 'unreachable' | 'identityMismatch';
   quota: TeamQuota | null;
   onlineVerifiedAt: number | null;
@@ -184,9 +188,11 @@ export interface DevicePerformance {
   micros:number;priced:number;unpriced:number;
   days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
 }
-export interface Machine {performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null}
+export interface Machine {suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null}
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
+  suspended?: boolean;
+  deviceAccess?: boolean;
   protocol?:number;
   primaryAccountControl?:boolean;
   retainManager?:boolean;
@@ -222,6 +228,7 @@ export interface Account {
   plan: Plan;
   availability: Availability;
   unavailableSince?: number;
+  freezeUntil?: number | null;
   reviewConfirmed?: boolean;
   rebind: Rebind;
   rebindDate: string;
@@ -250,6 +257,7 @@ export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'h
 };
 
 export interface Settings {
+  desktopMonitor: boolean;
   lockMinutes: number;
   reviewDays: number;
   autoRefreshMinutes: 0 | 5 | 10;
@@ -367,23 +375,25 @@ export function connectionState(account: Account): ConnectionState | undefined {
     ? 'identityMismatch' : account.observed.state;
 }
 
-export const isManuallyUnavailable = (account: Account) => account.availability === 'unavailable';
+export const isManuallyUnavailable = (account: Account) => account.availability === 'unavailable' || account.availability === 'frozen';
 export function desktopSwitchBlock(account: Account) {
   if (account.pendingDisconnect) return '请先核对未完成的断开操作';
+  if (account.availability==='frozen') return '账号冻结中，请先解除冻结';
   if (isManuallyUnavailable(account)) return '账号已停用，请先确认可用';
   if (!account.hasPassword) return '请先保存登录密码';
   if (!account.editVersion) return '账号状态待更新，请重新打开详情';
   return null;
 }
 export function manualStatusSummary(accounts: Account[]) {
-  const counts = {available: 0, unavailable: 0, unchecked: 0};
+  const counts = {available: 0, frozen: 0, unavailable: 0, unchecked: 0};
   for (const account of accounts) counts[account.availability]++;
-  return `可用 ${counts.available} · 不可用 ${counts.unavailable} · 待核验 ${counts.unchecked}`;
+  return `可用 ${counts.available} · ${counts.frozen ? '冻结中 '+counts.frozen+' · ' : ''}不可用 ${counts.unavailable} · 待核验 ${counts.unchecked}`;
 }
 
 export const isManuallyConfirmed = (account: Account) => account.reviewConfirmed && account.availability === 'available';
 
 export function needsAttention(account: Account): boolean {
+  if (recovered(account, Math.floor(Date.now()/1000))) return false;
   if (isManuallyUnavailable(account) || isManuallyConfirmed(account)) return false;
   const connection = connectionState(account);
   return account.availability === 'unchecked' || !connection || connection === 'reauth';
@@ -395,9 +405,18 @@ export function activeObservation(account: Account): Observation | null {
 }
 
 // Synced measurements are for display only. They never imply a local login.
-export function displayObservation(account:Account):Observation|null {
+function recovered(account:Account,time:number) {
+  const other=account.deviceReading;
+  return !!other && !isManuallyUnavailable(account) && !account.pendingDisconnect &&
+    connectionState(account)!=='identityMismatch' && !account.observed?.identityUnverified &&
+    other.at>Math.max(account.observed?.checkedAt??0,account.observed?.onlineVerifiedAt??0) &&
+    other.quota.status==='available' && other.quota.windows.some(w=>w.usedPercent<100 && !windowEnded(w.resetsAt,time));
+}
+
+export function displayObservation(account:Account,time=Math.floor(Date.now()/1000)):Observation|null {
   const local=activeObservation(account), other=account.deviceReading;
   if(!other || isManuallyUnavailable(account) || account.pendingDisconnect || connectionState(account)==='identityMismatch' || (local?.onlineVerifiedAt??0)>=other.at)return local;
+  if(local && local.state!=='connected' && !recovered(account,time))return local;
   return {state:'connected',checkedAt:other.at,onlineVerifiedAt:other.at,lastSuccessAt:null,email:null,plan:null,
     detail:other.name+' 核验',quota:other.quota};
 }
@@ -443,15 +462,16 @@ export function positiveResetCards(account: Account) {
 export type AccountStatus = {label: string; kind: StatusFilter; tone: 'good' | 'bad' | 'warm'};
 
 export function effectiveStatus(account: Account, time: number): AccountStatus {
+  if (account.availability==='frozen') return {label:availabilityLabels.frozen,kind:'frozen',tone:'warm'};
   if (account.pendingDisconnect) return {label: '断开待核对', kind: 'unchecked', tone: 'warm'};
   const connection = connectionState(account);
-  const shown=displayObservation(account);
+  const shown=displayObservation(account,time);
   if (isManuallyUnavailable(account) || (!connection && !shown)) {
     const value = account.availability;
     return {label: availabilityLabels[value], kind: value,
       tone: value === 'available' ? 'good' : value === 'unavailable' ? 'bad' : 'warm'};
   }
-  switch (connection) {
+  switch (recovered(account,time) ? undefined : connection) {
     case 'reauth': return {label: statusFilterLabels.reauth, kind: 'reauth', tone: 'warm'};
     case 'unreachable': return {label: '暂无法核验', kind: 'unchecked', tone: 'warm'};
     case 'identityMismatch': return {label: '账号待确认', kind: 'unchecked', tone: 'warm'};

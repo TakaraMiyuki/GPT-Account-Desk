@@ -190,11 +190,7 @@ fn concurrent_growth_requires_intact_prefix_and_short_reads_fail() {
     let mut file = File::open(&path).unwrap();
     let stamp = FileStamp::read(&file).unwrap();
     let digest = Sha256::digest(data.as_bytes()).into();
-    let mut writer = fs::OpenOptions::new()
-        .write(true)
-        .append(true)
-        .open(&path)
-        .unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
     writer.write_all(record("b", 200, 1).as_bytes()).unwrap();
     stamp.validate_read(&mut file, stamp.len, &digest).unwrap();
     assert!(stamp

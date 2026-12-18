@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Executable).Path
 $run = Join-Path (Get-Location).Path ('.qa\run-v013-' + (New-Guid).ToString('N'))
 $data = Join-Path $run 'data'
-node tools/quota-smoke.mjs fixture $data
+node tools/quota-smoke.mjs login-fixture $data
 if ($LASTEXITCODE -ne 0) { throw 'Cannot generate the synthetic vault.' }
 node tools/codex-login-smoke.mjs preload $data
 if ($LASTEXITCODE -ne 0) { throw 'Cannot generate the pending-login test fixture.' }

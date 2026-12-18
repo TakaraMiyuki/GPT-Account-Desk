@@ -23,8 +23,13 @@ function currentQuota(account: Account, now: number, dual:boolean) {
     (item.resetsAt === null || item.resetsAt > now));
   const short = dual ? window(300) : undefined;
   const week = window(10_080);
+  // A known reset can change the dashboard estimate, never the stored reading.
+  // Stop extrapolating once the weekly cap itself needs verification.
+  const estimatedShort = dual && !short && !!week && quota.windows.some(item =>
+    item.durationMinutes === 300 && item.resetsAt != null && item.resetsAt > at && item.resetsAt <= now &&
+    (quota.status === 'available' || item.usedPercent >= 100 || week.usedPercent >= 100));
   const usable = quota.status === 'available' && (!dual||!!short&&short.usedPercent<100) && !!week && week.usedPercent < 100;
-  return {at, short, week, usable};
+  return {at, short, week, usable, estimatedShort};
 }
 
 function peakDemand(histories: QuotaSample[][], now: number, spec: typeof windowSpecs[number]) {
@@ -81,10 +86,16 @@ function measurePool(accounts: Account[], now: number, dual:boolean) {
   const lifeKnown = rated.filter(item => item.expiresAt !== null).length;
   const liveWindow = (key: 'short' | 'week') => ({
     reported: live.filter(item => item[key]).length,
+    estimated: 0,
     remaining: live.reduce((sum, item) => sum + (item[key] ? 100 - item[key].usedPercent : 0), 0),
   });
   const short = liveWindow('short');
   const week = liveWindow('week');
+  const estimates = live.filter(item=>item.estimatedShort);
+  short.estimated = estimates.length;
+  short.remaining += short.estimated * 100;
+  const estimatedUsableShort = estimates.reduce((sum, item) =>
+    sum + usableShortQuota(100, 100 - item.week!.usedPercent), 0);
   const usableShort = rated.reduce((sum, {sample, usable}) =>
     sum + (dual&&usable ? usableShortQuota(100 - sample[1], 100 - sample[3]) : 0), 0);
   const usableWeek = rated.reduce((sum, item) => sum + (item.usable ? 100 - item.sample[3] : 0), 0);
@@ -162,7 +173,7 @@ function measurePool(accounts: Account[], now: number, dual:boolean) {
   }
   const batches = [...resets].sort(([a], [b]) => a - b).map(([at, batch]) => ({at, ...batch}));
   return {dual,count: accounts.length, expired: lives.length - active.length, expiring, unverified, rated: cap, available, lifeKnown,
-    live, short, week, usableShort, usableWeek, shortRate, weekRate, fullChecks: fullChecks.length, emptyChecks, emptyRate,
+    live, short, week, estimatedUsableShort, usableShort, usableWeek, shortRate, weekRate, fullChecks: fullChecks.length, emptyChecks, emptyRate,
     enough, urgent, recurringOutage, score, provisionalScore, activeCount: active.length, gap, batches};
 }
 
@@ -175,16 +186,16 @@ export function previewQuota(data: MeasuredPool, through: number) {
     result.short.remaining += batch.short;
     result.week.remaining += batch.week;
   }
-  for (const {short, week, at, expiresAt, usable} of data.live) {
+  for (const {short, week, at, expiresAt, usable, estimatedShort} of data.live) {
     const remaining = (window: typeof short) => {
       if (!window) return null;
       const reset = resetMinute(window.resetsAt, at, expiresAt);
       return reset !== null && reset <= through ? 100 : 100 - window.usedPercent;
     };
-    const shortLeft = remaining(short);
+    const shortLeft = estimatedShort ? 100 : remaining(short);
     const weekLeft = remaining(week);
     const knownLimit = short?.usedPercent === 100 || week?.usedPercent === 100;
-    if ((usable || knownLimit) && shortLeft !== null && weekLeft !== null) {
+    if ((estimatedShort || usable || knownLimit) && shortLeft !== null && weekLeft !== null) {
       result.usableShort += usableShortQuota(shortLeft, weekLeft);
     }
   }
@@ -192,12 +203,12 @@ export function previewQuota(data: MeasuredPool, through: number) {
 }
 
 export function previewGlobalReset(data: MeasuredPool, through: number) {
-  const result = {short: {reported: 0, remaining: 0}, week: {reported: 0, remaining: 0}, usableShort: 0};
-  for (const {short, week, expiresAt} of data.live) {
+  const result = {short: {reported: 0, estimated: 0, remaining: 0}, week: {reported: 0, estimated: 0, remaining: 0}, usableShort: 0};
+  for (const {short, week, expiresAt, estimatedShort} of data.live) {
     if (expiresAt !== null && expiresAt <= through) continue;
-    if (short) result.short.reported++;
+    if (short || estimatedShort) result.short.reported++;
     if (week) result.week.reported++;
-    if (short && week) result.usableShort += 100;
+    if ((short || estimatedShort) && week) result.usableShort += 100;
   }
   result.short.remaining = result.short.reported * 100;
   result.week.remaining = result.week.reported * 100;

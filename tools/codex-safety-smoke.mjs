@@ -123,10 +123,12 @@ export async function verify(page,data,master) {
   await page.locator('.detailed-filters summary').click();
   await button('恢复默认',page.getByRole('region',{name:'详细筛选',exact:true})).click();
   await page.keyboard.press('Escape');
-  await button('查看 GPT-005 详情').waitFor();
-  await button('查看 GPT-001 详情').click();
+  // Use an unlinked account for switch guards. Disabling a linked one
+  // would log it out before the identity and interrupted-logout tests.
+  assert(!(await get(4)).linkProfile);
+  await button('查看 GPT-005 详情').click();
   const toggle = button('自动切换 Codex 账号',detail);
-  const guard = {id:id(0),editVersion:(await get(0)).editVersion,vaultGeneration:(await snap()).vaultGeneration,tasksConfirmed:false};
+  const guard = {id:id(4),editVersion:(await get(4)).editVersion,vaultGeneration:(await snap()).vaultGeneration,tasksConfirmed:false};
   const refused = async expected => {
     const reason = await invoke('switch_desktop_account',guard).then(()=>'',e=>String(e));
     assert.match(reason,expected);
@@ -140,19 +142,19 @@ export async function verify(page,data,master) {
   await page.screenshot({path:join(data,'prompt.png'),animations:'disabled'});
   await button('取消',prompt).click();
   await button('标记不可用',detail).click();
-  await detail.getByText(/已手动标记为不可用/).waitFor();
+  await detail.getByText('不可用',{exact:true}).waitFor();
   assert(await toggle.isDisabled());
   await refused(/已停用/);
-  await refresh([0]);
+  await refresh([4]);
   assert.deepEqual(events('initialize').sort(),[0,1,2,3]);
   await page.keyboard.press('Escape');
   await button('仪表盘').click();
   const serial = page.locator('.pass-mount .pass-front .pass-id small');
   await serial.waitFor();
-  for(let i=0;i<start.accounts.length && await serial.textContent()!=='GPT-001';i++) {
+  for(let i=0;i<start.accounts.length && await serial.textContent()!=='GPT-005';i++) {
     await button('下一张账号卡').click();
   }
-  assert.equal(await serial.textContent(),'GPT-001');
+  assert.equal(await serial.textContent(),'GPT-005');
   await button('翻转账号卡').focus();
   await page.keyboard.press('Space');
   const quick = button('快捷切换账号');
@@ -161,7 +163,7 @@ export async function verify(page,data,master) {
   assert.match(await quick.getAttribute('title'),/已停用/);
   assert.equal(await prompt.count(),0);
   await button('账号枢纽').click();
-  await button('查看 GPT-001 详情').click();
+  await button('查看 GPT-005 详情').click();
   await button('确认可用',detail).click();
   await wait(async()=>await toggle.isEnabled(),'restore availability');
   await refused(/已更改/);

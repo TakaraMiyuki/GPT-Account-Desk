@@ -23,6 +23,12 @@ async function fixture() {
       short:0, cards:0, network:'401 Unauthorized'},
     {email: 'haven@example.com', manualPlan:'free', manualStatus:'available'},
   ];
+  // Login tests need both a blocked profile on unlock and a separate
+  // connected account with reset cards for replacement/cancellation.
+  if (mode === 'login-fixture') {
+    scenarios[0].manualStatus='available';
+    scenarios[3].manualStatus='unavailable';
+  }
   for (const [index, settings] of scenarios.entries()) {
     let link = null;
     if (settings.plan) {
@@ -80,7 +86,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   await writeFile(join(data,'atlas-fixture-profile.txt'),accounts[0].link.profile);
 }
 
-if (mode === 'fixture') { await fixture(); process.exit(0); }
+if (mode === 'fixture' || mode === 'login-fixture') { await fixture(); process.exit(0); }
 const browser = await chromium.connectOverCDP(endpoint);
 const page = browser.contexts().flatMap(context => context.pages()).find(item => item.url().includes('tauri.localhost'));
 assert(page);

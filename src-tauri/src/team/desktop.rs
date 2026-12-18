@@ -72,7 +72,7 @@ impl Login {
         )
         .await?;
         self.check(state)?;
-        if matches!(bundle.availability, model::Availability::Unavailable) {
+        if bundle.availability.blocked() {
             return Err("团队账号已停用，自动登录已停止。".into());
         }
         if !model::validate_email(&bundle.email) || bundle.password.is_empty() {

@@ -7,7 +7,7 @@ import {
 import { createRoot } from 'react-dom/client';
 import { FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
+  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, formatDate, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
@@ -31,7 +31,7 @@ import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from '
 import { DeviceDesk, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
-import { Brand, Button, ConnectionPill, Detail, Editor, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
+import { Brand, Button, ConnectionPill, Detail, Editor, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
 import './fluent.css';
 import './workspace.css';
@@ -136,6 +136,8 @@ function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [receiptId, setReceiptId] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
+  const [showReminders,setShowReminders] = useState(false);
+  const [freezeIds,setFreezeIds] = useState<string[]>([]);
   const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
@@ -177,7 +179,7 @@ function App() {
   const updateQuickFilters = (patch: Partial<typeof defaultQuickFilters>) => setQuickFilters(previous => ({...previous, ...patch}));
 
   function resetView() {
-    setReport(null); setShowReport(false);
+    setShowReminders(false); setFreezeIds([]); setReport(null); setShowReport(false);
     setPassId('');
     setQuickSwitchId(null); setLane('all'); setPage('pool'); setAccountPreset(false); setQuickFilters(defaultQuickFilters); setSelected(new Set()); setActiveId(null);
     setCollapsedPlans(new Set());
@@ -342,6 +344,7 @@ function App() {
   const labelOf=(row:Account)=>originOf(row)==='personal'?'本地':(deviceLabels.get(originOf(row)) ?? '—');
   for (const row of accounts) if(!deviceLabels.has(originOf(row)))deviceLabels.set(originOf(row),labelOf(row));
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
+  const freezeTargets=accounts.filter(row=>freezeIds.includes(row.id));
   const active = accounts.find(account => account.id === activeId) ?? null;
   const editingAccount = accounts.find(account => account.id === editing) ?? null;
   const attention = useMemo(() => (current?.accounts ?? []).filter(needsAttention), [current]);
@@ -349,6 +352,7 @@ function App() {
   const [report,setReport] = useState<RefreshReport|null>(null);
   const [showReport,setShowReport] = useState(false);
   const [quotaNow, setQuotaNow] = useState(seconds);
+  const dueFreezes = accounts.filter(row=>row.availability==='frozen' && row.freezeUntil && row.freezeUntil<=quotaNow);
   const previousQuotaAccounts = useRef(new Map<string, Account>());
   const [usedAt, setUsedAt] = useState<ReadonlyMap<string, number>>(new Map());
   useEffect(() => {
@@ -368,9 +372,14 @@ function App() {
   }, [current]);
   useEffect(() => {
     if (!current) return;
-    setQuotaNow(seconds());
-    const timer = setInterval(() => setQuotaNow(seconds()), 30_000);
-    return () => clearInterval(timer);
+    const updateClock = () => setQuotaNow(seconds());
+    updateClock();
+    const timer = setInterval(updateClock, 30_000);
+    window.addEventListener('focus', updateClock);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', updateClock);
+    };
   }, [!!current]);
   const refreshMinutes = current?.devices?.enabled ? 0 : current?.settings.autoRefreshMinutes ?? 0;
   const refreshAccounts = current?.settings.autoRefreshAccounts;
@@ -394,6 +403,7 @@ function App() {
       if (started !== epoch.current || result.phase !== 'unlocked') return;
       const completed=new Map(result.checkedProfiles??[]);
       const checked=result.accounts.filter(row=>row.linkProfile && completed.get(row.id)===row.linkProfile);
+      const originals=new Map(accounts.map(row=>[row.id,row]));
       const observations=new Map(checked.map(row=>[row.id,row]));
       setBook(latest => latest?.phase !== 'unlocked' || latest.vaultGeneration!==result.vaultGeneration ? latest :
         {...latest,accounts:latest.accounts.map(row=>{
@@ -402,7 +412,10 @@ function App() {
              updated.email!==row.email || isManuallyUnavailable(row))return row;
           if(updated.observed && row.observed && row.observed.checkedAt>updated.observed.checkedAt &&
             updated.observed.state!=='reauth')return row;
-          return {...row, observed:updated.observed, observedOnDesktop:updated.observedOnDesktop, reviewConfirmed:updated.reviewConfirmed,
+          const original = originals.get(row.id);
+          const planUpdate = original && row.editVersion===original.editVersion
+            ? {plan:updated.plan,updatedAt:updated.updatedAt,editVersion:updated.editVersion} : {};
+          return {...row,...planUpdate, observed:updated.observed, observedOnDesktop:updated.observedOnDesktop, reviewConfirmed:updated.reviewConfirmed,
             quotaHistory:updated.quotaHistory,quotaConsumption:updated.quotaConsumption};
         })});
       const now=seconds();
@@ -595,9 +608,11 @@ function App() {
     setBook(result.snapshot); setEditing(null); setActiveId(result.id); setNotice({text: '账号已保存。'});
   }
 
-  function mark(ids: string[], status: Availability) {
+  function mark(ids: string[], status: Availability, freezeUntil?:number|null) {
     if (!ids.length || !current) return;
-    void run('mark', () => invoke<Unlocked>('mark_accounts', {ids, availability: status}), result => {
+    if(status==='frozen' && freezeUntil===undefined){setFreezeIds(ids);return;}
+    void run('mark', () => invoke<Unlocked>('mark_accounts', {ids, availability: status, freezeUntil}), result => {
+      setFreezeIds([]);
       setBook(result);
       setSelected(previous => new Set([...previous].filter(id => !ids.includes(id))));
       setNotice({text: '已更新 ' + ids.length + ' 条账号的人工状态。'});
@@ -777,6 +792,9 @@ function App() {
           {destination === 'review' && attention.length > 0 && <small>{attention.length}</small>}
         </button>)}</div>)}
       </nav>
+      {dueFreezes.length>0 && <div role="status" className="freeze-alert">
+        <button type="button" onClick={()=>setShowReminders(true)}><Hourglass size={15}/>冻结到期 · {dueFreezes.length}</button>
+      </div>}
       <button className="vault-latch" type="button" onClick={() => void lock()} aria-label="锁定账号库" title="锁定本地加密库">
         <LockKeyhole size={15}/><span>锁定账号库</span>
       </button>
@@ -860,6 +878,7 @@ function App() {
           </div>
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
+            <Button disabled={!!busy} onClick={() => mark([...selected], 'frozen')}>冻结账号</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unchecked')}>标记待核验</Button>
             <Button kind="ghost" onClick={() => setSelected(new Set())}>取消选择</Button></div>}
@@ -904,7 +923,8 @@ function App() {
               <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
               {page === 'review' ? <td><div className="review-action">
                 <Button disabled={!!busy} onClick={() => mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
-                <Button disabled={!!busy} onClick={() => mark([row.id], 'unavailable')}>标记不可用</Button>
+                <Button disabled={!!busy} onClick={() => mark([row.id], 'frozen')}>冻结账号</Button>
+            <Button disabled={!!busy} onClick={() => mark([row.id], 'unavailable')}>标记不可用</Button>
               </div></td> : <td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/></td>}
               <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>)}</tbody>)}
           </table></div>
@@ -938,6 +958,16 @@ function App() {
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
       refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
       />}
+    {showReminders && <Modal title="冻结到期提醒" close={()=>setShowReminders(false)} variant="freeze-dialog">
+      <div className="modal-body">
+        <p>{dueFreezes.length?'以下账号仍处于冻结中，点击账号可调整期限或手动解除冻结。':'暂无到期的冻结账号。'}</p>
+        {dueFreezes.map(row=><Button key={row.id} onClick={()=>{setShowReminders(false);setActiveId(row.id);}}>
+          {row.number} · {formatDate(row.freezeUntil!,true)} <ChevronRight size={15}/>
+        </Button>)}
+      </div>
+    </Modal>}
+    {freezeIds.length>0 && freezeTargets.length===freezeIds.length && <FreezeDialog targets={freezeTargets}
+      close={()=>setFreezeIds([])} busy={!!busy} confirm={time=>mark(freezeIds,'frozen',time)}/>}
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
       inspect={input => quickImport(input, false)} commit={(input, options) => quickImport(input, true, options)}
       updateBatch={updateImportBatch}/>}
