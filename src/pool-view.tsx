@@ -27,17 +27,19 @@ function HealthNumber({score}: {score: number | null}) {
 function QuotaCard({title, window, usable, count, preview, weekly = false}: {
   title: string; window: Pool['short']; usable: number | null; count: number; preview: boolean; weekly?: boolean;
 }) {
-  const {reported, remaining} = window;
-  const total = reported * 100;
+  const {reported, estimated, remaining} = window;
+  const total = (reported + estimated) * 100;
   return <section className={`pool-capacity ${weekly ? 'pool-capacity-week' : ''}`} data-preview={preview} aria-label={title}>
     <header>{weekly ? <Gauge size={19}/> : <Zap size={19}/>}<h2>{title}</h2></header>
-    <p className="pool-capacity-value"><strong>{reported ? percent(remaining) : '—'}</strong><span> / {reported ? percent(total) : '—'}</span></p>
-    {reported > 0 && <div className="pool-gauge" style={{'--fill': `${remaining / total * 100}%`, '--usable': `${(usable ?? 0) / total * 100}%`} as CSSProperties}>
+    <p className="pool-capacity-value"><strong>{total ? percent(remaining) : '—'}</strong><span> / {total ? percent(total) : '—'}</span></p>
+    {total > 0 && <div className="pool-gauge" style={{'--fill': `${remaining / total * 100}%`, '--usable': `${(usable ?? 0) / total * 100}%`} as CSSProperties}>
       <meter className="sr-only" aria-label={title + '余量'} min={0} max={total} value={remaining}/>
       <span aria-hidden="true"/><i aria-hidden="true"/>
     </div>}
-    <footer><span>账面余量 / 核验总量</span><span>{reported} / {count} 个账号已核验</span></footer>
-    {!weekly && <p className="pool-usable"><span>{preview ? '预计实际可用' : '实际可用'}</span><strong>{usable === null ? '—' : percent(usable)}</strong></p>}
+    <footer>{preview ? <span>按已知重置时间推演</span> : estimated
+      ? <><span>已核验 {percent(remaining-estimated*100)}</span><span>估算 {percent(estimated*100)} · {estimated} 个已重置</span></>
+      : <><span>账面余量 / 核验总量</span><span>{reported} / {count} 个账号已核验</span></>}</footer>
+    {!weekly && <p className="pool-usable"><span>{preview ? '预计实际可用' : estimated ? '估算可用' : '实际可用'}</span><strong>{usable === null ? '—' : percent(usable)}</strong></p>}
   </section>;
 }
 
@@ -49,7 +51,7 @@ function PoolRow({pool}: {pool: Pool}) {
   return <details className="pool-plan" aria-label={pool.label + ' 账号池'}>
     <summary>
       <span className="pool-plan-name"><strong>实时容量分析</strong><small>{pool.available} / {pool.count} 个可用</small></span>
-      {pool.dual&&<span><small>五小时余量</small><strong>{pool.short.reported ? percent(pool.short.remaining) : '—'}</strong></span>}
+      {pool.dual&&<span><small>五小时余量{pool.short.estimated>0&&'（含估算）'}</small><strong>{pool.short.reported+pool.short.estimated ? percent(pool.short.remaining) : '—'}</strong></span>}
       <span><small>周额度余量</small><strong>{pool.week.reported ? percent(pool.week.remaining) : '—'}</strong></span>
       <span><small>健康度</small><HealthNumber score={score}/></span>
       <span className={`pill ${score === null ? '' : 'tone-'+healthTone(score)}`}>{assessment}</span>
@@ -60,7 +62,7 @@ function PoolRow({pool}: {pool: Pool}) {
         : score === null ? '健康度需要持续采集额度记录。' : '按已观测到的需求，暂无扩容依据。'}</p>
       <dl>
         <div><dt>{pool.dual?'双窗口覆盖':'周窗覆盖'}</dt><dd>{pool.rated} 个账号</dd></div>
-        {pool.dual?<><div><dt>可用账号的五小时窗 / 周窗余量</dt><dd>{pool.rated ? `${percent(pool.usableShort)} / ${percent(pool.usableWeek)}` : '—'}</dd></div>
+        {pool.dual?<><div><dt>已核验可用账号的五小时窗 / 周窗余量</dt><dd>{pool.rated ? `${percent(pool.usableShort)} / ${percent(pool.usableWeek)}` : '—'}</dd></div>
         <div><dt>五小时窗消耗峰值</dt><dd>{pool.shortRate === null ? '—' : `${percent(pool.shortRate * 100)} / 小时`}</dd></div></>:<div><dt>可用账号的周窗余量</dt><dd>{pool.rated?percent(pool.usableWeek):'—'}</dd></div>}
         <div><dt>周窗消耗峰值</dt><dd>{pool.weekRate === null ? '—' : `${percent(pool.weekRate * 2400)} / 天`}</dd></div>
         <div><dt>近 7 天全组耗尽</dt><dd>{pool.emptyChecks} / {pool.fullChecks} 批{pool.recurringOutage && ' · 多日重复'}</dd></div>
@@ -95,11 +97,12 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
   const [preferred, setChannel] = useState<'short' | 'week'>('short');
   const dual=data.pools.some(p=>p.dual);
   const channel=dual?preferred:'week';
+  const hasEstimates = !!plus?.short.estimated;
   const projection = (at?: number) => data.pools.map(pool => at === undefined ? pool :
     global && global.at <= at ? previewGlobalReset(pool, at) : previewQuota(pool, at));
   const average = (at?: number) => {
     const windows = projection(at);
-    const coverage = windows.reduce((n, p) => n + p[channel].reported, 0);
+    const coverage = windows.reduce((n, p) => n + p[channel].reported + p[channel].estimated, 0);
     return coverage ? windows.reduce((n, p) => n + p[channel].remaining, 0) / coverage : null;
   };
   const events = [{id:'live', at:now, level:average()}, ...batches.map(batch => ({...batch, level:average(batch.at)}))];
@@ -138,13 +141,13 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
           {(['short','week'] as const).map(key => <button key={key} type="button" aria-pressed={key===channel} onClick={()=>setChannel(key)}>{key==='short'?'五小时窗':'周窗口'}</button>)}
         </div>}
         <p className="forecast-value" key={channel+String(level)}>{level===null?'—':number.format(level)}{level!==null && <small>%</small>}</p>
-        <p className="pool-preview-status" role="status">{selected ? '预计平均余量 · '+formatDate(selected.at,true) : '实时平均余量 · 已核验窗口'}</p>
+        <p className="pool-preview-status" role="status">{selected ? '预计平均余量 · '+formatDate(selected.at,true) : channel==='short' && hasEstimates ? '当前平均余量 · 含估算' : '实时平均余量 · 已核验窗口'}</p>
         <div className="forecast-tools">
           {selected && <Button kind="ghost" onClick={()=>setSelectedId(null)}>返回实时</Button>}
         </div>
       </div>
       <div className="forecast-track">
-        <div className="forecast-legend"><span>已核验窗口平均余量</span><small>节点按重置顺序排列</small></div>
+        <div className="forecast-legend"><span>{channel==='short' && hasEstimates?'平均余量（含估算）':'已核验窗口平均余量'}</span><small>节点按重置顺序排列</small></div>
         <svg viewBox="0 0 800 106" preserveAspectRatio="none" className="horizon-chart" aria-hidden="true">
           <defs><linearGradient id="forecast-hue"><stop stopColor="#2364e6"/><stop offset="1" stopColor="#50b9c0"/></linearGradient><linearGradient id="wave-fill" x2="0" y2="1" gradientUnits="objectBoundingBox"><stop stopColor="#518edb" stopOpacity=".45"/><stop offset="1" stopColor="#61c4bd" stopOpacity=".08"/></linearGradient></defs>
           {[14,54,94].map(y=><line key={y} x1="0" x2="800" y1={y} y2={y}/>)}
@@ -170,14 +173,14 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
     </section>
     <div className="portfolio-analysis">
       <section className="quota-bank">
-        <header className="analysis-heading"><h2>套餐额度分布</h2><span>{selected ? '重置推演' : '实时核验'}</span></header>
+        <header className="analysis-heading"><h2>套餐额度分布</h2><span>{selected ? '重置推演' : hasEstimates ? '含重置估算' : '实时核验'}</span></header>
         <section className="pool-quota-groups" aria-label={selected ? '额度重置预览' : '额度实时概览'}>
           {data.pools.map(pool => {
             const quota = selected ? (globalPreview ? previewGlobalReset(pool, selected.at) : previewQuota(pool, selected.at)) : pool;
             return <section className="pool-quota-group" key={pool.plan} aria-label={pool.label + ' 额度'}>
               <h2><span className={`pill plan-${pool.plan}`}>{pool.label}</span></h2>
               <div className="pool-instruments">
-                {pool.dual&&<QuotaCard title="五小时窗额度" window={quota.short} usable={pool.rated ? quota.usableShort : null} count={pool.activeCount} preview={!!selected}/>}
+                {pool.dual&&<QuotaCard title="五小时窗额度" window={quota.short} usable={selected ? quota.usableShort : pool.rated || pool.short.estimated ? pool.usableShort + pool.estimatedUsableShort : null} count={pool.activeCount} preview={!!selected}/>}
                 <QuotaCard title="周窗额度" window={quota.week} usable={null} count={pool.activeCount} preview={!!selected} weekly/>
               </div>
               <PoolRow pool={pool}/>
@@ -186,6 +189,7 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
         </section>
         {!data.count && <p className="pool-footnote">{accounts.length ? '暂无参与额度统计的账号。' : '添加账号并连接 Codex 后即可查看额度。'}</p>}
         <p className="pool-footnote">{dual&&<>Plus / Team 按 1% 周额度可支撑 {shortPerWeeklyPercent}% 五小时额度折算，且不超过五小时余量。</>}其他套餐仅统计周窗。
+          {hasEstimates && !selected && ' 五小时窗到期后暂按 100% 估算，周窗沿用上次核验余量。估算不计入已核验账号数。'}
           {globalPreview ? ' 预览假设全员重置按预告发生，届时未到期的已核验额度窗恢复至 100%，期间没有新增消耗。'
             : selected && ' 预览计入截至所选节点的已知重置，假设期间没有新增消耗。'}</p>
       </section>

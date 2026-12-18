@@ -26,6 +26,24 @@ $previousNodeOptions = $env:NODE_OPTIONS
 $app = $null
 $mock = $null
 
+# Native stderr can start with "#< CLIXML" when a nested Windows
+# PowerShell command fails. Preserve the whole Node exception as UTF-8 text.
+function Invoke-SmokeNode([string]$Stage, [string[]]$Arguments) {
+    [void][IO.Directory]::CreateDirectory($run)
+    $stdout = Join-Path $run "$Stage.stdout.log"
+    $stderr = Join-Path $run "$Stage.stderr.log"
+    # All arguments are Windows paths or single tokens, without trailing slashes.
+    $quoted = $Arguments | ForEach-Object { '"' + $_ + '"' }
+    $proc = Start-Process -FilePath 'node.exe' -ArgumentList $quoted -WindowStyle Hidden `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+    Get-Content -LiteralPath $stdout -Encoding UTF8
+    $diagnostic = Get-Content -LiteralPath $stderr -Raw -Encoding UTF8
+    if ($proc.ExitCode -ne 0) {
+        throw "$Scenario $Stage failed (node exit $($proc.ExitCode)). See $stderr`n$diagnostic"
+    }
+    if ($diagnostic) { Write-Warning $diagnostic }
+}
+
 try {
     try {
         $portOccupied = [bool](Invoke-RestMethod -Uri "$endpoint/json/version" -TimeoutSec 1)
@@ -75,8 +93,7 @@ try {
         if ($Scenario -ne 'DefaultLogs') { throw 'Use CheckStoreDiscovery with DefaultLogs.' }
         $fixture = 'store-fixture'
     }
-    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $fixture $data $Scenario
-    if ($LASTEXITCODE -ne 0) { throw 'Could not create the synthetic test vault.' }
+    Invoke-SmokeNode 'fixture' @((Join-Path $PSScriptRoot 'desktop-smoke.mjs'), $fixture, $data, $Scenario)
 
     $env:CODEX_HOME = Join-Path $data 'default-codex'
     if ($Scenario -eq 'DefaultLogs') {
@@ -93,8 +110,7 @@ try {
     $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $run 'webview'
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1"
     if ($Scenario -eq 'Team') {
-        node (Join-Path $PSScriptRoot 'codex-login-smoke.mjs') preload $data
-        if ($LASTEXITCODE) { throw 'Could not prepare mock login for team cancellation.' }
+        Invoke-SmokeNode 'preload' @((Join-Path $PSScriptRoot 'codex-login-smoke.mjs'), 'preload', $data)
         $env:NODE_OPTIONS = '--require "' + (Join-Path $data 'qa-login-preload.cjs').Replace('\','/') + '"'
     }
     $app = Start-Process -FilePath $program -ArgumentList '--data-dir', ('"' + $data + '"') -WindowStyle Hidden -PassThru
@@ -132,8 +148,7 @@ try {
     }
     if ($CheckStoreDiscovery) { $mode = 'store' }
     $clipboardMode = if ($SkipClipboard) { 'skip-clipboard' } else { 'check-clipboard' }
-    node (Join-Path $PSScriptRoot 'desktop-smoke.mjs') $mode $data $endpoint $run $app.Id $clipboardMode
-    if ($LASTEXITCODE -ne 0) { throw "Desktop verification failed in scenario $Scenario." }
+    Invoke-SmokeNode 'verify' @((Join-Path $PSScriptRoot 'desktop-smoke.mjs'), $mode, $data, $endpoint, $run, $app.Id, $clipboardMode)
     Write-Output $run
 } finally {
     $env:NODE_OPTIONS = $previousNodeOptions

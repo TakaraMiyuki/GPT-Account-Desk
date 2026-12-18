@@ -1,6 +1,6 @@
 use crate::codex_proxy::Mode as ProxyMode;
 use crate::model::{now, ConnectionState, Observation};
-use crate::{browser, login, ownership, quota};
+use crate::{login, ownership, quota};
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -610,8 +610,7 @@ pub async fn authorize<F: Future<Output = ()>>(
     home: &Path,
     expected_email: &str,
     attempt: &login::Attempt,
-    browser: &str,
-    private_window: bool,
+    open_browser: impl FnOnce(&str) -> bool,
     autofill: Option<impl FnOnce(Zeroizing<String>) -> F>,
 ) -> Result<Observation, login::Error> {
     let mut signal = attempt.subscribe();
@@ -621,12 +620,7 @@ pub async fn authorize<F: Future<Output = ()>>(
         result = Connection::start(executable, home, Purpose::ManageProfile, proxy) => result.map_err(|error| error.message())?,
     };
     server
-        .login(
-            attempt,
-            &mut signal,
-            |url| browser::open_authorization(browser, url, private_window),
-            autofill,
-        )
+        .login(attempt, &mut signal, open_browser, autofill)
         .await?;
     tokio::select! {
         biased;
@@ -663,7 +657,7 @@ async fn observe_authorized(
     Ok(observation)
 }
 
-fn initial_observation(identity: &Identity) -> Observation {
+pub(crate) fn initial_observation(identity: &Identity) -> Observation {
     Observation {
         state: ConnectionState::Connected,
         checked_at: now(),

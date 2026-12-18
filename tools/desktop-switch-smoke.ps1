@@ -11,7 +11,7 @@ if ($parseErrors.Count) { throw ($parseErrors.Message -join "`n") }
 # Load the actual selection logic without running the script or opening any apps.
 $functions = @('Find-Control', 'Get-SignInButton', 'Get-LoginAction', 'Get-CurrentLoginAction',
     'Find-LoginSubmit', 'Get-LoginSubmission', 'Confirm-Target', 'Get-DesktopLoginResult',
-    'Test-PrivateWindow', 'Test-NewLoginView')
+    'Test-PrivateWindow', 'Test-PrivateMarker', 'Test-EmailEdit', 'Test-NewLoginView', 'Submit-LoginEmail')
 foreach ($definition in $ast.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $functions
@@ -66,6 +66,21 @@ function Assert-Equal($actual, $expected, $message) {
     if ($actual -cne $expected) { throw "$message. Expected '$expected', got '$actual'." }
 }
 
+foreach ($label in @('InPrivate 浏览','InPrivate (2)浏览','InPrivate (12) Browsing','InPrivate (3)','InPrivate (2)瀏覽')) {
+    Assert-Equal (Test-PrivateMarker $label) $true 'Recognize private window counts'
+}
+foreach ($label in @('InPrivate (0)浏览','InPrivate (other)浏览','关闭 InPrivate (2)浏览','InPrivate (2)浏览 - page','普通窗口')) {
+    Assert-Equal (Test-PrivateMarker $label) $false 'Require a complete private marker'
+}
+$submitted = [Collections.Generic.HashSet[string]]::new()
+$emailField = New-Control $edit '电子邮件地址' '_R_35H1_-email'
+$emailField.Current | Add-Member NoteProperty Value 'different@example.test'
+$views = @(@{ Window='auth'; Key='email'; Path='/log-in'; Root=@($emailField, (New-Control $button '继续')) })
+$emailAction = Get-LoginAction
+Assert-Equal $emailAction.Step 'email' 'Recognize localized email edit'
+Assert-Equal (Submit-LoginEmail $emailAction) 'email-conflict' 'Never overwrite a different address'
+$views[0].Root += New-Control $edit 'Email address'
+Assert-Equal (Get-LoginAction) $null 'Ambiguous email controls must be ignored'
 $modern = @(New-Control $button '继续登录'; New-Control $button '使用其他方式登录')
 Assert-Equal (Get-SignInButton $modern).Current.Name '继续登录' 'Prefer the modern primary login button'
 Assert-Equal (Get-SignInButton @(New-Control $button '继续使用 ChatGPT')).Current.Name '继续使用 ChatGPT' 'Keep the older Chinese login button'

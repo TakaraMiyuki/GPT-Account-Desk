@@ -8,14 +8,14 @@ import {badgeNo} from './grades';
 import './team-desk.css';
 import './device-desk.css';
 
-type Change={op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync'|'cancel'|'detach'}|{op:'pair';end:number|null}|{op:'access';id:string;end:number|null}|
+type Change={op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync'|'cancel'|'detach'}|{op:'pair';primary?:boolean;end:number|null}|{op:'access';primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
   {op:'claim';account:string;local:string;version:string}|{op:'retract';account:string}|
   {op:'resolve';decision:{account:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'remove';id:string}|{op:'rename';name:string}|
   {op:'create'|'join';name:string;server:string;code:string};
 type Reply=(DeviceState & {code?:string})|null;
 
 const completed:Partial<Record<Change['op'],string>>={
-  publish:'已同步所选账号',withdraw:'已从团队移除，各设备同步后保留原有本地账号',cancel:'已取消配对码',rename:'设备名称已更新',access:'权限与合同已更新',remove:'设备已移除',
+  suspend:'团队库访问权限已更新',publish:'已同步所选账号',withdraw:'已从团队移除，各设备同步后保留原有本地账号',cancel:'已取消配对码',rename:'设备名称已更新',access:'权限与合同已更新',remove:'设备已移除',
   resolve:'团队账号已统一，归属已更新',retract:'已撤回，保留本地记录',claim:'已发起认领，暂缓上传本地资料',review:'认领状态已更新',renumber:'团队编号已保存',
 };
 export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,notify:(message:string)=>void){
@@ -90,11 +90,12 @@ function Duration({value,onChange}:{value:string;onChange:(v:string)=>void}){
 }
 type DeskActions={publishLocal?:boolean};
 type Ticket={code:string;expires:number};
-function Access({d,sync,close,issue,replace}:{d?:Machine;sync:Sync;close:()=>void;issue?:(ticket:Ticket)=>void;replace?:boolean}){
-  const [temporary,setTemp]=useState(!!d?.end);
+function Access({d,sync,close,issue,replace,advanced}:{advanced?:boolean;d?:Machine;sync:Sync;close:()=>void;issue?:(ticket:Ticket)=>void;replace?:boolean}){
+  const [role,setRole]=useState(d?grade(d):7);
+  const temporary=role===6;
   const [end,setEnd]=useState(()=>localDate(d?.end||Date.now()/1000+86400));
   const [remove,ask]=useState(false);
-  const changed=!d||!!d.end!==temporary||temporary&&end!==localDate(d.end!);
+  const changed=!d||grade(d)!==role||temporary&&end!==localDate(d.end!);
   if(remove&&d)return <div className="wb-form"><p>「{d.name}」下次连接时将返回个人空间，仅保留其本机账号。重新加入需要新的配对码。</p>
     <div className="wb-actions"><Button onClick={()=>ask(false)}>取消</Button>
       <Button disabled={sync.busy} kind="danger" onClick={async()=>{if(await sync.run({op:'remove',id:d.id}))close()}}>确认移除</Button></div></div>;
@@ -102,20 +103,23 @@ function Access({d,sync,close,issue,replace}:{d?:Machine;sync:Sync;close:()=>voi
     e.preventDefault();
     if(!changed||sync.busy)return;
     const deadline=temporary?Math.floor(Date.parse(end)/1000):null;
-    const r=await sync.run(d?{op:'access',id:d.id,end:deadline}:{op:'pair',end:deadline});
+    const permission={end:deadline,...(role===8?{primary:true}:{})};
+    const r=await sync.run(d?{op:'access',id:d.id,...permission}:{op:'pair',...permission});
     if(r?.code&&r.expires)issue?.({code:r.code,expires:r.expires});
     else if(r)close();
   }}>
-    <div className="wb-options">{[false,true].map(t=><button key={String(t)} type="button" aria-pressed={temporary===t} onClick={()=>setTemp(t)}>
-      {t?<Clock3/>:<ShieldCheck/>}<b>{t?'K6 临时设备':'K7 辅助设备'}</b>
-      <small>{t?'限时访问，可申请认领':'长期访问，可改号和审批认领'}</small>
+    <div className="wb-options">{(advanced?[7,6,8]:[7,6]).map(t=><button key={t} type="button" aria-pressed={role===t} onClick={()=>setRole(t)}>
+      {t===6?<Clock3/>:<ShieldCheck/>}<b>{t===6?'K6 临时设备':t===8?'K8 主设备':'K7 辅助设备'}</b>
+      <small>{t===6?'限时访问，可申请认领':t===8?'管理全部账号和下级设备':'长期访问，可审批认领'}</small>
     </button>)}</div>
+    {role===8&&<p>其他主设备无法降级或移除这台设备。团队至少保留一台主设备。</p>}
+    {d?.suspended&&<p>请先恢复团队库访问，再调整权限或续约。</p>}
     {temporary&&<><Duration value={end} onChange={setEnd}/>
       <div className="wb-actions">{[1,7,30].map(days=><Button key={days} onClick={()=>setEnd(localDate(Math.max(Date.now()/1000,d?.end||0)+days*86400))}>
         {d?.end?'续期 ':''}{days} 天</Button>)}</div></>}
-    <p>{!d&&'仅配对本人设备。'}两种身份都可以查看和使用全部团队账号。{temporary&&'到期后自动断开，仅保留本机账号。'}{replace&&'生成新码后，原配对码立即失效。'}</p>
+    <p>{!d&&'仅配对本人设备。'}加入后可查看和使用团队账号。{temporary&&'到期后自动断开，仅保留本机账号。'}{replace&&'生成新码后，原配对码立即失效。'}</p>
     <div className="wb-actions">{d&&<Button kind="ghost" className="wb-remove" onClick={()=>ask(true)}>移除设备</Button>}
-      <Button onClick={close}>取消</Button><Button type="submit" kind="primary" disabled={!changed||sync.busy}>{d?'保存权限':'生成配对码'}</Button></div>
+      <Button onClick={close}>取消</Button><Button type="submit" kind="primary" disabled={d?.suspended||!changed||sync.busy}>{d?'保存权限':'生成配对码'}</Button></div>
   </form>
 }
 
@@ -321,10 +325,11 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     </div>;
   }
   const online=(d:Machine)=>{
+    if(d.suspended)return false;
     const age=Date.now()/1000-d.seen;
     return !!d.seen&&age>=-30&&age<90&&!sync.error;
   };
-  const presence=(d:Machine)=><span className="wb-presence" data-online={online(d)}>{online(d)?'近期在线':d.seen?'最近联系 '+shortDate(d.seen):'尚未联系'}</span>;
+  const presence=(d:Machine)=><span className="wb-presence" data-online={online(d)}>{d.suspended?'访问已冻结':online(d)?'近期在线':d.seen?'最近联系 '+shortDate(d.seen):'尚未联系'}</span>;
   const history:(SpaceEvent&{email?:string})[]=device?team.flatMap(a=>events(a).filter(e=>e.actor===device.id||e.target===device.id).map(e=>({...e,email:a.email}))):[];
   if(device?.joined)history.push({kind:'join',at:device.joined,actor:device.id});
   const latest=history.reduce<typeof history[number]|undefined>((last,e)=>!last||e.at>=last.at?e:last,undefined);
@@ -382,7 +387,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
           </button>
           {machines.map(d=><button className="wb-machine" key={d.id} type="button" aria-pressed={d.id===device?.id} title={d.name} onClick={()=>inspect(d.id)}>
             <span className="wb-symbol" data-online={online(d)}>{d.primary?<Monitor size={18}/>:<Laptop size={18}/>}</span>
-            <span className="wb-copy"><b>{d.name}</b><small>{rank(d)}{d.id===me?' · 本机':''}</small></span>
+            <span className="wb-copy"><b>{d.name}</b><small>{rank(d)}{d.suspended?' · 已冻结':''}{d.id===me?' · 本机':''}</small></span>
           </button>)}
           {!machines.length&&<small>没有匹配的设备</small>}
         </div>
@@ -495,7 +500,12 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
   const member=d?{...d,number:d.badge,grade:grade(d),joined:d.joined,cap:null,reported:d.seen,micros:d.performance?.micros??null,held:count,lifetime:Object.keys(space!.accounts).length}:undefined;
   const deviceAction=(item:Machine)=>item.id===local?.id?
     <Button onClick={()=>show('profile',item)}><Settings2 size={15}/>本机资料</Button>:
-    space?.primary&&!item.primary?<Button onClick={()=>show('access',item)}><ShieldCheck size={15}/>{item.end?'权限与续约':'管理权限'}</Button>:null;
+    <div className="wb-actions">
+      {space?.deviceAccess && local && !local.end && !!item.end &&
+        <Button disabled={busy} title="保留配对，合同按原期限到期" onClick={()=>void run({op:'suspend',id:item.id,suspended:!item.suspended})}>
+          {item.suspended?'恢复团队库访问':'冻结团队库访问'}</Button>}
+      {space?.primary&&!item.primary&&<Button onClick={()=>show('access',item)}><ShieldCheck size={15}/>{item.end?'权限与续约':'管理权限'}</Button>}
+    </div>;
   const badges=!settings&&<div className="k-members">
       <MemberPass key={d?.id||'none'} member={member} name={d?.name||'本机设备'} team="团队空间"/>
       <aside className="k-stack member-aside">
@@ -503,7 +513,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           <h3><Monitor size={18}/>设备工牌 <span className="k-indicator">{space.devices.length} 台</span></h3>
           {space.devices.length>5&&<input type="search" aria-label="搜索工牌" placeholder="设备名称、编号或身份" value={rosterQuery} onChange={e=>setRosterQuery(e.target.value)}/>}
           <div className="device-roster">{space.devices.filter(item=>[item.name,rank(item),badgeNo(item.badge)].join(' ').toLowerCase().includes(rosterQuery.trim().toLowerCase())).map(item=><button key={item.id} type="button" aria-pressed={item.id===d?.id} onClick={()=>choose(item.id)}>
-            <span>{item.name}{item.id===local.id?' · 本机':''}</span><b>{rank(item)}</b>
+            <span>{item.name}{item.id===local.id?' · 本机':''}</span><b>{item.suspended?'访问已冻结':rank(item)}</b>
           </button>)}</div>
           {!space.devicePass&&<p>升级同步服务后可查看设备绩效。</p>}
           {d?.end&&<p>合同到期时间　{formatDate(d.end,true)}</p>}
@@ -513,7 +523,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           <div className="k-line"><span>账号管理</span><b>提供和使用团队账号</b></div>
           <div className="k-line"><span>同名认领</span><b>{d.end?'申请认领':'认领与审批'}</b></div>
           <div className="k-line"><span>改号与移除团队账号</span><b>{d.primary?'全部团队账号':d.end?'无权限':'仅限本机管理的账号'}</b></div>
-          <div className="k-line"><span>设备与合同管理</span><b>{d.primary?'允许':'无权限'}</b></div>
+          <div className="k-line"><span>设备与合同管理</span><b>{d.primary?'管理下级设备':space.deviceAccess&&!d.end?'冻结或恢复 K6 访问':'无权限'}</b></div>
         </section>}
         <div className="k-row member-links">
           <Button onClick={()=>open('accounts')}>账号枢纽 <ArrowRight size={15}/></Button>
@@ -526,7 +536,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
   return <div className="k-desk device-workspace">
     <header className="page-header k-heading"><h1>{settings?'同步管理':'成员工牌'}</h1>
       {settings&&ready&&local&&<div className="wb-identity">
-        <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!error&&!!space.last} title={formatDate(space.last,true)}>{error?'同步异常':busy?'同步中…':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
+        <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!error&&!!space.last} title={formatDate(space.last,true)}>{space.suspended?'访问已冻结':error?'同步异常':busy?'同步中…':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
         <Button aria-label="立即同步" title="立即同步" disabled={busy} onClick={()=>void run({op:'sync'})}><RefreshCw size={16} className={busy?'spin':''}/></Button>
       </div>}
     </header>
@@ -538,8 +548,8 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
     {ready&&modal&&<Modal title={titles[modal]+(target&&modal==='access'?' · '+target.name:'')} close={close} variant="wb-dialog">
       <div className="modal-body">
         {error&&<div className="device-alert" role="alert">{error}</div>}
-        {modal==='access'&&space.primary&&target&&!target.primary&&<Access key={target.id+target.end} d={target} sync={sync} close={close}/>}
-        {modal==='pair'&&space.primary&&<Access sync={sync} replace={active} close={close} issue={ticket=>{
+        {modal==='access'&&space.primary&&target&&!target.primary&&<Access advanced={space.deviceAccess} key={target.id+target.end} d={target} sync={sync} close={close}/>}
+        {modal==='pair'&&space.primary&&<Access advanced={space.deviceAccess} sync={sync} replace={active} close={close} issue={ticket=>{
           setNow(Date.now()/1000);setIssued(ticket);setModal('ticket');
         }}/>}
         {modal==='ticket'&&space.primary&&<div className="wb-form device-ticket">
@@ -579,10 +589,12 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
         </form>
     </section><Scope/></div>:<>
       <div hidden={connection}>
-        <Workbench book={book} space={space} sync={sync} publishLocal={publishLocal} deviceAction={deviceAction}
+        {space.suspended?<section className="k-panel wb-form"><h3>团队库访问已冻结</h3>
+          <p>本机仍已配对，个人账号可继续使用。主设备或辅助设备恢复权限后自动同步，合同到期仍将断开。</p>
+        </section>:<Workbench book={book} space={space} sync={sync} publishLocal={publishLocal} deviceAction={deviceAction}
           pair={space.primary&&<Button kind="ghost" disabled={busy} onClick={()=>setModal(active?'ticket':'pair')}>
             <KeyRound size={14}/>{active?'查看配对码':'配对新设备'}
-          </Button>}/>
+          </Button>}/>}
       </div>
       {connection&&<div className="device-grid wb-connect"><section className="k-panel wb-form">
           <h3><Cloud size={18}/>本机连接 <span className="k-indicator">{error?'同步异常':busy?'同步中':'已配对'}</span></h3>
@@ -590,7 +602,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           <div className="k-line"><span>服务地址</span><b>{space.server}</b></div>
           <div className="k-line"><span>最近同步</span><b>{formatDate(space.last,true)} · v{space.version}</b></div>
           <p>解锁后每 30 秒同步一次。并发编辑时，冲突副本保存在本机。</p>
-          {!space.primary&&<>{confirm?<><p>断开后返回个人空间，仅保留本机账号。团队设备库仍保留原记录。离线断开后，主设备仍需移除旧设备。</p>
+          {(!space.primary||space.devices.filter(item=>item.primary).length>1)&&<>{confirm?<><p>断开后返回个人空间，仅保留本机账号。团队设备库仍保留原记录。{space.primary?'主设备需要联网确认。':'离线断开后，主设备仍需移除旧设备。'}</p>
             <div className="wb-actions"><Button onClick={()=>ask(false)}>取消</Button>
               <Button kind="danger" disabled={busy} onClick={()=>void run({op:'detach'})}>确认断开</Button></div></>:
             <Button disabled={busy} onClick={()=>ask(true)}><Unplug size={15}/>断开连接</Button>}</>}

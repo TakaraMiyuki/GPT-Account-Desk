@@ -35,7 +35,7 @@ pub fn write_image(window: *mut c_void, bytes: &[u8]) -> Result<(), String> {
     field(52, 0xff00_0000);
     field(56, 0x7352_4742); // LCS_sRGB.
     field(108, 4); // LCS_GM_IMAGES.
-    for pixel in rgba[..info.buffer_size()].chunks_exact_mut(4) {
+    for pixel in rgba[..info.buffer_size()].as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     dib.extend_from_slice(&rgba[..info.buffer_size()]);

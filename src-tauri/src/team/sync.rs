@@ -739,10 +739,9 @@ mod tests {
                     .to_owned();
                 seen.lock().unwrap().push(request);
                 if !path.starts_with(prefix) {
-                    let fallback = format!(
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(fallback.as_bytes());
+                    let fallback =
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(fallback);
                     continue;
                 }
                 let response = format!(
@@ -783,6 +782,7 @@ mod tests {
             previous_email: String::new(),
             plan: Plan::Plus,
             availability: Availability::Available,
+            freeze_until: None,
             rebind: Rebind::Unchanged,
             rebind_date: String::new(),
             subscription_purchase_date: String::new(),

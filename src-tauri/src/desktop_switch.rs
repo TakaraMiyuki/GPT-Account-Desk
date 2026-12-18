@@ -144,7 +144,9 @@ pub async fn fill_browser_login(
     if !browser::private_browser_available(browser) {
         return Err("未找到所选登录浏览器，或无法使用无痕模式。请检查登录浏览器设置。".into());
     }
-    let bootstrap: Vec<u8> = r"$source = $env:ACCOUNT_DESK_SWITCH_SOURCE; Remove-Item Env:ACCOUNT_DESK_SWITCH_SOURCE; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($source))))"
+    // Windows environment blocks are Unicode. Keep the embedded script below
+    // the per-variable size limit without expanding it to base64.
+    let bootstrap: Vec<u8> = r"$source = $env:ACCOUNT_DESK_SWITCH_SOURCE; Remove-Item Env:ACCOUNT_DESK_SWITCH_SOURCE; & ([scriptblock]::Create($source))"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
@@ -161,7 +163,7 @@ pub async fn fill_browser_login(
         ])
         .env(
             "ACCOUNT_DESK_SWITCH_SOURCE",
-            data_encoding::BASE64.encode(include_bytes!("desktop_switch.ps1")),
+            include_str!("desktop_switch.ps1"),
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -335,6 +337,10 @@ pub async fn fill_browser_login(
                 Some("challenge") => {
                     return Err("登录页需要额外验证或未识别到输入框，请查看登录页。".into())
                 }
+                Some("email-field") => return Err("邮箱输入框未稳定或填写未生效，请在无痕窗口继续登录。".into()),
+                Some("email-conflict") => return Err("登录页已有其他邮箱，已停止自动填写。请核对无痕窗口中的账号。".into()),
+                Some("email-submit") => return Err("邮箱已填写，未找到可用的继续按钮。请在无痕窗口继续登录。".into()),
+                Some("email-next") => return Err("已尝试提交邮箱，尚未识别到密码页。请在无痕窗口检查登录提示或完成验证。".into()),
                 Some("password-field") => {
                     return Err("未能在无痕登录页识别或填写密码框。请在当前页面继续登录。".into())
                 }

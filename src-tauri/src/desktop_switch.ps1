@@ -126,10 +126,13 @@ function Test-AuthorizationLink([string]$value) {
     ($uri.IdnHost -in @('auth.openai.com', 'auth0.openai.com') -and $uri.AbsolutePath -ceq '/oauth/authorize') -or
         ($uri.IdnHost -eq 'chatgpt.com' -and $uri.AbsolutePath -ceq '/codex/desktop-auth')
 }
+# Edge adds the number of open InPrivate windows to the chrome label.
+function Test-PrivateMarker([string]$name) {
+    $name.Trim() -match '^(InPrivate(?:\s*\([1-9][0-9]*\))?(?:\s*(?:Browsing|浏览|瀏覽))?|Incognito|Private Browsing|Private Window|无痕浏览|无痕模式|无痕式窗口|隐身模式|隐身浏览|隐私浏览|私密浏览)$'
+}
 function Test-PrivateWindow($root) {
     # Firefox exposes no chrome control carrying the private marker; the window title does.
     if (([string]$root.Current.Name) -match '(?i)Mozilla Firefox\s*\(?\s*(?:Private Browsing|隐私浏览|隱私瀏覽)\s*\)?\s*$') { return $true }
-    $marker = '^(InPrivate(?:\s+(?:Browsing|浏览))?|Incognito|Private Browsing|Private Window|无痕浏览|无痕模式|无痕式窗口|隐身模式|隐身浏览|隐私浏览|私密浏览)$'
     $handle = $root.Current.NativeWindowHandle
     if (!$handle) { return $false }
     $controls = @(Find-Controls $root $button) + @(Find-Controls $root $textType)
@@ -137,7 +140,7 @@ function Test-PrivateWindow($root) {
     # The raw tree keeps the document boundary between page controls and browser chrome.
     $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
     foreach ($control in $controls) {
-        if (([string]$control.Current.Name).Trim() -notmatch $marker) { continue }
+        if (!(Test-PrivateMarker $control.Current.Name)) { continue }
         $parent = $walker.GetParent($control)
         while ($parent -and $parent.Current.ControlType -ne $document) {
             if ($parent.Current.NativeWindowHandle -eq $handle) { return $true }
@@ -207,6 +210,12 @@ function Test-NewLoginView($view) {
 function Get-LoginViews {
     Get-AuthDocuments -PrivateOnly | Where-Object { Test-NewLoginView $_ }
 }
+function Test-EmailEdit($props) {
+    !$props.IsPassword -and (
+        ([string]$props.Name).Trim() -match '^(?:(?:Enter (?:your )?)?E-?mail(?: address)?|(?:请?输入)?(?:电子邮件|电子邮箱|邮箱|電郵|電子郵件|電子信箱)(?:地址)?)[\s*：:]*$' -or
+        $props.AutomationId -match '^(?:email(?:-input)?|username|_r_[a-z0-9_]+-email)$'
+    )
+}
 function Get-LoginAction {
     $candidates = @(Get-LoginViews)
     if ($candidates.Count -ne 1) { return }
@@ -222,7 +231,7 @@ function Get-LoginAction {
         $fields = @(Find-Controls $view.Root $edit | Where-Object {
             $props = $_.Current
             switch ($step) {
-                'email' { $props.Name -match '^(Email( address)?|邮箱(地址)?|电子邮件(地址)?)(\s*\*)?$' -or $props.AutomationId -in @('email','username','email-input') }
+                'email' { Test-EmailEdit $props }
                 'password' { $props.IsPassword }
                 'otp' {
                     $props.Name -match '^(Authentication code|Authenticator code|身份验证器验证码|验证器验证码)(\s*\*)?$' -or
@@ -247,7 +256,7 @@ function Get-LoginAction {
             if ($pattern -and !$pattern.Current.IsReadOnly) { $pattern }
         })
         if ($values.Count -eq $fields.Count) {
-            return [pscustomobject]@{ View = $view; Step = $step; Values = $values }
+            return [pscustomobject]@{ View = $view; Step = $step; Values = $values; Fields = $fields }
         }
     }
     if (!$submitted.Count) {
@@ -262,6 +271,9 @@ function Get-CurrentLoginAction($action, [string]$documentKey) {
 }
 function Find-LoginSubmit($root, [string]$step) {
     $names = if ($step -eq 'password') { $passwordContinueName } else { $continueName }
+    if ($step -eq 'email') {
+        $names = "$continueName|^(?:Continue with (?:e-?mail|email address)|使用(?:电子邮件|电子邮箱|邮箱)(?:地址)?继续|继续登录)[\s…：:]*$"
+    }
     $candidates = @(Find-Controls $root $button | Where-Object { ([string]$_.Current.Name).Trim() -match $names })
     if ($candidates.Count -gt 1 -and $step -eq 'password') {
         $preferred = @($candidates | Where-Object { ([string]$_.Current.Name).Trim() -match $passwordSignInName })
@@ -275,6 +287,45 @@ function Find-LoginSubmit($root, [string]$step) {
         $label = ([string]$candidates[0].Current.Name).Trim()
         if (!($candidates | Where-Object { ([string]$_.Current.Name).Trim() -ne $label })) { $candidates[0] }
     }
+}
+# A page can replace the edit during hydration. Never submit a stale control
+# or overwrite a value supplied by the user or the browser.
+function Submit-LoginEmail($action) {
+    $key = $action.View.Key
+    $until = (Get-Date).AddSeconds(12)
+    $writes = 0
+    $stable = $false
+    $failure = 'email-field'
+    do {
+        Start-Sleep -Milliseconds 350
+        try {
+            $current = Get-CurrentLoginAction $action $key
+            if (!$current) { $stable = $false; continue }
+            $inputValue = [string]$current.Values[0].Current.Value
+            if (!$inputValue) {
+                $stable = $false
+                if ($writes -ge 2) { return 'email-field' }
+                $writes++
+                $current.Fields[0].SetFocus()
+                $current.Values[0].SetValue([string]$target.email)
+                continue
+            }
+            if ($inputValue -ine $target.email) { return 'email-conflict' }
+            if (!$stable) { $stable = $true; continue }
+            $failure = 'email-submit'
+            $next = Find-LoginSubmit $current.View.Root 'email'
+            if (!$next -or $current.Values[0].Current.Value -ine $target.email) { continue }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            $stable = $false
+            continue
+        }
+        # Once dispatch starts, don't repeat the click even if the page disappears.
+        try {
+            if (Invoke-Control $next) { return 'sent' }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        return 'email-submit'
+    } while ((Get-Date) -lt $until)
+    return $failure
 }
 function Get-LoginSubmission($action, [string]$documentKey) {
     $visible = @(Get-LoginViews)
@@ -388,11 +439,16 @@ try {
                     if (!$selectedOther) { $selectedOther = Invoke-Control $action.Next }
                 } else {
                     $lastStep = $action.Step
-                    $value = $target.email
-                    if ($action.Step -ne 'email') {
-                        Send-Step $action.Step
-                        $value = [Console]::ReadLine() | ConvertFrom-Json
+                    if ($action.Step -eq 'email') {
+                        $emailResult = Submit-LoginEmail $action
+                        if ($emailResult -ne 'sent') { Send-Step $emailResult; exit }
+                        [void]$submitted.Add('email')
+                        $emailDocument = $action.View.Key
+                        $emailSubmittedAt = Get-Date
+                        continue
                     }
+                    Send-Step $action.Step
+                    $value = [Console]::ReadLine() | ConvertFrom-Json
                     $current = Wait-For 15 { Get-CurrentLoginAction $action }
                     if (!$current) {
                         if ($lastStep -eq 'password') { Send-Step 'password-field' } else { Send-Step 'page' }
@@ -418,6 +474,14 @@ try {
                         exit
                     }
                     [void]$submitted.Add($action.Step)
+                }
+            } elseif ($lastStep -eq 'email' -and $submitted.Contains('email') -and
+                ((Get-Date) - $emailSubmittedAt).TotalSeconds -ge 15) {
+                # Don't cut short an intervening verification page, or resubmit.
+                $visible = @(Get-LoginViews)
+                if ($visible.Count -eq 1 -and $visible[0].Key -ceq $emailDocument -and
+                    (Find-Controls $visible[0].Root $edit | Where-Object { Test-EmailEdit $_.Current })) {
+                    Send-Step 'email-next'; exit
                 }
             } elseif ($desktop -and $submitted.Contains('password')) {
                 $result = Get-DesktopLoginResult

@@ -9,7 +9,7 @@ const time = (at:number) => new Date(at*1000).toLocaleTimeString('zh-CN',{hour12
 
 function reason(row:Account, checked:boolean, now:number) {
   const obs = row.observed;
-  if (isManuallyUnavailable(row)) return '已手动停用';
+  if (isManuallyUnavailable(row)) return row.availability==='frozen'?'冻结中':'已手动停用';
   if (row.pendingDisconnect) return '断开待核对';
   if (!row.linkProfile) return '未绑定托管 Codex';
   if (obs?.state==='reauth') return '需重新登录';

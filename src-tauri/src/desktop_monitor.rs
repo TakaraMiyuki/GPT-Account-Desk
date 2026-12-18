@@ -1,0 +1,275 @@
+//! Read-only desktop sampling. Never launch Codex, request a refresh, or save a token.
+use crate::{
+    codex::{self, Identity},
+    model::now,
+    quota::{Quota, QuotaStatus, QuotaWindow},
+    AppState,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::Read;
+use tauri::{AppHandle, Emitter, State};
+use zeroize::Zeroizing;
+
+const FAILED: &str = "本机额度暂时无法核验，稍后自动重试。";
+const CHANGED: &str = "登录身份或工作区变化，已忽略此次额度。";
+
+#[derive(Deserialize)]
+struct Auth {
+    tokens: Tokens,
+}
+#[derive(Deserialize)]
+struct Tokens {
+    access_token: Zeroizing<String>,
+    id_token: Zeroizing<String>,
+    account_id: String,
+}
+fn claims(jwt: &str) -> Option<Value> {
+    let body = jwt.split('.').nth(1)?.trim_end_matches('=');
+    let raw = Zeroizing::new(
+        data_encoding::BASE64URL_NOPAD
+            .decode(body.as_bytes())
+            .ok()?,
+    );
+    serde_json::from_slice(&raw).ok()
+}
+fn session() -> Option<Tokens> {
+    let mut raw = Zeroizing::new(Vec::new());
+    std::fs::File::open(codex::local_home()?.join("auth.json"))
+        .ok()?
+        .take(1024 * 1024)
+        .read_to_end(&mut raw)
+        .ok()?;
+    serde_json::from_slice::<Auth>(&raw).ok().map(|a| a.tokens)
+}
+pub fn current_email() -> Option<String> {
+    Some(claims(&session()?.id_token)?["email"].as_str()?.to_owned())
+}
+fn identity(tokens: &Tokens) -> Option<Identity> {
+    let id = claims(&tokens.id_token)?;
+    let access = claims(&tokens.access_token)?;
+    let email = id["email"].as_str()?;
+    let auth = "https://api.openai.com/auth";
+    let user = |v: &Value| {
+        crate::usage::valid_id(&v[auth]["chatgpt_user_id"])
+            .or_else(|| crate::usage::valid_id(&v[auth]["user_id"]))
+            .map(str::to_owned)
+    };
+    let uid = user(&access)?;
+    if !crate::model::validate_email(email)
+        || tokens.account_id.is_empty()
+        || user(&id).is_some_and(|u| u != uid)
+        || access["https://api.openai.com/profile"]["email"]
+            .as_str()
+            .is_some_and(|e| !email.eq_ignore_ascii_case(e))
+        || [&id, &access].iter().any(|v| {
+            v[auth]["chatgpt_account_id"]
+                .as_str()
+                .is_some_and(|a| a != tokens.account_id)
+        })
+    {
+        return None;
+    }
+    Some(Identity {
+        email: email.into(),
+        user_id: Some(uid),
+        workspace_id: Some(tokens.account_id.clone()),
+        plan: id[auth]["chatgpt_plan_type"].as_str().map(str::to_owned),
+    })
+}
+
+fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static str> {
+    if v["account_id"].as_str() != id.workspace_id.as_deref()
+        || v["user_id"].as_str() != id.user_id.as_deref()
+        || v["email"]
+            .as_str()
+            .is_some_and(|e| !e.eq_ignore_ascii_case(&id.email))
+    {
+        return Err(CHANGED);
+    }
+    let limit = &v["rate_limit"];
+    let mut windows = Vec::new();
+    for w in [&limit["primary_window"], &limit["secondary_window"]] {
+        if w.is_null() {
+            continue;
+        }
+        let seconds = w["limit_window_seconds"]
+            .as_u64()
+            .filter(|s| *s > 0 && *s % 60 == 0)
+            .ok_or(FAILED)?;
+        let reset = w["reset_at"]
+            .as_u64()
+            .or_else(|| time.checked_add(w["reset_after_seconds"].as_u64()?))
+            .filter(|t| *t > time)
+            .ok_or(FAILED)?;
+        windows.push(QuotaWindow {
+            used_percent: w["used_percent"]
+                .as_f64()
+                .filter(|n| (0.0..=100.0).contains(n))
+                .ok_or(FAILED)?,
+            resets_at: Some(reset),
+            duration_minutes: Some((seconds / 60).try_into().map_err(|_| FAILED)?),
+        });
+    }
+    if windows.is_empty() {
+        return Err(FAILED);
+    }
+    let status =
+        if limit["limit_reached"] == true || windows.iter().any(|w| w.used_percent >= 100.0) {
+            QuotaStatus::LimitReached
+        } else if limit["allowed"] == false {
+            QuotaStatus::WorkspaceLimited
+        } else if limit["allowed"] == true {
+            QuotaStatus::Available
+        } else {
+            return Err(FAILED);
+        };
+    Ok(Quota {
+        windows,
+        status,
+        reset_cards: None,
+        next_card_expiry: None,
+        card_expiries: Vec::new(),
+    })
+}
+
+#[tauri::command]
+pub async fn monitor_desktop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<Value>, String> {
+    let _desktop = state.reserve_desktop()?;
+    let (generation, proxy) = {
+        let mut inner = state.guard()?;
+        let generation = inner.generation;
+        let settings = &inner.vault()?.book.settings;
+        if !settings.desktop_monitor {
+            return Ok(None);
+        }
+        (generation, settings.codex_proxy)
+    };
+    let Some(auth) = session() else {
+        return Ok(None);
+    };
+    let mut id = identity(&auth).ok_or(CHANGED)?;
+    let target = {
+        let mut inner = state.guard()?;
+        if inner.generation != generation {
+            return Err(CHANGED.into());
+        }
+        let vault = inner.vault()?;
+        let Some(row) = crate::desktop_account(&vault.book.accounts, &id)
+            .ok()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        row.info.id
+    };
+    let client = proxy
+        .quota_client(reqwest::Client::builder())?
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|_| FAILED)?;
+    let mut response = client
+        .get("https://chatgpt.com/backend-api/wham/usage")
+        .bearer_auth(auth.access_token.as_str())
+        .header("ChatGPT-Account-Id", &auth.account_id)
+        .send()
+        .await
+        .map_err(|_| FAILED)?;
+    if !response.status().is_success() {
+        return Err(FAILED.into());
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
+        if raw.len() + chunk.len() > 1024 * 1024 {
+            return Err(FAILED.into());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let v: Value = serde_json::from_slice(&raw).map_err(|_| FAILED)?;
+    let time = now();
+    let mut quota = measurement(&v, &id, time)?;
+    if !session().is_some_and(|s| {
+        s.account_id == auth.account_id
+            && s.access_token == auth.access_token
+            && s.id_token == auth.id_token
+    }) {
+        return Err(CHANGED.into());
+    }
+    let mut inner = state.guard()?;
+    if inner.generation != generation {
+        return Err(CHANGED.into());
+    }
+    let vault = inner.vault()?;
+    if !vault.book.settings.desktop_monitor
+        || vault.book.settings.codex_proxy != proxy
+        || !crate::desktop_account(&vault.book.accounts, &id)?.is_some_and(|r| r.info.id == target)
+    {
+        return Ok(None);
+    }
+    let mut book = vault.book.clone();
+    let row = crate::get_account_mut(&mut book.accounts, target)?;
+    if let Some(old) = row.observation() {
+        if old.checked_at > time {
+            return Ok(None);
+        }
+        if let Some(q) = &old.quota {
+            quota.reset_cards = q.reset_cards;
+            quota.next_card_expiry = q.next_card_expiry;
+            quota.card_expiries.clone_from(&q.card_expiries);
+        }
+    }
+    if let Some(plan) = v["plan_type"].as_str() {
+        id.plan = Some(plan.into());
+    }
+    let mut obs = codex::initial_observation(&id);
+    obs.checked_at = time;
+    obs.last_success_at = Some(time);
+    obs.online_verified_at = Some(time);
+    obs.quota = Some(quota);
+    crate::ownership::pin(row, &obs);
+    row.record_desktop(obs);
+    vault.commit(&state.path, book)?;
+    drop(inner);
+    let _ = app.emit("personal-changed", ());
+    Ok(Some(
+        json!({"email":id.email,"userId":id.user_id,"verifiedAccount":target}),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn isolated_measurements_check_identity_and_windows() {
+        let jwt = |v: Value| {
+            Zeroizing::new(format!(
+                "header.{}.sig",
+                data_encoding::BASE64URL_NOPAD.encode(v.to_string().as_bytes())
+            ))
+        };
+        let mut auth = Tokens {
+            access_token: jwt(
+                json!({"https://api.openai.com/auth":{"chatgpt_user_id":"user-123","chatgpt_account_id":"w"}}),
+            ),
+            id_token: jwt(json!({"email":"a@example.com"})),
+            account_id: "w".into(),
+        };
+        let id = identity(&auth).unwrap();
+        auth.account_id = "other".into();
+        assert!(identity(&auth).is_none());
+        let mut data = json!({"account_id":"w","user_id":"user-123","rate_limit":{"allowed":true,
+            "primary_window":{"used_percent":20,"limit_window_seconds":18000,"reset_at":400},
+            "secondary_window":{"used_percent":3,"limit_window_seconds":604800,"reset_after_seconds":401}}});
+        let q = measurement(&data, &id, 1).unwrap();
+        assert_eq!(q.status, QuotaStatus::Available);
+        assert_eq!(q.windows[0].duration_minutes, Some(300));
+        assert_eq!(q.windows[1].duration_minutes, Some(10080));
+        assert!(measurement(&data, &id, 410).is_err());
+        data["user_id"] = json!("other");
+        assert!(measurement(&data, &id, 1).is_err());
+    }
+}

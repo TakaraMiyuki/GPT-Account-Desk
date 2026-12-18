@@ -3,7 +3,7 @@
 use crate::{get_account_mut, model::Account, release_profile, AppState, Vault};
 use serde_json::Value;
 use std::{fs, io::ErrorKind, path::Path};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 pub fn absent(home: &Path) -> bool {
@@ -72,6 +72,11 @@ fn prepare(
     if link.profile != profile || link.pending_disconnect != recovery {
         return Err("授权或断开状态已变化，请重新确认。".into());
     }
+    // Legacy records may predate plan persistence. Preserve verified data
+    // when removing the only local copy of the observation.
+    if row.info.plan == crate::model::Plan::Unknown {
+        row.info.remember_cli_plan(&link.observation);
+    }
     let nonce = recovery.unwrap_or_else(Uuid::new_v4);
     if recovery.is_none() {
         row.info.tracked_quota = row.tracked_quota();
@@ -130,6 +135,35 @@ pub fn recover(vault: &mut Vault, path: &Path, profiles: &Path) -> Result<(), St
     Ok(())
 }
 
+// Run independently of WebView timers. The same durable intent handles
+// local edits, incoming freezes and accounts that were blocked before upgrade.
+pub async fn drain_blocked(app: AppHandle) {
+    let state = app.state::<AppState>();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let links = state
+            .guard()
+            .ok()
+            .and_then(|inner| {
+                let vault = inner.current.as_ref()?;
+                Some(
+                    vault
+                        .book
+                        .accounts
+                        .iter()
+                        .filter(|r| r.is_manually_unavailable() && r.pending_disconnect().is_none())
+                        .filter_map(|r| Some((r.info.id, r.link.as_ref()?.profile)))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .unwrap_or_default();
+        for (id, profile) in links {
+            let _ =
+                disconnect_codex(app.clone(), state.clone(), id, profile, None, Some(true)).await;
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn disconnect_codex(
     app: AppHandle,
@@ -137,6 +171,7 @@ pub async fn disconnect_codex(
     id: Uuid,
     profile: Uuid,
     recovery: Option<Uuid>,
+    blocked_only: Option<bool>,
 ) -> Result<Value, String> {
     let _job = state
         .codex_jobs
@@ -146,14 +181,22 @@ pub async fn disconnect_codex(
         let mut inner = state.guard()?;
         let exe = inner.codex_exe.clone();
         if recovery.is_none()
+            && blocked_only != Some(true)
             && !absent(&state.profile(profile))
             && exe.as_ref().is_none_or(|file| !file.is_file())
         {
             return Err("请先在设置中恢复 Codex CLI 路径。".into());
         }
         let vault = inner.vault()?;
+        if blocked_only == Some(true)
+            && !crate::get_account(&vault.book.accounts, id)?.is_manually_unavailable()
+        {
+            return Ok(state.view(&inner));
+        }
         let intent = prepare(vault, &state.path, id, profile, recovery)?;
-        vault.activity();
+        if blocked_only != Some(true) {
+            vault.activity();
+        }
         (exe, intent, vault.book.settings.codex_proxy)
     };
     let _ = app.emit("personal-changed", ());

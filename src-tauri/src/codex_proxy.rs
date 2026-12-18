@@ -75,6 +75,34 @@ fn configure(
 }
 
 impl Mode {
+    pub fn quota_client(
+        self,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::ClientBuilder, &'static str> {
+        let process = KEYS.map(std::env::var_os);
+        let user = user_group();
+        let group = match source(self, &process, user.as_ref()) {
+            Mode::Off => return Ok(builder.no_proxy()),
+            Mode::User => user.as_ref().ok_or("无法读取 Windows 用户代理设置。")?,
+            _ => return Ok(builder),
+        };
+        let Some(url) = group[0]
+            .as_ref()
+            .or(group[1].as_ref())
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(builder.no_proxy());
+        };
+        let proxy = reqwest::Proxy::https(url.to_string_lossy().as_ref())
+            .map_err(|_| "请检查用户代理设置。")?
+            .no_proxy(
+                group[2]
+                    .as_ref()
+                    .and_then(|v| reqwest::NoProxy::from_string(&v.to_string_lossy())),
+            );
+        Ok(builder.no_proxy().proxy(proxy))
+    }
+
     pub fn apply(self, command: &mut Command) -> Result<(), &'static str> {
         let process = KEYS.map(std::env::var_os);
         let user = match self {

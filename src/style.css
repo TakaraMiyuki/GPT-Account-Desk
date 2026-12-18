@@ -708,3 +708,14 @@ button.radar-day:hover, button.radar-day[aria-pressed="true"] { outline: 1px sol
   button.radar-day { border-color: ButtonText; }
   button.radar-day[aria-pressed="true"] { outline-color: Highlight; }
 }
+
+.freeze-dialog {width:min(440px,calc(100vw - 32px))}
+.freeze-dialog .modal-body {display:grid;gap:16px;overflow-wrap:anywhere}
+.freeze-dialog p {margin:0;font-size:13px;line-height:1.65;color:var(--muted)}
+.freeze-time {grid-column:1/-1;display:grid;gap:12px}
+.freeze-presets {display:flex;gap:8px;flex-wrap:wrap}
+.freeze-presets .button {min-height:30px;flex:1;padding:5px 8px;white-space:nowrap}
+.freeze-time small {color:var(--muted);line-height:1.5}
+.freeze-alert {align-self:stretch}
+.freeze-alert button {display:flex;justify-content:center;align-items:center;gap:5px;width:100%;padding:8px 2px;border:none;border-radius:7px;font-size:12px;font-weight:600;color:var(--ink);background:color-mix(in srgb,#f5a623 24%,transparent);cursor:pointer}
+.freeze-alert button:hover {background:color-mix(in srgb,#f5a623 38%,transparent)}

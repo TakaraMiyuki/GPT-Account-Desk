@@ -181,7 +181,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
       twoFactor:'none',notes:'用于验证的模拟账号',tags:mode === 'fixture' && index === 0 ? ['筛选测试'] : [],
       verifiedAt:settings.manualStatus==='unchecked'?null:now,updatedAt:now,
-      password:(mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0 ? 'mock-login-password' : '',
+      password:((mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0)
+        || (endpoint === 'CodexSafety' && index === 4) ? 'mock-login-password' : '',
       totp:(mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0 ? 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' : '',link});
   }
   if(mode==='team-live-fixture'&&process.env.QA_SECOND_DEVICE==='1'&&process.env.TEAM_JOIN_FIXTURE==='1'){
@@ -463,7 +464,7 @@ public class FloatingWindowCheck {
 '@
 if ([FloatingWindowCheck]::HasTopmost(${appPid}) -ne $${expected}) { exit 1 }
 `;
-execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')]);
+execFileSync('powershell.exe',['-NoProfile','-OutputFormat','Text','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')]);
 }
 
 if (mode === 'ranking') await page.clock.install();
@@ -1490,6 +1491,18 @@ if (mode === 'pool') {
   await resetTime.getByText('已重置',{exact:true}).waitFor();
   await resetTime.getByText(/\d+ 分钟前/).waitFor();
   assert.equal(await resets.getByText('全员重置预告',{exact:true}).count(),0);
+  await page.evaluate(()=>{
+    // Keep this QA window on the same clock through render and meter assertions.
+    const realNow=Date.now;
+    Date.now=()=>realNow()+4*3600_000;
+    window.dispatchEvent(new Event('focus'));
+  });
+  await shortCard.getByText('估算 300% · 3 个已重置',{exact:true}).waitFor();
+  assert.deepEqual(await meter.evaluate(el=>[el.value,el.max]),[300,300]);
+  assert.deepEqual(await weekMeter.evaluate(el=>[el.value,el.max]),[0,300]);
+  assert.equal(await shortCard.locator('.pool-usable strong').textContent(),'0%');
+  await screenshot('pool-after-reset.png');
+  console.log('PASS: expired five-hour windows are estimated, weekly cap still applies');
   console.log('PASS: collapsible plan groups, excluded Free and unknown quotas, quota forecast, PriceAI rating and radar');
   await browser.close();
   process.exit(0);
@@ -1738,13 +1751,14 @@ await shareStatus.waitFor();
 assert.equal(await shareStatus.textContent(),'已复制卡片',await shareStatus.getAttribute('title'));
 assert(await receipt.isVisible());
 const readClipboardPng = `
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 $image = [Windows.Forms.Clipboard]::GetData('PNG')
 if ($image -isnot [IO.MemoryStream]) { throw 'Windows clipboard is missing a PNG image.' }
 [Console]::Write([Convert]::ToBase64String($image.ToArray()))
 `;
-const pngData = execFileSync('powershell.exe',['-NoProfile','-Sta','-EncodedCommand',Buffer.from(readClipboardPng,'utf16le').toString('base64')],
+const pngData = execFileSync('powershell.exe',['-NoProfile','-OutputFormat','Text','-Sta','-EncodedCommand',Buffer.from(readClipboardPng,'utf16le').toString('base64')],
   {encoding:'utf8',windowsHide:true,timeout:5000}).trim();
 const pngBytes = Buffer.from(pngData,'base64');
 assert.equal(pngBytes.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
@@ -1981,13 +1995,21 @@ await atlasRank.waitFor();
 await button('查看 GPT-001 详情').click();
 const atlasTexture = await avatarTexture(dialog);
 assert.equal(await dialog.locator('.avatar.plan-pro200').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
-await button('标记不可用').click();
-await dialog.getByText('不可用',{exact:true}).waitFor();
+const atlasState = () => page.evaluate(async () =>
+  (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.email==='atlas@example.com'));
+await button('冻结账号').click();
+const freezeMode = page.getByLabel('冻结期限',{exact:true});
+assert.equal(await freezeMode.inputValue(),'manual');
+await freezeMode.selectOption('timed');
+await button('5 小时').click();
+await button('确认冻结').click();
+await dialog.getByText('冻结中',{exact:true}).waitFor();
+await connectionSection.getByRole('button',{name:'连接 Codex',exact:true}).waitFor();
 assert(await dialog.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).isDisabled());
 assert.equal((await avatarTexture(dialog)).shape,atlasTexture.shape);
 assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isDisabled());
-assert(await connectionSection.getByRole('button',{name:'重新连接',exact:true}).isDisabled());
-assert(await connectionSection.getByRole('button',{name:'刷新',exact:true}).isDisabled());
+assert(await connectionSection.getByRole('button',{name:'连接 Codex',exact:true}).isDisabled());
+assert.equal(await connectionSection.getByRole('button',{name:'刷新',exact:true}).count(),0);
 assert.equal(await connectionSection.getByRole('progressbar').count(),0);
 assert.equal(await reset.count(),0);
 await button('关闭').click();
@@ -1997,16 +2019,42 @@ assert.equal(await page.getByLabel('Pro 200 账号池',{exact:true}).count(),0);
 await button('账号枢纽').click();
 const unavailableAtlas = page.locator('tbody tr').filter({hasText:'atlas@example.com'});
 await unavailableAtlas.locator('.avatar-unavailable').waitFor();
+const atlasFrozen = await atlasState();
+assert.equal(atlasFrozen.plan,'pro200');
+assert(!atlasFrozen.linkProfile);
+assert(Math.abs(atlasFrozen.freezeUntil-Date.now()/1000-5*3600)<120);
+const advanceReminderClock = delta => page.evaluate(offset=>{
+  window.qaRealNow ??= Date.now;
+  Date.now=offset ? ()=>window.qaRealNow()+offset : window.qaRealNow;
+  window.dispatchEvent(new Event('focus'));
+},delta);
+await advanceReminderClock(6*3600_000);
+await button('冻结到期 · 1').click();
+await page.getByRole('dialog',{name:'冻结到期提醒'}).getByRole('button',{name:/GPT-001/}).click();
+await dialog.getByText('冻结中',{exact:true}).waitFor();
+assert.equal((await atlasState()).availability,'frozen');
+await advanceReminderClock(0);
+await button('调整冻结时间').click();
+await freezeMode.selectOption('manual');
+await button('保存时间').click();
+await dialog.getByText('不设期限，需手动解除',{exact:true}).waitFor();
+assert(!(await atlasState()).freezeUntil);
+await button('关闭').click();
 assert.equal(await unavailableAtlas.locator('.avatar').evaluate(el => getComputedStyle(el).getPropertyValue('--plan-fill').trim()),'#e5e5e5');
 assert.equal(await unavailableAtlas.locator('.avatar').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
 assert.equal(await unavailableAtlas.getByRole('progressbar').count(),0);
 await button('查看 GPT-001 详情').click();
-await button('确认可用').click();
-await reset.waitFor();
+await button('解除冻结').click();
+assert.equal(await reset.count(),0);
+// The verified CLI plan survives disconnect, even before desktop verification.
 await dialog.locator('.avatar.plan-pro200').waitFor();
+assert.equal((await atlasState()).plan,'pro200');
 assert.equal((await avatarTexture(dialog)).shape,atlasTexture.shape);
-assert(await connectionSection.getByRole('button',{name:'重新连接',exact:true}).isEnabled());
+assert(await connectionSection.getByRole('button',{name:'连接 Codex',exact:true}).isEnabled());
 await button('关闭').click();
+await changeLocalLogin(atlasLogin,'GPT-001');
+await atlasRow.locator('.avatar.plan-pro200').waitFor();
+console.log('PASS: freeze reminders require manual release, CLI stays disconnected and the verified plan persists');
 await button('使用价值').click();
 await atlasRank.waitFor();
 await button('账号枢纽').click();

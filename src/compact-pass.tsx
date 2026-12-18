@@ -44,7 +44,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
     <section className="compact-quota" aria-label="账号额度">
       {account && !isManuallyUnavailable(account) && observation?.quota?.windows.length
         ? <QuotaMeter account={account} now={now} compact dashboard/>
-        : <span className="compact-empty">{locked ? '解锁后显示额度' : account && isManuallyUnavailable(account) ? '账号已停用'
+        : <span className="compact-empty">{locked ? '解锁后显示额度' : account && isManuallyUnavailable(account) ? (account.availability==='frozen'?'冻结中':'账号已停用')
           : observation?.state === 'reauth' ? '需重新登录以读取额度' : !observation && account ? '暂无已核验额度' : '暂无额度数据'}</span>}
     </section>
     <footer className="compact-foot">

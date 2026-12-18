@@ -1,6 +1,6 @@
 # Account Desk Team Sync Server
 
-Personal multi-device spaces use device protocol 2 starting with 0.3.0-dev.4. See [device workflows](../docs/DEVICE_SPACE.md) and [wire changes](docs/API.md#personal-device-books-protocol-2). Version 0.3.0-dev.5 adds optional encrypted device summaries in schema 0012 and accepts a claim that keeps the previous manager. Back up the database and upgrade the server before the paired clients.
+Personal multi-device spaces use device protocol 2 starting with 0.3.0-dev.4. See [device workflows](../docs/DEVICE_SPACE.md) and [wire changes](docs/API.md#personal-device-books-protocol-2). Version 0.3.0-dev.5 adds optional encrypted device summaries in schema 0012 and accepts a claim that keeps the previous manager. Version 0.3.0-dev.6 adds multiple primary devices and temporary access suspension in schema 0013. Back up the database and upgrade the server before the paired clients.
 
 Account Desk supports graded teams through database migration 0009. After a backup and an upgrade, an existing owner can explicitly activate the new directory from the client. Activation invalidates previous invites and closes legacy APIs for that team. The new directory stores masked labels, matching fingerprints, grants, quota and per-device cumulative estimates. It does not accept sign-in material. See [rollout and access rules](../docs/TEAM_SYNC.md). Legacy endpoints described below apply only to teams that have not activated grades.
 

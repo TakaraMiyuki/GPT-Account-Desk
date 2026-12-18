@@ -26,6 +26,7 @@ pub enum Availability {
     Unchecked,
     Available,
     Unavailable,
+    Frozen,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -100,6 +101,8 @@ pub struct AccountInfo {
     pub plan: Plan,
     pub availability: Availability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_since: Option<u64>,
     #[serde(default)]
     pub review_confirmed: bool,
@@ -140,13 +143,26 @@ pub struct Account {
 }
 
 impl Availability {
+    pub fn freeze_deadline(self, deadline: Option<u64>, time: u64) -> Result<Option<u64>, String> {
+        if self != Self::Frozen {
+            return Ok(None);
+        }
+        if deadline.is_some_and(|end| end <= time || end > 253_402_300_799) {
+            return Err("请选择未来的冻结提醒时间。".into());
+        }
+        Ok(deadline)
+    }
+
+    pub fn blocked(self) -> bool {
+        matches!(self, Self::Unavailable | Self::Frozen)
+    }
     pub fn unavailable_since(self, previous: Option<&AccountInfo>, time: u64) -> Option<u64> {
-        if self != Self::Unavailable {
+        if !self.blocked() {
             return None;
         }
         Some(
             previous
-                .filter(|row| row.availability == Self::Unavailable)
+                .filter(|row| row.availability.blocked())
                 .map_or(time, |row| {
                     // Older records have no dedicated disable timestamp.
                     row.unavailable_since
@@ -163,6 +179,8 @@ pub struct Settings {
     pub lock_minutes: u16,
     pub review_days: u16,
     pub auto_refresh_minutes: u16,
+    #[serde(default = "monitor_default")]
+    pub desktop_monitor: bool,
     // Missing/null preserves prior behavior. An empty set means no targets.
     #[serde(default)]
     pub auto_refresh_accounts: Option<std::collections::BTreeSet<Uuid>>,
@@ -172,6 +190,9 @@ pub struct Settings {
     pub browser: String,
 }
 
+fn monitor_default() -> bool {
+    true
+}
 fn default_browser_setting() -> String {
     "system".into()
 }
@@ -182,6 +203,7 @@ impl Default for Settings {
             lock_minutes: 5,
             review_days: 30,
             auto_refresh_minutes: 0,
+            desktop_monitor: true,
             auto_refresh_accounts: None,
             codex_proxy: Default::default(),
             browser: default_browser_setting(),
@@ -299,6 +321,49 @@ pub struct AccountView<'a> {
     pub quota_consumption: Option<crate::quota::QuotaConsumption>,
 }
 
+impl AccountInfo {
+    /// Match the plan groups shown by the client. A missing or unrecognised
+    /// value must never erase the last known subscription.
+    pub fn remember_cli_plan(&mut self, observation: &Observation) {
+        if !matches!(observation.state, ConnectionState::Connected)
+            || observation.identity_unverified
+            || observation.user_id.is_none()
+            || observation.online_verified_at.is_none()
+            || !observation
+                .email
+                .as_deref()
+                .is_some_and(|email| email.eq_ignore_ascii_case(&self.email))
+        {
+            return;
+        }
+        let Some(name) = &observation.plan else {
+            return;
+        };
+        let plan = match name.trim().to_ascii_lowercase().as_str() {
+            "free" => Plan::Free,
+            "go" => Plan::Go,
+            "plus" => Plan::Plus,
+            "team" => Plan::Team,
+            "prolite" | "pro100" => Plan::Pro100,
+            "pro" | "pro200" => Plan::Pro200,
+            "promax" | "pro500" => Plan::Pro500,
+            "business" | "self_serve_business_prolite" | "self_serve_business_usage_based" => {
+                Plan::Business
+            }
+            "enterprise" | "ent26" | "enterprise_cbp_automation" | "enterprise_cbp_usage_based" => {
+                Plan::Enterprise
+            }
+            "edu" | "edu_plus" | "edu_pro" => Plan::Edu,
+            "sci" | "sci_plus" => Plan::Other,
+            _ => return,
+        };
+        if self.plan != plan {
+            self.plan = plan;
+            self.updated_at = now();
+        }
+    }
+}
+
 impl Account {
     pub fn pending_disconnect(&self) -> Option<Uuid> {
         self.link.as_ref()?.pending_disconnect
@@ -312,7 +377,7 @@ impl Account {
     }
 
     pub fn is_manually_unavailable(&self) -> bool {
-        matches!(self.info.availability, Availability::Unavailable)
+        self.info.availability.blocked()
     }
 
     pub fn observation(&self) -> Option<&Observation> {
@@ -409,6 +474,8 @@ pub struct AccountInput {
     pub previous_email: String,
     pub plan: Plan,
     pub availability: Availability,
+    #[serde(default)]
+    pub freeze_until: Option<u64>,
     pub rebind: Rebind,
     pub rebind_date: String,
     #[serde(default)]
@@ -497,7 +564,9 @@ pub(crate) fn valid_date(text: &str) -> bool {
     let month: u8 = parts[1].parse().unwrap();
     let day: u8 = parts[2].parse().unwrap();
     let days = match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
         2 => 28,
         4 | 6 | 9 | 11 => 30,
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -607,6 +676,17 @@ impl AccountInput {
                 previous_email,
                 plan: self.plan,
                 availability: self.availability,
+                // An elapsed reminder stays on the account when editing unrelated fields.
+                freeze_until: if self.availability == Availability::Frozen
+                    && existing.is_some_and(|old| {
+                        old.info.availability == Availability::Frozen
+                            && old.info.freeze_until == self.freeze_until
+                    }) {
+                    self.freeze_until
+                } else {
+                    self.availability
+                        .freeze_deadline(self.freeze_until, updated_at)?
+                },
                 unavailable_since: self
                     .availability
                     .unavailable_since(existing.map(|account| &account.info), updated_at),
@@ -657,6 +737,75 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freeze_deadlines_only_remind_and_are_optional_on_legacy_rows() {
+        let frozen = Availability::Frozen;
+        assert!(frozen.freeze_deadline(Some(20), 20).is_err());
+        assert_eq!(frozen.freeze_deadline(Some(21), 20).unwrap(), Some(21));
+        assert_eq!(frozen.freeze_deadline(None, 20).unwrap(), None);
+        assert_eq!(
+            Availability::Available
+                .freeze_deadline(Some(21), 20)
+                .unwrap(),
+            None
+        );
+        let (mut rows, _) = crate::import::plan(
+            "sample@example.com----example----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let row = &mut rows[0];
+        let legacy = serde_json::to_value(&row).unwrap();
+        assert!(legacy.get("freezeUntil").is_none());
+        assert!(serde_json::from_value::<Account>(legacy)
+            .unwrap()
+            .info
+            .freeze_until
+            .is_none());
+        row.info.availability = frozen;
+        row.info.freeze_until = Some(21);
+        let saved: Account = serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert!(saved.is_manually_unavailable());
+        assert_eq!(saved.info.freeze_until, Some(21));
+    }
+
+    #[test]
+    fn only_verified_cli_plans_replace_the_saved_plan() {
+        let (mut rows, _) = crate::import::plan(
+            "sample@example.com----example----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let info = &mut rows[0].info;
+        info.plan = Plan::Free;
+        let mut observation = crate::codex::initial_observation(&crate::codex::Identity {
+            email: info.email.clone(),
+            user_id: Some("fixture".into()),
+            workspace_id: None,
+            plan: Some("pro".into()),
+        });
+        info.remember_cli_plan(&observation);
+        assert_eq!(info.plan, Plan::Free);
+        observation.online_verified_at = Some(1);
+        info.remember_cli_plan(&observation);
+        assert_eq!(info.plan, Plan::Pro200);
+        for plan in [None, Some("unknown"), Some("unsupported")] {
+            observation.plan = plan.map(String::from);
+            info.remember_cli_plan(&observation);
+            assert_eq!(info.plan, Plan::Pro200);
+        }
+        observation.plan = Some("plus".into());
+        observation.identity_unverified = true;
+        info.remember_cli_plan(&observation);
+        assert_eq!(info.plan, Plan::Pro200);
+        observation.identity_unverified = false;
+        observation.email = Some("another@example.com".into());
+        info.remember_cli_plan(&observation);
+        assert_eq!(info.plan, Plan::Pro200);
+    }
 
     #[test]
     fn preserves_the_start_of_a_manual_disable_until_the_account_is_reactivated() {

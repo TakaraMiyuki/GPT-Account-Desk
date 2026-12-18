@@ -96,6 +96,7 @@ pub fn plan(
                 previous_email: String::new(),
                 plan: Plan::Unknown,
                 availability: Availability::Unchecked,
+                freeze_until: None,
                 rebind: Rebind::Unchanged,
                 rebind_date: String::new(),
                 subscription_purchase_date: String::new(),

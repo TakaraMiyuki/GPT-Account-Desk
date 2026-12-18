@@ -7,6 +7,7 @@ mod codex;
 mod codex_proxy;
 mod compact_window;
 mod credential_window;
+mod desktop_monitor;
 mod desktop_switch;
 mod device;
 mod device_book;
@@ -46,7 +47,13 @@ use vault::Vault;
 use zeroize::Zeroizing;
 
 const LOCKED: &str = "账号库已锁定，请先解锁。";
-const CODEX_ACCOUNT_UNAVAILABLE: &str = "此账号已手动标记为不可用，无法连接 Codex。";
+fn cli_block_reason(status: Availability) -> &'static str {
+    if status == Availability::Frozen {
+        "此账号冻结中，请先解除冻结。"
+    } else {
+        "此账号已手动标记为不可用，无法连接 Codex。"
+    }
+}
 
 struct Inner {
     current: Option<Vault>,
@@ -336,6 +343,20 @@ async fn local_codex_identity(
             .ok_or("请先在设置中选择 Codex CLI。")?;
         (exe, inner.generation, proxy)
     };
+    if let Some(email) = desktop_monitor::current_email() {
+        if state
+            .guard()?
+            .vault()?
+            .book
+            .accounts
+            .iter()
+            .any(|row| row.is_manually_unavailable() && row.info.email.eq_ignore_ascii_case(&email))
+        {
+            return Ok(Some(
+                json!({"status":"review","message":"此账号已冻结或不可用，已暂停检测。"}),
+            ));
+        }
+    }
     let session = codex::local_session(&executable, proxy).await;
     let validate = |inner: &mut Inner| -> Result<(), String> {
         let current_proxy = inner.vault()?.book.settings.codex_proxy;
@@ -690,6 +711,7 @@ fn mark_accounts(
     state: State<AppState>,
     ids: Vec<Uuid>,
     availability: Availability,
+    freeze_until: Option<u64>,
 ) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("请先选择账号。".into());
@@ -701,6 +723,7 @@ fn mark_accounts(
     for id in &ids {
         let row = get_account_mut(&mut book.accounts, *id)?;
         row.info.unavailable_since = availability.unavailable_since(Some(&row.info), time);
+        row.info.freeze_until = availability.freeze_deadline(freeze_until, time)?;
         row.info.availability = availability;
         row.info.review_confirmed = matches!(availability, Availability::Available);
         row.info.verified_at = if matches!(availability, Availability::Unchecked) {
@@ -712,7 +735,7 @@ fn mark_accounts(
     }
     vault.commit(&state.path, book)?;
     vault.activity();
-    if matches!(availability, Availability::Unavailable) {
+    if availability.blocked() {
         state.cancel_active_login(Some(&ids));
     }
     Ok(state.view(&inner))
@@ -1127,7 +1150,7 @@ async fn connect_codex(
             disconnect::ensure_exclusive(&vault.book.accounts, id, link.profile)?;
         }
         if row.is_manually_unavailable() {
-            return Err(CODEX_ACCOUNT_UNAVAILABLE.into());
+            return Err(cli_block_reason(row.info.availability).into());
         }
         if automatic && row.password.is_empty() {
             return Err("请先保存目标账号的登录密码。".into());
@@ -1159,8 +1182,7 @@ async fn connect_codex(
         &state.profile(profile),
         &expected_email,
         &pending,
-        browser,
-        private_window,
+        |url| browser::open_authorization(browser, url, private_window),
         automatic.then_some(move |url: Zeroizing<String>| async move {
             // If autofill stops, the same OAuth attempt stays available for manual completion.
             let _ = desktop_switch::fill_browser_login(
@@ -1192,7 +1214,7 @@ async fn connect_codex(
         let mut book = vault.book.clone();
         let row = get_account_mut(&mut book.accounts, id)?;
         if row.is_manually_unavailable() {
-            return Err(CODEX_ACCOUNT_UNAVAILABLE.into());
+            return Err(cli_block_reason(row.info.availability).into());
         }
         if !row.info.email.eq_ignore_ascii_case(&expected_email) {
             return Err("授权期间账号邮箱发生变化，请重新连接。".into());
@@ -1209,6 +1231,7 @@ async fn connect_codex(
             return Err(login::Error::Cancelled);
         }
         ownership::pin(row, &observation);
+        row.info.remember_cli_plan(&observation);
         row.info.review_confirmed = false;
         row.info.tracked_quota = row.tracked_quota();
         row.desktop = None;
@@ -1478,6 +1501,7 @@ fn commit_refresh_results(
                     continue;
                 }
                 ownership::pin(row, &observation);
+                row.info.remember_cli_plan(&observation);
                 row.track_observation(&observation);
             }
             if let Some(link) = row.link.as_mut() {
@@ -1510,19 +1534,18 @@ fn main() {
         .manage(updater::Updater::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let directory = match std::env::args_os().skip(1).next() {
-                Some(argument) if argument == "--data-dir" => {
-                    let directory = std::env::args_os()
-                        .nth(2)
-                        .map(PathBuf::from)
-                        .filter(|path| path.is_absolute())
-                        .ok_or("数据目录须为完整路径。")?;
-                    directory
-                }
+            let mut args = std::env::args_os();
+            let directory = match args.nth(1) {
+                Some(flag) if flag == "--data-dir" => args
+                    .next()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or("数据目录须为完整路径。")?,
                 _ => app.path().app_local_data_dir()?,
             };
             let state = AppState::new(&directory)?;
             app.manage(state);
+            tauri::async_runtime::spawn(disconnect::drain_blocked(app.handle().clone()));
             tauri::async_runtime::spawn(recover_codex(app.handle().clone()));
             app.manage(window_behavior::ClosePreference::load(&directory));
             app.manage(compact_window::CompactWindow::default());
@@ -1575,6 +1598,7 @@ fn main() {
             health::read_history,
             health::label_history,
             local_codex_identity,
+            desktop_monitor::monitor_desktop,
             unlock,
             unlock_device,
             trust_device,
