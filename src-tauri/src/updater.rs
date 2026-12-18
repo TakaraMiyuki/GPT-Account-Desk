@@ -665,7 +665,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "checks published beta upgrade via GitHub CLI"]
     async fn published_beta_reaches_earlier_beta_and_verifies_package() {
-        let earlier = Version::parse("2.2.0-beta.1").unwrap();
+        let earlier = Version::parse("2.2.0-beta.2").unwrap();
         let (v, r) = candidate(&earlier).await.unwrap().expect("published beta");
         assert_eq!(v.to_string(), CURRENT);
         assert!(r.prerelease);
