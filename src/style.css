@@ -168,7 +168,9 @@ tbody tr:last-child td { border-bottom: none; }
 .avatar-unavailable { --plan-ink: #595959; --plan-fill: #e5e5e5; }
 .table-id { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
 .table-id strong { font-weight: 680; color: #26372e; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; }
-.table-id small { color: #687970; font-size: 10.5px; letter-spacing: .025em; overflow: hidden; text-overflow: ellipsis; }
+.table-id small { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; color: #687970; font-size: 10.5px; letter-spacing: .025em; line-height: 1.45; white-space: normal; overflow: visible; }
+.table-id small > * { flex: 0 0 auto; max-width: 100%; }
+.account-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-fingerprint { display: inline-flex; align-items: center; vertical-align: middle; max-width: 100%; margin-left: 4px; }
 .table-fingerprint .pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; display: inline-flex; padding: 2px 5px; font-size: 9.5px; vertical-align: middle; }
 .pill { display: inline-flex; align-items: center; gap: 5px; border-radius: 6px; font-size: 10.5px; line-height: 1.2;

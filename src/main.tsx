@@ -7,7 +7,7 @@ import {
 import { createRoot } from 'react-dom/client';
 import { FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
+  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, fingerprintFilterKey, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
@@ -57,7 +57,7 @@ function restoreDetailed(filters: SavedDetailedFilters | null): DetailedFilters 
   const {availabilities, plans, ...detail} = filters;
   const legacyPlans = plans?.flatMap(plan => plan === 'pro' ? ['pro', 'pro100', 'pro200', 'pro500']
     : plan === 'business' ? ['business', 'team'] : [plan]) ?? null;
-  return {...detail, planGroups: detail.planGroups ?? legacyPlans, statuses: detail.statuses ?? restoreStatuses(availabilities)};
+  return {...detail, planGroups: detail.planGroups ?? legacyPlans, statuses: detail.statuses ?? restoreStatuses(availabilities), fingerprints: detail.fingerprints ?? null};
 }
 
 function restoredFilters(filters: AccountFilters) {
@@ -487,6 +487,7 @@ function App() {
       if (detailed.rebinds && !detailed.rebinds.includes(row.rebind)) return false;
       if (detailed.tags && !(row.tags.length ? row.tags.some(tag => detailed.tags?.includes(tag)) : detailed.tags.includes(''))) return false;
       if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
+      if (detailed.fingerprints && !detailed.fingerprints.includes(fingerprintFilterKey(row.fingerprint))) return false;
       return !needle || [labelOf(row)+' '+row.number, row.email, row.previousEmail, row.notes, ...row.tags]
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
@@ -1037,7 +1038,7 @@ function App() {
                   <span className="table-fingerprint"><FingerprintPill fingerprint={row.fingerprint}/></span>
                   <LocalLoginBadge account={row}/>
                   {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
-                  {row.tags[0] ? ' · ' + row.tags[0] : ''}</small>
+                  {row.tags[0] && <span className="account-tag" title={row.tags.join('、')}>· {row.tags[0]}</span>}</small>
                   </span></button></div></td>
               <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
               <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>

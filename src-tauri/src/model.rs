@@ -218,6 +218,7 @@ pub struct DetailedFilters {
     pub rebinds: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
     pub connections: Option<Vec<String>>,
+    pub fingerprints: Option<Vec<String>>,
 }
 
 // The vault predates the UI's 0 = off convention. Keep a valid fallback

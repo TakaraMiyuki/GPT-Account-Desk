@@ -300,6 +300,20 @@ export interface DetailedFilters {
   rebinds: string[] | null;
   tags: string[] | null;
   connections: string[] | null;
+  fingerprints: string[] | null;
+}
+
+export function fingerprintFilterKey(fingerprint: FingerprintRecord | null | undefined): string {
+  if (!fingerprint) return 'none';
+  if (fingerprint.status === 'ok') {
+    const text = `${fingerprint.prediction} ${fingerprint.predictionName}`;
+    if (/astra/i.test(text)) return 'astra';
+    if (/luna/i.test(text)) return 'luna';
+    return 'other';
+  }
+  if (fingerprint.status === 'overloaded') return 'overloaded';
+  if (fingerprint.status === 'timeout') return 'timeout';
+  return 'failed';
 }
 
 export type SavedDetailedFilters = DetailedFilters & {plans: Plan[] | null; availabilities: Availability[] | null};

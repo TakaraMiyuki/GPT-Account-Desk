@@ -4,8 +4,12 @@ import { connectionLabels, plans, rebindLabels, statusFilterLabels, type Detaile
 import { Button } from './ui';
 
 const connectionOptions = {...connectionLabels, unlinked: '未连接'};
+const fingerprintOptions = {
+  none: '指纹未测', astra: 'Astra', luna: 'Luna', other: '其他模型',
+  overloaded: '疑似满载', timeout: '超时', failed: '失败',
+};
 export const defaultDetailedFilters: DetailedFilters = {
-  planGroups: null, statuses: null, rebinds: null, tags: null, connections: null,
+  planGroups: null, statuses: null, rebinds: null, tags: null, connections: null, fingerprints: null,
 };
 
 export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
@@ -20,6 +24,7 @@ export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
     {key: 'rebinds', label: '改绑', options: rebindLabels},
     {key: 'tags', label: '标签', options: Object.fromEntries([['', '无标签'], ...tags.map(tag => [tag, tag])])},
     {key: 'connections', label: 'Codex 连接', options: connectionOptions},
+    {key: 'fingerprints', label: '指纹', options: fingerprintOptions},
   ];
 
   useEffect(() => {
