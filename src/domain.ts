@@ -188,11 +188,12 @@ export interface DevicePerformance {
   micros:number;priced:number;unpriced:number;
   days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
 }
-export interface Machine {suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null}
+export interface Machine {suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
   suspended?: boolean;
   deviceAccess?: boolean;
+  deviceColor?: boolean;
   protocol?:number;
   primaryAccountControl?:boolean;
   retainManager?:boolean;

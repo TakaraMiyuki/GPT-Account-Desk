@@ -118,6 +118,8 @@ struct Machine {
     joined: u64,
     #[serde(default)]
     end: Option<u64>,
+    #[serde(default)]
+    color: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Intent {
@@ -145,6 +147,8 @@ struct Local {
     retain_manager: bool,
     #[serde(default, rename = "deviceAccess")]
     device_access: bool,
+    #[serde(default, rename = "deviceColor")]
+    device_color: bool,
     #[serde(default)]
     journal: Option<([u8; 32], Box<Local>)>,
     server: String,
@@ -270,8 +274,8 @@ impl Local {
     }
     fn view(&self) -> Value {
         if self.parked.is_some() {
-            let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"primary":false,"suspended":true})).collect();
-            return json!({"protocol":self.protocol,"deviceAccess":true,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"accounts":{}});
+            let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"primary":false,"suspended":true,"color":d.color})).collect();
+            return json!({"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"accounts":{}});
         }
         let devices: Vec<_> = self
             .devices
@@ -297,7 +301,7 @@ impl Local {
                 "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
-        json!({"protocol":self.protocol,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,
+        json!({"protocol":self.protocol,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
     fn update(&mut self, res: &Response) -> Result<()> {
@@ -314,6 +318,7 @@ impl Local {
         }
         self.primary = res.primary;
         self.device_access = res.device_access;
+        self.device_color = res.device_color;
         self.protocol = res.protocol;
         self.device_pass = res.device_pass;
         self.retain_manager = res.retain_manager;
@@ -461,6 +466,8 @@ struct Response {
     retain_manager: bool,
     #[serde(default, rename = "deviceAccess")]
     device_access: bool,
+    #[serde(default, rename = "deviceColor")]
+    device_color: bool,
     registry: Option<Registry>,
     claims: Value,
     book: Uuid,
@@ -1310,6 +1317,15 @@ async fn sync_inner(
             {
                 return Err("团队中已有同名账号，已暂缓同步。请刷新并发起认领。".into());
             }
+            if let Some(other) = remote.values().find(|r| {
+                r.info.number.trim().eq_ignore_ascii_case(a.info.number.trim())
+                    && !r.info.email.trim().eq_ignore_ascii_case(a.info.email.trim())
+            }) {
+                return Err(format!(
+                    "{} 的编号 {} 已被团队账号 {} 占用，请先修改编号再同步。",
+                    a.info.email, a.info.number, other.info.email
+                ));
+            }
         }
         let candidate = if let Some(action) = resolve {
             let r = remote.get(&action.account).ok_or(CHANGED)?;
@@ -1629,6 +1645,23 @@ pub enum Action {
     Rename {
         name: String,
     },
+    Color {
+        #[serde(default)]
+        color: Option<String>,
+    },
+    LocalNumber {
+        account: Uuid,
+        number: String,
+    },
+    AdoptTeam {
+        account: Uuid,
+        team: Uuid,
+        version: String,
+    },
+    ClearClaims {
+        #[serde(default)]
+        account: Option<Uuid>,
+    },
     Remove {
         id: Uuid,
     },
@@ -1718,6 +1751,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 leaving: false,
                 parked: None,
                 device_access: res.device_access,
+                device_color: res.device_color,
                 wire: BTreeMap::new(),
                 saved: BTreeMap::new(),
                 intents: BTreeMap::new(),
@@ -1770,6 +1804,108 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 return Err(SUSPENDED.into());
             }
             let body = match other {
+                Action::LocalNumber { account, number } => {
+                    if s.shared(&account) {
+                        return Err("这是团队账号，请在团队账号中修改编号。".into());
+                    }
+                    let number = number.trim();
+                    if number.is_empty()
+                        || number.chars().count() > 32
+                        || number.chars().any(char::is_control)
+                    {
+                        return Err("请输入 1 至 32 个字符的编号。".into());
+                    }
+                    unlocked(state, generation, |v| {
+                        let mut book = v.book.clone();
+                        if s.shared(&account) || s.private_collisions.contains(&account) {
+                            return Err("这是团队账号，请在团队账号中修改编号。".into());
+                        }
+                        if book.accounts.iter().any(|a| {
+                            a.info.id != account
+                                && a.info.number.trim().eq_ignore_ascii_case(number)
+                        }) {
+                            return Err("该编号已被占用，请换一个编号。".into());
+                        }
+                        if s.owned.as_ref().is_some_and(|owned| {
+                            owned
+                                .iter()
+                                .any(|(id, n)| *id != account && n.eq_ignore_ascii_case(number))
+                        }) {
+                            return Err("该编号已被保留，请换一个编号。".into());
+                        }
+                        let row = book
+                            .accounts
+                            .iter_mut()
+                            .find(|a| a.info.id == account)
+                            .ok_or(BAD)?;
+                        row.info.number = number.to_owned();
+                        row.info.updated_at = now();
+                        let owned = s.owned.get_or_insert_with(BTreeMap::new);
+                        owned.insert(account, number.to_owned());
+                        store(v, &state.path, &s)?;
+                        v.commit(&state.path, book)?;
+                        Ok(())
+                    })?;
+                    return Ok(s.view());
+                }
+                Action::AdoptTeam { account, team, version } => {
+                    if s.shared(&account) || !s.shared(&team) {
+                        return Err("只有本机未共享的同邮箱账号可以按团队处理。".into());
+                    }
+                    unlocked(state, generation, |v| {
+                        let mut book = v.book.clone();
+                        let local = book
+                            .accounts
+                            .iter()
+                            .find(|a| a.info.id == account)
+                            .cloned()
+                            .ok_or(CHANGED)?;
+                        let shared = book
+                            .accounts
+                            .iter()
+                            .find(|a| a.info.id == team)
+                            .cloned()
+                            .ok_or(CHANGED)?;
+                        v.check_edit_version(&local, Some(&version))?;
+                        if !local.info.email.trim().eq_ignore_ascii_case(shared.info.email.trim()) {
+                            return Err(CHANGED.into());
+                        }
+                        let original_number = s
+                            .owned
+                            .as_ref()
+                            .and_then(|owned| owned.get(&account))
+                            .cloned()
+                            .unwrap_or_else(|| local.info.number.clone());
+                        let mut saved = local.clone();
+                        saved.info.number = original_number.clone();
+                        s.owned
+                            .get_or_insert_with(BTreeMap::new)
+                            .entry(account)
+                            .or_insert(original_number);
+                        s.saved.entry(account).or_insert(saved);
+                        let group = s.group(&s.base[&team]);
+                        s.intents.remove(&group);
+                        s.private_collisions.remove(&account);
+                        book.accounts.retain(|a| a.info.id != account);
+                        store(v, &state.path, &s)?;
+                        v.commit(&state.path, book)?;
+                        Ok(())
+                    })?;
+                    return Ok(s.view());
+                }
+                Action::ClearClaims { account } => {
+                    if s.end().is_some() {
+                        return Err("临时设备不能清空认领申请。".into());
+                    }
+                    let group = match account {
+                        Some(id) => {
+                            let base = s.base.get(&id).ok_or(CHANGED)?;
+                            Some(s.tag("email/", &base.info.email))
+                        }
+                        None => None,
+                    };
+                    Some(json!({"op":"clearClaims","group":group}))
+                }
                 Action::Publish { versions } if !versions.is_empty() => {
                     sync_selection(state, generation, &mut s, &versions, None).await?;
                     return Ok(s.view());
@@ -1886,6 +2022,21 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     Some(json!({"op":"remove","id":id}))
                 }
                 Action::Rename { name } => Some(json!({"op":"rename","name":name})),
+                Action::Color { color } => {
+                    let color = match color.map(|value| value.trim().to_ascii_lowercase()) {
+                        Some(value) if !value.is_empty() => {
+                            if value.len() != 7
+                                || !value.starts_with('#')
+                                || !value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                            {
+                                return Err("颜色格式应为 #RRGGBB。".into());
+                            }
+                            Some(value)
+                        }
+                        _ => None,
+                    };
+                    Some(json!({"op":"color","color":color}))
+                }
                 Action::Sync => None,
                 _ => return Err("只有主设备可以管理配对。".into()),
             };
@@ -1957,6 +2108,7 @@ mod tests {
             leaving: false,
             parked: None,
             device_access: true,
+            device_color: false,
             wire: BTreeMap::new(),
             saved: BTreeMap::new(),
             intents: BTreeMap::new(),

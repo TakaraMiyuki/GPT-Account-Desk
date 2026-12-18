@@ -5,7 +5,7 @@ import {
   ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
-import { FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, fingerprintFilterKey, formatDate, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
@@ -19,6 +19,7 @@ import { AccountReceipt } from './account-receipt';
 import { QuotaMeter, QuotaUseBadge } from './quota-ui';
 import {makeReport, RefreshResults, type RefreshReport} from './refresh-report';
 import { useRowReorder } from './reorder';
+import { useOwnerGroupReorder } from './owner-reorder';
 import { UsageView } from './usage-view';
 import { createUsageCache, useLedger, usageScope } from './usage-cache';
 import { PriceView } from './price-view';
@@ -32,6 +33,12 @@ import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from '
 import { DeviceDesk, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
+import {
+  normalizeOwnerColor,
+  readOwnerColors,
+  resolveOwnerColor,
+  type OwnerColorMap,
+} from './owner-colors';
 import { Brand, Button, ConnectionPill, Detail, Editor, FingerprintPill, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
 import './style.css';
 import './fluent.css';
@@ -42,6 +49,7 @@ import './monitor.css';
 import './account-deck.css';
 import './night.css';
 import './page-layout.css';
+import './owner-colors.css';
 import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
 
 const desktop = isTauri();
@@ -100,13 +108,29 @@ const sections = [
 
 const errText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
 
+function readStoredStringArray(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 function App() {
   const [book, setBook] = useState<Snapshot | null>(null);
   const [theme, setTheme] = useTheme();
   const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
   const [lane, setLane] = useState<ReviewLane>('all');
-  const [cardView, setCardView] = useState(true);
+  const [cardView, setCardView] = useState(() => {
+    try {
+      return localStorage.getItem('accountdesk.accountCardView') !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [compact, setCompact] = useState(false);
   const [passId, setPassId] = useState('');
   const modeChanging = useRef(false);
@@ -132,7 +156,53 @@ function App() {
   const filterPage = page === 'review' ? 'review' : 'accounts';
   const detailed = accountPreset ? defaultDetailedFilters : savedFilters[filterPage];
   const [descending, setDescending] = useState(false);
-  const [collapsedPlans, setCollapsedPlans] = useState<Set<Plan>>(new Set());
+  const [groupMode, setGroupMode] = useState<'owner' | 'plan' | 'number'>(() => {
+    try {
+      const saved = localStorage.getItem('accountdesk.accountGrouping');
+      return saved === 'plan' || saved === 'number' ? saved : 'owner';
+    } catch {
+      return 'owner';
+    }
+  });
+  const [collapsedPlans, setCollapsedPlans] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedPlans.v1')));
+  const [collapsedOwners, setCollapsedOwners] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedOwners.v1')));
+  const [ownerOrder, setOwnerOrder] = useState<string[]>(() => readStoredStringArray('accountdesk.ownerOrder.v1'));
+  const localOwnerColors = useMemo(() => readOwnerColors(), []);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.accountGrouping', groupMode);
+    } catch {
+      // Persisting the preferred grouping is optional.
+    }
+  }, [groupMode]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.accountCardView', String(cardView));
+    } catch {
+      // Persisting the preferred layout is optional.
+    }
+  }, [cardView]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.ownerOrder.v1', JSON.stringify(ownerOrder));
+    } catch {
+      // Persisting the owner group order is optional.
+    }
+  }, [ownerOrder]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.collapsedOwners.v1', JSON.stringify([...collapsedOwners]));
+    } catch {
+      // Persisting collapsed groups is optional.
+    }
+  }, [collapsedOwners]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.collapsedPlans.v1', JSON.stringify([...collapsedPlans]));
+    } catch {
+      // Persisting collapsed subgroups is optional.
+    }
+  }, [collapsedPlans]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [quickSwitchId, setQuickSwitchId] = useState<string | null>(null);
   const passOrigin = useRef<DOMRect | null>(null);
@@ -351,6 +421,43 @@ function App() {
   const originOf=(row:Account)=>current?.devices?.accounts?.[row.id]?.manager ?? 'personal';
   const labelOf=(row:Account)=>originOf(row)==='personal'?'本地':(deviceLabels.get(originOf(row)) ?? '—');
   for (const row of accounts) if(!deviceLabels.has(originOf(row)))deviceLabels.set(originOf(row),labelOf(row));
+  const configuredOwners = (current?.devices?.devices ?? []).map(d => d.id);
+  for (const row of accounts) {
+    const owner = originOf(row);
+    if (owner !== 'personal' && !configuredOwners.includes(owner)) configuredOwners.push(owner);
+  }
+  const serverOwnerColors: OwnerColorMap = {};
+  for (const device of current?.devices?.devices ?? []) {
+    const color = normalizeOwnerColor(device.color);
+    if (color) serverOwnerColors[device.id] = color;
+  }
+  const ownerColors: OwnerColorMap = current?.devices?.deviceColor
+    ? serverOwnerColors
+    : { ...localOwnerColors, ...serverOwnerColors };
+  const allOwnerKeys = (() => {
+    const seen = new Set(accounts.map(originOf));
+    const base = configuredOwners.filter(id => seen.has(id));
+    for (const row of accounts) {
+      const id = originOf(row);
+      if (id !== 'personal' && !base.includes(id)) base.push(id);
+    }
+    if (seen.has('personal')) base.push('personal');
+    const saved = ownerOrder.filter(id => seen.has(id));
+    return [...saved, ...base.filter(id => !saved.includes(id))];
+  })();
+  const migratedOwnerColor = useRef('');
+  useEffect(() => {
+    const devices = current?.devices;
+    if (!devices?.deviceColor || !current || deviceSync.busy) return;
+    const key = current.vaultGeneration + ':' + devices.device;
+    if (migratedOwnerColor.current === key) return;
+    migratedOwnerColor.current = key;
+    const own = devices.devices?.find(d => d.id === devices.device);
+    if (!own || normalizeOwnerColor(own.color)) return;
+    const legacy = normalizeOwnerColor(readOwnerColors()[devices.device]);
+    if (!legacy) return;
+    void deviceSync.run({ op: 'color', color: legacy });
+  }, [current?.vaultGeneration, current?.devices?.deviceColor, deviceSync.busy]);
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
   const freezeTargets=accounts.filter(row=>freezeIds.includes(row.id));
   const active = accounts.find(account => account.id === activeId) ?? null;
@@ -511,16 +618,51 @@ function App() {
   const displayRows = page === 'review' && lane !== 'all'
     ? matchingRows.filter(row => reviewLane(row) === lane)
     : matchingRows;
-  const rowGroups = page === 'accounts'
-    ? planOrder.map(plan => ({
-            key: plan,
-            label: plans[plan],
-            pillClass: `plan-${plan}`,
-            rows: displayRows.filter(row => planGroup(row) === plan),
-            expanded: !collapsedPlans.has(plan),
-          })).filter(group => group.rows.length)
-      : [{key: 'review', label: null, pillClass: '', rows: displayRows, expanded: true}];
-  const visibleRows = rowGroups.flatMap(({rows, expanded}) => expanded ? rows : []);
+  const ownerGroups = page === 'accounts' ? (() => {
+    const seen = new Set(displayRows.map(row => originOf(row)));
+    const order = allOwnerKeys.filter(id => seen.has(id));
+    for (const row of displayRows) {
+      const id = originOf(row);
+      if (id !== 'personal' && !order.includes(id)) order.push(id);
+    }
+    if (seen.has('personal') && !order.includes('personal')) order.push('personal');
+    return order.map(key => {
+      const ownerRows = displayRows.filter(row => originOf(row) === key);
+      const color = resolveOwnerColor(key, configuredOwners, ownerColors);
+      const planGroups = planOrder.map(planKey => ({
+        key: `${key}::${planKey}`,
+        ownerId: key,
+        plan: planKey,
+        label: plans[planKey],
+        pillClass: `plan-${planKey}`,
+        rows: ownerRows.filter(row => planGroup(row) === planKey),
+      })).filter(group => group.rows.length);
+      return {
+        key,
+        label: key === 'personal' ? '本地' : (deviceLabels.get(key) ?? '—'),
+        color,
+        rows: ownerRows,
+        plans: planGroups,
+      };
+    }).filter(group => group.rows.length);
+  })() : [];
+  const planOnlyGroups = page === 'accounts' && groupMode === 'plan'
+    ? planOrder.map(planKey => ({
+        key: `plan::${planKey}`,
+        label: plans[planKey],
+        pillClass: `plan-${planKey}`,
+        rows: displayRows.filter(row => planGroup(row) === planKey),
+      })).filter(group => group.rows.length)
+    : [];
+  const visiblePlanGroups = page !== 'accounts'
+    ? []
+    : groupMode === 'owner'
+      ? ownerGroups.flatMap(owner =>
+          collapsedOwners.has(owner.key) ? [] : owner.plans.filter(group => !collapsedPlans.has(group.key)))
+      : groupMode === 'plan'
+        ? planOnlyGroups.filter(group => !collapsedPlans.has(group.key))
+        : [{ key: 'number', rows: displayRows }];
+  const visibleRows = page === 'accounts' ? visiblePlanGroups.flatMap(group => group.rows) : displayRows;
   const visibleRowIdSet = useMemo(() => new Set(visibleRows.map(row => row.id)), [visibleRows]);
   useEffect(() => {
     setSelected(previous => {
@@ -555,16 +697,42 @@ function App() {
     });
   }
 
-  function togglePlan(plan: Plan, expanded: boolean) {
-    setCollapsedPlans(previous => {
+  function clearSelected(ids: string[]) {
+    if (!ids.length) return;
+    const removing = new Set(ids);
+    setSelected(previous => {
+      const next = new Set([...previous].filter(id => !removing.has(id)));
+      return next.size === previous.size ? previous : next;
+    });
+  }
+
+  function toggleOwner(ownerId: string, rows: Account[], expanded: boolean) {
+    setCollapsedOwners(previous => {
       const next = new Set(previous);
-      if (expanded) next.add(plan); else next.delete(plan);
+      if (expanded) next.add(ownerId); else next.delete(ownerId);
       return next;
     });
-    if (expanded && selected.size) {
-      const groupIds = new Set(accounts.filter(row => planGroup(row) === plan).map(row => row.id));
-      setSelected(previous => new Set([...previous].filter(id => !groupIds.has(id))));
-    }
+    if (expanded) clearSelected(rows.map(row => row.id));
+  }
+
+  function togglePlanGroup(key: string, rows: Account[], expanded: boolean) {
+    setCollapsedPlans(previous => {
+      const next = new Set(previous);
+      if (expanded) next.add(key); else next.delete(key);
+      return next;
+    });
+    if (expanded) clearSelected(rows.map(row => row.id));
+  }
+
+  function reorderOwner(from: string, target: { id: string; after: boolean }) {
+    if (from === target.id) return;
+    setOwnerOrder(previous => {
+      const order = allOwnerKeys.filter(id => id !== from);
+      const index = order.indexOf(target.id);
+      if (index < 0) return previous;
+      order.splice(index + (target.after ? 1 : 0), 0, from);
+      return order;
+    });
   }
 
   const hasDetailedFilters = Object.values(detailed).some(values => values !== null);
@@ -572,7 +740,7 @@ function App() {
   const canReorder = page === 'accounts' && !busy;
   function reorder(id: string, target: {id: string; after: boolean}) {
     if (!canReorder || id === target.id) return;
-    const group = rowGroups.find(g => g.expanded && g.rows.some(row => row.id === id));
+    const group = visiblePlanGroups.find(g => g.rows.some(row => row.id === id));
     if (!group || !group.rows.some(row => row.id === target.id)) return;
     const ids = group.rows.map(row => row.id);
     const slots = new Set(ids);
@@ -581,8 +749,8 @@ function App() {
     if (destination < 0) return;
     ids.splice(destination + (target.after ? 1 : 0), 0, id);
     if (ids.every((key, index) => key === group.rows[index].id)) return;
-    // Replace only the visible slots of the dragged plan. Hidden
-    // and other-plan accounts keep their positions in the full local order.
+    // Replace only the visible slots of the dragged subgroup. Hidden
+    // and other-owner/plan accounts keep their positions in the full local order.
     const full = current?.manualOrder ? accounts : [...accounts].sort((a,b) =>
       a.number.localeCompare(b.number, 'zh-CN', {numeric:true}) * (descending ? -1 : 1));
     let index = 0;
@@ -590,6 +758,10 @@ function App() {
     void run('reorder', () => invoke<Snapshot>('reorder_accounts', {ids:order}), applySnapshot);
   }
   const {hold, drag, preview: dragPreview, blocksClick} = useRowReorder(canReorder, reorder);
+  const {holdOwner, ownerDrag} = useOwnerGroupReorder(
+    page === 'accounts' && groupMode === 'owner' && ownerGroups.length > 1,
+    reorderOwner,
+  );
 
   function setOrder(manual: boolean) {
     setDescending(false);
@@ -995,10 +1167,46 @@ function App() {
           })}
           restore={() => setConfirmation('restore')}/> : (() => {
           const headingCount = displayRows.length;
+          const renderAccountRow = (row: Account, siblings: Account[], index: number) => {
+            const owner = originOf(row);
+            const ownerColor = resolveOwnerColor(owner, configuredOwners, ownerColors);
+            return <tr data-row={row.id} key={row.id}
+              data-owner-color=""
+              style={{'--owner-color': ownerColor} as CSSProperties}
+              onPointerDown={event => hold(event, row.id)}
+              className={[selected.has(row.id) ? 'selected-row' : '', drag?.from === row.id ? 'dragging-row' : '',
+                drag?.target?.id === row.id && drag.from !== row.id ? drag.target.after ? 'drop-after' : 'drop-before' : ''].join(' ')}>
+              <td className="check-col"><input type="checkbox" aria-label={`选择 ${row.number}`} checked={selected.has(row.id)} onChange={() => toggle(row.id)}/></td>
+              <td className="identity-col"><div className="identity-actions">
+                {page==='accounts' && <button type="button" className="drag-grip" aria-disabled={!canReorder || siblings.length<2}
+                  title={siblings.length<2?'当前归属与套餐只显示一个账号，暂无可交换的位置':'拖动可在同归属、同套餐内排序，也可使用上下方向键'} aria-label={`移动 ${row.number}`}
+                  onKeyDown={event => {
+                    const offset = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
+                    const target = siblings[index + offset];
+                    if (offset && target) { event.preventDefault(); reorder(row.id, {id: target.id, after: offset > 0}); }
+                  }}><GripVertical size={18} strokeWidth={2.6}/></button>}
+                <button type="button" className="identity-button" title={`查看 ${row.email} 的用量收据`} aria-haspopup="dialog"
+                  onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
+                <AccountAvatar account={row}/>
+                <span className="table-id"><strong>{row.email}</strong><small>{page==='accounts'?<span className={"account-number "+(row.deviceName?"team-number":"personal-number")} title={labelOf(row)}>{labelOf(row)} {row.number}</span>:row.number}
+                  <span className="table-fingerprint"><FingerprintPill fingerprint={row.fingerprint}/></span>
+                  <LocalLoginBadge account={row}/>
+                  {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
+                  {row.tags[0] && <span className="account-tag" title={row.tags.join('、')}>· {row.tags[0]}</span>}</small>
+                  </span></button></div></td>
+              <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
+              <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
+              {page === 'review' ? <td><div className="review-action">
+                <Button disabled={!!busy} onClick={() => mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
+                <Button disabled={!!busy} onClick={() => mark([row.id], 'frozen')}>冻结账号</Button>
+            <Button disabled={!!busy} onClick={() => mark([row.id], 'unavailable')}>标记不可用</Button>
+              </div></td> : <td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/></td>}
+              <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>;
+          };
           return <section className="table-card account-hub" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
           <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{headingCount}</span></h2>
             {page === 'accounts' && <p>{report ? <>{report.summary}<button type="button" className="report-link" onClick={()=>{setNotice(null);setShowReport(true);}}>查看结果<ChevronRight size={13}/></button></>
-              : refreshing ? '正在逐个核对托管 Codex 的额度…' : '拖动把手可在同套餐内排序，筛选外的账号保持原位。'}</p>}</div>
+              : refreshing ? '正在逐个核对托管 Codex 的额度…' : '拖动可在当前分组内调整顺序，筛选外的账号保持原位。'}</p>}</div>
             <Button onClick={() => refresh()} disabled={!totalLinked || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
               {refreshing ? '检查中…' : '刷新 Codex'}</Button></header>
           <div className="toolbar account-toolbar">
@@ -1020,6 +1228,18 @@ function App() {
               <Filter label="状态" value={availability} onChange={availability => updateQuickFilters({availability})} options={statusFilterLabels}/>
               <DetailedFilterPanel key={page} filters={savedFilters[filterPage]} tags={tags} active={hasDetailedFilters}
                 onOpen={() => setAccountPreset(false)} onChange={changeDetailedFilters}/>
+              {page === 'accounts' && <label className="filter-select group-control"><span className="sr-only">分组方式</span>
+                <select aria-label="分组方式" value={groupMode} onChange={event => {
+                  const next = event.target.value === 'plan' || event.target.value === 'number' ? event.target.value : 'owner';
+                  setGroupMode(next);
+                  setCollapsedOwners(new Set());
+                  setCollapsedPlans(new Set());
+                  setSelected(new Set());
+                }}>
+                  <option value="owner">归属 → 套餐</option>
+                  <option value="plan">按套餐分组</option>
+                  <option value="number">按编号排序</option>
+                </select><ChevronDown size={13}/></label>}
               {page === 'accounts' && <label className="filter-select order-control"><span className="sr-only">排序方式</span>
                 <select aria-label="排序方式" disabled={!!busy} value={current.manualOrder ? 'manual' : 'number'} onChange={event => setOrder(event.target.value === 'manual')}>
                   <option value="number">按账号编号</option><option value="manual" disabled={!current.hasCustomOrder}>自定义顺序</option>
@@ -1038,47 +1258,82 @@ function App() {
               <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th>
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
-            {rowGroups.map(({key, label, pillClass, rows, expanded}) => <tbody key={key} aria-label={label ?? undefined}
-              data-slots={expanded ? Math.min(3, rows.length) : 1}
-              className={drag ? 'dragging-rows' : ''}>
-              {label && <tr className="account-plan-heading"><th scope="rowgroup" colSpan={8}>
-                <button type="button" className="account-plan-toggle" aria-expanded={expanded} onClick={() => togglePlan(key as Plan, expanded)}>
-                  <span className={`pill ${pillClass}`}>{label}</span>
-                  <span className="account-plan-count">{rows.length} 个账号</span>
-                  <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
-                </button>
-              </th></tr>}
-              {expanded && rows.map((row, index) => <tr data-row={row.id} key={row.id}
-              onPointerDown={event => hold(event, row.id)}
-              className={[selected.has(row.id) ? 'selected-row' : '', drag?.from === row.id ? 'dragging-row' : '',
-                drag?.target?.id === row.id && drag.from !== row.id ? drag.target.after ? 'drop-after' : 'drop-before' : ''].join(' ')}>
-              <td className="check-col"><input type="checkbox" aria-label={`选择 ${row.number}`} checked={selected.has(row.id)} onChange={() => toggle(row.id)}/></td>
-              <td className="identity-col"><div className="identity-actions">
-                {page==='accounts' && <button type="button" className="drag-grip" aria-disabled={!canReorder || rows.length<2}
-                  title={rows.length<2?'当前套餐只显示一个账号，暂无可交换的位置':'拖动可在同套餐内排序，也可使用上下方向键'} aria-label={`移动 ${row.number}`}
-                  onKeyDown={event => {
-                    const offset = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
-                    const target = rows[index + offset];
-                    if (offset && target) { event.preventDefault(); reorder(row.id, {id: target.id, after: offset > 0}); }
-                  }}><GripVertical size={18} strokeWidth={2.6}/></button>}
-                <button type="button" className="identity-button" title={`查看 ${row.email} 的用量收据`} aria-haspopup="dialog"
-                  onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
-                <AccountAvatar account={row}/>
-                <span className="table-id"><strong>{row.email}</strong><small>{page==='accounts'?<span className={"account-number "+(row.deviceName?"team-number":"personal-number")} title={labelOf(row)}>{labelOf(row)} {row.number}</span>:row.number}
-                  <span className="table-fingerprint"><FingerprintPill fingerprint={row.fingerprint}/></span>
-                  <LocalLoginBadge account={row}/>
-                  {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
-                  {row.tags[0] && <span className="account-tag" title={row.tags.join('、')}>· {row.tags[0]}</span>}</small>
-                  </span></button></div></td>
-              <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
-              <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
-              {page === 'review' ? <td><div className="review-action">
-                <Button disabled={!!busy} onClick={() => mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
-                <Button disabled={!!busy} onClick={() => mark([row.id], 'frozen')}>冻结账号</Button>
-            <Button disabled={!!busy} onClick={() => mark([row.id], 'unavailable')}>标记不可用</Button>
-              </div></td> : <td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/></td>}
-              <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>)}</tbody>)}
-          </table></div>
+            {page === 'accounts' && groupMode === 'owner' && ownerGroups.map(owner => {
+              const ownerExpanded = !collapsedOwners.has(owner.key);
+              const ownerDragging = ownerDrag?.from === owner.key;
+              const ownerDrop = ownerDrag?.target?.id === owner.key
+                ? ownerDrag.target.after ? ' owner-drop-after' : ' owner-drop-before'
+                : '';
+              return <tbody key={owner.key} aria-label={owner.label}
+                data-owner-group={owner.key}
+                className={'account-owner-body' + (drag ? ' dragging-rows' : '') + (ownerDragging ? ' owner-dragging' : '') + ownerDrop}
+                data-owner-color=""
+                style={{'--owner-color': owner.color} as CSSProperties}>
+                <tr className="account-owner-heading">
+                  <th scope="rowgroup" colSpan={8}>
+                    <div className="account-owner-bar">
+                      <button type="button" className="owner-drag-grip"
+                        aria-label={`拖动调整 ${owner.label} 分组顺序`} title="拖动调整分组上下位置"
+                        onPointerDown={event => holdOwner(event, owner.key)}>
+                        <GripVertical size={15}/>
+                      </button>
+                      <button type="button" className="account-owner-toggle" aria-expanded={ownerExpanded}
+                        onClick={() => toggleOwner(owner.key, owner.rows, ownerExpanded)}>
+                        <span className="owner-color-dot" style={{background: owner.color}} aria-hidden="true"/>
+                        <strong>{owner.label}</strong>
+                        <small>{owner.rows.length} 个账号</small>
+                        <span className="account-plan-action">{ownerExpanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
+                      </button>
+                    </div>
+                  </th>
+                </tr>
+                {ownerExpanded && owner.plans.map(group => {
+                  const expanded = !collapsedPlans.has(group.key);
+                  return <Fragment key={group.key}>
+                    <tr className="account-plan-heading account-subplan-heading">
+                      <th scope="rowgroup" colSpan={8}>
+                        <button type="button" className="account-plan-toggle" aria-expanded={expanded}
+                          onClick={() => togglePlanGroup(group.key, group.rows, expanded)}>
+                          <span className={`pill ${group.pillClass}`}>{group.label}</span>
+                          <span className="account-plan-count">{group.rows.length} 个账号</span>
+                          <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
+                        </button>
+                      </th>
+                    </tr>
+                    {expanded && group.rows.map((row, index) => renderAccountRow(row, group.rows, index))}
+                  </Fragment>;
+                })}
+              </tbody>;
+            })}
+            {page === 'accounts' && groupMode === 'plan' && planOnlyGroups.map(group => {
+              const expanded = !collapsedPlans.has(group.key);
+              return <tbody key={group.key} aria-label={group.label}
+                data-slots={expanded ? Math.min(3, group.rows.length) : 1}
+                className={drag ? 'dragging-rows' : ''}>
+                <tr className="account-plan-heading">
+                  <th scope="rowgroup" colSpan={8}>
+                    <button type="button" className="account-plan-toggle" aria-expanded={expanded}
+                      onClick={() => togglePlanGroup(group.key, group.rows, expanded)}>
+                      <span className={`pill ${group.pillClass}`}>{group.label}</span>
+                      <span className="account-plan-count">{group.rows.length} 个账号</span>
+                      <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
+                    </button>
+                  </th>
+                </tr>
+                {expanded && group.rows.map((row, index) => renderAccountRow(row, group.rows, index))}
+              </tbody>;
+            })}
+            {page === 'accounts' && groupMode === 'number' && (
+              <tbody className={'account-owner-body account-flat-body' + (drag ? ' dragging-rows' : '')}
+                style={{'--owner-color': '#64748b'} as CSSProperties}>
+                {displayRows.map((row, index) => renderAccountRow(row, displayRows, index))}
+              </tbody>
+            )}
+            {page !== 'accounts' && (
+              <tbody className={drag ? 'dragging-rows' : ''} data-slots={Math.min(3, displayRows.length)}>
+                {displayRows.map((row, index) => renderAccountRow(row, displayRows, index))}
+              </tbody>
+            )}          </table></div>
           {!headingCount && <div className="empty"><div className="section-icon">{hasFilters ? <Search size={22}/> : <BookOpen size={22}/>}</div>
             <h3>{hasFilters ? '没有符合筛选的账号' : page === 'review' ? '目前没有待复核的账号' : '还没有账号记录'}</h3>
             {!hasFilters && (page === 'accounts'
