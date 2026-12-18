@@ -702,17 +702,6 @@ function App() {
     }
   }
 
-  async function startFingerprint(account: Account, model: string, effort: string) {
-    if (fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
-    const {result, error} = await runFingerprintAccount(account, model, effort);
-    if (result) {
-      applySnapshot(result.snapshot);
-      setNotice({text: result.fingerprint.status === 'ok' ? '指纹测试完成，结果已保存。' : '指纹测试已结束，结果已保存。'});
-    } else if (!error) {
-      setNotice({text: '已取消指纹测试。'});
-    }
-  }
-
   async function startFingerprintBatch(selectedIds?: string[]) {
     if (fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
     const manual = !!selectedIds?.length;
@@ -1088,9 +1077,7 @@ function App() {
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
       refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
       fingerprintJob={fingerprintJobs[active.id] ?? null}
-      fingerprintOtherBusy={Object.keys(fingerprintJobs).some(id => id !== active.id) || (!!fingerprintBatch && !fingerprintJobs[active.id])}
       fingerprintError={fingerprintErrors[active.id] ?? ''}
-      startFingerprint={(model, effort) => void startFingerprint(active, model, effort)}
       cancelFingerprint={() => void cancelFingerprint(active.id)}
       />}
     {confirmation === 'rebind' && active && <RebindEmail key={active.id} account={active}
