@@ -80,7 +80,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
   const hourly = range === 'today';
   const query = useMemo(() => ({from, account: account && account !== 'unassigned' ? account : null,
     unassigned: account === 'unassigned', model: model || null, hourly, page}), [from, account, model, hourly, page]);
-  const {data, pending, error} = useCachedUsage(cache, connected ? JSON.stringify(query) : '', 'local_usage', query, rescan);
+  const {data, pending, error} = useCachedUsage(cache, JSON.stringify(query), 'local_usage', query, rescan);
   const loading = pending && !data;
 
   const series = useMemo(() => data ? timeline(range, data.buckets, metric) : [], [range, data, metric]);
@@ -117,15 +117,16 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
           </select>
         </label>
         <div className="usage-toolbar-actions">
-          <Button disabled={!connected || pending || !!busy} onClick={() => setRescan(count => count + 1)}>
+          <Button disabled={pending || !!busy} onClick={() => setRescan(count => count + 1)}>
             <RefreshCw size={16} className={pending ? 'spin' : ''}/> 刷新用量</Button>
           <Button onClick={() => setManage(true)}><Settings2 size={16}/> 日志设置</Button>
         </div>
       </div>
       <p className="usage-note" role="status">{data ? '已扫描 ' + data.files + ' 个会话日志' + (data.inaccessible ? ' · ' + data.inaccessible + ' 处无法访问' : '') +
           ' · 上次同步 ' + new Date(data.scannedAt).toLocaleString('zh-CN', {hour12: false}) +
-          (pending ? ' · 正在更新…' : error ? ' · ' + error : '') : loading ? '正在读取日志…' : error ??
+          (pending ? ' · 正在更新…' : error ? ' · ' + error : '') : loading ? '正在读取账本…' : error ??
         '接入 Codex 会话目录后可统计历史请求。多个账号混用的目录可保留为未归属。'}</p>
+      <p className="usage-note">统计来自本机加密账本。{connected ? '删除日志或移除目录后，已入账的用量仍会保留。' : '当前未接入日志，仍可查看历史用量。'}</p>
       {!!data?.unassigned.requests && <p className="usage-note">无法匹配账号的请求已计入总量。可在<button type="button" className="usage-link" onClick={() => setManage(true)}>日志设置</button>中查看来源。</p>}
       {!book.usageSources.length && <div className="usage-toolbar usage-setup">
         <Button kind="primary" disabled={!!busy} onClick={() => void addSource(null, true)}><FolderPlus size={16}/> 接入默认 Codex 日志</Button>
@@ -204,7 +205,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
           <Button disabled={!!busy} onClick={() => void addSource(sourceAccount || null, false)}><FolderPlus size={16}/> 选择日志目录</Button>
           {!autoSource && <Button disabled={!!busy} onClick={() => void addSource(sourceAccount || null, true)}>使用默认目录</Button>}
         </div>
-        <p className="usage-note">默认目录按每次请求的五小时和周额度重置时间匹配账号。无法唯一匹配时计入未归属。只有整个目录属于一个账号时才手动指定。</p>
+        <p className="usage-note">默认目录包含当前和已归档的会话，支持 .jsonl 和 .jsonl.zst。按每次请求的五小时和周额度重置时间匹配账号，无法唯一匹配时计入未归属。手动指定只影响所选目录。</p>
         {book.usageManaged.map(source => <div className="usage-source" key={source.folder}>
           <strong>{name(source.accountId)} · 自动识别</strong><span title={source.folder}>{source.folder}</span>
         </div>)}

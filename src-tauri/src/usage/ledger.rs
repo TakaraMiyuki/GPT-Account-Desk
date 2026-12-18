@@ -7,14 +7,19 @@ use std::{
 };
 use uuid::Uuid;
 
-// Compact encrypted records. No session paths, request text, response IDs,
-// model names or credentials. Cost is frozen in nanodollars at first pricing.
+// Keep the original six-field charge readable. Only the encrypted ledger
+// holds model names and cache writes, never raw IDs, paths or conversations.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct Charge(Option<Uuid>, i64, u64, u64, u64, Option<u128>);
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Detail(String, u64);
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Ledger {
     charges: HashMap<String, Charge>,
+    #[serde(default)]
+    details: HashMap<String, Detail>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +78,7 @@ impl Ledger {
                 request.output,
                 nanos,
             ),
+            Some(Detail(request.model.clone(), request.cache_write)),
         )
     }
 
@@ -80,18 +86,19 @@ impl Ledger {
         self.charges.is_empty()
     }
 
-    pub fn merge_backup(&mut self, backup: Self) -> bool {
+    pub fn merge_backup(&mut self, mut backup: Self) -> bool {
         let mut changed = false;
         for (id, charge) in backup.charges {
-            changed |= self.upsert(id, charge);
+            let detail = backup.details.remove(&id);
+            changed |= self.upsert(id, charge, detail);
         }
         changed
     }
 
     // Live ingestion and backup imports use the same event identity. Never
     // overwrite confirmed local ownership, quantities, timestamps or prices.
-    fn upsert(&mut self, id: String, incoming: Charge) -> bool {
-        match self.charges.entry(id) {
+    fn upsert(&mut self, id: String, incoming: Charge, detail: Option<Detail>) -> bool {
+        let mut changed = match self.charges.entry(id.clone()) {
             Entry::Vacant(slot) => {
                 slot.insert(incoming);
                 true
@@ -107,13 +114,88 @@ impl Ledger {
                 *cost = cost.or(price);
                 before != (*owner, *cost)
             }
+        };
+        if let Some(detail) = detail {
+            if let Entry::Vacant(slot) = self.details.entry(id) {
+                slot.insert(detail);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    // Some recovered history has only second-resolution timestamps. Match
+    // these rows one-to-one when original events return. Never coalesce two
+    // native events, even if their times and token amounts are identical.
+    fn entries(&self) -> impl Iterator<Item = (&String, &Charge)> {
+        const LEGACY: &str = "legacy:";
+        let signature = |c: &Charge| (c.1.div_euclid(1000), c.2, c.3, c.4);
+        let mut pending = BTreeMap::new();
+        for (id, charge) in &self.charges {
+            if let Some(key) = id.strip_prefix(LEGACY) {
+                pending.insert(key, charge);
+            }
+        }
+        if !pending.is_empty() {
+            let mut available = HashMap::new();
+            for (id, charge) in &self.charges {
+                if !id.starts_with(LEGACY) && pending.remove(id.as_str()).is_none() {
+                    *available.entry(signature(charge)).or_insert(0usize) += 1;
+                }
+            }
+            pending.retain(|_, charge| {
+                !available.get_mut(&signature(charge)).is_some_and(|n| {
+                    if *n == 0 {
+                        return false;
+                    }
+                    *n -= 1;
+                    true
+                })
+            });
+        }
+        self.charges.iter().filter(move |(id, _)| {
+            id.strip_prefix(LEGACY)
+                .is_none_or(|key| pending.contains_key(key))
+        })
+    }
+
+    // Never union the live index with the ledger. It has already been posted.
+    // Rebuild the same query engine from one canonical row per recorded event.
+    pub fn report_index(&self, live: &Index) -> Index {
+        let row = |charge: &Charge, detail: Option<&Detail>| {
+            let Charge(owner, time, input, cached, output, cost) = *charge;
+            Request {
+                ledger_id: [0; 16],
+                time,
+                account_id: owner,
+                input,
+                cached_input: cached,
+                output,
+                estimated_cost: cost.map(|n| n as f64 / 1e9),
+                model: detail.map_or_else(|| "历史记录（模型未知）".to_owned(), |d| d.0.clone()),
+                cache_write: detail.map_or(0, |d| d.1),
+            }
+        };
+        let mut requests: Vec<_> = self
+            .entries()
+            .map(|(id, c)| row(c, self.details.get(id)))
+            .collect();
+        Index::sort_requests(&mut requests);
+        Index {
+            requests: std::sync::Arc::new(requests),
+            files: live.files,
+            inaccessible: live.inaccessible,
+            scanned_at: live.scanned_at,
+            identities_fingerprint: Default::default(),
+            file_cache: Default::default(),
+            daily_rollup: Default::default(),
         }
     }
 
     pub fn receipt_summary(&self) -> ReceiptSummary {
         let mut accounts = BTreeMap::<Uuid, Totals>::new();
         let mut unassigned = 0;
-        for &Charge(owner, _, input, cached, output, cost) in self.charges.values() {
+        for (_, &Charge(owner, _, input, cached, output, cost)) in self.entries() {
             let Some(id) = owner else {
                 unassigned += 1;
                 continue;
@@ -143,7 +225,7 @@ impl Ledger {
         let mut total = 0u128;
         let mut daily = [0u128; 7];
         let until = now.timestamp_millis();
-        for &Charge(_, time, input, _, output, cost) in self.charges.values() {
+        for (_, &Charge(_, time, input, _, output, cost)) in self.entries() {
             if time > until {
                 continue;
             }
@@ -184,8 +266,8 @@ impl Ledger {
         let from = joined.saturating_mul(1000);
         let now = chrono::Utc::now().timestamp_millis();
         let nanos = self
-            .charges
-            .values()
+            .entries()
+            .map(|(_, charge)| charge)
             .filter(|charge| (from..=now).contains(&charge.1))
             .filter_map(|charge| charge.5)
             .fold(0u128, u128::saturating_add);
@@ -220,6 +302,53 @@ mod tests {
             ledger.post(&req);
         }
         ledger
+    }
+
+    #[test]
+    fn recovered_history_yields_to_original_events_only_once() {
+        let mut ledger = Ledger::default();
+        let mut req = entry(1234, Some(0.001));
+        let exact = data_encoding::BASE64URL_NOPAD.encode(&req.ledger_id);
+        for key in [exact.as_str(), "a", "b"] {
+            ledger.upsert(
+                format!("legacy:{key}"),
+                Charge(None, 1000, 111, 0, 22, Some(1_000_000)),
+                None,
+            );
+        }
+        let backup = ledger.clone();
+        assert_eq!(ledger.receipt_summary().unassigned, 3);
+        req.time = 3000;
+        ledger.post(&req);
+        for time in [1100, 1200] {
+            ledger.post(&entry(time, Some(0.001)));
+        }
+        assert!(!ledger.merge_backup(backup));
+        assert_eq!(ledger.receipt_summary().unassigned, 3);
+        assert_eq!(ledger.team_cost_micros(0), 3000);
+        assert_eq!(ledger.report_index(&Index::default()).requests.len(), 3);
+        ledger.post(&entry(1300, Some(0.001)));
+        assert_eq!(ledger.receipt_summary().unassigned, 4);
+    }
+
+    #[test]
+    fn original_six_field_ledger_upgrades_without_reposting() {
+        let req = entry(1234, Some(0.001));
+        let id = data_encoding::BASE64URL_NOPAD.encode(&req.ledger_id);
+        let mut ledger: Ledger = serde_json::from_value(serde_json::json!({
+            "charges":{(id):[null,1234,111,0,22,1000000]}
+        }))
+        .unwrap();
+        assert_eq!(
+            ledger.report_index(&Index::default()).requests[0].model,
+            "历史记录（模型未知）"
+        );
+        assert!(ledger.post(&req));
+        assert!(!ledger.post(&req));
+        let report = ledger.report_index(&Index::default());
+        assert_eq!(report.requests.len(), 1);
+        assert_eq!(report.requests[0].model, "fixture");
+        assert!(!ledger.ingest(&report));
     }
 
     #[test]

@@ -16,6 +16,7 @@ fs2 = "0.4"
 data-encoding = "2"
 hkdf = "0.12"
 hmac = "0.12"
+memchr = "2"
 open = "5"
 png = "0.18"
 rand = "0.8"
@@ -36,6 +37,7 @@ zeroize = { version = "1", features = ["derive", "serde"] }
 winreg = "0.56"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
+zstd = { version = "0.13", default-features = false }
 
 [profile.release]
 opt-level = 1

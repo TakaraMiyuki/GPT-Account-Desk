@@ -48,9 +48,9 @@ impl Sources {
             .collect::<Vec<_>>();
         profiles.sort_unstable();
         Self {
-            // Cached requests embed their price. Rebuild when the rate table changes.
-            ownership_version: 4,
-            selected: selected_sources(book),
+            // Cached indexes from before v5 omit compressed rollouts.
+            ownership_version: 5,
+            selected: scan_sources(book, crate::codex::local_home().as_deref()),
             profiles,
             identities: known_identities(&book.accounts),
         }
@@ -62,23 +62,27 @@ struct StoredUsage {
     sources: Sources,
     managed: Vec<usage::Source>,
     index: usage::Index,
+    #[serde(skip)]
+    report: std::sync::OnceLock<usage::Index>,
 }
 
 // The nil UUID represents an automatically discovered directory. Only an
 // explicit assignment or opt-out is written to the vault.
-fn default_source(book: &Book) -> Option<usage::Source> {
+fn default_folder(home: &Path) -> Option<std::path::PathBuf> {
+    ["sessions", "archived_sessions"]
+        .into_iter()
+        .find_map(|name| home.join(name).canonicalize().ok().filter(|p| p.is_dir()))
+}
+
+fn default_source(book: &Book, home: &Path) -> Option<usage::Source> {
     if book.default_usage_disabled {
         return None;
     }
-    let folder = crate::codex::local_home()?
-        .join("sessions")
-        .canonicalize()
-        .ok()?;
-    if !folder.is_dir()
-        || book
-            .usage_sources
-            .iter()
-            .any(|source| same_or_nested(&source.folder, &folder))
+    let folder = default_folder(home)?;
+    if book
+        .usage_sources
+        .iter()
+        .any(|source| same_or_nested(&source.folder, &folder))
     {
         return None;
     }
@@ -91,7 +95,31 @@ fn default_source(book: &Book) -> Option<usage::Source> {
 
 pub fn selected_sources(book: &Book) -> Vec<usage::Source> {
     let mut selected = book.usage_sources.clone();
-    selected.extend(default_source(book));
+    selected.extend(crate::codex::local_home().and_then(|home| default_source(book, &home)));
+    selected
+}
+
+// Show a single default source in settings. Its archive follows removal and
+// reconnect, but a manual assignment for sessions alone must not label archives.
+fn scan_sources(book: &Book, home: Option<&Path>) -> Vec<usage::Source> {
+    let mut selected = book.usage_sources.clone();
+    let Some(home) = home else { return selected };
+    selected.extend(default_source(book, home));
+    let Ok(sessions) = home.join("sessions").canonicalize() else {
+        return selected;
+    };
+    if !selected.iter().any(|s| s.folder == sessions) {
+        return selected;
+    }
+    if let Ok(folder) = home.join("archived_sessions").canonicalize() {
+        if folder.is_dir() && !selected.iter().any(|s| same_or_nested(&s.folder, &folder)) {
+            selected.push(usage::Source {
+                id: Uuid::nil(),
+                account_id: None,
+                folder,
+            });
+        }
+    }
     selected
 }
 
@@ -141,7 +169,7 @@ pub async fn add_usage_source(
             inner.vault()?;
             inner.generation
         };
-        let sessions = crate::codex::local_home().map(|path| path.join("sessions"));
+        let sessions = crate::codex::local_home().and_then(|home| default_folder(&home));
         let path = if use_default {
             sessions
                 .filter(|path| path.is_dir())
@@ -212,7 +240,9 @@ pub fn assign_usage_source(
     }
     let mut book = vault.book.clone();
     if id.is_nil() {
-        let mut source = default_source(&book).ok_or("找不到默认日志目录。")?;
+        let mut source = crate::codex::local_home()
+            .and_then(|home| default_source(&book, &home))
+            .ok_or("找不到默认日志目录。")?;
         source.id = Uuid::new_v4();
         source.account_id = account;
         book.default_usage_disabled = true;
@@ -240,7 +270,7 @@ pub fn remove_usage_source(state: State<AppState>, id: Uuid) -> Result<Value, St
         || book.usage_sources.iter().any(|s| {
             s.id == id
                 && crate::codex::local_home()
-                    .and_then(|home| home.join("sessions").canonicalize().ok())
+                    .and_then(|home| default_folder(&home))
                     .as_ref()
                     == Some(&s.folder)
         })
@@ -289,6 +319,36 @@ fn known_identities(accounts: &[Account]) -> usage::Identities {
         }
     }
     result
+}
+
+#[test]
+fn desktop_archive_respects_opt_out_and_explicit_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let mut book = Book::default();
+    let archive = home.join("archived_sessions");
+    std::fs::create_dir(&archive).unwrap();
+    let archive = archive.canonicalize().unwrap();
+    assert_eq!(scan_sources(&book, Some(home))[0].folder, archive);
+    std::fs::create_dir(home.join("sessions")).unwrap();
+    let auto = scan_sources(&book, Some(home));
+    assert_eq!(auto.len(), 2);
+    assert_eq!(auto[1].folder, archive);
+    book.default_usage_disabled = true;
+    assert!(scan_sources(&book, Some(home)).is_empty());
+    let mut manual = auto[0].clone();
+    manual.id = Uuid::new_v4();
+    manual.account_id = Some(Uuid::new_v4());
+    book.usage_sources.push(manual);
+    let reconnected = scan_sources(&book, Some(home));
+    assert_eq!(reconnected.len(), 2);
+    assert_eq!(reconnected[1].account_id, None);
+    book.usage_sources.push(usage::Source {
+        id: Uuid::new_v4(),
+        account_id: Some(Uuid::new_v4()),
+        folder: archive,
+    });
+    assert_eq!(scan_sources(&book, Some(home)), book.usage_sources);
 }
 
 #[test]
@@ -428,11 +488,14 @@ pub async fn local_usage(
     query: usage::Query,
     mode: UsageRead,
 ) -> Result<Option<usage::LocalUsage>, String> {
-    read_usage(
-        app,
-        mode,
-        move |index, _| Ok(index.map(|i| i.query(&query))),
-    )
+    read_usage(app, mode, move |stored, ledger| {
+        let ledger = ledger?;
+        Ok(stored.map(|s| {
+            s.report
+                .get_or_init(|| ledger.report_index(&s.index))
+                .query(&query)
+        }))
+    })
     .await
 }
 
@@ -454,7 +517,7 @@ pub(crate) async fn team_total(app: AppHandle, joined: i64) -> Result<Option<u64
 async fn read_usage<T: Send + 'static>(
     app: AppHandle,
     mode: UsageRead,
-    read: impl FnOnce(Option<&usage::Index>, Result<&usage::Ledger, String>) -> Result<Option<T>, String>
+    read: impl FnOnce(Option<&StoredUsage>, Result<&usage::Ledger, String>) -> Result<Option<T>, String>
         + Send
         + 'static,
 ) -> Result<Option<T>, String> {
@@ -553,6 +616,7 @@ async fn read_usage<T: Send + 'static>(
                     sources,
                     managed,
                     index,
+                    report: Default::default(),
                 })
             }
         };
@@ -607,7 +671,7 @@ async fn read_usage<T: Send + 'static>(
                 current.persisted = true;
             }
         }
-        let result = read(Some(&stored.index), ledger.as_deref().map_err(Clone::clone));
+        let result = read(Some(&stored), ledger.as_deref().map_err(Clone::clone));
         let mut inner = state.guard()?;
         inner.expire();
         if inner.generation != generation {
