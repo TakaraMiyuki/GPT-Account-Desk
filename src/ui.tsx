@@ -10,7 +10,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage,
-  desktopSwitchBlock, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
+  desktopSwitchBlock, FingerprintJob, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
 import { AccountDeck } from './access-pass';
@@ -286,16 +286,36 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
   </Modal>;
 }
 
-export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
+const fingerprintModels = [
+  'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol',
+  'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-reserve',
+];
+const fingerprintEfforts = ['low', 'medium', 'high', 'xhigh', 'minimal', 'none'];
+function fingerprintStatusLabel(status: string) {
+  if (status === 'ok') return '测试完成';
+  if (status === 'overloaded') return '疑似满载，未收到有效回复';
+  if (status === 'timeout') return '测试超时，未收到有效回复';
+  return '测试失败，未收到有效回复';
+}
+
+export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint}:
   {account: Account; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
-    cancelLogin: () => void; copyLoginLink: () => void;}) {
+    cancelLogin: () => void; copyLoginLink: () => void; fingerprintJob: FingerprintJob | null; fingerprintError: string;
+    startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
   const [error, setError] = useState('');
+  const [fingerprintModel, setFingerprintModel] = useState(account.fingerprint?.model || 'gpt-6.3-astra');
+  const [fingerprintEffort, setFingerprintEffort] = useState(account.fingerprint?.effort || 'low');
+  const fingerprint = account.fingerprint ?? null;
+  const ownFingerprintJob = fingerprintJob?.account === account.id ? fingerprintJob : null;
+  const fingerprintBusy = !!ownFingerprintJob;
+  const fingerprintCancelling = ownFingerprintJob?.cancelling ?? false;
+  const otherFingerprintBusy = !!fingerprintJob && !ownFingerprintJob;
   const busyAny = !!busy;
   const signingIn = busy === 'connect';
   const canCancel = !!loginStage && loginStage !== 'cancelling' && loginStage !== 'committing';
@@ -416,6 +436,55 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
           </>}
         </div>
       </div>
+      <div className="detail-section fingerprint-section">
+        <h4><Fingerprint size={16}/> 模型指纹测试</h4>
+        <p className="connection-note">使用此账号的托管 Codex profile 调用 Dubias CLI；结果和检测时间会保存在账号详情中。</p>
+        <div className="fingerprint-controls">
+          <label className="field"><span>测试模型</span>
+            <select aria-label="指纹测试模型" disabled={fingerprintBusy} value={fingerprintModel} onChange={event => setFingerprintModel(event.target.value)}>
+              {!fingerprintModels.includes(fingerprintModel) && <option value={fingerprintModel}>{fingerprintModel}</option>}
+              {fingerprintModels.map(model => <option key={model} value={model}>{model}</option>)}
+            </select>
+          </label>
+          <label className="field"><span>推理强度</span>
+            <select aria-label="指纹测试推理强度" disabled={fingerprintBusy} value={fingerprintEffort} onChange={event => setFingerprintEffort(event.target.value)}>
+              {!fingerprintEfforts.includes(fingerprintEffort) && <option value={fingerprintEffort}>{fingerprintEffort}</option>}
+              {fingerprintEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+            </select>
+          </label>
+          {fingerprintBusy ? <Button disabled={fingerprintCancelling} onClick={cancelFingerprint}>
+            <X size={15}/>取消测试
+          </Button> : <Button kind="primary" disabled={busyAny || otherFingerprintBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}>
+            <Fingerprint size={15}/>发送指纹测试
+          </Button>}
+          {fingerprint && !fingerprintBusy && <Button disabled={busyAny || otherFingerprintBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}><RefreshCw size={15}/>重新测试</Button>}
+        </div>
+        {!account.linkProfile && <small>请先连接 Codex CLI 后再运行指纹测试。</small>}
+        {fingerprintBusy && <p className="login-progress" role="status">{fingerprintCancelling ? '正在取消指纹测试…' : '正在通过 Dubias CLI 发送 3 个指纹挑战，最多约 4 分钟；超时或满载会返回疑似满载结果并保存。'}</p>}
+        {otherFingerprintBusy && <small>其他账号正在运行指纹测试，仅对应账号可取消。</small>}
+        {fingerprintError && <p className="form-error" role="alert">{fingerprintError}</p>}
+        {fingerprint && <div className="fingerprint-result">
+          <div className="fingerprint-meta">
+            <span>{fingerprint.model} · {fingerprint.effort}</span>
+            <span>检测时间：{formatDate(fingerprint.detectedAt, true)}</span>
+          </div>
+          {fingerprint.status === 'ok' ? <>
+            <div className="fingerprint-summary">
+              <div><span>预测模型</span><strong>{fingerprint.predictionName || fingerprint.prediction || '未评分'}</strong></div>
+              <div><span>模型 ID</span><strong>{fingerprint.prediction || '—'}</strong></div>
+              <div><span>概率</span><strong>{fingerprint.probability == null ? '—' : `${(fingerprint.probability * 100).toFixed(1)}%`}</strong></div>
+              <div><span>有效样本</span><strong>{fingerprint.usedOutputs}/3</strong></div>
+            </div>
+            {fingerprint.results.length > 0 && <ol className="fingerprint-candidates">
+              {fingerprint.results.slice(0, 5).map((candidate, index) => <li key={candidate.model || index}>
+                <span>{candidate.displayName || candidate.model}</span>
+                <small>{candidate.model}{candidate.probability == null ? '' : ` · ${(candidate.probability * 100).toFixed(1)}%`}{candidate.score == null ? '' : ` · score ${candidate.score.toFixed(3)}`}</small>
+              </li>)}
+            </ol>}
+            {fingerprint.reason && <small>{fingerprint.reason}</small>}
+          </> : <p className="form-error" role="alert">{fingerprintStatusLabel(fingerprint.status)}{fingerprint.reason ? `：${fingerprint.reason}` : ''}</p>}
+        </div>}
+      </div>
       <ResetCard account={account} now={quotaNow}/>
       <div className="detail-section"><h4><ArchiveRestore size={15}/> 复核与备注</h4>
         <dl className="details-list">
@@ -514,7 +583,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
   const proxy = book.proxyReport;
-  const proxySource = {process: '启动环境', user: 'Windows 用户环境', off: '已关闭传递'}[proxy.source];
+  const proxySource = {process: '启动环境', user: 'Windows 用户环境', system: 'Windows 系统代理', off: '已关闭传递'}[proxy.source];
   const variables = (names: string[] | null) => names === null ? '无法读取' : names.join('、') || '未设置';
   const changed = Object.keys(settings).some(key => JSON.stringify(settings[key as keyof Settings]) !== JSON.stringify(book.settings[key as keyof Settings]));
   const selection = settings.autoRefreshAccounts;
@@ -592,7 +661,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         </select><ChevronDown size={14}/></span></label>
       <label className="settings-row">
         <span className="path-info"><strong>Codex 代理变量</strong>
-          <small>仅影响本应用下次启动的 Codex CLI。自动模式在启动环境整组缺失时读取 Windows 用户设置。</small>
+          <small>仅影响本应用下次启动的 Codex CLI。自动模式在启动环境和用户环境都未设置时读取 Windows 系统代理。</small>
         </span>
         <span className="select-wrap"><select aria-label="Codex 代理变量" value={settings.codexProxy} disabled={!!busy}
           onChange={event => setSettings({...settings, codexProxy: event.target.value as Settings['codexProxy']})}>
@@ -606,10 +675,11 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         <strong>当前来源 · {proxySource}</strong>
         <small>{variables(proxy.effective)}</small>
         <small>{proxy.matchesUser === null ? '无法核对 Windows 用户环境。' :
+          proxy.source === 'system' ? '启动环境与用户环境都未设置代理变量，已采用 Windows 系统代理。' :
           proxy.matchesUser ? '启动环境与用户环境一致。' : proxy.source === 'user' ? '启动环境与用户环境不同，已整组采用用户设置。' :
           proxy.source === 'off' ? '已关闭代理变量传递。' : '启动环境与用户环境不同。请核对启动参数，环境更新后可重新打开应用。'}</small>
         <details className="settings-help"><summary>查看变量来源</summary>
-          <p>启动环境 · {variables(proxy.process)}<br/>用户环境 · {variables(proxy.user)}</p>
+          <p>启动环境 · {variables(proxy.process)}<br/>用户环境 · {variables(proxy.user)}<br/>系统代理 · {variables(proxy.system ?? null)}</p>
           <p>仅列出非空变量名。代理与绕行规则来自同一组设置。实际网络路径还取决于 CLI 自身配置和系统代理。</p>
         </details>
       </div>

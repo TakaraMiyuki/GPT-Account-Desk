@@ -701,6 +701,24 @@ button.radar-day:hover, button.radar-day[aria-pressed="true"] { outline: 1px sol
 .value-score dl { margin: 7px 0 2px; font-size: 11px; color: var(--muted); }
 .value-score dl div { display: flex; justify-content: space-between; gap: 13px; }
 .value-score dd { margin: 0; font-variant-numeric: tabular-nums; }
+.fingerprint-section .connection-note strong { color: var(--ink); }
+.fingerprint-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 8px; }
+.fingerprint-batch-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); color: var(--ink); font-size: 13px; }
+.fingerprint-batch-bar > span { flex: 1; }
+.fingerprint-controls .field { display: grid; gap: 3px; min-width: 150px; }
+.fingerprint-controls .field span { color: var(--muted); font-size: 11px; }
+.fingerprint-controls select { min-height: 36px; border: 1px solid var(--edge); border-radius: 8px; padding: 0 8px; color: var(--ink); background: var(--paper); }
+.fingerprint-result { display: grid; gap: 10px; margin-top: 10px; padding: 11px; border: 1px solid var(--edge); border-radius: 10px; background: var(--paper); }
+.fingerprint-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; color: var(--muted); font-size: 11px; }
+.fingerprint-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.fingerprint-summary div { display: grid; gap: 2px; min-width: 0; }
+.fingerprint-summary span { color: var(--muted); font-size: 11px; }
+.fingerprint-summary strong { font-size: 13px; overflow-wrap: anywhere; }
+.fingerprint-candidates { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.fingerprint-candidates li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 5px 0; border-top: 1px solid var(--edge); }
+.fingerprint-candidates span { font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.fingerprint-candidates small { color: var(--muted); font-size: 11px; text-align: right; overflow-wrap: anywhere; }
+@media (max-width: 560px) { .fingerprint-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 @media (forced-colors: active) {
   .nav-list .nav-active { border-color: Highlight; }

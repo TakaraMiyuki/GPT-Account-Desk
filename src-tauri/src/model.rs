@@ -137,6 +137,8 @@ pub struct Account {
     // quota chart rolls over. Kept under the original encrypted field name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub desktop_windows: Vec<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<crate::fingerprint::FingerprintRecord>,
 }
 
 impl Availability {
@@ -300,6 +302,7 @@ pub struct AccountView<'a> {
     pub pending_disconnect: Option<Uuid>,
     pub quota_history: &'a [crate::quota::QuotaSample],
     pub quota_consumption: Option<crate::quota::QuotaConsumption>,
+    pub fingerprint: Option<&'a crate::fingerprint::FingerprintRecord>,
 }
 
 impl Account {
@@ -399,6 +402,7 @@ impl Account {
                 .as_ref()
                 .map_or(&[], |link| link.quota_history.as_slice()),
             quota_consumption: self.tracked_quota(),
+            fingerprint: self.fingerprint.as_ref(),
         }
     }
 }
@@ -629,6 +633,7 @@ impl AccountInput {
             password,
             totp,
             link: existing.and_then(|e| e.link.clone()),
+            fingerprint: existing.and_then(|e| e.fingerprint.clone()),
         })
     }
 }

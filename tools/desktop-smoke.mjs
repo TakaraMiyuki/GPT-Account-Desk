@@ -519,6 +519,7 @@ if (mode === 'rebind') {
   await writeFile(library,'ATLAS@example.com\nfirst@hotmail.com\nsecond@icloud.com\nFIRST@HOTMAIL.COM\nlumen@example.com');
   await page.evaluate(() => {window.realRandom = Math.random; Math.random = () => 0.88;});
   await button('查看 GPT-001 详情').click();
+  await button('发送指纹测试').waitFor();
   await button('换绑').click();
   const email = page.getByLabel('新邮箱',{exact:true});
   await page.evaluate(() => {
