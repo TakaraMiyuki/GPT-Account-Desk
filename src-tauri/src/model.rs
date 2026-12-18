@@ -291,6 +291,9 @@ pub struct Book {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger_revision: Option<Uuid>,
     pub accounts: Vec<Account>,
+    // Intermediate addresses disappear from the two visible email fields.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub retired_email_hashes: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub manual_order: bool,
     #[serde(default)]

@@ -14,12 +14,14 @@ mod device_book;
 mod disconnect;
 mod health;
 mod import;
+mod inbox;
 mod login;
 mod model;
 mod ownership;
 mod prices;
 mod quota;
 mod radar;
+mod rebind;
 #[allow(dead_code)]
 mod team;
 mod updater;
@@ -657,6 +659,7 @@ async fn lock(app: AppHandle) -> Result<Value, String> {
     state.clear_usage_cache();
     state.clear_clipboard(None);
     credential_window::close_all(&app);
+    inbox::close_all(&app);
     Ok(view)
 }
 
@@ -1086,7 +1089,10 @@ async fn restore_backup(
         }
         inner.generation += 1;
         state.clear_usage_cache();
-        Ok(Some(state.view(&inner)))
+        let snapshot = state.view(&inner);
+        drop(inner);
+        inbox::close_all(&app);
+        Ok(Some(snapshot))
     })
     .await
     .map_err(|_| "无法恢复加密备份。")?
@@ -1582,6 +1588,7 @@ fn main() {
                         state.clear_usage_cache();
                         state.clear_clipboard(None);
                         credential_window::close_all(&handle);
+                        inbox::close_all(&handle);
                         let _ = handle.emit("vault-locked", ());
                     }
                 }
@@ -1593,7 +1600,8 @@ fn main() {
                 window_behavior::close_requested(window, api);
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(inbox::local_only(tauri::generate_handler![
+            inbox::open_inbox,
             snapshot,
             health::read_history,
             health::label_history,
@@ -1609,6 +1617,10 @@ fn main() {
             lock,
             keep_active,
             save_account,
+            rebind::choose_rebind_file,
+            rebind::open_chatgpt_page,
+            rebind::prepare_rebind,
+            rebind::record_rebind,
             mark_accounts,
             remove_account,
             save_settings,
@@ -1654,7 +1666,7 @@ fn main() {
             disconnect::disconnect_codex,
             refresh_accounts,
             device_book::device_action
-        ])
+        ]))
         .build(tauri::generate_context!());
     match app {
         Ok(app) => app.run(|handle, event| {

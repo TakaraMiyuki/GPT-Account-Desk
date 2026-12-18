@@ -4,7 +4,7 @@ import { presentDossier } from './dossier-motion';
 import {
   ArchiveRestore, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard,
   Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Monitor, Pin, Plus, RefreshCw, ShieldCheck,
-  Trash2, Unlink, X,
+  Trash2, Unlink, X, MailCheck,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -340,9 +340,9 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
   </Modal>;
 }
 
-export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
+export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
   {account: Account; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
-    remove: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
+    remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
     cancelLogin: () => void; copyLoginLink: () => void;}) {
@@ -396,7 +396,9 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
       <div className="id-file-content">
       <section className="dossier-cover"><div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
         <Button onClick={() => {setError(''); void pin().catch(reason => setError(String(reason)));}}><Pin size={15}/> 置顶登录凭据</Button></div>
-        <div className="credential-item"><div><span>邮箱</span><strong>{account.email}</strong></div><div className="icon-group"><Button className="icon-button" aria-label="复制邮箱" onClick={() => copy('email')}><Clipboard size={15}/></Button></div></div>
+        <div className="credential-item"><div><span>邮箱</span><strong>{account.email}</strong></div><div className="icon-group">
+          <Button disabled={busyAny} onClick={rebind}><MailCheck size={15}/>换绑</Button>
+          <Button className="icon-button" aria-label="复制邮箱" onClick={() => copy('email')}><Clipboard size={15}/></Button></div></div>
         <div className="credential-item"><div><span>密码</span><strong className={password ? 'revealed' : ''}>{account.hasPassword ? password || '••••••••••' : '未保存'}</strong></div>
           {account.hasPassword && <div className="icon-group"><Button aria-label={password ? '隐藏密码' : '显示密码'} className="icon-button" onClick={() => {
             setError('');

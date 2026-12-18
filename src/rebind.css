@@ -1,0 +1,16 @@
+.modal.mail-modal { width: min(530px, calc(100% - 32px)); }
+.mail-body { color:var(--ink); font-size:14px; gap:14px; }
+.mail-body small,.mail-source span { color:var(--muted); font-size:12px; }
+.mail-source,.mail-choices { display:grid; gap:8px; min-width:0; }
+.mail-source { gap:2px; padding-bottom:10px; border-bottom:1px solid var(--edge); overflow-wrap:anywhere; }
+.mail-source strong { font-size:16px; }
+.mail-row { display:flex; align-items:end; gap:8px; min-width:0; }
+.mail-row .field { flex:1; min-width:0; }
+.mail-body .button,.mail-body input[type=email],.mail-body select { min-height:38px; font-size:13px; }
+.mail-row select { max-width:100%; width:100%; text-overflow:ellipsis; border:1px solid var(--edge); border-radius:9px; padding:0 8px; color:var(--ink); background:var(--paper); }
+.mail-modal .mail-body,.mail-modal .mail-source strong,.mail-modal .mail-body .field { color:var(--ink); }
+.mail-row .button:first-child:nth-last-child(2) { flex:1; justify-content:flex-start; }
+.mail-confirm { display:flex; align-items:center; gap:9px; padding:12px 0 2px; border-top:1px solid var(--edge); cursor:pointer; }
+.mail-confirm input { width:18px; height:18px; flex:none; accent-color:var(--accent); }
+.mail-list { padding:4px; border:1px solid var(--edge); border-radius:8px; color:var(--ink); background:var(--paper); }
+.mail-list option { padding:6px; }
