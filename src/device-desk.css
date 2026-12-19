@@ -154,6 +154,10 @@
 .wb-target .wb-copy small,.wb-id{font-variant-numeric:tabular-nums;letter-spacing:.015em}
 .wb-id-line{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;min-width:0}
 .wb-id-line .pill{font-size:9.5px;line-height:1.3;padding:2px 5px;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.wb-note{
+  color:var(--muted);font-size:12px;line-height:1.45;overflow-wrap:anywhere;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
 .wb-cell{font-size:13px;line-height:1.55;overflow-wrap:anywhere;min-width:0}
 .wb-manager{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-weight:550}
 .wb-manager em,.wb-title em{font-size:11px;padding:2px 5px;line-height:1.3;font-weight:550;border-radius:5px;font-style:normal;white-space:nowrap}

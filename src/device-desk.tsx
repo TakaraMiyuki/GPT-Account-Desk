@@ -281,7 +281,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const tasks=[...groups.values()].filter(g=>g.rows.length>1||space.accounts[g.rows[0].id].claim?.pending.length);
   const pendingClaimCount=tasks.reduce((count,g)=>count+(space.accounts[g.rows[0].id].claim?.pending?.length??0),0);
   const q=query.trim().toLowerCase();
-  const matches=(a:Account)=>[a.email,a.number,name(space.accounts[a.id]?.manager??me),name(space.accounts[a.id]?.origin??me)].join(' ').toLowerCase().includes(q);
+  const matches=(a:Account)=>[a.email,a.number,a.notes,name(space.accounts[a.id]?.manager??me),name(space.accounts[a.id]?.origin??me)].join(' ').toLowerCase().includes(q);
   const device=devices.find(d=>d.id===deviceId);
   const related=(a:Account,kind:Relation)=>{
     if(!device)return true;
@@ -357,7 +357,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     const r=space.accounts[a.id];
     const status=groups.get(keyOf(a))!.rows.length>1?'旧版重复':r.claim?.pending.length?'待认领':'';
     const last=events(a).reduce<SpaceEvent|undefined>((prev,e)=>!prev||e.at>=prev.at?e:prev,undefined);
-    const identity=<span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>{a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span></span>;
+    const identity=<span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>{a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span>{a.notes.trim()&&<span className="wb-note" title={a.notes}>备注：{a.notes}</span>}</span>;
     const active=accountId===a.id;
     return <div key={a.id} ref={active?opened:undefined} className="wb-record">
       <div className="wb-item"><button type="button" className="wb-target wb-columns" aria-expanded={active} onClick={()=>focus(active?'':a.id)}>
@@ -479,7 +479,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
               disabled={!!candidate||sync.busy||!a.editVersion||!!conflict} checked={!!selection[a.id]} onChange={e=>{
                 const next={...selection};if(e.target.checked)next[a.id]=a.editVersion!;else delete next[a.id];select(next);
               }}/>
-            <span className="wb-copy"><b>{a.email}</b><small>个人编号 {a.number}</small></span>
+            <span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>个人编号 {a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span>{a.notes.trim()&&<span className="wb-note" title={a.notes}>备注：{a.notes}</span>}</span>
             <div className="wb-sync-actions">
               {conflict?<>
                 <span className="wb-status attention">编号 {a.number} 已被团队 {conflict.email} 占用</span>
