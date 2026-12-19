@@ -92,6 +92,14 @@
   .text-bad,.pool-health-score[data-tone=bad],.form-error,.id-file-content .form-error,.detail-footer .delete-button {color:var(--bad);}
   .tone-neutral {background:var(--subtle);color:#cbd6e6;}
   .tone-purple {background:#352d50;color:#d2baff;}
+  .fp-toast-astra {background:#2c2247;border-color:#5d478f;color:#e2d2ff;}
+  .fp-toast-astra .fp-toast-icon {background:#8d68dc;color:#fff;}
+  .fp-toast-luna {background:#431d23;border-color:#8c3b44;color:#ffd7d5;}
+  .fp-toast-luna .fp-toast-icon {background:#d54a52;color:#fff;}
+  .fp-toast-good {background:#1d3329;border-color:#356150;color:#c4efd8;}
+  .fp-toast-warm {background:#3a2f1c;border-color:#715b33;color:#ffe2b3;}
+  .fp-toast-failed {background:#252c36;border-color:#475467;color:#d7e0ec;}
+  .fp-toast-close:hover {background:#ffffff1a;}
   .tone-blue,.quota-use-badge {background:var(--accent-soft);color:var(--accent-hover);}
   .tone-good,.toast,.local-login-badge,.team-test-result {background:var(--good-bg);color:var(--good);border-color:#305a53;}
   .tone-warm,.price-source-tag,.settings-team .team-consent {background:var(--warm-bg);color:var(--warm);border-color:#705736;}

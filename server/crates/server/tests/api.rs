@@ -2093,6 +2093,108 @@ async fn device_claims_can_be_cleared_and_resolving_clears_other_applicants() {
 }
 
 #[tokio::test]
+async fn device_accounts_can_be_transferred_to_and_from_idle_manager() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let created: Value = request(
+        "1",
+        json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(created["idleManager"], true);
+    assert_eq!(
+        request(
+            "1",
+            json!({"op":"pair","ticket":"b".repeat(64),"wrapped":"A".repeat(96)})
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    let joined: Value = request(
+        "2",
+        json!({"op":"join","name":"Notebook","ticket":"b".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let group = "e".repeat(64);
+    let id = uuid::Uuid::new_v4().to_string();
+    let registry = json!({(id.clone()):["a".repeat(64),group.clone()]});
+    let seed =
+        json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":registry.clone()});
+    assert_eq!(request("1", seed).await.unwrap().status(), 200);
+    let resolve = |version: i64, manager: &str| {
+        json!({"op":"sync","version":version,"payload":"A".repeat(160),"registry":registry.clone(),
+            "resolve":{"group":group,"keep":id,"manager":manager}})
+    };
+    // A non-primary device that does not manage the account cannot release it.
+    assert_eq!(
+        request("2", resolve(1, "idle")).await.unwrap().status(),
+        403
+    );
+    let idle: Value = request("1", resolve(1, "idle"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idle["claims"][&group]["steward"], "idle");
+    assert_eq!(idle["version"], 2);
+    // Device cleanup must keep the idle sentinel instead of falling back to the primary.
+    let pulled: Value = request("2", json!({"op":"sync","version":1}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pulled["claims"][&group]["steward"], "idle");
+    let second = joined["device"].as_str().unwrap();
+    let reassigned: Value = request("1", resolve(2, second))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reassigned["claims"][&group]["steward"], second);
+    // The account's current manager can release its own account back to idle.
+    let released: Value = request("2", resolve(3, "idle"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(released["claims"][&group]["steward"], "idle");
+    assert_eq!(released["version"], 4);
+}
+
+#[tokio::test]
 async fn health_is_static_and_ready_checks_the_database() {
     let server = spawn().await;
     for path in ["/healthz", "/readyz"] {

@@ -121,6 +121,10 @@ pub struct AccountInfo {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked_quota: Option<crate::quota::QuotaConsumption>,
+    // Team-sync copy of the latest fingerprint result, kept inside AccountInfo
+    // so older clients ignore it instead of rejecting the wire payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_fingerprint: Option<crate::fingerprint::FingerprintRecord>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -714,6 +718,7 @@ impl AccountInput {
                 verified_at,
                 updated_at,
                 tracked_quota,
+                team_fingerprint: None,
             },
             password,
             totp,
