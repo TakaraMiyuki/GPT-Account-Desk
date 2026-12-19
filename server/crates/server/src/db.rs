@@ -53,6 +53,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0013_device_access.sql"),
     include_str!("../../../migrations/0014_device_receipts.sql"),
     include_str!("../../../migrations/0015_device_names.sql"),
+    include_str!("../../../migrations/0016_device_color.sql"),
 ];
 
 pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
@@ -94,7 +95,22 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
             }
         }
     }
+    // The upstream beta used v14 for colors while local builds used it for
+    // receipts. Reconcile the two histories inside the upgrade transaction.
+    let upstream_colors = version == 14
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('book_devices') WHERE name='color')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    if upstream_colors {
+        version = 13;
+    }
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        if upstream_colors && index + 1 == 16 {
+            continue;
+        }
         sqlx::raw_sql(sql)
             .execute(&mut *tx)
             .await
@@ -1218,6 +1234,56 @@ mod upgrade_tests {
     }
 
     #[tokio::test]
+    async fn both_v14_layouts_upgrade_without_losing_their_data() {
+        for upstream in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = Config {
+                device_setup_hash: None,
+                bind: "127.0.0.1:0".into(),
+                database: dir.path().join("team.sqlite"),
+                token_pepper: "cd".repeat(32),
+                retention_days: 7,
+            };
+            let pool = connect(&config).await.unwrap();
+            for migration in MIGRATIONS[..13]
+                .iter()
+                .chain([&MIGRATIONS[if upstream { 15 } else { 13 }]])
+            {
+                sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+            }
+            sqlx::raw_sql("INSERT INTO device_books(id,enrollment,changed) VALUES('b','b',0);
+              INSERT INTO book_devices(id,book,label,auth,principal,seen,badge) VALUES('d','b','name-is-too-long','x',1,0,1);
+              PRAGMA user_version=14;").execute(&pool).await.unwrap();
+            if upstream {
+                sqlx::query("UPDATE book_devices SET color='#123456'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("INSERT INTO book_leave_receipts VALUES('fixture',1)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            migrate(&pool).await.unwrap();
+            migrate(&pool).await.unwrap();
+            assert_eq!(schema_version(&pool).await.unwrap(), 16);
+            let (name, color): (String, Option<String>) =
+                sqlx::query_as("SELECT label,color FROM book_devices")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(name, "设备01");
+            assert_eq!(color.as_deref(), upstream.then_some("#123456"));
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM book_leave_receipts")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, if upstream { 0 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
     async fn v8_snapshot_restores_committed_wal_and_can_be_upgraded_again() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config {
@@ -1241,7 +1307,7 @@ mod upgrade_tests {
             .unwrap();
         migrate(&pool).await.unwrap();
         migrate(&pool).await.unwrap();
-        assert_eq!(schema_version(&pool).await.unwrap(), 15);
+        assert_eq!(schema_version(&pool).await.unwrap(), 16);
         let copies: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -1249,7 +1315,7 @@ mod upgrade_tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("pre-v8-to-v15-")
+                    .starts_with("pre-v8-to-v16-")
             })
             .collect();
         assert_eq!(copies.len(), 1);
@@ -1267,7 +1333,7 @@ mod upgrade_tests {
             team.id
         );
         migrate(&restored).await.unwrap();
-        assert_eq!(schema_version(&restored).await.unwrap(), 15);
+        assert_eq!(schema_version(&restored).await.unwrap(), 16);
         assert!(!crate::grades::enabled(&restored, &team.id).await.unwrap());
     }
 }

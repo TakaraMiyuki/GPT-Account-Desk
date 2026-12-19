@@ -121,6 +121,10 @@ pub struct AccountInfo {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked_quota: Option<crate::quota::QuotaConsumption>,
+    // Team-sync copy of the latest fingerprint result, kept inside AccountInfo
+    // so older clients ignore it instead of rejecting the wire payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_fingerprint: Option<crate::fingerprint::FingerprintRecord>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -140,6 +144,10 @@ pub struct Account {
     // quota chart rolls over. Kept under the original encrypted field name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub desktop_windows: Vec<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<crate::fingerprint::FingerprintRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fingerprint_history: Vec<crate::fingerprint::FingerprintRecord>,
 }
 
 impl Availability {
@@ -236,6 +244,7 @@ pub struct DetailedFilters {
     pub rebinds: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
     pub connections: Option<Vec<String>>,
+    pub fingerprints: Option<Vec<String>>,
 }
 
 // The vault predates the UI's 0 = off convention. Keep a valid fallback
@@ -322,6 +331,8 @@ pub struct AccountView<'a> {
     pub pending_disconnect: Option<Uuid>,
     pub quota_history: &'a [crate::quota::QuotaSample],
     pub quota_consumption: Option<crate::quota::QuotaConsumption>,
+    pub fingerprint: Option<&'a crate::fingerprint::FingerprintRecord>,
+    pub fingerprint_history: &'a [crate::fingerprint::FingerprintRecord],
 }
 
 impl AccountInfo {
@@ -465,6 +476,8 @@ impl Account {
                 .as_ref()
                 .map_or(&[], |link| link.quota_history.as_slice()),
             quota_consumption: self.tracked_quota(),
+            fingerprint: self.fingerprint.as_ref(),
+            fingerprint_history: self.fingerprint_history.as_slice(),
         }
     }
 }
@@ -706,10 +719,15 @@ impl AccountInput {
                 verified_at,
                 updated_at,
                 tracked_quota,
+                team_fingerprint: None,
             },
             password,
             totp,
             link: existing.and_then(|e| e.link.clone()),
+            fingerprint: existing.and_then(|e| e.fingerprint.clone()),
+            fingerprint_history: existing
+                .map(|e| e.fingerprint_history.clone())
+                .unwrap_or_default(),
         })
     }
 }

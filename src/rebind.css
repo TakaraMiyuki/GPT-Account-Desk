@@ -14,3 +14,42 @@
 .mail-confirm input { width:18px; height:18px; flex:none; accent-color:var(--accent); }
 .mail-list { padding:4px; border:1px solid var(--edge); border-radius:8px; color:var(--ink); background:var(--paper); }
 .mail-list option { padding:6px; }
+
+.local-mail { display:grid; gap:8px; min-width:0; }
+.local-mail-grid { display:grid; gap:10px; min-width:0; }
+.local-mail-list { width:100%; min-height:118px; font-size:12px; }
+.local-mail-detail {
+  display:grid; gap:6px; min-width:0; padding:10px; border:1px solid var(--edge);
+  border-radius:9px; background:var(--paper); max-height:250px; overflow:auto;
+}
+.local-mail-detail strong { font-size:14px; overflow-wrap:anywhere; }
+.local-mail-detail small { overflow-wrap:anywhere; }
+.local-code {
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 10px;
+  border:1px solid var(--edge); border-radius:8px; background:var(--paper);
+}
+.local-code span { color:var(--muted); font-size:12px; }
+.local-code strong { font-size:20px; letter-spacing:2px; font-variant-numeric:tabular-nums; }
+.local-code .button { margin-left:auto; }
+.local-mail-body {
+  margin:0; white-space:pre-wrap; overflow-wrap:anywhere;
+  font:12px/1.55 ui-monospace,Consolas,monospace; color:var(--ink);
+}
+
+.mail-preflight {
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 10px;
+  border:1px solid var(--edge); border-radius:8px; background:var(--paper);
+  font-size:12px; line-height:1.5; color:var(--muted); overflow-wrap:anywhere;
+}
+.mail-preflight span { flex:1; min-width:0; }
+.mail-preflight .button { min-height:30px; padding:0 10px; font-size:12px; }
+.mail-preflight.ok { color:#166534; border-color:#86efac; background:#f0fdf4; }
+.mail-preflight.manual { color:var(--muted); }
+.mail-preflight.invalid { color:#9d3033; border-color:#e3a3a5; background:#fdf3f3; }
+.mail-preflight.unavailable { color:#8a5a13; border-color:#e4c98a; background:#fdf8ec; }
+
+.mail-choices .button.mail-stop {
+  background:#e0003c; border-color:#e0003c; color:#fff; font-weight:750;
+  box-shadow:0 0 0 3px rgb(255 20 79 / 22%);
+}
+.mail-choices .button.mail-stop:not(:disabled):hover { background:#bd0033; border-color:#bd0033; }

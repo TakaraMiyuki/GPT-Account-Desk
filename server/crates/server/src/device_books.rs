@@ -9,6 +9,7 @@ use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 type Registry = BTreeMap<String, [String; 2]>;
+const IDLE_MANAGER: &str = "idle";
 #[derive(Default, serde::Serialize, Deserialize)]
 struct Claim {
     steward: Option<String>,
@@ -91,6 +92,10 @@ pub enum Request {
     Retract {
         group: String,
     },
+    ClearClaims {
+        #[serde(default)]
+        group: Option<String>,
+    },
     Review {
         group: String,
         id: String,
@@ -101,6 +106,10 @@ pub enum Request {
     },
     Rename {
         name: String,
+    },
+    Color {
+        #[serde(default)]
+        color: Option<String>,
     },
     Sync {
         version: i64,
@@ -128,6 +137,22 @@ fn envelope(text: &str, limit: usize) -> Result<(), ApiError> {
 }
 fn proof(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+fn device_color(color: Option<String>) -> Result<Option<String>, ApiError> {
+    match color.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => {
+            let value = value.to_ascii_lowercase();
+            if value.len() == 7
+                && value.starts_with('#')
+                && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                Ok(Some(value))
+            } else {
+                Err(ApiError::bad_request("颜色格式应为 #RRGGBB。"))
+            }
+        }
+    }
 }
 
 pub async fn handle(
@@ -349,6 +374,18 @@ pub async fn handle(
                 return Err(ApiError::conflict("设备名称已存在。"));
             }
         }
+        Request::Color { color } => {
+            let color = device_color(color)?;
+            let changed = sqlx::query("UPDATE book_devices SET color=? WHERE id=? AND book=?")
+                .bind(color)
+                .bind(&device)
+                .bind(&book)
+                .execute(&mut *tx)
+                .await?;
+            if changed.rows_affected() != 1 {
+                return Err(ApiError::forbidden());
+            }
+        }
         Request::Access { id, end, primary } if principal && !(primary && end.is_some()) => {
             check_end(end, now)?;
             let changed=sqlx::query("UPDATE book_devices SET deadline=?,principal=? WHERE book=? AND id=? AND principal=0 AND suspended=0 AND (deadline IS NULL OR deadline>?)")
@@ -370,6 +407,22 @@ pub async fn handle(
             }
             c.approved.remove(&device);
             c.log(now, "cancel", &device, None);
+        }
+        Request::ClearClaims { group } if deadline.is_none() => {
+            let mut cleared = false;
+            for (tag, c) in claims.iter_mut() {
+                if group.as_ref().is_some_and(|wanted| wanted != tag) {
+                    continue;
+                }
+                if c.pending.is_empty() && c.approved.is_empty() {
+                    continue;
+                }
+                c.pending.clear();
+                c.approved.clear();
+                c.log(now, "cancel", &device, None);
+                cleared = true;
+            }
+            let _ = cleared;
         }
         Request::Review { group, id, approve } if deadline.is_none() && device != id => {
             let c = claims.get_mut(&group).ok_or_else(ApiError::forbidden)?;
@@ -435,7 +488,9 @@ pub async fn handle(
                             || duplicate(old, prev)
                             || claims.get(prev).is_some_and(|c| {
                                 !c.pending.is_empty()
-                                    || c.steward.as_ref().is_some_and(|m| m != &device)
+                                    || c.steward.as_ref().is_some_and(|m| {
+                                        m != &device && !(principal && m == IDLE_MANAGER)
+                                    })
                             })
                         {
                             return Err(ApiError::forbidden());
@@ -510,8 +565,15 @@ pub async fn handle(
                     }
                     let c = claims.entry(group.clone()).or_default();
                     let legacy = duplicate(old, &group);
-                    let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_devices WHERE book=? AND id=? AND (deadline IS NULL OR deadline>?))")
-                        .bind(&book).bind(&manager).bind(now).fetch_one(&mut *tx).await?;
+                    // Idle is a valid manager sentinel: the account belongs to no device.
+                    let idle = manager == IDLE_MANAGER;
+                    let active: bool = idle
+                        || sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_devices WHERE book=? AND id=? AND (deadline IS NULL OR deadline>?))")
+                            .bind(&book)
+                            .bind(&manager)
+                            .bind(now)
+                            .fetch_one(&mut *tx)
+                            .await?;
                     // Permanent devices can commit a reviewed local duplicate in this
                     // transaction. A temporary device always needs a recorded approval.
                     if direct && (deadline.is_some() || receipt.is_none()) {
@@ -520,6 +582,7 @@ pub async fn handle(
                     let claiming = direct || c.pending.contains(&device);
                     // A candidate may link to the existing steward, never assign a third party.
                     let retaining = manager != device
+                        && manager != IDLE_MANAGER
                         && receipt.is_some()
                         && claiming
                         && c.steward.as_ref() == Some(&manager);
@@ -572,10 +635,11 @@ pub async fn handle(
                         }
                     }
                     c.steward = Some(manager);
-                    c.pending.remove(&device);
                     if direct {
+                        c.pending.remove(&device);
                         c.approved.remove(&device);
                     } else {
+                        c.pending.clear();
                         c.approved.clear();
                     }
                 }
@@ -599,8 +663,8 @@ pub async fn handle(
         .await?;
     let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN version!=? AND version>0 THEN payload END,changed,(SELECT expires FROM book_invitations WHERE issuer=?) FROM device_books WHERE id=?")
         .bind(known).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
-    let devices=sqlx::query("SELECT id,label,principal,seen,deadline,joined,badge,performance,suspended FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,badge")
-        .bind(&book).bind(now).fetch_all(&mut *tx).await?.iter().map(|r|json!({"suspended":r.get::<bool,_>("suspended"),"performance":r.get::<Option<String>,_>("performance"),"end":r.get::<Option<i64>,_>("deadline"),"badge":r.get::<i64,_>("badge"),"joined":r.get::<i64,_>("joined"),"id":r.get::<String,_>("id"),"name":r.get::<String,_>("label"),"primary":r.get::<bool,_>("principal"),"seen":r.get::<i64,_>("seen")})).collect::<Vec<_>>();
+    let devices=sqlx::query("SELECT id,label,principal,seen,deadline,joined,badge,performance,suspended,color FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,badge")
+        .bind(&book).bind(now).fetch_all(&mut *tx).await?.iter().map(|r|json!({"suspended":r.get::<bool,_>("suspended"),"performance":r.get::<Option<String>,_>("performance"),"end":r.get::<Option<i64>,_>("deadline"),"badge":r.get::<i64,_>("badge"),"joined":r.get::<i64,_>("joined"),"id":r.get::<String,_>("id"),"name":r.get::<String,_>("label"),"primary":r.get::<bool,_>("principal"),"seen":r.get::<i64,_>("seen"),"color":r.get::<Option<String>,_>("color")})).collect::<Vec<_>>();
     let active = |id: &str| devices.iter().any(|d| d["id"] == id);
     let primary_id = devices
         .iter()
@@ -609,7 +673,10 @@ pub async fn handle(
     claims.retain(|tag, c| {
         c.pending.retain(|id| active(id));
         c.approved.retain(|id| c.pending.contains(id));
-        if c.steward.as_deref().is_some_and(|id| !active(id)) {
+        if c.steward
+            .as_deref()
+            .is_some_and(|id| id != IDLE_MANAGER && !active(id))
+        {
             c.log(
                 now,
                 "return",
@@ -630,7 +697,7 @@ pub async fn handle(
     }
     tx.commit().await?;
     Ok(Json(
-        json!({"protocol":2,"directClaim":true,"deviceAccess":true,"devicePass":true,"retainManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        json!({"protocol":2,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"retainManager":true,"idleManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }

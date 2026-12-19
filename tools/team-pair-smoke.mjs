@@ -289,15 +289,19 @@ try{
   await click(b,'本机资料');
   const rename=b.getByLabel('设备名称',{exact:true});
   await rename.fill('出差电脑A');
-  assert(await b.getByRole('button',{name:'保存名称'}).isDisabled());
+  assert(await b.getByRole('button',{name:'保存资料'}).isDisabled());
   await assert.rejects(()=>command(b,'rename',{name:'出差电脑A'}),/12 个 UTF-8 字节/);
   await rename.fill('出差电脑');
-  assert(await b.getByRole('button',{name:'保存名称'}).isEnabled());
+  assert(await b.getByRole('button',{name:'保存资料'}).isEnabled());
   console.log('PASS: desktop enforces 12 UTF-8 bytes when creating, pairing and renaming');
-  await click(b,'保存名称');
+  const swatch=b.locator('.wb-color-swatch[aria-pressed="false"]').first();
+  const chosen=(await swatch.getAttribute('aria-label')).split(' ').at(-1).toLowerCase();
+  await swatch.click();
+  await click(b,'保存资料');
+  await b.locator('.wb-dialog').waitFor({state:'hidden'});
   await b.locator('.wb-fleet').filter({hasText:'出差电脑'}).waitFor();
   await command(a,'sync');
-  assert((await snap(a)).devices.devices.some(d=>d.name==='出差电脑'));
+  assert((await snap(a)).devices.devices.some(d=>d.name==='出差电脑'&&d.color===chosen));
   console.log('PASS: two independent encrypted books, primary-only controls, sources, local bindings preserved');
   await invoke(b,'mark_accounts',{ids:[imported.id],availability:'unavailable'});
   await command(b,'sync');
@@ -492,7 +496,13 @@ try{
     for(const peer of state.devices.devices)assert.equal(peer.performance?.days.length,7);
   }
   console.log('PASS: K7 links without taking over, K8 stays manager, encrypted device reports reach both clients');
-  await nav(a,'同步管理');
+  for(const manager of ['idle',leader]){
+    await command(a,'resolve',{decision:{account:first,source:first,manager,version:(await snap(a)).devices.version}});
+    await pull(b);
+    assert.equal((await snap(b)).devices.accounts[mine].manager,manager);
+  }
+  console.log('PASS: team color, idle ownership and reassignment reach the other device');
+  await pull(a);
   await machine(a,'出差电脑').click();
   await click(a,'管理权限');
   await click(a,'移除设备');

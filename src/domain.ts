@@ -188,11 +188,13 @@ export interface DevicePerformance {
   micros:number;priced:number;unpriced:number;
   days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
 }
-export interface Machine {suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null}
+export interface Machine {suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
   suspended?: boolean;
   deviceAccess?: boolean;
+  deviceColor?: boolean;
+  idleManager?: boolean;
   protocol?:number;
   primaryAccountControl?:boolean;
   retainManager?:boolean;
@@ -214,6 +216,32 @@ export interface DeviceState {
     claim?:{pending:string[];approved?:string[];steward:string|null;history?:SpaceEvent[];introduced?:number}|null
   }>;
 }
+export interface FingerprintCandidate {
+  model: string;
+  displayName: string;
+  probability: number | null;
+  score: number | null;
+}
+export interface FingerprintRecord {
+  model: string;
+  effort: string;
+  status: 'ok' | 'overloaded' | 'timeout' | 'failed' | string;
+  prediction: string;
+  predictionName: string;
+  probability: number | null;
+  usedOutputs: number;
+  decision: string | null;
+  reason: string | null;
+  results: FingerprintCandidate[];
+  detectedAt: number;
+}
+export type FingerprintJob = {
+  account: string;
+  model: string;
+  effort: string;
+  cancelling: boolean;
+};
+
 export interface Account {
   pendingEmail?:string;
   numberLocked?:boolean;
@@ -249,9 +277,11 @@ export interface Account {
   linkedEmail: string | null;
   linkProfile: string | null;
   pendingDisconnect?: string | null;
+  fingerprint?: FingerprintRecord | null;
+  fingerprintHistory?: FingerprintRecord[] | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint' | 'fingerprintHistory'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -281,6 +311,20 @@ export interface DetailedFilters {
   rebinds: string[] | null;
   tags: string[] | null;
   connections: string[] | null;
+  fingerprints: string[] | null;
+}
+
+export function fingerprintFilterKey(fingerprint: FingerprintRecord | null | undefined): string {
+  if (!fingerprint) return 'none';
+  if (fingerprint.status === 'ok') {
+    const text = `${fingerprint.prediction} ${fingerprint.predictionName}`;
+    if (/astra/i.test(text)) return 'astra';
+    if (/luna/i.test(text)) return 'luna';
+    return 'other';
+  }
+  if (fingerprint.status === 'overloaded') return 'overloaded';
+  if (fingerprint.status === 'timeout') return 'timeout';
+  return 'failed';
 }
 
 export type SavedDetailedFilters = DetailedFilters & {plans: Plan[] | null; availabilities: Availability[] | null};
@@ -295,8 +339,8 @@ export interface Unlocked {
   devices?:DeviceState|null;
   codexPath: string | null;
   proxyReport: {
-    source: 'process' | 'user' | 'off';
-    process: string[]; user: string[] | null; effective: string[] | null;
+    source: 'process' | 'user' | 'system' | 'off';
+    process: string[]; user: string[] | null; system?: string[] | null; effective: string[] | null;
     matchesUser: boolean | null;
   };
   deviceTrusted: boolean;

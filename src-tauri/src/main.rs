@@ -12,10 +12,12 @@ mod desktop_switch;
 mod device;
 mod device_book;
 mod disconnect;
+mod fingerprint;
 mod health;
 mod import;
 mod inbox;
 mod login;
+mod mail;
 mod model;
 mod ownership;
 mod prices;
@@ -90,9 +92,10 @@ struct AppState {
     executable_config: PathBuf,
     device_token: PathBuf,
     inner: Mutex<Inner>,
-    codex_jobs: tokio::sync::Mutex<()>,
+    codex_jobs: tokio::sync::RwLock<()>,
     desktop_job: tokio::sync::Mutex<()>,
     login_attempt: Mutex<Option<PendingLogin>>,
+    fingerprint_jobs: Mutex<HashMap<Uuid, fingerprint::FingerprintJob>>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
     usage_scan: Mutex<()>,
     health_scan: Mutex<health::Scanner>,
@@ -156,9 +159,10 @@ impl AppState {
                 notify_lock: false,
                 codex_exe,
             }),
-            codex_jobs: tokio::sync::Mutex::new(()),
+            codex_jobs: tokio::sync::RwLock::new(()),
             desktop_job: tokio::sync::Mutex::new(()),
             login_attempt: Mutex::new(None),
+            fingerprint_jobs: Mutex::new(HashMap::new()),
             usage_cache: Mutex::new(None),
             usage_scan: Mutex::new(()),
             health_scan: Mutex::new(health::Scanner::default()),
@@ -234,6 +238,19 @@ impl AppState {
                 login.attempt.cancel();
             }
         }
+    }
+
+    fn cancel_fingerprint(&self, accounts: Option<&[Uuid]>) -> bool {
+        let Ok(jobs) = self.fingerprint_jobs.lock() else {
+            return false;
+        };
+        let mut cancelled = false;
+        for (account, job) in jobs.iter() {
+            if accounts.is_none_or(|ids| ids.contains(account)) && job.cancel() {
+                cancelled = true;
+            }
+        }
+        cancelled
     }
 
     // This guard outlives a vault lock/unlock or a remounted title bar. Managed
@@ -660,6 +677,7 @@ async fn lock(app: AppHandle) -> Result<Value, String> {
         state.view(&inner)
     };
     state.cancel_active_login(None);
+    state.cancel_fingerprint(None);
     state.clear_usage_cache();
     state.clear_clipboard(None);
     credential_window::close_all(&app);
@@ -709,6 +727,7 @@ fn save_account(
     vault.activity();
     if unavailable {
         state.cancel_active_login(Some(&[id]));
+        state.cancel_fingerprint(Some(&[id]));
     }
     Ok(json!({ "id": id, "snapshot": state.view(&inner) }))
 }
@@ -744,6 +763,7 @@ fn mark_accounts(
     vault.activity();
     if availability.blocked() {
         state.cancel_active_login(Some(&ids));
+        state.cancel_fingerprint(Some(&ids));
     }
     Ok(state.view(&inner))
 }
@@ -774,7 +794,7 @@ async fn release_profile(
 async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, String> {
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
     let (profile, exe, proxy) = {
         let mut inner = state.guard()?;
@@ -920,6 +940,22 @@ fn copy_credential(app: AppHandle, id: Uuid, kind: String) -> Result<(), String>
     copy_and_clear(app.clone(), &value)
 }
 
+#[tauri::command]
+fn copy_mail_code(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    code: String,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在账号簿主窗口复制验证码。".into());
+    }
+    let code = code.trim();
+    if code.is_empty() || code.len() > 12 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("验证码格式无效。".into());
+    }
+    copy_and_clear(app, &code)
+}
+
 fn copy_and_clear(app: AppHandle, value: &str) -> Result<(), String> {
     let state = app.state::<AppState>();
     let window = app.get_webview_window("main").ok_or("账号簿窗口已关闭。")?;
@@ -1053,7 +1089,7 @@ async fn restore_backup(
         let state = app.state::<AppState>();
         let _job = state
             .codex_jobs
-            .try_lock()
+            .try_write()
             .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
         let generation = state.guard()?.generation;
         let selection = selected_path(
@@ -1151,7 +1187,7 @@ async fn connect_codex(
     let private_window = private_window || automatic;
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let pending = Arc::new(login::Attempt::new());
     let (exe, expected_email, generation, old_profile, browser, proxy) = {
@@ -1321,7 +1357,7 @@ async fn refresh_accounts(
     let automatic = automatic.unwrap_or(false);
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let (exe, connections, generation, proxy) = {
         let mut inner = state.guard()?;
@@ -1553,6 +1589,7 @@ fn commit_refresh_results(
 fn main() {
     let app = tauri::Builder::default()
         .manage(updater::Updater::default())
+        .manage(rebind::PageJob::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let mut args = std::env::args_os();
@@ -1600,6 +1637,7 @@ fn main() {
                     });
                     if expired {
                         state.cancel_active_login(None);
+                        state.cancel_fingerprint(None);
                         state.clear_usage_cache();
                         state.clear_clipboard(None);
                         credential_window::close_all(&handle);
@@ -1634,8 +1672,13 @@ fn main() {
             save_account,
             rebind::choose_rebind_file,
             rebind::open_chatgpt_page,
+            rebind::cancel_chatgpt_page,
             rebind::prepare_rebind,
             rebind::record_rebind,
+            mail::fetch_mailbox,
+            mail::check_rebind_mailbox,
+            fingerprint::run_fingerprint_test,
+            fingerprint::cancel_fingerprint_test,
             mark_accounts,
             remove_account,
             save_settings,
@@ -1644,6 +1687,7 @@ fn main() {
             reveal_password,
             read_totp,
             copy_credential,
+            copy_mail_code,
             copy_receipt_image,
             autostart::get_autostart,
             autostart::set_autostart,

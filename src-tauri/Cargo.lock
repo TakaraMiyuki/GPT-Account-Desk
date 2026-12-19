@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "account-desk"
-version = "2.2.0-beta.6"
+version = "2.2.0-beta.7"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -19,6 +19,7 @@ dependencies = [
  "open",
  "png",
  "rand",
+ "regex",
  "reqwest",
  "rusqlite",
  "semver",

@@ -21,7 +21,7 @@ devices[2].performance={micros:345670000,priced:64,unpriced:1,
  days:[10248,30642,12650,28784,72616,17476,39900].map((tokens,i)=>({tokens,date:'2026-12-'+(11+i),micros:1500000,priced:1,unpriced:i===6?1:0}))};
 const local=devices[8-window.grade];
 devices[1].seen=now-600;
-const accounts=Array.from({length:grade===8?25:10},(_,i)=>({id:'a'+i,number:'GPT-'+String(i).padStart(3,'0'),email:(i<2?'atlas':'sample'+i)+'@example.com'}));
+const accounts=Array.from({length:grade===8?25:10},(_,i)=>({id:'a'+i,tags:[],notes:'',number:'GPT-'+String(i).padStart(3,'0'),email:(i<2?'atlas':'sample'+i)+'@example.com'}));
 const space={protocol:2,deviceAccess:true,devicePass:true,retainManager:true,enabled:true,primaryAccountControl:local.primary,primary:local.primary,devices,device:local.id,end:local.end,version:42,server:'https://sync.example.com',last:now,accounts:Object.fromEntries(accounts.map(({id},i)=>[id,{origin:'d'+i%3,manager:'d'+i%3,canManage:i>1&&(grade===8||grade===7&&i%3===1),claim:i<2?{steward:null,pending:window.grade===6?[]:['d2']}:null}]))};
 delete space.accounts.a3;
 space.accounts.a2.claim={introduced:now-4200,steward:'d1',pending:[],history:[
@@ -86,7 +86,7 @@ for(const grade of [8,7,6]){
  const errors=[];
  const page=await browser.newPage({viewport:grade===8?{width:1220,height:860}:{width:840,height:620},reducedMotion:'reduce'});
  page.setDefaultTimeout(12000);
- page.on('pageerror',e=>errors.push(e.message));
+ page.on('pageerror',e=>{errors.push(e.message);console.error(e.message)});
  await page.setContent('<!doctype html><html lang="zh-CN"><body><div id="root"></div></body></html>');
  await page.evaluate(v=>window.grade=v,grade);
  for(const f of bundle.outputFiles)await (f.path.endsWith('.css')?page.addStyleTag({content:f.text}):page.addScriptTag({content:f.text}));
@@ -131,10 +131,10 @@ for(const grade of [8,7,6]){
  const editName=page.getByLabel('设备名称',{exact:true});
  for (const name of ['四个汉字','手机123456','ABCDEFGHIJKL','😀😀😀']) {
    await editName.fill(name);
-   assert(await btn('保存名称').isEnabled());
+   assert(await btn('保存资料').isEnabled());
    assert.match(await page.locator('.wb-name-hint').innerText(),/^12 \/ 12/);
    await editName.fill(name+'a');
-   assert(await btn('保存名称').isDisabled());
+   assert(await btn('保存资料').isDisabled());
    assert.match(await page.locator('.wb-name-hint').innerText(),/^13 \/ 12/);
  }
  await btn('取消').click();
