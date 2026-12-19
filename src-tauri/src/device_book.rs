@@ -92,6 +92,8 @@ impl Portable {
             owner: None,
             desktop: None,
             desktop_windows: vec![],
+            fingerprint: None,
+            fingerprint_history: Vec::new(),
         }
     }
     fn same(&self, other: &Self) -> bool {
