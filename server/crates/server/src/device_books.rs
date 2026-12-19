@@ -435,11 +435,9 @@ pub async fn handle(
                             || duplicate(old, prev)
                             || claims.get(prev).is_some_and(|c| {
                                 !c.pending.is_empty()
-                                    || c.steward
-                                        .as_ref()
-                                        .is_some_and(|m| {
-                                            m != &device && !(principal && m == IDLE_MANAGER)
-                                        })
+                                    || c.steward.as_ref().is_some_and(|m| {
+                                        m != &device && !(principal && m == IDLE_MANAGER)
+                                    })
                             })
                         {
                             return Err(ApiError::forbidden());

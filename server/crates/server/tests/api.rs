@@ -2139,14 +2139,18 @@ async fn device_accounts_can_be_transferred_to_and_from_idle_manager() {
     let group = "e".repeat(64);
     let id = uuid::Uuid::new_v4().to_string();
     let registry = json!({(id.clone()):["a".repeat(64),group.clone()]});
-    let seed = json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":registry.clone()});
+    let seed =
+        json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":registry.clone()});
     assert_eq!(request("1", seed).await.unwrap().status(), 200);
     let resolve = |version: i64, manager: &str| {
         json!({"op":"sync","version":version,"payload":"A".repeat(160),"registry":registry.clone(),
             "resolve":{"group":group,"keep":id,"manager":manager}})
     };
     // A non-primary device that does not manage the account cannot release it.
-    assert_eq!(request("2", resolve(1, "idle")).await.unwrap().status(), 403);
+    assert_eq!(
+        request("2", resolve(1, "idle")).await.unwrap().status(),
+        403
+    );
     let idle: Value = request("1", resolve(1, "idle"))
         .await
         .unwrap()
