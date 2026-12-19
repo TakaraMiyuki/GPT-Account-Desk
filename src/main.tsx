@@ -39,7 +39,7 @@ import {
   resolveOwnerColor,
   type OwnerColorMap,
 } from './owner-colors';
-import { Brand, Button, ConnectionPill, Detail, Editor, FingerprintPill, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
+import { Brand, Button, ConnectionPill, Detail, Editor, FingerprintPill, FingerprintToastStack, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill, type FingerprintToastItem } from './ui';
 import './style.css';
 import './fluent.css';
 import './workspace.css';
@@ -86,6 +86,7 @@ type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
 type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
 const FINGERPRINT_BATCH_CONCURRENCY = 3;
+const FINGERPRINT_TOAST_MS = 12000;
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
@@ -223,6 +224,10 @@ function App() {
   const [fingerprintBatch, setFingerprintBatch] = useState<FingerprintBatch | null>(null);
   const fingerprintBatchRef = useRef<{stop: boolean} | null>(null);
   const [fingerprintErrors, setFingerprintErrors] = useState<Record<string, string>>({});
+  const [fingerprintToasts, setFingerprintToasts] = useState<FingerprintToastItem[]>([]);
+  const fingerprintToastsRef = useRef<FingerprintToastItem[]>([]);
+  fingerprintToastsRef.current = fingerprintToasts;
+  const fingerprintToastTimers = useRef(new Map<string, number>());
   const busyRef = useRef('');
   const [notice, setNotice] = useState<Notice | null>(null);
   const [gateError, setGateError] = useState('');
@@ -256,6 +261,39 @@ function App() {
 
   const updateQuickFilters = (patch: Partial<typeof defaultQuickFilters>) => setQuickFilters(previous => ({...previous, ...patch}));
 
+  function clearFingerprintToastTimer(key: string) {
+    const timer = fingerprintToastTimers.current.get(key);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      fingerprintToastTimers.current.delete(key);
+    }
+  }
+
+  function clearFingerprintToasts() {
+    for (const timer of fingerprintToastTimers.current.values()) window.clearTimeout(timer);
+    fingerprintToastTimers.current.clear();
+    setFingerprintToasts([]);
+  }
+
+  function dismissFingerprintToast(key: string) {
+    clearFingerprintToastTimer(key);
+    setFingerprintToasts(previous => previous.filter(item => item.key !== key));
+  }
+
+  function pushFingerprintToast(account: Account, fingerprint: FingerprintRecord) {
+    for (const existing of fingerprintToastsRef.current) {
+      if (existing.accountId === account.id) clearFingerprintToastTimer(existing.key);
+    }
+    const key = `${account.id}:${fingerprint.detectedAt}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
+    const item: FingerprintToastItem = {key, accountId: account.id, number: account.number, email: account.email, fingerprint};
+    setFingerprintToasts(previous => [...previous.filter(existing => existing.accountId !== account.id), item].slice(-4));
+    const timer = window.setTimeout(() => {
+      fingerprintToastTimers.current.delete(key);
+      setFingerprintToasts(previous => previous.filter(toast => toast.key !== key));
+    }, FINGERPRINT_TOAST_MS);
+    fingerprintToastTimers.current.set(key, timer);
+  }
+
   function resetView() {
     setShowReminders(false); setFreezeIds([]); setReport(null); setShowReport(false);
     setPassId('');
@@ -264,6 +302,7 @@ function App() {
     setReceiptId(null);
     setSavedFilters(defaultSavedFilters); pendingFilters.current = null;
     setEditing(null); setImportOpen(false); setConfirmation(null); setBackupPassword(''); setNotice(null); setGateError('');
+    clearFingerprintToasts();
   }
 
   function applySnapshot(snapshot: Snapshot) {
@@ -326,6 +365,11 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  useEffect(() => () => {
+    for (const timer of fingerprintToastTimers.current.values()) window.clearTimeout(timer);
+    fingerprintToastTimers.current.clear();
+  }, []);
+
   useEffect(() => {
     if (!desktop || book?.phase !== 'unlocked') return;
     let alive = true;
@@ -357,6 +401,21 @@ function App() {
     window.scrollTo(0, 0);
     setPublishLocal(false);setOrigin('all'); setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
     setLane('all'); setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
+  }
+
+  function jumpToFingerprintAccount(item: FingerprintToastItem) {
+    dismissFingerprintToast(item.key);
+    if (!accounts.some(account => account.id === item.accountId)) {
+      setNotice({text: '对应账号已不存在。', error: true});
+      return;
+    }
+    const visible = page === 'accounts' && displayRows.some(row => row.id === item.accountId);
+    setEditing(null); setImportOpen(false); setReceiptId(null); setConfirmation(null); setShowReminders(false); setFreezeIds([]); setBackupPassword('');
+    if (!visible) go('accounts');
+    setActiveId(item.accountId);
+    window.setTimeout(() => {
+      document.querySelector(`tr[data-row="${item.accountId}"]`)?.scrollIntoView({block: 'center', behavior: 'smooth'});
+    }, 120);
   }
 
   async function perform<T>(key: string, action: () => Promise<T>): Promise<T | undefined> {
@@ -874,6 +933,7 @@ function App() {
     });
     try {
       const result = await invoke<{fingerprint: FingerprintRecord; snapshot: Snapshot} | null>('run_fingerprint_test', {id: account.id, model, effort});
+      if (result) pushFingerprintToast(account, result.fingerprint);
       return {result, error: null};
     } catch (reason) {
       const message = errText(reason);
@@ -1052,6 +1112,8 @@ function App() {
   const alert = notice && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}>
     {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>} <span>{notice.text}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
   </div>;
+  const fingerprintToastNode = <FingerprintToastStack items={fingerprintToasts} open={jumpToFingerprintAccount} dismiss={dismissFingerprintToast}/>;
+  const notices = <>{alert}{fingerprintToastNode}</>;
   const restoreModal = confirmation === 'restore' && <Modal title="恢复加密备份" close={() => { setConfirmation(null); setBackupPassword(''); }}>
     <form onSubmit={restore}>
       <div className="modal-body small-modal-body"><p>{current ? '账号资料和设置会按备份恢复。消费账本按请求合并去重，保留本机已有记录。旧版备份不影响本机账本。请输入备份主密码。' : '输入备份创建时使用的主密码，然后选择备份文件。'}</p>
@@ -1093,7 +1155,7 @@ function App() {
   const batchReady = accounts.some(row => row.linkProfile && !row.pendingDisconnect && !isManuallyUnavailable(row) && effectiveStatus(row, quotaNow).kind === 'available');
   const selectedBatchReady = accounts.some(row => selected.has(row.id) && row.linkProfile && !row.pendingDisconnect);
 
-  return <LocalAccount.Provider value={localLogin.accountId}><NoticeContext.Provider value={alert}>{frame}<div className="shell">
+  return <LocalAccount.Provider value={localLogin.accountId}><NoticeContext.Provider value={notices}>{frame}<div className="shell">
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
@@ -1404,7 +1466,7 @@ function App() {
     </Modal>}
     {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id + switchTarget.editVersion}
       target={switchTarget} dismiss={dismissSwitch} confirm={confirmAction}/>}
-    {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
+    {restoreModal}{alert}{fingerprintToastNode}{update.installing && <UpdateInProgress/>}
     {!update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
       <UpdateReminder update={update} view={() => go('settings')}/>}
   </div></NoticeContext.Provider></LocalAccount.Provider>;

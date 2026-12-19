@@ -85,6 +85,56 @@ export function FingerprintPill({fingerprint}: {fingerprint: Account['fingerprin
   return <Pill tone="bad" title={`模型指纹：测试失败${fingerprint.reason ? ` · ${fingerprint.reason}` : ''} · 检测时间 ${stamp}`}>指纹 失败</Pill>;
 }
 
+export type FingerprintToastItem = {
+  key: string;
+  accountId: string;
+  number: string;
+  email: string;
+  fingerprint: FingerprintRecord;
+};
+
+function fingerprintFamily(fingerprint: FingerprintRecord) {
+  const raw = `${fingerprint.prediction || ''} ${fingerprint.predictionName || ''}`;
+  if (/astra/i.test(raw)) return 'astra';
+  if (/luna/i.test(raw)) return 'luna';
+  return 'other';
+}
+
+export function FingerprintToastStack({items, open, dismiss}: {
+  items: FingerprintToastItem[];
+  open: (item: FingerprintToastItem) => void;
+  dismiss: (key: string) => void;
+}) {
+  if (!items.length) return null;
+  return <div className="fp-toast-stack" role="region" aria-label="指纹测试结果">
+    {items.map(item => {
+      const fingerprint = item.fingerprint;
+      const family = fingerprintFamily(fingerprint);
+      const tone = fingerprint.status === 'ok'
+        ? family === 'astra' ? 'astra' : family === 'luna' ? 'luna' : 'good'
+        : fingerprint.status === 'overloaded' || fingerprint.status === 'timeout' ? 'warm' : 'failed';
+      const result = fingerprint.status === 'ok'
+        ? family === 'astra' ? 'Astra' : family === 'luna' ? 'Luna' : (fingerprint.predictionName || fingerprint.prediction || '已完成')
+        : fingerprint.status === 'overloaded' ? '疑似满载' : fingerprint.status === 'timeout' ? '超时' : '测试失败';
+      const percent = fingerprint.status === 'ok' && fingerprint.probability != null ? ` ${(fingerprint.probability * 100).toFixed(1)}%` : '';
+      return <div key={item.key} className={`fp-toast fp-toast-${tone}`}>
+        <button type="button" className="fp-toast-open" onClick={() => open(item)}
+          aria-label={`${item.number} 指纹测试结果 ${result}${percent}，点击跳转到对应账号`}>
+          <span className="fp-toast-icon" aria-hidden="true"><Fingerprint size={18}/></span>
+          <span className="fp-toast-copy">
+            <span className="fp-toast-heading"><b>{item.number}</b><small>指纹测试结果</small></span>
+            <strong className="fp-toast-result">{result}{percent}</strong>
+            <span className="fp-toast-detail">{item.email} · 点击跳转到账号</span>
+          </span>
+        </button>
+        <button type="button" className="fp-toast-close" aria-label="关闭指纹结果提示"
+          onClick={event => { event.stopPropagation(); dismiss(item.key); }}><X size={14}/></button>
+        <span className="fp-toast-progress" aria-hidden="true"/>
+      </div>;
+    })}
+  </div>;
+}
+
 export const NoticeContext = createContext<ReactNode>(null);
 
 export function Modal({title, children, close, variant = '', onPresent}: {
