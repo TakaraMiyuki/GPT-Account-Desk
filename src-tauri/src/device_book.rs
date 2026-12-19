@@ -681,7 +681,7 @@ fn latest_fingerprint(
     other: &Option<crate::fingerprint::FingerprintRecord>,
 ) -> Option<crate::fingerprint::FingerprintRecord> {
     match (mine, other) {
-        (Some(a), Some(b)) => Some(if a.detected_at > b.detected_at {
+        (Some(a), Some(b)) => Some(if a.detected_at >= b.detected_at {
             a.clone()
         } else {
             b.clone()
@@ -955,17 +955,10 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             }
             a.password = r.password.clone();
             a.totp = r.totp.clone();
-            if a.fingerprint != incoming_fingerprint {
-                if let Some(previous) = a.fingerprint.take() {
-                    if a.fingerprint_history.last() != Some(&previous) {
-                        a.fingerprint_history.push(previous);
-                    }
-                }
-                a.fingerprint = incoming_fingerprint;
-                if a.fingerprint_history.len() > 50 {
-                    let excess = a.fingerprint_history.len() - 50;
-                    a.fingerprint_history.drain(0..excess);
-                }
+            // Team sync only adopts the latest label; test history belongs to
+            // local fingerprint runs and must not grow on every sync round.
+            if let Some(incoming) = incoming_fingerprint {
+                a.fingerprint = Some(incoming);
             }
             if !same || a.is_manually_unavailable() {
                 cancel.push(id)

@@ -428,6 +428,12 @@ fn save_record(
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, id)?;
     let mut history = row.fingerprint_history.clone();
+    // One result per test timestamp/model/effort; syncing the same result
+    // repeatedly must never create extra history entries.
+    history.retain(|item| {
+        (item.detected_at, item.model.as_str(), item.effort.as_str())
+            != (record.detected_at, record.model.as_str(), record.effort.as_str())
+    });
     if let Some(previous) = row.fingerprint.clone() {
         if history.last() != Some(&previous) {
             history.push(previous);
