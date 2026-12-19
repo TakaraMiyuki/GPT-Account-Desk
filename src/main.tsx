@@ -84,8 +84,9 @@ const HistoryView = lazy(() => import('./health-view'));
 type Page = 'accounts' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
-type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
-const FINGERPRINT_BATCH_CONCURRENCY = 3;
+type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; workers: number; cancelling: boolean};
+const FINGERPRINT_BATCH_CONCURRENCY_OPTIONS = [3, 5, 8, 12, 0];
+const FINGERPRINT_BATCH_CONCURRENCY_DEFAULT = 8;
 const FINGERPRINT_TOAST_MS = 12000;
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
@@ -222,6 +223,21 @@ function App() {
   const [fingerprintJobs, setFingerprintJobs] = useState<Record<string, FingerprintJob>>({});
   const fingerprintJobsRef = useRef<Set<string>>(new Set());
   const [fingerprintBatch, setFingerprintBatch] = useState<FingerprintBatch | null>(null);
+  const [fingerprintBatchConcurrency, setFingerprintBatchConcurrency] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('accountdesk.fingerprintBatchConcurrency'));
+      return FINGERPRINT_BATCH_CONCURRENCY_OPTIONS.includes(saved) ? saved : FINGERPRINT_BATCH_CONCURRENCY_DEFAULT;
+    } catch {
+      return FINGERPRINT_BATCH_CONCURRENCY_DEFAULT;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.fingerprintBatchConcurrency', String(fingerprintBatchConcurrency));
+    } catch {
+      // Persisting the batch concurrency preference is optional.
+    }
+  }, [fingerprintBatchConcurrency]);
   const fingerprintBatchRef = useRef<{stop: boolean} | null>(null);
   const [fingerprintErrors, setFingerprintErrors] = useState<Record<string, string>>({});
   const [fingerprintToasts, setFingerprintToasts] = useState<FingerprintToastItem[]>([]);
@@ -973,6 +989,7 @@ function App() {
       return;
     }
     fingerprintBatchRef.current = {stop: false};
+    const concurrency = fingerprintBatchConcurrency > 0 ? Math.min(fingerprintBatchConcurrency, eligible.length) : eligible.length;
     let succeeded = 0;
     let failed = 0;
     let cancelled = 0;
@@ -982,9 +999,9 @@ function App() {
     const updateBatch = () => setFingerprintBatch(batch => batch ? {
       ...batch, done, succeeded, failed, running: [...running],
     } : batch);
-    setFingerprintBatch({total: eligible.length, done: 0, succeeded: 0, failed: 0, skipped, running: [], cancelling: false});
+    setFingerprintBatch({total: eligible.length, done: 0, succeeded: 0, failed: 0, skipped, running: [], workers: concurrency, cancelling: false});
     try {
-      const workers = Array.from({length: Math.min(FINGERPRINT_BATCH_CONCURRENCY, eligible.length)}, async () => {
+      const workers = Array.from({length: concurrency}, async () => {
         while (!fingerprintBatchRef.current?.stop) {
           const account = eligible[next++];
           if (!account) return;
@@ -1014,7 +1031,7 @@ function App() {
       setFingerprintBatch(null);
       refreshSnapshot();
       setNotice({
-        text: `${stopped ? '已取消批量指纹测试' : '批量指纹测试完成'}：成功 ${succeeded} 个，失败 ${failed} 个，取消 ${cancelled} 个${skipped ? `，跳过 ${skipped} 个${manual ? '未连接/待断开' : '未连接/停用/不可用'}账号` : ''}。`,
+        text: `${stopped ? '已取消批量指纹测试' : '批量指纹测试完成'}（并发 ${concurrency}）：成功 ${succeeded} 个，失败 ${failed} 个，取消 ${cancelled} 个${skipped ? `，跳过 ${skipped} 个${manual ? '未连接/待断开' : '未连接/停用/不可用'}账号` : ''}。`,
         error: failed > 0,
       });
     }
@@ -1178,15 +1195,23 @@ function App() {
       <main key={page} className="main-content" data-page={page}>
         {fingerprintBatch && <div className="fingerprint-batch-bar" role="status">
           <Fingerprint size={16}/>
-          <span>批量指纹测试 {fingerprintBatch.done}/{fingerprintBatch.total} · 运行中 {fingerprintBatch.running.length}{fingerprintBatch.running.length ? `（${fingerprintBatch.running.join('、')}）` : ''} · 成功 {fingerprintBatch.succeeded} / 失败 {fingerprintBatch.failed}{fingerprintBatch.skipped ? ` · 跳过 ${fingerprintBatch.skipped}` : ''}</span>
+          <span>批量指纹测试 {fingerprintBatch.done}/{fingerprintBatch.total} · 并发 {fingerprintBatch.workers} · 运行中 {fingerprintBatch.running.length}{fingerprintBatch.running.length ? `（${fingerprintBatch.running.slice(0, 8).join('、')}${fingerprintBatch.running.length > 8 ? ` 等 ${fingerprintBatch.running.length} 个` : ''}）` : ''} · 成功 {fingerprintBatch.succeeded} / 失败 {fingerprintBatch.failed}{fingerprintBatch.skipped ? ` · 跳过 ${fingerprintBatch.skipped}` : ''}</span>
           <Button onClick={() => void cancelFingerprintBatch()} disabled={fingerprintBatch.cancelling}><X size={14}/>{fingerprintBatch.cancelling ? '正在取消…' : '取消批量测试'}</Button>
         </div>}
         {page === 'accounts' && <header className="page-header account-directory"><h1>账号枢纽</h1>
           <div className="page-actions"><Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
             <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
             <InboxButton/>
-            <Button onClick={() => void startFingerprintBatch(selected.size > 0 ? [...selected] : undefined)} disabled={!installReady || (selected.size > 0 ? !selectedBatchReady : !batchReady) || Object.keys(fingerprintJobs).length > 0 || !!fingerprintBatch}>
-              <Fingerprint size={16}/>{fingerprintBatch ? `批量指纹 ${fingerprintBatch.done}/${fingerprintBatch.total}` : selected.size > 0 ? `批量指纹测试（已选 ${selected.size}）` : '批量指纹测试'}
+            <label className="filter-select batch-concurrency" title="批量指纹测试同时运行的账号数，选择后会自动记住">
+              <span className="sr-only">批量指纹并发数</span>
+              <select aria-label="批量指纹并发数" value={fingerprintBatchConcurrency} disabled={!!fingerprintBatch}
+                onChange={event => setFingerprintBatchConcurrency(Number(event.target.value))}>
+                {FINGERPRINT_BATCH_CONCURRENCY_OPTIONS.map(value => <option key={value} value={value}>{value === 0 ? '全部并发' : `并发 ${value}`}</option>)}
+              </select><ChevronDown size={13}/>
+            </label>
+            <Button onClick={() => void startFingerprintBatch(selected.size > 0 ? [...selected] : undefined)} disabled={!installReady || (selected.size > 0 ? !selectedBatchReady : !batchReady) || Object.keys(fingerprintJobs).length > 0 || !!fingerprintBatch}
+              title={selected.size > 0 ? '测试已勾选且已连接的账号' : '一键测试全部已连接且当前可用的账号'}>
+              <Fingerprint size={16}/>{fingerprintBatch ? `批量指纹 ${fingerprintBatch.done}/${fingerprintBatch.total}` : selected.size > 0 ? `批量指纹测试（已选 ${selected.size}）` : '一键测试全部可用'}
             </Button>
             {current.devices?.enabled&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
           <section aria-label="账号概览" className="stats-grid">
