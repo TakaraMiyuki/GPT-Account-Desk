@@ -671,6 +671,14 @@ if (mode === 'team') {
   await page.locator('.toast').waitFor({state:'hidden',timeout:16000});
   await page.screenshot({path:join(output,'personal-refresh.png'),animations:'disabled'});
   const initialSize=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
+  const grouping=page.getByLabel('分组方式',{exact:true});
+  assert.equal(await grouping.inputValue(),'owner');
+  const ownerBodies=page.locator('tbody[data-owner-group]');
+  assert(await ownerBodies.count()>0,'default owner grouping shows account groups');
+  assert.equal(await ownerBodies.locator('tr[data-row]').count(),localRows.length);
+  assert.equal(await ownerBodies.evaluateAll(groups=>groups.some(group=>group.scrollWidth>group.clientWidth+1)),false);
+  await grouping.selectOption('plan');
+  await ownerBodies.first().waitFor({state:'detached'});
   for(const width of [1920,1280,960,840]){
     await page.setViewportSize({width,height:880});
     await page.waitForTimeout(280);
