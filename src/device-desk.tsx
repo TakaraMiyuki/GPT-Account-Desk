@@ -281,7 +281,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const tasks=[...groups.values()].filter(g=>g.rows.length>1||space.accounts[g.rows[0].id].claim?.pending.length);
   const pendingClaimCount=tasks.reduce((count,g)=>count+(space.accounts[g.rows[0].id].claim?.pending?.length??0),0);
   const q=query.trim().toLowerCase();
-  const matches=(a:Account)=>[a.email,a.number,a.notes,name(space.accounts[a.id]?.manager??me),name(space.accounts[a.id]?.origin??me)].join(' ').toLowerCase().includes(q);
+  const matches=(a:Account)=>[a.email,a.number,...a.tags,a.notes,name(space.accounts[a.id]?.manager??me),name(space.accounts[a.id]?.origin??me)].join(' ').toLowerCase().includes(q);
   const device=devices.find(d=>d.id===deviceId);
   const related=(a:Account,kind:Relation)=>{
     if(!device)return true;
@@ -345,7 +345,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const search=(text:string)=>{setQuery(text);setPage(0);focus('')};
   const inspect=(id:string)=>{setDeviceId(id);setRelation('all');search('');setReview('')};
   const choose=(next:typeof pane)=>{setPane(next);inspect('');select({});findDevice('')};
-  const reviewAccount=(email:string)=>{choose('accounts');setReview(email)};
+  const reviewAccount=(email:string)=>{if(pane!=='accounts')setPane('accounts');setReview(email)};
   const events=(a:Account)=>{
     const r=space.accounts[a.id];
     const items:SpaceEvent[]=[...r.claim?.history??[]];
@@ -357,7 +357,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     const r=space.accounts[a.id];
     const status=groups.get(keyOf(a))!.rows.length>1?'旧版重复':r.claim?.pending.length?'待认领':'';
     const last=events(a).reduce<SpaceEvent|undefined>((prev,e)=>!prev||e.at>=prev.at?e:prev,undefined);
-    const identity=<span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>{a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span>{a.notes.trim()&&<span className="wb-note" title={a.notes}>备注：{a.notes}</span>}</span>;
+    const identity=<span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>{a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span>{a.tags.length>0&&<span className="wb-note wb-tags" title={a.tags.join('、')}>标签：{a.tags.join('、')}</span>}{a.notes.trim()&&<span className="wb-note" title={a.notes}>备注：{a.notes}</span>}</span>;
     const active=accountId===a.id;
     return <div key={a.id} ref={active?opened:undefined} className="wb-record">
       <div className="wb-item"><button type="button" className="wb-target wb-columns" aria-expanded={active} onClick={()=>focus(active?'':a.id)}>
@@ -391,7 +391,9 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
       }
       delete remaining[a.id];
     }
-    if(pending.length)reviewAccount(pending.length>1?'*':keyOf(pending[0]));else choose('accounts');
+    if(pending.length)reviewAccount(pending.length>1?'*':keyOf(pending[0]));else{
+      setPane('accounts');select({});ask(undefined);
+    }
   }
   const needsReview=account&&tasks.some(g=>g.email===keyOf(account));
   const accountDetails=account&&entry&&<div className="wb-profile">
@@ -479,7 +481,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
               disabled={!!candidate||sync.busy||!a.editVersion||!!conflict} checked={!!selection[a.id]} onChange={e=>{
                 const next={...selection};if(e.target.checked)next[a.id]=a.editVersion!;else delete next[a.id];select(next);
               }}/>
-            <span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>个人编号 {a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span>{a.notes.trim()&&<span className="wb-note" title={a.notes}>备注：{a.notes}</span>}</span>
+            <span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>个人编号 {a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span>{a.tags.length>0&&<span className="wb-note wb-tags" title={a.tags.join('、')}>标签：{a.tags.join('、')}</span>}{a.notes.trim()&&<span className="wb-note" title={a.notes}>备注：{a.notes}</span>}</span>
             <div className="wb-sync-actions">
               {conflict?<>
                 <span className="wb-status attention">编号 {a.number} 已被团队 {conflict.email} 占用</span>
@@ -515,7 +517,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         <Button kind="primary" disabled={sync.busy||stale||!selected.length||selectedConflicts.length>0} onClick={()=>void submit()}>{pending.length?ready.length?'同步并发起认领':'发起认领':'确认同步'}</Button>
       </>:account&&<><p>{account.email}　{confirm==='withdraw'?'将从所有设备的团队库中移除该账号。同步后，各设备恢复原有的本地账号和编号。已保存的副本和登录不会被撤销。':'将交由 '+name(target)+' 管理，沿用原团队编号和资料。'}</p>
         <Button kind="danger" disabled={sync.busy} onClick={async()=>{
-          if(await sync.run(confirm==='withdraw'?{op:'withdraw',account:account.id}:{op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}}))choose('accounts');
+          if(await sync.run(confirm==='withdraw'?{op:'withdraw',account:account.id}:{op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}})){setPane('accounts');select({});ask(undefined);}
         }}>{confirm==='withdraw'?'确认从团队移除':'确认移交'}</Button></>}
     </div></Modal>}
   </div>
