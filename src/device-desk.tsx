@@ -2,7 +2,7 @@ import {invoke} from '@tauri-apps/api/core';
 import {useEffect,useRef,useState} from 'react';
 import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search} from 'lucide-react';
 import {plans,formatDate,type SpaceEvent,type Account,type Machine,type DeviceState,type Unlocked} from './domain';
-import {Button,Modal} from './ui';
+import {Button,Modal,FingerprintPill} from './ui';
 import {MemberPass} from './member-pass';
 import {badgeNo} from './grades';
 import {OWNER_COLOR_PALETTE,defaultOwnerColor,hexToRgb,normalizeOwnerColor,rgbToHex,readOwnerColors} from './owner-colors';
@@ -357,7 +357,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     const r=space.accounts[a.id];
     const status=groups.get(keyOf(a))!.rows.length>1?'旧版重复':r.claim?.pending.length?'待认领':'';
     const last=events(a).reduce<SpaceEvent|undefined>((prev,e)=>!prev||e.at>=prev.at?e:prev,undefined);
-    const identity=<span className="wb-copy"><b>{a.email}</b><small>{a.number}</small></span>;
+    const identity=<span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>{a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span></span>;
     const active=accountId===a.id;
     return <div key={a.id} ref={active?opened:undefined} className="wb-record">
       <div className="wb-item"><button type="button" className="wb-target wb-columns" aria-expanded={active} onClick={()=>focus(active?'':a.id)}>

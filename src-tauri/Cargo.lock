@@ -19,6 +19,7 @@ dependencies = [
  "open",
  "png",
  "rand",
+ "regex",
  "reqwest",
  "rusqlite",
  "semver",

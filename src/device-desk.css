@@ -152,6 +152,8 @@
 .wb-copy{display:grid;gap:3px;flex:1;min-width:0;overflow-wrap:anywhere}
 .wb-copy b,.wb-group summary b,.wb-actions b,.wb-choice b{font-size:14px;line-height:1.5;font-weight:600;overflow-wrap:anywhere}
 .wb-target .wb-copy small,.wb-id{font-variant-numeric:tabular-nums;letter-spacing:.015em}
+.wb-id-line{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;min-width:0}
+.wb-id-line .pill{font-size:9.5px;line-height:1.3;padding:2px 5px;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .wb-cell{font-size:13px;line-height:1.55;overflow-wrap:anywhere;min-width:0}
 .wb-manager{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-weight:550}
 .wb-manager em,.wb-title em{font-size:11px;padding:2px 5px;line-height:1.3;font-weight:550;border-radius:5px;font-style:normal;white-space:nowrap}

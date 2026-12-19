@@ -51,6 +51,7 @@ impl Portable {
     fn local(a: &Account, device: Uuid, old: Option<&Self>) -> Self {
         let mut info = a.info.clone();
         info.tracked_quota = None;
+        info.team_fingerprint = a.fingerprint.clone();
         let mut reading = old
             .filter(|r| r.info.email.eq_ignore_ascii_case(&info.email))
             .and_then(|r| r.reading.clone());
@@ -84,15 +85,17 @@ impl Portable {
         }
     }
     fn materialize(&self) -> Account {
+        let mut info = self.info.clone();
+        let fingerprint = info.team_fingerprint.take();
         Account {
-            info: self.info.clone(),
+            info,
             password: self.password.clone(),
             totp: self.totp.clone(),
             link: None,
             owner: None,
             desktop: None,
             desktop_windows: vec![],
-            fingerprint: None,
+            fingerprint,
             fingerprint_history: Vec::new(),
         }
     }
@@ -100,6 +103,15 @@ impl Portable {
         self.password == other.password
             && self.totp == other.totp
             && serde_json::to_value(&self.info).ok() == serde_json::to_value(&other.info).ok()
+    }
+    fn same_core(&self, other: &Self) -> bool {
+        let mut mine = self.info.clone();
+        let mut theirs = other.info.clone();
+        mine.team_fingerprint = None;
+        theirs.team_fingerprint = None;
+        self.password == other.password
+            && self.totp == other.totp
+            && serde_json::to_value(&mine).ok() == serde_json::to_value(&theirs).ok()
     }
 }
 #[derive(Serialize, Deserialize, Clone)]
@@ -603,15 +615,15 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
     }
     for (id, mine) in local {
         let old = s.base.get(id);
-        let edited = old.is_none_or(|b| !b.same(mine));
+        let edited = old.is_none_or(|b| !b.same_core(mine));
         let Some(other) = remote.get(id) else {
             if old.is_none() {
                 out.insert(*id, mine.clone());
             }
             continue;
         };
-        let changed = old.is_none_or(|b| !b.same(other));
-        if edited && changed && !mine.same(other) {
+        let changed = old.is_none_or(|b| !b.same_core(other));
+        if edited && changed && !mine.same_core(other) {
             // Preserve concurrent edits in an independent, unlinked record.
             let mut copy = other.clone();
             copy.info.id = Uuid::new_v4();
@@ -619,6 +631,8 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
             out.insert(copy.info.id, copy);
         }
         let mut row = if edited { mine.clone() } else { other.clone() };
+        row.info.team_fingerprint =
+            latest_fingerprint(&mine.info.team_fingerprint, &other.info.team_fingerprint);
         if protected.contains(id) && !row.info.email.eq_ignore_ascii_case(&mine.info.email) {
             return Err(format!(
                 "{} 在本机有关联记录，请先核对两端的登录邮箱。",
@@ -662,6 +676,22 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
     Ok(out)
 }
 
+fn latest_fingerprint(
+    mine: &Option<crate::fingerprint::FingerprintRecord>,
+    other: &Option<crate::fingerprint::FingerprintRecord>,
+) -> Option<crate::fingerprint::FingerprintRecord> {
+    match (mine, other) {
+        (Some(a), Some(b)) => Some(if a.detected_at > b.detected_at {
+            a.clone()
+        } else {
+            b.clone()
+        }),
+        (Some(a), None) => Some(a.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    }
+}
+
 fn same_email(a: &Portable, b: &Portable) -> bool {
     a.info.email.trim().to_lowercase() == b.info.email.trim().to_lowercase()
 }
@@ -684,6 +714,8 @@ fn restore_profile(a: &mut Account, original: &Account) {
     a.info.tracked_quota = tracking;
     a.password = original.password.clone();
     a.totp = original.totp.clone();
+    a.fingerprint = original.fingerprint.clone();
+    a.fingerprint_history = original.fingerprint_history.clone();
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -914,12 +946,27 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
         if !r.same(before) {
             let tracked = a.info.tracked_quota.take();
             let same = a.info.email.eq_ignore_ascii_case(&r.info.email);
-            a.info = r.info.clone();
+            let incoming_fingerprint = r.info.team_fingerprint.clone();
+            let mut info = r.info.clone();
+            info.team_fingerprint = None;
+            a.info = info;
             if same {
                 a.info.tracked_quota = tracked;
             }
             a.password = r.password.clone();
             a.totp = r.totp.clone();
+            if a.fingerprint != incoming_fingerprint {
+                if let Some(previous) = a.fingerprint.take() {
+                    if a.fingerprint_history.last() != Some(&previous) {
+                        a.fingerprint_history.push(previous);
+                    }
+                }
+                a.fingerprint = incoming_fingerprint;
+                if a.fingerprint_history.len() > 50 {
+                    let excess = a.fingerprint_history.len() - 50;
+                    a.fingerprint_history.drain(0..excess);
+                }
+            }
             if !same || a.is_manually_unavailable() {
                 cancel.push(id)
             }
@@ -2061,6 +2108,57 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fingerprint(at: u64, prediction: &str) -> crate::fingerprint::FingerprintRecord {
+        crate::fingerprint::FingerprintRecord {
+            model: "gpt-6.3-astra".into(),
+            effort: "low".into(),
+            status: "ok".into(),
+            prediction: prediction.into(),
+            prediction_name: prediction.into(),
+            probability: Some(0.9),
+            used_outputs: 3,
+            decision: Some("model".into()),
+            reason: None,
+            results: Vec::new(),
+            detected_at: at,
+        }
+    }
+
+    #[test]
+    fn fingerprint_round_trips_in_team_wire_and_keeps_newest_copy() {
+        let mut accounts = crate::import::plan(
+            "sample@example.com----example----",
+            &[],
+            &crate::import::BatchOptions::default(),
+        )
+        .unwrap()
+        .0;
+        let older = fingerprint(10, "gpt-6.3-astra");
+        let newer = fingerprint(20, "gpt-5.6-luna");
+        accounts[0].fingerprint = Some(older.clone());
+        let portable = Portable::local(&accounts[0], Uuid::new_v4(), None);
+        assert_eq!(portable.info.team_fingerprint.as_ref(), Some(&older));
+        let wire = serde_json::to_value(&portable).unwrap();
+        // Older clients ignore unknown AccountInfo keys instead of failing.
+        assert_eq!(
+            wire.pointer("/info/teamFingerprint/prediction"),
+            Some(&json!("gpt-6.3-astra"))
+        );
+        let restored = portable.materialize();
+        assert_eq!(restored.fingerprint.as_ref(), Some(&older));
+        assert!(restored.info.team_fingerprint.is_none());
+        assert_eq!(
+            latest_fingerprint(&Some(older.clone()), &Some(newer.clone())),
+            Some(newer.clone())
+        );
+        assert_eq!(
+            latest_fingerprint(&Some(older.clone()), &None),
+            Some(older.clone())
+        );
+        assert_eq!(latest_fingerprint(&None, &Some(newer.clone())), Some(newer));
+    }
+
     #[test]
     fn only_a_matching_receipt_can_finish_an_interrupted_claim() {
         let id = Uuid::new_v4();

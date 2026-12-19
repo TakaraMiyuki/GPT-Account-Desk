@@ -17,6 +17,7 @@ mod health;
 mod import;
 mod inbox;
 mod login;
+mod mail;
 mod model;
 mod ownership;
 mod prices;
@@ -935,6 +936,22 @@ fn copy_credential(app: AppHandle, id: Uuid, kind: String) -> Result<(), String>
     copy_and_clear(app.clone(), &value)
 }
 
+#[tauri::command]
+fn copy_mail_code(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    code: String,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在账号簿主窗口复制验证码。".into());
+    }
+    let code = code.trim();
+    if code.is_empty() || code.len() > 12 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("验证码格式无效。".into());
+    }
+    copy_and_clear(app, &code)
+}
+
 fn copy_and_clear(app: AppHandle, value: &str) -> Result<(), String> {
     let state = app.state::<AppState>();
     let window = app.get_webview_window("main").ok_or("账号簿窗口已关闭。")?;
@@ -1557,6 +1574,7 @@ fn commit_refresh_results(
 fn main() {
     let app = tauri::Builder::default()
         .manage(updater::Updater::default())
+        .manage(rebind::PageJob::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let mut args = std::env::args_os();
@@ -1639,8 +1657,11 @@ fn main() {
             save_account,
             rebind::choose_rebind_file,
             rebind::open_chatgpt_page,
+            rebind::cancel_chatgpt_page,
             rebind::prepare_rebind,
             rebind::record_rebind,
+            mail::fetch_mailbox,
+            mail::check_rebind_mailbox,
             fingerprint::run_fingerprint_test,
             fingerprint::cancel_fingerprint_test,
             mark_accounts,
@@ -1651,6 +1672,7 @@ fn main() {
             reveal_password,
             read_totp,
             copy_credential,
+            copy_mail_code,
             copy_receipt_image,
             autostart::get_autostart,
             autostart::set_autostart,
