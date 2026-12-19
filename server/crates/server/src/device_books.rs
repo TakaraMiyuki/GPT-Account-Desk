@@ -9,6 +9,7 @@ use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 type Registry = BTreeMap<String, [String; 2]>;
+const IDLE_MANAGER: &str = "idle";
 #[derive(Default, serde::Serialize, Deserialize)]
 struct Claim {
     steward: Option<String>,
@@ -434,7 +435,11 @@ pub async fn handle(
                             || duplicate(old, prev)
                             || claims.get(prev).is_some_and(|c| {
                                 !c.pending.is_empty()
-                                    || c.steward.as_ref().is_some_and(|m| m != &device)
+                                    || c.steward
+                                        .as_ref()
+                                        .is_some_and(|m| {
+                                            m != &device && !(principal && m == IDLE_MANAGER)
+                                        })
                             })
                         {
                             return Err(ApiError::forbidden());
@@ -508,10 +513,18 @@ pub async fn handle(
                     }
                     let c = claims.entry(group.clone()).or_default();
                     let legacy = duplicate(old, &group);
-                    let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_devices WHERE book=? AND id=? AND (deadline IS NULL OR deadline>?))")
-                        .bind(&book).bind(&manager).bind(now).fetch_one(&mut *tx).await?;
+                    // Idle is a valid manager sentinel: the account belongs to no device.
+                    let idle = manager == IDLE_MANAGER;
+                    let active: bool = idle
+                        || sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_devices WHERE book=? AND id=? AND (deadline IS NULL OR deadline>?))")
+                            .bind(&book)
+                            .bind(&manager)
+                            .bind(now)
+                            .fetch_one(&mut *tx)
+                            .await?;
                     // A candidate may link to the existing steward, never assign a third party.
                     let retaining = manager != device
+                        && manager != IDLE_MANAGER
                         && receipt.is_some()
                         && c.pending.contains(&device)
                         && c.steward.as_ref() == Some(&manager);
@@ -596,7 +609,10 @@ pub async fn handle(
     claims.retain(|tag, c| {
         c.pending.retain(|id| active(id));
         c.approved.retain(|id| c.pending.contains(id));
-        if c.steward.as_deref().is_some_and(|id| !active(id)) {
+        if c.steward
+            .as_deref()
+            .is_some_and(|id| id != IDLE_MANAGER && !active(id))
+        {
             c.log(
                 now,
                 "return",
@@ -617,7 +633,7 @@ pub async fn handle(
     }
     tx.commit().await?;
     Ok(Json(
-        json!({"protocol":2,"deviceAccess":true,"devicePass":true,"deviceColor":true,"retainManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        json!({"protocol":2,"deviceAccess":true,"devicePass":true,"deviceColor":true,"retainManager":true,"idleManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }

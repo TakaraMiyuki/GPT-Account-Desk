@@ -190,8 +190,11 @@ struct Local {
     #[serde(default)]
     claims: Value,
     pending: BTreeMap<Uuid, (String, Reading)>,
+    #[serde(default, rename = "idleManager")]
+    idle_manager: bool,
 }
 type Registry = BTreeMap<Uuid, [String; 2]>;
+const IDLE_MANAGER: &str = "idle";
 const REMOVED: &str = "本机已被移除，已返回个人空间。";
 const LEFT: &str = "已断开团队空间，仅保留本机账号。";
 const EXPIRED: &str = "临时设备合同已到期，配对已清除，本地账号已保留。";
@@ -241,21 +244,27 @@ impl Local {
     fn group(&self, r: &Portable) -> String {
         self.tag("email/", &r.info.email)
     }
-    fn manager(&self, r: &Portable) -> Uuid {
-        self.claims[&self.group(r)]["steward"]
+    fn manager(&self, r: &Portable) -> String {
+        let steward = &self.claims[&self.group(r)]["steward"];
+        if steward.as_str() == Some(IDLE_MANAGER) {
+            return IDLE_MANAGER.to_owned();
+        }
+        steward
             .as_str()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<Uuid>().ok())
             .filter(|id| self.devices.iter().any(|d| d.id == *id))
             .or_else(|| self.devices.iter().find(|d| d.id == r.origin).map(|d| d.id))
             .or_else(|| self.devices.iter().find(|d| d.primary).map(|d| d.id))
             .unwrap_or(r.origin)
+            .to_string()
     }
     // The primary can administer the team index without changing the steward.
     // Email rebinding and local credential deletion still require the steward.
     fn index_allowed(&self, r: &Portable, unique: bool) -> bool {
         unique
             && self.end().is_none()
-            && ((self.primary && self.primary_account_control) || self.manager(r) == self.device)
+            && ((self.primary && self.primary_account_control)
+                || self.manager(r) == self.device.to_string())
             && self.claims[&self.group(r)]["pending"]
                 .as_array()
                 .is_none_or(Vec::is_empty)
@@ -287,7 +296,7 @@ impl Local {
     fn view(&self) -> Value {
         if self.parked.is_some() {
             let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"primary":false,"suspended":true,"color":d.color})).collect();
-            return json!({"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"accounts":{}});
+            return json!({"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"idleManager":self.idle_manager,"accounts":{}});
         }
         let devices: Vec<_> = self
             .devices
@@ -313,7 +322,7 @@ impl Local {
                 "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
-        json!({"protocol":self.protocol,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,
+        json!({"protocol":self.protocol,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
     fn update(&mut self, res: &Response) -> Result<()> {
@@ -334,6 +343,7 @@ impl Local {
         self.protocol = res.protocol;
         self.device_pass = res.device_pass;
         self.retain_manager = res.retain_manager;
+        self.idle_manager = res.idle_manager;
         self.primary_account_control = self.primary && res.primary_account_control;
         self.claims = res.claims.clone();
         self.intents.retain(|g, intent| {
@@ -367,6 +377,9 @@ fn store(vault: &Vault, path: &Path, local: &Local) -> Result<()> {
 pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
     let entry = &devices["accounts"][account.info.id.to_string()];
     let label = |id: &Value| {
+        if id == IDLE_MANAGER {
+            return json!("空闲");
+        }
         devices["devices"]
             .as_array()
             .and_then(|ds| ds.iter().find(|d| d["id"] == *id))
@@ -480,6 +493,8 @@ struct Response {
     device_access: bool,
     #[serde(default, rename = "deviceColor")]
     device_color: bool,
+    #[serde(default, rename = "idleManager")]
+    idle_manager: bool,
     registry: Option<Registry>,
     claims: Value,
     book: Uuid,
@@ -722,7 +737,7 @@ fn restore_profile(a: &mut Account, original: &Account) {
 pub struct Resolve {
     account: Uuid,
     source: Uuid,
-    manager: Uuid,
+    manager: String,
     version: i64,
 }
 fn resolve_rows(
@@ -737,7 +752,8 @@ fn resolve_rows(
     let group = s.group(current);
     if !s.shared(&keep)
         || action.version != s.version
-        || !s.devices.iter().any(|d| d.id == action.manager)
+        || !(action.manager == IDLE_MANAGER
+            || s.devices.iter().any(|d| d.id.to_string() == action.manager))
     {
         return Err(CHANGED.into());
     }
@@ -758,8 +774,13 @@ fn resolve_rows(
             .as_array()
             .is_some_and(|list| list.contains(&json!(s.device)))
     };
-    let retaining = s.retain_manager && s.claims[&group]["steward"] == json!(action.manager);
-    if applying && (!pending("pending") || (action.manager != s.device && !retaining)) {
+    let retaining = s.retain_manager
+        && action.manager != IDLE_MANAGER
+        && s.claims[&group]["steward"] == json!(action.manager);
+    if applying
+        && (!pending("pending")
+            || (action.manager != s.device.to_string() && !retaining))
+    {
         return Err(CHANGED.into());
     }
     if s.end().is_some() && (!applying || !pending("approved") || ids.len() != 1) {
@@ -767,7 +788,8 @@ fn resolve_rows(
     }
     if !applying
         && ids.len() == 1
-        && (!s.primary && s.manager(current) != s.device || action.source != keep)
+        && (!s.primary && s.manager(current) != s.device.to_string()
+            || action.source != keep)
     {
         return Err("仅管理设备或主设备可移交。".into());
     }
@@ -1040,9 +1062,11 @@ pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
         return Ok(());
     }
     let previous = &s.base[&a.info.id];
+    let manager = s.manager(previous);
+    let idle_primary = s.primary && s.primary_account_control && manager == IDLE_MANAGER;
     if !previous.info.email.eq_ignore_ascii_case(&a.info.email)
         && (!s.can_manage(a.info.id)
-            || s.manager(previous) != s.device
+            || (manager != s.device.to_string() && !idle_primary)
             || s.base
                 .values()
                 .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email)))
@@ -1054,7 +1078,10 @@ pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
 pub fn guard_number(v: &Vault, path: &Path, id: Uuid, number: Option<&str>) -> Result<()> {
     let state = load(v, path)?;
     if let Some(s) = &state {
-        if number.is_none() && s.shared(&id) && s.manager(&s.base[&id]) != s.device {
+        if number.is_none()
+            && s.shared(&id)
+            && s.manager(&s.base[&id]) != s.device.to_string()
+        {
             return Err("请在设备工作台从团队移除账号，保留各设备的本地记录。".into());
         }
         if s.shared(&id)
@@ -1792,6 +1819,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 parked: None,
                 device_access: res.device_access,
                 device_color: res.device_color,
+                idle_manager: res.idle_manager,
                 wire: BTreeMap::new(),
                 saved: BTreeMap::new(),
                 intents: BTreeMap::new(),
@@ -2200,6 +2228,7 @@ mod tests {
             parked: None,
             device_access: true,
             device_color: false,
+            idle_manager: false,
             wire: BTreeMap::new(),
             saved: BTreeMap::new(),
             intents: BTreeMap::new(),
@@ -2247,6 +2276,77 @@ mod tests {
         s.base.insert(Uuid::new_v4(), r);
         assert!(!s.can_manage(id));
         assert_eq!(s.view()["accounts"][id.to_string()]["canManage"], false);
+    }
+    #[test]
+    fn idle_manager_has_no_owner_and_stays_primary_managed() {
+        let mut s = test_local();
+        let other = Uuid::new_v4();
+        let (accounts, _) = crate::import::plan(
+            "idle@example.com----example----",
+            &[],
+            &crate::import::BatchOptions::default(),
+        )
+        .unwrap();
+        let id = accounts[0].info.id;
+        let r = Portable::local(&accounts[0], other, None);
+        let group = s.group(&r);
+        s.base.insert(id, r.clone());
+        s.idle_manager = true;
+        s.claims = json!({(group.clone()):{"steward":IDLE_MANAGER,"pending":[]}});
+        assert_eq!(s.manager(&r), IDLE_MANAGER);
+        assert!(!s.can_manage(id));
+        s.primary_account_control = true;
+        assert!(s.can_manage(id));
+        let view = s.view();
+        assert_eq!(view["idleManager"], true);
+        assert_eq!(view["accounts"][id.to_string()]["manager"], json!(IDLE_MANAGER));
+        assert_eq!(view["accounts"][id.to_string()]["canManage"], true);
+        let mut annotated = json!({});
+        annotate(&view, &accounts[0], &mut annotated);
+        assert_eq!(annotated["deviceName"], json!("空闲"));
+        assert_eq!(annotated["deleteLocked"], true);
+        s.primary = false;
+        assert!(!s.can_manage(id));
+        s.claims = json!({(group):{"steward":other,"pending":[]}});
+        assert_eq!(s.manager(&r), other.to_string());
+    }
+    #[test]
+    fn resolve_accepts_idle_for_primary_or_steward_and_rejects_others() {
+        let mut s = test_local();
+        s.version = 1;
+        let device = s.device;
+        let (accounts, _) = crate::import::plan(
+            "resolve-idle@example.com----example----",
+            &[],
+            &crate::import::BatchOptions::default(),
+        )
+        .unwrap();
+        let id = accounts[0].info.id;
+        let row = Portable::local(&accounts[0], device, None);
+        let group = s.group(&row);
+        s.claims = json!({(group.clone()):{"steward":device.to_string(),"pending":[]}});
+        s.base.insert(id, row.clone());
+        let mut remote = Rows::new();
+        remote.insert(id, row.clone());
+        let action = Resolve {
+            account: id,
+            source: id,
+            manager: IDLE_MANAGER.to_string(),
+            version: 1,
+        };
+        let mut merged = remote.clone();
+        let value = resolve_rows(&s, &remote, &mut merged, &action, None).unwrap();
+        assert_eq!(value["manager"], IDLE_MANAGER);
+        assert!(merged.contains_key(&id));
+        let other = Uuid::new_v4();
+        s.device = other;
+        s.primary = false;
+        let mut merged = remote.clone();
+        assert!(resolve_rows(&s, &remote, &mut merged, &action, None).is_err());
+        s.primary = true;
+        s.primary_account_control = true;
+        let mut merged = remote.clone();
+        assert!(resolve_rows(&s, &remote, &mut merged, &action, None).is_ok());
     }
     #[test]
     fn local_state_is_excluded_and_edits_do_not_clobber() {

@@ -1,11 +1,11 @@
 import {invoke} from '@tauri-apps/api/core';
 import {useEffect,useRef,useState} from 'react';
-import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search} from 'lucide-react';
+import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox} from 'lucide-react';
 import {plans,formatDate,type SpaceEvent,type Account,type Machine,type DeviceState,type Unlocked} from './domain';
 import {Button,Modal,FingerprintPill} from './ui';
 import {MemberPass} from './member-pass';
 import {badgeNo} from './grades';
-import {OWNER_COLOR_PALETTE,defaultOwnerColor,hexToRgb,normalizeOwnerColor,rgbToHex,readOwnerColors} from './owner-colors';
+import {OWNER_COLOR_PALETTE,IDLE_OWNER,defaultOwnerColor,hexToRgb,normalizeOwnerColor,rgbToHex,readOwnerColors} from './owner-colors';
 import './team-desk.css';
 import './device-desk.css';
 
@@ -190,7 +190,7 @@ function ClaimTask({group,space,book,sync,name,finished,expanded}:{expanded:bool
   const canRetain=!!(space.retainManager&&claim?.steward===entry.manager&&entry.manager!==me&&space.devices.some(d=>d.id===entry.manager));
   const [keep,setKeep]=useState(rows[0].id);
   const [source,choose]=useState('');
-  const [manager,assign]=useState(local?(canRetain?entry.manager:me):entry.manager);
+  const [manager,assign]=useState(local?(canRetain?entry.manager:me):(entry.manager===IDLE_OWNER?me:entry.manager));
   const other=claim?.pending.filter(id=>id!==me)??[];
   const canResolve=local?(!space.end||approved&&!legacy):legacy&&!space.end&&!applied;
   return <details className="wb-group" open={expanded||!!local||undefined}>
@@ -268,7 +268,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   },[pane,accountId,page,deviceId]);
   const devices=space.devices;
   const me=space.device;
-  const name=(id:string)=>devices.find(d=>d.id===id)?.name??'—';
+  const name=(id:string)=>id===IDLE_OWNER?'空闲':devices.find(d=>d.id===id)?.name??'—';
   // The same team number can have different local UUIDs and positions on each device.
   const team=book.accounts.filter(a=>space.accounts[a.id]).sort((a,b)=>teamOrder.compare(a.number,b.number)||a.number.localeCompare(b.number));
   const local=book.accounts.filter(a=>!space.accounts[a.id]);
@@ -283,7 +283,10 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const q=query.trim().toLowerCase();
   const matches=(a:Account)=>[a.email,a.number,...a.tags,a.notes,name(space.accounts[a.id]?.manager??me),name(space.accounts[a.id]?.origin??me)].join(' ').toLowerCase().includes(q);
   const device=devices.find(d=>d.id===deviceId);
+  const idleView=deviceId===IDLE_OWNER;
+  const idleGroups=new Set(team.filter(a=>space.accounts[a.id]?.manager===IDLE_OWNER).map(keyOf)).size;
   const related=(a:Account,kind:Relation)=>{
+    if(idleView)return space.accounts[a.id]?.manager===IDLE_OWNER;
     if(!device)return true;
     const r=space.accounts[a.id];
     const origin=r.origin===device.id,manager=r.manager===device.id,used=!!r.activity?.[device.id];
@@ -398,7 +401,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const needsReview=account&&tasks.some(g=>g.email===keyOf(account));
   const accountDetails=account&&entry&&<div className="wb-profile">
         <div className="wb-facts">{[['首次带入',entry.origin],['当前管理',entry.manager]].map(([label,id])=><div key={label}><small>{label}</small>
-          {devices.some(d=>d.id===id)?<Button kind="ghost" onClick={()=>inspect(id)}>{name(id)} <ChevronRight size={14}/></Button>:<b>—</b>}
+          {id===IDLE_OWNER?<Button kind="ghost" onClick={()=>inspect(IDLE_OWNER)}>空闲 <ChevronRight size={14}/></Button>:devices.some(d=>d.id===id)?<Button kind="ghost" onClick={()=>inspect(id)}>{name(id)} <ChevronRight size={14}/></Button>:<b>—</b>}
           {label==='首次带入'&&<small>{entry.claim?.introduced?formatDate(entry.claim.introduced,true):'带入时间未记录'}</small>}</div>)}
           <div><small>使用过的设备</small>{Object.keys(entry.activity??{}).length?Object.keys(entry.activity!).map(id=>devices.some(d=>d.id===id)?<Button kind="ghost" key={id} onClick={()=>inspect(id)}>{name(id)}</Button>:<b key={id}>—</b>):<b>尚无已归属请求</b>}</div>
         </div>
@@ -407,8 +410,8 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         {(entry.canManage||space.primary)&&!needsReview&&<div className="wb-actions wb-manage">
           {space.primary&&!entry.canManage&&entry.manager!==me&&!space.primaryAccountControl&&<small>请升级同步服务，主设备即可直接改号或移除团队账号。</small>}
           {entry.canManage&&<NumberEditor key={account.number} row={account} sync={sync} book={book}/>}
-          {devices.length>1&&<><select aria-label="移交管理设备" value={target} onChange={e=>assign(e.target.value)}><option value="">选择接管设备</option>{devices.filter(d=>d.id!==entry.manager).map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select>
-            <Button disabled={!target} onClick={()=>ask('transfer')}>移交管理</Button></>}
+          {(devices.length>1||space.idleManager||entry.manager===IDLE_OWNER)&&<><select aria-label="移交管理设备" value={target} onChange={e=>assign(e.target.value)}><option value="">{entry.manager===IDLE_OWNER?'选择归属设备':'选择接管设备或空闲'}</option>{devices.filter(d=>d.id!==entry.manager).map(d=><option key={d.id} value={d.id}>{d.name}</option>)}{entry.manager!==IDLE_OWNER&&<option value={IDLE_OWNER} disabled={!space.idleManager}>空闲{space.idleManager?' · 不属于任何设备':' · 需升级同步服务'}</option>}</select>
+            <Button disabled={!target} onClick={()=>ask('transfer')}>{target===IDLE_OWNER?'设为空闲':'移交管理'}</Button></>}
           {entry.canManage&&<Button kind="ghost" onClick={()=>ask('withdraw')}>从团队移除</Button>}</div>}
     </div>;
   const reviewing=tasks.find(g=>g.email===review);
@@ -430,9 +433,13 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         <div className="wb-directory"><h3>团队设备 <small>{devices.length}</small></h3>{pair}</div>
         {devices.length>5&&<input type="search" placeholder="查找设备或工牌" aria-label="查找设备" value={deviceQuery} onChange={e=>findDevice(e.target.value)}/>}
         <div className="wb-machines">
-          <button type="button" className="wb-machine" aria-pressed={!device} onClick={()=>inspect('')}>
+          <button type="button" className="wb-machine" aria-pressed={!device&&!idleView} onClick={()=>inspect('')}>
             <span className="wb-symbol"><Database size={18}/></span>
             <span className="wb-copy"><b>全部设备</b><small>{groups.size} 个团队账号</small></span>
+          </button>
+          <button type="button" className="wb-machine" aria-pressed={idleView} onClick={()=>inspect(IDLE_OWNER)}>
+            <span className="wb-symbol"><Inbox size={18}/></span>
+            <span className="wb-copy"><b>空闲归属</b><small>{idleGroups} 个账号 · 不属于任何设备</small></span>
           </button>
           {machines.map(d=><button className="wb-machine" key={d.id} type="button" aria-pressed={d.id===device?.id} title={d.name} onClick={()=>inspect(d.id)}>
             <span className="wb-symbol" data-online={online(d)}>{d.primary?<Monitor size={18}/>:<Laptop size={18}/>}</span>
@@ -456,12 +463,16 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
             <button key={kind} type="button" aria-pressed={kind===relation} onClick={()=>{setRelation(kind);search('')}}>{label} <b>{team.filter(a=>related(a,kind)).length}</b></button>)}
         </div>
       </section>}
+      {pane==='accounts'&&idleView&&<section className="wb-context" key={IDLE_OWNER}>
+        <div className="wb-title"><div className="wb-copy"><h2>空闲归属</h2><small>不属于任何设备的团队账号</small></div></div>
+        <p>空闲账号保留原团队编号和首次带入记录，不归属任何设备；由主设备统一管理，当前管理设备也可将账号释放为空闲。</p>
+      </section>}
 
       {pane==='sync'&&<div className="wb-actions wb-lead"><b>同步本地账号</b><Button kind="ghost" onClick={()=>choose('accounts')}>返回团队账号</Button></div>}
       <div className="wb-tools">
-        {pane==='accounts'&&!device&&<h3>团队账号</h3>}
+        {pane==='accounts'&&!device&&<h3>{idleView?'空闲账号':'团队账号'}</h3>}
         <label><Search size={16}/><input type="search" aria-label="工作台搜索" placeholder={pane==='sync'?'搜索本地邮箱或编号':'搜索邮箱、编号或设备'} value={query} onChange={e=>search(e.target.value)}/></label>
-        {pane==='accounts'&&(!device||device.id===me)&&<Button kind="primary" onClick={()=>choose('sync')}><CloudUpload size={16}/>同步本地账号</Button>}
+        {pane==='accounts'&&((!device&&!idleView)||device?.id===me)&&<Button kind="primary" onClick={()=>choose('sync')}><CloudUpload size={16}/>同步本地账号</Button>}
       </div>
       {pane==='accounts'&&total>0&&<><div className="wb-columns wb-head" aria-hidden="true"><span>账号 / 编号</span><span>首次带入</span><span>当前管理</span><span>最近动态</span></div>{visible(accounts).map(a=>row(a))}</>}
       {pane==='sync'&&<>
@@ -500,7 +511,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         })}
       </>}
       {!total&&<div className="wb-empty">{q?<Search/>:<Database/>}
-        <b>{q?'没有匹配的记录':pane==='sync'?'没有待同步的本地账号':device?'该设备暂无符合条件的账号':'暂无团队账号'}</b>
+        <b>{q?'没有匹配的记录':pane==='sync'?'没有待同步的本地账号':idleView?'空闲池暂无账号':device?'该设备暂无符合条件的账号':'暂无团队账号'}</b>
         {q&&<Button kind="ghost" onClick={()=>search('')}>清除搜索</Button>}
       </div>}
       {pages>1&&<div className="wb-pager"><small>{index*size+1} – {Math.min(total,(index+1)*size)} / {total}</small>
@@ -508,17 +519,17 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         <Button aria-label="下一页" disabled={index+1>=pages} onClick={()=>{focus('');setPage(index+1)}}><ChevronRight size={16}/></Button></div>}
     </section>
     </div>
-    {confirm&&<Modal title={confirm==='publish'?'核对同步清单':confirm==='withdraw'?'从团队移除账号':'移交管理'} close={()=>ask(undefined)} variant="wb-dialog"><div className="modal-body wb-form">
+    {confirm&&<Modal title={confirm==='publish'?'核对同步清单':confirm==='withdraw'?'从团队移除账号':target===IDLE_OWNER?'设为空闲归属':'移交管理'} close={()=>ask(undefined)} variant="wb-dialog"><div className="modal-body wb-form">
       {sync.error&&<div role="alert" className="device-alert">{sync.error}</div>}
       {confirm==='publish'?<>
         {!!ready.length&&<><p>以下账号资料、密码和二次验证密钥将加密同步到团队设备。</p><div className="wb-review">{ready.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
         {!!pending.length&&<><p>以下同名账号先发起认领，不上传本地资料，不生成新编号。{space.retainManager?'确认合并时可保留原管理设备。':''}</p><div className="wb-review">{pending.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
         {stale&&<p role="alert">选择后账号已变化，请重新选择。</p>}
         <Button kind="primary" disabled={sync.busy||stale||!selected.length||selectedConflicts.length>0} onClick={()=>void submit()}>{pending.length?ready.length?'同步并发起认领':'发起认领':'确认同步'}</Button>
-      </>:account&&<><p>{account.email}　{confirm==='withdraw'?'将从所有设备的团队库中移除该账号。同步后，各设备恢复原有的本地账号和编号。已保存的副本和登录不会被撤销。':'将交由 '+name(target)+' 管理，沿用原团队编号和资料。'}</p>
+      </>:account&&<><p>{account.email}　{confirm==='withdraw'?'将从所有设备的团队库中移除该账号。同步后，各设备恢复原有的本地账号和编号。已保存的副本和登录不会被撤销。':target===IDLE_OWNER?'将取消当前管理设备，设为「空闲」归属，沿用原团队编号和资料。空闲账号不属于任何设备，由主设备统一管理。':'将交由 '+name(target)+' 管理，沿用原团队编号和资料。'}</p>
         <Button kind="danger" disabled={sync.busy} onClick={async()=>{
           if(await sync.run(confirm==='withdraw'?{op:'withdraw',account:account.id}:{op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}})){setPane('accounts');select({});ask(undefined);}
-        }}>{confirm==='withdraw'?'确认从团队移除':'确认移交'}</Button></>}
+        }}>{confirm==='withdraw'?'确认从团队移除':target===IDLE_OWNER?'确认设为空闲':'确认移交'}</Button></>}
     </div></Modal>}
   </div>
 }

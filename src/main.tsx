@@ -34,6 +34,7 @@ import { DeviceDesk, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
 import {
+  IDLE_OWNER,
   normalizeOwnerColor,
   readOwnerColors,
   resolveOwnerColor,
@@ -494,7 +495,7 @@ function App() {
   const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}));
   const deviceLabels=new Map(current?.devices?.devices?.map(d=>[d.id,d.name]));
   const originOf=(row:Account)=>current?.devices?.accounts?.[row.id]?.manager ?? 'personal';
-  const labelOf=(row:Account)=>originOf(row)==='personal'?'本地':(deviceLabels.get(originOf(row)) ?? '—');
+  const labelOf=(row:Account)=>originOf(row)==='personal'?'本地':originOf(row)===IDLE_OWNER?'空闲':(deviceLabels.get(originOf(row)) ?? '—');
   for (const row of accounts) if(!deviceLabels.has(originOf(row)))deviceLabels.set(originOf(row),labelOf(row));
   const configuredOwners = (current?.devices?.devices ?? []).map(d => d.id);
   for (const row of accounts) {
@@ -714,7 +715,7 @@ function App() {
       })).filter(group => group.rows.length);
       return {
         key,
-        label: key === 'personal' ? '本地' : (deviceLabels.get(key) ?? '—'),
+        label: key === 'personal' ? '本地' : key === IDLE_OWNER ? '空闲' : (deviceLabels.get(key) ?? '—'),
         color,
         rows: ownerRows,
         plans: planGroups,

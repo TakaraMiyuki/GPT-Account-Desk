@@ -14,6 +14,8 @@ export const OWNER_COLOR_PALETTE = [
 ] as const;
 
 export const PERSONAL_OWNER_COLOR = '#64748b';
+export const IDLE_OWNER = 'idle';
+export const IDLE_OWNER_COLOR = '#0f766e';
 
 const STORAGE_KEY = 'accountdesk.ownerColors.v1';
 
@@ -77,6 +79,7 @@ export function saveOwnerColors(colors: OwnerColorMap): void {
 
 export function defaultOwnerColor(ownerId: string, ownerIds: string[]): string {
   if (ownerId === 'personal') return PERSONAL_OWNER_COLOR;
+  if (ownerId === IDLE_OWNER) return IDLE_OWNER_COLOR;
   const teamOwners = ownerIds.filter((id) => id !== 'personal');
   const index = teamOwners.indexOf(ownerId);
   return OWNER_COLOR_PALETTE[(index < 0 ? 0 : index) % OWNER_COLOR_PALETTE.length];

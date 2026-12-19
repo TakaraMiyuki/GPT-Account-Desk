@@ -194,6 +194,7 @@ export interface DeviceState {
   suspended?: boolean;
   deviceAccess?: boolean;
   deviceColor?: boolean;
+  idleManager?: boolean;
   protocol?:number;
   primaryAccountControl?:boolean;
   retainManager?:boolean;
