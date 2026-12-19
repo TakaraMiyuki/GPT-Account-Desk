@@ -16,10 +16,11 @@ import "./src/monitor.css";
 import "./src/night.css";
 import "./src/page-layout.css";
 const now=Math.floor(Date.now()/1000);
-const devices=['主机','办公笔记本','临时设备'].map((name,i)=>({id:'d'+i,name,primary:!i,badge:i+1,end:i===2?now+86400:null,seen:now,joined:now}));
+const devices=['主机','办公本','临时设备'].map((name,i)=>({id:'d'+i,name,primary:!i,badge:i+1,end:i===2?now+86400:null,seen:now,joined:now}));
 devices[2].performance={micros:345670000,priced:64,unpriced:1,
  days:[10248,30642,12650,28784,72616,17476,39900].map((tokens,i)=>({tokens,date:'2026-12-'+(11+i),micros:1500000,priced:1,unpriced:i===6?1:0}))};
 const local=devices[8-window.grade];
+devices[1].seen=now-600;
 const accounts=Array.from({length:grade===8?25:10},(_,i)=>({id:'a'+i,number:'GPT-'+String(i).padStart(3,'0'),email:(i<2?'atlas':'sample'+i)+'@example.com'}));
 const space={protocol:2,deviceAccess:true,devicePass:true,retainManager:true,enabled:true,primaryAccountControl:local.primary,primary:local.primary,devices,device:local.id,end:local.end,version:42,server:'https://sync.example.com',last:now,accounts:Object.fromEntries(accounts.map(({id},i)=>[id,{origin:'d'+i%3,manager:'d'+i%3,canManage:i>1&&(grade===8||grade===7&&i%3===1),claim:i<2?{steward:null,pending:window.grade===6?[]:['d2']}:null}]))};
 delete space.accounts.a3;
@@ -33,7 +34,7 @@ space.accounts.a2.canManage=grade!==6;
 space.accounts.a2.activity={d1:now-120};
 accounts.reverse();
 if(grade===6){
-  devices[1].name='办公笔记本 · '+'长设备名'.repeat(7);
+  devices[1].name='办公本 · '+'长设备名'.repeat(7);
   accounts.find(a=>a.id==='a4').email='long'.repeat(20)+'@example.com';
 }
 accounts.find(a=>a.id==='a3').editVersion='qa-version';
@@ -43,7 +44,7 @@ window.mockClaims=()=>{
   for(const id of ['a4','a5']){
     const candidate='private-'+id;
     accounts.push({...accounts.find(a=>a.id===id),id:candidate,number:'L-'+id});
-    Object.assign(space.accounts[id],{candidate,manager:'d0',claim:{steward:'d0',pending:[local.id]}});
+    Object.assign(space.accounts[id],{candidate,localClaim:true,manager:'d0',claim:{steward:'d0',pending:[]}});
   }
   space.accounts.a4.origin='removed';
   render();
@@ -56,6 +57,7 @@ const sync={busy:false,error:'',run:async action=>{
     space.version++;
     space.accounts[action.decision.account].claim.pending=[];
     delete space.accounts[action.decision.account].candidate;
+    delete space.accounts[action.decision.account].localClaim;
   }
   if(action.op==='pair')return {code:'qa-only',expires:now+300};
   if(action.op==='rename')local.name=action.name;
@@ -97,6 +99,11 @@ for(const grade of [8,7,6]){
  assert.deepEqual(await page.locator('.wb-modes button').allTextContents(),['设备工作台','服务器连接']);
  const machine=text=>page.locator('.wb-machine').filter({hasText:text});
  const all=()=>machine('全部设备').click();
+ const indicators=page.locator('.wb-machine .wb-connection');
+ assert.equal(await indicators.count(),3);
+ assert.equal(await indicators.first().getAttribute('aria-label'),'近期在线');
+ assert.match(await indicators.nth(1).getAttribute('aria-label'),/^离线/);
+ assert(await indicators.evaluateAll(nodes=>nodes.every(n=>n.offsetWidth===12 && n.offsetHeight===12 && !n.childElementCount)));
  if(grade===8){
    await btn('下一页').click();
    assert.equal(await page.locator('.wb-item').count(),12);
@@ -109,18 +116,27 @@ for(const grade of [8,7,6]){
  await shot('accounts');
  await page.getByRole('heading',{name:'同步管理',exact:true}).waitFor();
  assert.equal(await btn('配对新设备').count(),grade===8?1:0);
- await machine('办公笔记本').click();
+ await machine('办公本').click();
  assert.equal(await btn('管理权限').count(),grade===8?1:0);
  if(grade===8){
    await page.getByLabel('工作台搜索').fill('GPT-004');
    await btn('管理权限').click();
-   await page.getByRole('dialog').filter({hasText:'办公笔记本'}).waitFor();
+   await page.getByRole('dialog').filter({hasText:'办公本'}).waitFor();
    await btn('取消').click();
    assert.equal(await page.getByLabel('工作台搜索').inputValue(),'GPT-004');
    assert.equal(await page.locator('.wb-item').count(),1);
  }
  await machine('本机').click();
  await btn('本机资料').click();
+ const editName=page.getByLabel('设备名称',{exact:true});
+ for (const name of ['四个汉字','手机123456','ABCDEFGHIJKL','😀😀😀']) {
+   await editName.fill(name);
+   assert(await btn('保存名称').isEnabled());
+   assert.match(await page.locator('.wb-name-hint').innerText(),/^12 \/ 12/);
+   await editName.fill(name+'a');
+   assert(await btn('保存名称').isDisabled());
+   assert.match(await page.locator('.wb-name-hint').innerText(),/^13 \/ 12/);
+ }
  await btn('取消').click();
  await all();
  assert.equal(await page.locator('.wb-target small').first().innerText(),'GPT-000');
@@ -156,10 +172,11 @@ for(const grade of [8,7,6]){
    await page.getByRole('radio').last().check();
    await page.getByLabel('同步后的管理设备').selectOption('d1');
    await btn('确认合并').click();
-   assert.deepEqual(await call(),{op:'resolve',decision:{account:'a0',source:'a1',manager:'d1',version:42}});
+   assert.deepEqual(await call(),{op:'resolve',decision:{account:'a0',candidate:undefined,source:'a1',manager:'d1',version:42}});
  }
  await machine('临时设备').click();
  await shot('devices');
+ await page.locator('.wb-fleet').screenshot({path:dir+'/'+grade+'-presence.png'});
  await page.locator('.wb-recent summary').click();
  await page.getByText('活动时间线',{exact:true}).waitFor();await shot('profile');
  await page.locator('.wb-recent summary').click();
@@ -180,7 +197,7 @@ for(const grade of [8,7,6]){
  if(grade===8){
    await btn('权限与续约').click();await btn('续期 7 天').click();await shot('extend');await btn('保存权限').click();
    assert.equal((await call()).id,'d2');assert((await call()).end>Date.now()/1000+7*86400);
-   await machine('办公笔记本').click();
+   await machine('办公本').click();
    await btn('管理权限').click();await btn('移除设备').click();await btn('确认移除').click();
    assert.deepEqual(await call(),{op:'remove',id:'d1'});
    await btn('配对新设备').click();await page.getByRole('dialog').getByRole('button',{name:/K8 主设备/}).click();await btn('生成配对码').click();
@@ -212,7 +229,7 @@ for(const grade of [8,7,6]){
    assert(await tasks.first().getByRole('radio').last().isChecked());
    assert.equal(await tasks.getByLabel('同步后的管理设备').inputValue(),'d0');
    await tasks.last().getByRole('button',{name:'确认合并'}).click();
-   assert.deepEqual((await call()).decision,{account:'a5',manager:'d0',source:'private-a5',version:43});
+   assert.deepEqual((await call()).decision,{account:'a5',candidate:'private-a5',manager:'d0',source:'private-a5',version:43});
  }
  await page.evaluate(()=>window.openBadges());
  await page.getByRole('heading',{name:'成员工牌',exact:true}).waitFor();

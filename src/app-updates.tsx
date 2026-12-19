@@ -6,7 +6,11 @@ import { Button, Modal } from './ui';
 
 type UpdateInfo = {currentVersion: string; available: {version: string; notes: string; canInstall: boolean} | null};
 const checkInterval = 4 * 60 * 60 * 1000;
-const dismissedUpdateKey = 'account-desk.dismissed-update';
+const dismissedUpdateKey = 'account-desk.update-reminder-v2';
+type Dismissal = {version:string; until:number|null};
+export function updateHidden(entry:Dismissal|undefined,version:string,now:number) {
+  return entry?.version === version && (entry.until===null || entry.until>now);
+}
 const errorText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
 
 export function useAppUpdates(enabled: boolean) {
@@ -14,8 +18,8 @@ export function useAppUpdates(enabled: boolean) {
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState('');
-  const [dismissed, setDismissed] = useState(() => {
-    try { return localStorage.getItem(dismissedUpdateKey); } catch { return null; }
+  const [dismissed, setDismissed] = useState<Dismissal|undefined>(() => {
+    try { return JSON.parse(localStorage.getItem(dismissedUpdateKey) ?? 'null') ?? undefined; } catch { return undefined; }
   });
   const operation = useRef(false);
   const check = useCallback(async () => {
@@ -55,12 +59,12 @@ export function useAppUpdates(enabled: boolean) {
     }
   };
   const openReleasePage = () => void invoke('open_update_page', {version:info?.available?.version??null}).catch(reason => setError(errorText(reason)));
-  const reminder = enabled && info?.available?.version !== dismissed ? info?.available : null;
-  const dismissReminder = () => {
+  const reminder = enabled && info?.available && !updateHidden(dismissed,info.available.version,Date.now()) ? info?.available : null;
+  const dismissReminder = (skip=false) => {
     if (!info?.available) return;
-    const next = info.available.version;
+    const next = {version:info.available.version,until:skip ? null : Date.now()+24*60*60*1000};
     setDismissed(next);
-    try { localStorage.setItem(dismissedUpdateKey, next); } catch {}
+    try { localStorage.setItem(dismissedUpdateKey, JSON.stringify(next)); } catch {}
   };
   return {info, checking, installing, error, check, install, openReleasePage, reminder, dismissReminder};
 }
@@ -68,12 +72,13 @@ export function useAppUpdates(enabled: boolean) {
 export function UpdateReminder({update, view}: {update: ReturnType<typeof useAppUpdates>; view: () => void}) {
   const release = update.reminder;
   if (!release) return null;
-  return <Modal title={`发现新版本 v${release.version}`} close={update.dismissReminder}>
+  return <Modal title={`发现新版本 v${release.version}`} close={()=>update.dismissReminder()}>
     <div className="modal-body small-modal-body">
       <p>当前版本 v{update.info?.currentVersion ?? version}。可以查看版本说明并选择何时更新。</p>
     </div>
     <div className="modal-footer">
-      <Button onClick={update.dismissReminder} autoFocus>稍后再说</Button>
+      <Button onClick={()=>update.dismissReminder(true)}>跳过此版本</Button>
+      <Button onClick={()=>update.dismissReminder()} title="24 小时后再次提醒" autoFocus>稍后再说</Button>
       <Button kind="primary" onClick={() => { update.dismissReminder(); view(); }}>查看更新</Button>
     </div>
   </Modal>;

@@ -128,7 +128,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     console.error('ERROR codex_login::auth::manager: Failed to refresh token status=401 Unauthorized');
     return;
   }
-  if (method === 'account/read') result = {account: {type:'chatgpt',email:scenario.email,planType:scenario.manualPlan},userId:'user_fixture_'+scenario.index};
+  if (method === 'account/read') result = {account: {type:'chatgpt',email:scenario.email,planType:scenario.manualPlan},userId:(scenario.email.startsWith('second-')?'user_second_':'user_fixture_')+scenario.index};
   if (method === 'account/usage/read') {
     if (scenario.index === 3 || fs.existsSync('simulate-offline')) {
       console.log(JSON.stringify({id,error:{code:-32000,message:'Response unavailable'}}));
@@ -945,7 +945,9 @@ if (mode === 'compact') {
   for (let i=0; i<count && await number.textContent()!=='GPT-001'; i++) await button('下一张账号卡').click();
   await panel.getByText('atlas@example.com',{exact:true}).waitFor();
   await panel.getByText('本机登录',{exact:true}).waitFor();
-  await panel.getByText('68%',{exact:true}).waitFor();
+  // Pro uses the weekly window in the compact dashboard.
+  await panel.getByText('7d',{exact:true}).waitFor();
+  await panel.getByText('47%',{exact:true}).waitFor();
   checkTopmost(true);
   const first = await panel.locator('.compact-identity strong').textContent();
   await button('下一张账号卡').click();
@@ -958,7 +960,7 @@ if (mode === 'compact') {
   for (const directory of await readdir(profiles)) {
     const path = join(profiles,directory,'fixture.json');
     const fixture = JSON.parse(await readFile(path,'utf8'));
-    if (fixture.email === 'atlas@example.com') await writeFile(path,JSON.stringify({...fixture,short:59}));
+    if (fixture.email === 'atlas@example.com') await writeFile(path,JSON.stringify({...fixture,week:59}));
   }
   await button('刷新当前账号额度').click();
   await panel.getByText('41%',{exact:true}).waitFor();
@@ -1699,13 +1701,21 @@ if (mode === 'empty' || mode === 'store') {
   assert.equal(await logs.count(),3);
   assert.equal(await logs.filter({hasText:'未归属'}).count(),3);
   await button('日志设置').first().click();
+  const historyDisabled=()=>page.evaluate(async()=>{
+    const invoke=window.__TAURI_INTERNALS__.invoke;
+    const {vaultGeneration:generation}=await invoke('snapshot');
+    return (await invoke('read_history',{generation,includeLogs:true})).warnings.some(w=>w.includes('默认 Codex 日志已停用'));
+  });
   await page.getByRole('button',{name:/移除日志来源/}).click();
   await button('完成').click();
   await page.getByText(/已扫描 0 个会话日志/).waitFor();
   assert.equal(await logs.count(),3);
   assert.equal(await card('Token 消耗').textContent(),'3,740');
+  assert(await historyDisabled());
   await button('接入默认 Codex 日志').click();
   await page.getByText(/已扫描 3 个会话日志/).waitFor();
+  assert.equal(await historyDisabled(),false);
+  console.log('PASS: reconnecting default logs also re-enables history');
   assert.equal(await card('Token 消耗').textContent(),'3,740');
   await button('全部').click();
   await card('Token 消耗').filter({hasText:'4,400,003,840'}).waitFor();
@@ -2144,6 +2154,30 @@ assert(await connectionSection.getByRole('button',{name:'连接 Codex',exact:tru
 await button('关闭').click();
 await changeLocalLogin(atlasLogin,'GPT-001');
 await atlasRow.locator('.avatar.plan-pro200').waitFor();
+await button('查看 GPT-001 详情').click();
+await dialog.getByText('本机登录中',{exact:true}).waitFor();
+const refreshLocal=dialog.getByRole('button',{name:'刷新本机额度',exact:true});
+const differentQuota=structuredClone(atlasLogin);
+differentQuota.limits.primary.usedPercent=37;
+await writeFile(localLoginFile,JSON.stringify(differentQuota));
+await refreshLocal.click();
+await localStatus.getByText('GPT-001',{exact:true}).waitFor();
+assert.equal((await atlasState()).observed.quota.windows[0].usedPercent,37);
+// If Codex changed accounts between render and click, do not refresh either row.
+await writeFile(localLoginFile,JSON.stringify({...atlasLogin,email:'lumen@example.com',userId:'user_fixture_1'}));
+await refreshLocal.click();
+await localStatus.getByText('登录已变化，请重新检测',{exact:true}).waitFor();
+assert.equal((await atlasState()).observed.quota.windows[0].usedPercent,37);
+assert.equal(await refreshLocal.count(),0);
+await button('关闭').click();
+await changeLocalLogin(null,'未登录 ChatGPT');
+await button('查看 GPT-001 详情').click();
+await dialog.locator('.connection-panel').getByText('未连接',{exact:true}).waitFor();
+assert.equal(await dialog.getByRole('button',{name:'刷新本机额度'}).count(),0);
+assert((await atlasState()).observed?.onlineVerifiedAt);
+await button('关闭').click();
+await changeLocalLogin(atlasLogin,'GPT-001');
+console.log('PASS: desktop-only manual refresh, sign-out clears connection, historical quota retained');
 console.log('PASS: freeze reminders require manual release, CLI stays disconnected and the verified plan persists');
 await button('使用价值').click();
 await atlasRank.waitFor();
@@ -2727,6 +2761,7 @@ await changeLocalLogin({email:'haven@example.com',userId:'user_haven',limits:{pl
 const manualDesktop = await page.evaluate(async () =>
   (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.email==='haven@example.com'));
 assert(!manualDesktop.linkProfile);
+assert.equal(manualDesktop.plan,'plus');
 assert.equal(manualDesktop.observed?.quota?.windows[0].usedPercent,17);
 assert.equal(await localStarts(),beforeIdle+'x');
 console.log('PASS: no idle desktop detection and manual quota without a linked profile');
@@ -2801,5 +2836,17 @@ for (let i=0; i<50 && batchError==='已有 Codex 操作，请稍候。'; i++) {
 assert.equal(batchError,null);
 assert.equal(await readFile(join(deniedDir,'rejected-checks.txt'),'utf8'),'x');
 console.log('PASS: locking during a slow batch preserves earlier 401 and blocks retry');
+const archivedId=original.find(r=>r.email==='atlas@example.com').id;
+await page.evaluate(id=>window.__TAURI_INTERNALS__.invoke('remove_account',{id}),archivedId);
+await button('锁定账号库').click();
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await button('用量统计').click();
+await button('全部').click();
+const historicalLabel='历史账号 · '+archivedId.slice(0,8);
+await page.getByLabel('筛选账号').selectOption({label:historicalLabel});
+await logs.filter({hasText:historicalLabel}).first().waitFor();
+assert.equal(await logs.filter({hasText:'未归属'}).count(),0);
+console.log('PASS: deleted account history has its own selectable group');
 console.log('PASS: account receipts, plan-linked contour avatars, Codex status, review, filters, quick import, overdue days, quota, usage and prices');
 await browser.close();

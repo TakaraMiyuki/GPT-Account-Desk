@@ -240,7 +240,9 @@ pub fn label_history(
         return Err(LOCKED.into());
     }
     let vault = inner.vault()?;
-    if vault.book.default_usage_disabled && !matches!(target, HistoryTarget::Previous(_)) {
+    if !crate::usage_commands::default_logs_enabled(&vault.book)
+        && !matches!(target, HistoryTarget::Previous(_))
+    {
         return Err("默认 Codex 日志已停用。".into());
     }
     Journal::update(vault, &state.path, |j| {
@@ -290,7 +292,7 @@ pub async fn read_history(
             }
             let book = &inner.vault()?.book;
             Ok((
-                !book.default_usage_disabled,
+                crate::usage_commands::default_logs_enabled(book),
                 scan::Owners::new(&book.accounts),
             ))
         };
@@ -313,7 +315,7 @@ pub async fn read_history(
             return Err(LOCKED.into());
         }
         let vault = inner.vault()?;
-        if enabled == vault.book.default_usage_disabled
+        if enabled != crate::usage_commands::default_logs_enabled(&vault.book)
             || owners != scan::Owners::new(&vault.book.accounts)
         {
             return Err("账号信息已变化，请重新读取".into());

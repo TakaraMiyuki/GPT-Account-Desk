@@ -1503,6 +1503,20 @@ async fn independent_primaries_and_reversible_guest_suspension() {
     assert_eq!(req("1", pair("2", true, None)).await.unwrap().status(), 200);
     let b: Value = req("2", join("2")).await.unwrap().json().await.unwrap();
     assert_eq!(b["primary"], true);
+    let retried: Value = req("2", join("2")).await.unwrap().json().await.unwrap();
+    assert_eq!(retried["device"], b["device"]);
+    assert_eq!(retried["wrapped"], b["wrapped"]);
+    assert!(!req("3", join("2")).await.unwrap().status().is_success());
+    let created: Value = req(
+        "1",
+        json!({"op":"create","name":"one","setup":"a".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(created["device"], a["device"]);
     for op in ["remove", "access", "suspend"] {
         let mut action = json!({"op":op,"id":a["device"]});
         if op == "suspend" {
@@ -1562,8 +1576,119 @@ async fn independent_primaries_and_reversible_guest_suspension() {
     let restored: Value = req("3", sync).await.unwrap().json().await.unwrap();
     assert_eq!(restored["device"], c["device"]);
     assert_eq!(restored["devices"].as_array().unwrap().len(), 4);
-    assert_eq!(req("2", json!({"op":"leave"})).await.unwrap().status(), 200);
+    for _ in 0..2 {
+        assert_eq!(req("2", json!({"op":"leave"})).await.unwrap().status(), 200);
+    }
     assert_eq!(req("1", json!({"op":"leave"})).await.unwrap().status(), 403);
+}
+
+#[tokio::test]
+async fn local_claim_commits_once_and_keeps_temporary_approvals() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let req = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let a: Value = req(
+        "1",
+        json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(a["directClaim"], true);
+    let mut joined = vec![];
+    for key in ["2", "3"] {
+        let ticket = key.repeat(64);
+        req(
+            "1",
+            json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)}),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        let peer: Value = req(key, json!({"op":"join","ticket":ticket,"name":key}))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        joined.push(peer["device"].clone());
+    }
+    let end = account_desk_protocol::now_seconds() + 900;
+    req("1", json!({"op":"access","id":joined[1],"end":end}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let group = "b".repeat(64);
+    let mut sync = json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":{(id.clone()):["a".repeat(64),group]}});
+    req("1", sync.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    sync["version"] = json!(1);
+    sync["resolve"] = json!({"group":group,"keep":id,"manager":joined[1],"direct":true,"receipt":uuid::Uuid::new_v4().to_string()});
+    assert_eq!(req("3", sync.clone()).await.unwrap().status(), 403);
+    assert_eq!(req("2", sync.clone()).await.unwrap().status(), 403);
+    req("3", json!({"op":"claim","group":group}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    req(
+        "1",
+        json!({"op":"review","group":group,"id":joined[1],"approve":true}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    sync["resolve"]["manager"] = joined[0].clone();
+    let result: Value = req("2", sync.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let claim = &result["claims"][&group];
+    assert_eq!(claim["steward"], joined[0]);
+    assert_eq!(claim["pending"], json!([joined[1]]));
+    assert_eq!(claim["approved"], json!([joined[1]]));
+    let history = claim["history"].as_array().unwrap();
+    assert!(!history
+        .iter()
+        .any(|e| e["actor"] == joined[0] && e["kind"] == "request"));
+    assert_eq!(
+        history.last().unwrap()["receipt"],
+        sync["resolve"]["receipt"]
+    );
+    assert_eq!(req("2", sync.clone()).await.unwrap().status(), 409);
+    sync["version"] = result["version"].clone();
+    sync["resolve"]["manager"] = a["device"].clone();
+    sync["resolve"]["receipt"] = json!(uuid::Uuid::new_v4().to_string());
+    let reclaimed: Value = req("1", sync)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reclaimed["claims"][&group]["steward"], a["device"]);
 }
 
 #[tokio::test]
@@ -1588,6 +1713,22 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
         .unwrap();
     assert_eq!(a["primary"], true);
     assert_eq!(request("2", create).await.unwrap().status(), 409);
+    for name in ["四个汉字", "😀😀😀", "123456789012", "工作站ABC"] {
+        assert_eq!(
+            request("1", json!({"op":"rename","name":name}))
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            request("1", json!({"op":"rename","name":format!("{name}x")}))
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
     let offer = json!({"op":"pair","ticket":"e".repeat(64),"wrapped":"A".repeat(96)});
     assert_eq!(request("1", offer.clone()).await.unwrap().status(), 200);
     let join = json!({"op":"join","name":"Notebook","ticket":"e".repeat(64)});
@@ -1836,7 +1977,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 13);
+            assert_eq!(body["databaseVersion"], 15);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }

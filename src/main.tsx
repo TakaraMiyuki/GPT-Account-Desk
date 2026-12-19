@@ -389,6 +389,19 @@ function App() {
   const tags = Array.from(new Set([...accounts.flatMap(row => row.tags), ...(savedFilters[filterPage].tags ?? []).filter(Boolean)]))
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
+  const manualRefreshing = refreshing || (!totalLinked && localLogin.checking);
+  const manualDisabled = (!totalLinked && !localLogin.accountId) || !!busy || manualRefreshing;
+  function refreshManual() {
+    if (!totalLinked && localLogin.accountId) localLogin.refresh(localLogin.accountId);
+    else void refresh();
+  }
+
+  function refreshOne(id:string) {
+    if (localLogin.accountId === id && !accounts.find(a=>a.id===id)?.linkProfile) {
+      localLogin.refresh(id);
+    } else if (installReady) void refresh([id]);
+  }
+
   async function refresh(ids?: string[], automatic = false) {
     if (!installReady) {
       if (!automatic) setNotice({text: '请先在设置中选择 Codex CLI。', error: true});
@@ -745,7 +758,7 @@ function App() {
   </div>;
   const restoreModal = confirmation === 'restore' && <Modal title="恢复加密备份" close={() => { setConfirmation(null); setBackupPassword(''); }}>
     <form onSubmit={restore}>
-      <div className="modal-body small-modal-body"><p>{current ? '账号资料和设置会按备份恢复。消费账本按请求合并去重，保留本机已有记录。旧版备份不影响本机账本。请输入备份主密码。' : '输入备份创建时使用的主密码，然后选择备份文件。'}</p>
+      <div className="modal-body small-modal-body">{current?.devices?.enabled && <p>已配对设备只恢复个人记录，保留当前团队账号和配对关系。</p>}<p>{current ? '账号资料和设置会按备份恢复。消费账本按请求合并去重，保留本机已有记录。旧版备份不影响本机账本。请输入备份主密码。' : '输入备份创建时使用的主密码，然后选择备份文件。'}</p>
         <label className="field"><span>备份主密码</span><input autoFocus type="password" required maxLength={1024} autoComplete="off"
           value={backupPassword} onChange={event => setBackupPassword(event.target.value)}/></label>
       </div><div className="modal-footer"><Button onClick={() => { setConfirmation(null); setBackupPassword(''); }}>取消</Button><Button type="submit" kind="primary">选择备份文件</Button></div>
@@ -758,7 +771,7 @@ function App() {
   if (!book) return <>{frame}<p className="loading" role="status">{gateError || '正在打开账号簿…'}</p></>;
   if (compact) return <LocalAccount.Provider value={localLogin.accountId}>
     <CompactPass accounts={accounts} now={quotaNow} selectedId={passId} select={setPassId}
-      locked={!current} refreshing={refreshing} refresh={installReady && !busy ? id=>void refresh([id]) : undefined} expand={() => void changeMode(false)} error={notice?.error ? notice.text : undefined}/>
+      locked={!current} refreshing={refreshing || localLogin.checking} refresh={!busy ? refreshOne : undefined} cliReady={installReady} expand={() => void changeMode(false)} error={notice?.error ? notice.text : undefined}/>
   </LocalAccount.Provider>;
   if (!current) return <NoticeContext.Provider value={alert}>{frame}<Gate key={book.phase} create={book.phase === 'new'} working={!!busy} error={gateError} onUnlock={unlock}
     trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}
@@ -820,10 +833,10 @@ function App() {
         {page === 'review' && <ReviewDesk rows={displayRows} candidates={matchingRows} lane={lane}
           change={next => {setLane(next); setSelected(new Set());}} open={setActiveId}/>}
         {page === 'health' ? <Suspense fallback={<p>正在载入历史记录…</p>}><HistoryView key={current.vaultGeneration} accounts={accounts} generation={current.vaultGeneration}/></Suspense>
-        : page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={refreshing}
-          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} onOpen={setActiveId}/>
-        : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={refreshing} feed={priceFeed}
-          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
+        : page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={manualRefreshing}
+          refreshDisabled={manualDisabled} onRefresh={refreshManual} onOpen={setActiveId}/>
+        : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={manualRefreshing} feed={priceFeed}
+          refreshDisabled={manualDisabled} onRefresh={refreshManual} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
         : page === 'usage' ? <UsageView book={current} busy={busy} cache={usageCache.reports} connected={!!usageKey}
           addSource={(account, useDefault) => run<Snapshot | null>('add-usage-source', () => invoke('add_usage_source', {account, useDefault}), result => {
             if (result) applySnapshot(result);
@@ -852,8 +865,8 @@ function App() {
           <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{headingCount}</span></h2>
             {page === 'accounts' && <p>{report ? <>{report.summary}<button type="button" className="report-link" onClick={()=>{setNotice(null);setShowReport(true);}}>查看结果<ChevronRight size={13}/></button></>
               : refreshing ? '正在逐个核对托管 Codex 的额度…' : '拖动把手可在同套餐内排序，筛选外的账号保持原位。'}</p>}</div>
-            <Button onClick={() => refresh()} disabled={!totalLinked || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
-              {refreshing ? '检查中…' : '刷新 Codex'}</Button></header>
+            <Button onClick={refreshManual} disabled={manualDisabled}><RefreshCw size={16} className={manualRefreshing ? 'spin' : ''}/>
+              {manualRefreshing ? '检查中…' : '刷新 Codex'}</Button></header>
           <div className="toolbar account-toolbar">
             {page === 'accounts' && <div className="view-switch" role="group" aria-label="账号布局">
               <button type="button" aria-label="卡片视图" title="卡片视图" aria-pressed={cardView} onClick={() => setCardView(true)}><PanelsTopLeft size={16}/></button>
@@ -948,7 +961,10 @@ function App() {
       <strong>{accounts.find(row=>row.id===drag.from)?.number}</strong></div>}
     {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
       ledger={ledger} connected={!!usageKey}/>}
-    {active && editing === null && !confirmation && <Detail key={active.id} account={active} autoRefresh={refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
+    {active && editing === null && !confirmation && <Detail key={active.id} account={active} syncBusy={deviceSync.busy} syncError={deviceSync.error} acceptEmail={()=>{
+        if(active.pendingEmail && current.devices && active.editVersion)
+          void deviceSync.run({op:'acceptEmail',account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
+      }} autoRefresh={refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
       remove={() => setConfirmation('remove')} rebind={() => setConfirmation('rebind')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}
@@ -958,7 +974,7 @@ function App() {
       privateWindow={privateWindow} setPrivateWindow={setPrivateWindow}
       loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
-      refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
+      refresh={() => refreshOne(active.id)} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing || localLogin.checking} codexReady={installReady} quotaNow={quotaNow}
       />}
     {showReminders && <Modal title="冻结到期提醒" close={()=>setShowReminders(false)} variant="freeze-dialog">
       <div className="modal-body">

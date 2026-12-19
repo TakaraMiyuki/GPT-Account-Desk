@@ -1,4 +1,4 @@
-import { activeObservation, isManuallyUnavailable, planGroup, planOrder, plans, subscriptionLifetime, hasDashboardShortWindow, type Account, type Plan, type QuotaSample } from './domain';
+import { displayObservation, isManuallyUnavailable, planGroup, planOrder, plans, subscriptionLifetime, hasDashboardShortWindow, type Account, type Plan, type QuotaSample } from './domain';
 
 const hour = 3600;
 const day = 24 * hour;
@@ -14,7 +14,7 @@ function usableShortQuota(shortRemaining: number, weeklyRemaining: number) {
 }
 
 function currentQuota(account: Account, now: number, dual:boolean) {
-  const observation = activeObservation(account);
+  const observation = displayObservation(account,now);
   const quota = observation?.quota;
   const at = observation?.onlineVerifiedAt;
   if (!at || !quota || observation?.state !== 'connected' || observation.identityUnverified ||

@@ -38,6 +38,8 @@ pub struct Resolution {
     keep: String,
     manager: String,
     receipt: Option<String>,
+    #[serde(default)]
+    direct: bool,
 }
 fn contains(reg: &Registry, tag: &str) -> bool {
     reg.values().any(|p| p[1] == tag)
@@ -111,8 +113,10 @@ pub enum Request {
 
 fn label(name: &str) -> Result<&str, ApiError> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
-        return Err(ApiError::bad_request("请输入 1 至 40 个字符的设备名。"));
+    if name.is_empty() || name.len() > 12 || name.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(
+            "设备名称须为 1 至 12 个 UTF-8 字节。",
+        ));
     }
     Ok(name)
 }
@@ -145,9 +149,42 @@ pub async fn handle(
             .bind(&digest)
             .fetch_optional(&mut *tx)
             .await?;
+    if matches!(&action, Request::Join { .. } | Request::Leave) {
+        sqlx::query("DELETE FROM book_join_receipts WHERE expires<=?")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM book_leave_receipts WHERE expires<=?")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if current.is_none()
+        && matches!(&action, Request::Leave)
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM book_leave_receipts WHERE auth=? AND expires>?)",
+        )
+        .bind(&digest)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        tx.commit().await?;
+        return Ok(Json(json!({"left":true})));
+    }
     let mut wrapped = None::<String>;
     let mut known = -1;
     let (device, book, principal) = if let Some(device) = current {
+        if let Request::Join { ticket, .. } = &action {
+            wrapped = sqlx::query_scalar(
+                "SELECT wrapped FROM book_join_receipts WHERE device=? AND ticket=? AND expires>?",
+            )
+            .bind(&device.0)
+            .bind(hash_token(&state.pepper, ticket))
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
         device
     } else {
         if !state.rate_limit.allow("device-enrollment") {
@@ -201,6 +238,17 @@ pub async fn handle(
             .bind(&device).bind(&book).bind(&digest).bind(name).bind(primary).bind(now).bind(deadline).bind(now).bind(badge).execute(&mut *tx).await?;
         if added.rows_affected() == 0 {
             return Err(ApiError::conflict("设备名称已存在。"));
+        }
+        if let (Request::Join { ticket, .. }, Some(value)) = (&action, &wrapped) {
+            sqlx::query(
+                "INSERT INTO book_join_receipts(device,ticket,wrapped,expires) VALUES(?,?,?,?)",
+            )
+            .bind(&device)
+            .bind(hash_token(&state.pepper, ticket))
+            .bind(value)
+            .bind(now + 86400)
+            .execute(&mut *tx)
+            .await?;
         }
         (device, book, primary)
     };
@@ -263,6 +311,11 @@ pub async fn handle(
             if deleted.rows_affected() != 1 {
                 return Err(ApiError::forbidden());
             }
+            sqlx::query("INSERT OR REPLACE INTO book_leave_receipts(auth,expires) VALUES(?,?)")
+                .bind(&digest)
+                .bind(now + 86400)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             return Ok(Json(json!({"left":true})));
         }
@@ -443,6 +496,7 @@ pub async fn handle(
                     keep,
                     manager,
                     receipt,
+                    direct,
                 }) = resolve
                 {
                     if old.get(&keep).is_none_or(|p| p[1] != group)
@@ -458,14 +512,21 @@ pub async fn handle(
                     let legacy = duplicate(old, &group);
                     let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_devices WHERE book=? AND id=? AND (deadline IS NULL OR deadline>?))")
                         .bind(&book).bind(&manager).bind(now).fetch_one(&mut *tx).await?;
+                    // Permanent devices can commit a reviewed local duplicate in this
+                    // transaction. A temporary device always needs a recorded approval.
+                    if direct && (deadline.is_some() || receipt.is_none()) {
+                        return Err(ApiError::forbidden());
+                    }
+                    let claiming = direct || c.pending.contains(&device);
                     // A candidate may link to the existing steward, never assign a third party.
                     let retaining = manager != device
                         && receipt.is_some()
-                        && c.pending.contains(&device)
+                        && claiming
                         && c.steward.as_ref() == Some(&manager);
                     if !active
+                        || (direct && manager != device && !retaining)
                         || (!legacy
-                            && !c.pending.contains(&device)
+                            && !claiming
                             && c.steward.as_ref() != Some(&device)
                             && !principal)
                         || (deadline.is_some()
@@ -491,7 +552,7 @@ pub async fn handle(
                             "link"
                         } else if legacy {
                             "merge"
-                        } else if c.pending.contains(&device) {
+                        } else if claiming {
                             "claim"
                         } else {
                             "transfer"
@@ -501,7 +562,7 @@ pub async fn handle(
                     );
                     if let Some(receipt) = receipt {
                         if Uuid::parse_str(&receipt).is_err()
-                            || !c.pending.contains(&device)
+                            || !claiming
                             || (device != manager && !retaining)
                         {
                             return Err(ApiError::forbidden());
@@ -512,7 +573,11 @@ pub async fn handle(
                     }
                     c.steward = Some(manager);
                     c.pending.remove(&device);
-                    c.approved.clear();
+                    if direct {
+                        c.approved.remove(&device);
+                    } else {
+                        c.approved.clear();
+                    }
                 }
                 let encoded = serde_json::to_string(&next).map_err(ApiError::internal)?;
                 registry = Some(next);
@@ -565,7 +630,7 @@ pub async fn handle(
     }
     tx.commit().await?;
     Ok(Json(
-        json!({"protocol":2,"deviceAccess":true,"devicePass":true,"retainManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        json!({"protocol":2,"directClaim":true,"deviceAccess":true,"devicePass":true,"retainManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }

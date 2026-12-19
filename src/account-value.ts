@@ -1,4 +1,4 @@
-import { activeObservation, cardsStale, connectionState, connectionLabels, quotaStale, subscriptionExpiryDate, subscriptionObservationProgress, type Account } from './domain';
+import { activeObservation, displayObservation, cardsStale, connectionState, connectionLabels, quotaStale, subscriptionExpiryDate, subscriptionObservationProgress, type Account } from './domain';
 
 const daySeconds = 86_400;
 const hourSeconds = 3600;
@@ -35,8 +35,8 @@ function daysUntil(date: string, now: number) {
 }
 
 export function accountValue(account: Account, now: number) {
-  const observation = activeObservation(account);
-  const status = connectionState(account);
+  const observation = displayObservation(account,now);
+  const status = observation?.state ?? connectionState(account);
   if (status !== 'connected' || !observation) {
     return {kind: 'pending', reason: status ? connectionLabels[status] : '未连接 Codex'} as const;
   }

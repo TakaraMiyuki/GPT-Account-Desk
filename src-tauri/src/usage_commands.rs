@@ -49,7 +49,7 @@ impl Sources {
         profiles.sort_unstable();
         Self {
             // Cached indexes from before v5 omit compressed rollouts.
-            ownership_version: 5,
+            ownership_version: 6,
             selected: scan_sources(book, crate::codex::local_home().as_deref()),
             profiles,
             identities: known_identities(&book.accounts),
@@ -91,6 +91,14 @@ fn default_source(book: &Book, home: &Path) -> Option<usage::Source> {
         account_id: None,
         folder,
     })
+}
+
+// An explicit assignment replaces auto-discovery but still enables the default logs.
+pub fn default_logs_enabled(book: &Book) -> bool {
+    !book.default_usage_disabled
+        || crate::codex::local_home()
+            .and_then(|home| default_folder(&home))
+            .is_some_and(|folder| book.usage_sources.iter().any(|s| s.folder == folder))
 }
 
 pub fn selected_sources(book: &Book) -> Vec<usage::Source> {
@@ -203,13 +211,15 @@ pub async fn add_usage_source(
             return Err("该目录和现有日志来源重叠，请先移除原来源。".into());
         }
         if use_default {
-            book.default_usage_disabled = true;
+            book.default_usage_disabled = account.is_some();
         }
-        book.usage_sources.push(usage::Source {
-            id: Uuid::new_v4(),
-            account_id: account,
-            folder,
-        });
+        if !use_default || account.is_some() {
+            book.usage_sources.push(usage::Source {
+                id: Uuid::new_v4(),
+                account_id: account,
+                folder,
+            });
+        }
         vault.commit(&state.path, book)?;
         vault.activity();
         state.clear_usage_cache();
@@ -330,6 +340,7 @@ fn desktop_archive_respects_opt_out_and_explicit_ownership() {
     std::fs::create_dir(&archive).unwrap();
     let archive = archive.canonicalize().unwrap();
     assert_eq!(scan_sources(&book, Some(home))[0].folder, archive);
+    assert!(usage::desktop_folders(Some(home)).contains(&archive));
     std::fs::create_dir(home.join("sessions")).unwrap();
     let auto = scan_sources(&book, Some(home));
     assert_eq!(auto.len(), 2);
@@ -605,12 +616,8 @@ async fn read_usage<T: Send + 'static>(
                     &sources.identities,
                 )
                 .map_err(|_| "日志在扫描期间发生变化，本次未更新统计，请稍后重试。".to_string())?;
-                if previous.as_ref().is_some_and(|prior| {
-                    index.inaccessible > prior.index.inaccessible
-                        || prior.managed.iter().any(|source| !managed.contains(source))
-                }) {
-                    return Err("部分日志暂时无法读取，已保留上次统计。".into());
-                }
+                // The append-only ledger retains charges missing from a partial scan.
+                // Do not reject new charges from healthy sources on every future scan.
                 scanned = true;
                 Arc::new(StoredUsage {
                     sources,

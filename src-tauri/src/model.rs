@@ -421,6 +421,7 @@ impl Account {
 
     pub fn record_desktop(&mut self, observation: Observation) {
         self.track_observation(&observation);
+        self.info.remember_cli_plan(&observation);
         self.desktop = Some(observation);
     }
 
@@ -772,6 +773,30 @@ mod tests {
         let saved: Account = serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
         assert!(saved.is_manually_unavailable());
         assert_eq!(saved.info.freeze_until, Some(21));
+    }
+
+    #[test]
+    fn desktop_plan_survives_sync_and_ignores_unverified_changes() {
+        let mut row =
+            crate::import::plan("one@example.com----example----", &[], &Default::default())
+                .unwrap()
+                .0
+                .remove(0);
+        row.info.plan = Plan::Free;
+        let mut obs = crate::codex::initial_observation(&crate::codex::Identity {
+            email: row.info.email.clone(),
+            user_id: Some("test".into()),
+            workspace_id: None,
+            plan: Some("plus".into()),
+        });
+        obs.online_verified_at = Some(7);
+        row.record_desktop(obs.clone());
+        assert_eq!(row.info.plan, Plan::Plus);
+        obs.plan = Some("free".into());
+        obs.identity_unverified = true;
+        row.record_desktop(obs);
+        assert_eq!(row.info.plan, Plan::Plus);
+        assert!(row.link.is_none());
     }
 
     #[test]

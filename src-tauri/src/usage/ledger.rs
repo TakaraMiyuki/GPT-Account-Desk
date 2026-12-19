@@ -305,6 +305,34 @@ mod tests {
     }
 
     #[test]
+    fn partial_scan_keeps_old_charges_and_accepts_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let log = |n| {
+            format!(
+                r#"{{"timestamp":"2026-01-01T00:00:00Z","type":"token_usage_record","payload":{{"response_id":"response_{n}","usage":{{"input_tokens":20,"output_tokens":5}}}}}}"#
+            )
+        };
+        let sources = [super::super::Source {
+            id: Uuid::new_v4(),
+            folder: folder.into(),
+            account_id: None,
+        }];
+        let scan = || Index::scan(&sources, &[], &Default::default());
+        let mut ledger = Ledger::default();
+        std::fs::write(folder.join("rollout-old.jsonl"), log(1)).unwrap();
+        assert!(ledger.ingest(&scan()));
+        std::fs::remove_file(folder.join("rollout-old.jsonl")).unwrap();
+        std::fs::write(folder.join("rollout-bad.jsonl.zst"), "bad").unwrap();
+        std::fs::write(folder.join("rollout-new.jsonl"), log(2)).unwrap();
+        let partial = scan();
+        assert_eq!(partial.inaccessible, 1);
+        assert!(ledger.ingest(&partial));
+        assert!(!ledger.ingest(&partial));
+        assert_eq!(ledger.entries().count(), 2);
+    }
+
+    #[test]
     fn recovered_history_yields_to_original_events_only_once() {
         let mut ledger = Ledger::default();
         let mut req = entry(1234, Some(0.001));

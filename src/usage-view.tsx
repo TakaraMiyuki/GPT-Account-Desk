@@ -86,8 +86,10 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
   const series = useMemo(() => data ? timeline(range, data.buckets, metric) : [], [range, data, metric]);
   const name = (id: string | null) => {
     const row = book.accounts.find(item => item.id === id);
-    return row ? accountLabel(row) : '未归属';
+    return row ? accountLabel(row) : id ? '历史账号 · '+id.slice(0,8) : '未归属';
   };
+  const historical = new Set(Object.keys(data?.accounts ?? {}).filter(id => !book.accounts.some(a=>a.id===id)));
+  if(account && account!=='unassigned' && !book.accounts.some(a=>a.id===account)) historical.add(account);
   const selectAccount = (value: string) => { setAccount(value); setPage(0); };
   const selectModel = (value: string) => { setModel(value); setPage(0); };
   const accounts = Object.entries(data?.accounts ?? {}).map(([id, totals]) => ({id, label: name(id), totals}));
@@ -108,6 +110,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
         <label className="filter-select"><span className="sr-only">筛选账号</span>
           <select value={account} onChange={event => selectAccount(event.target.value)}>
             <option value="">全部账号</option>{book.accounts.map(row => <option key={row.id} value={row.id}>{accountLabel(row)}</option>)}
+            {[...historical].map(id=><option key={id} value={id}>{name(id)}</option>)}
             <option value="unassigned">未归属</option>
           </select>
         </label>
@@ -122,7 +125,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
           <Button onClick={() => setManage(true)}><Settings2 size={16}/> 日志设置</Button>
         </div>
       </div>
-      <p className="usage-note" role="status">{data ? '已扫描 ' + data.files + ' 个会话日志' + (data.inaccessible ? ' · ' + data.inaccessible + ' 处无法访问' : '') +
+      <p className="usage-note" role="status">{data ? '已扫描 ' + data.files + ' 个会话日志' + (data.inaccessible ? ' · 部分日志暂时无法读取，已保留上次统计并更新可读来源（'+data.inaccessible+' 处异常）' : '') +
           ' · 上次同步 ' + new Date(data.scannedAt).toLocaleString('zh-CN', {hour12: false}) +
           (pending ? ' · 正在更新…' : error ? ' · ' + error : '') : loading ? '正在读取账本…' : error ??
         '接入 Codex 会话目录后可统计历史请求。多个账号混用的目录可保留为未归属。'}</p>

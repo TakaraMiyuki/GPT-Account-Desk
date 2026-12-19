@@ -334,6 +334,7 @@ async fn local_codex_identity(
     app: AppHandle,
     state: State<'_, AppState>,
     force: Option<bool>,
+    expected_account: Option<Uuid>,
 ) -> Result<Option<Value>, String> {
     let _desktop = state.reserve_desktop()?;
     let (executable, generation, proxy) = {
@@ -402,7 +403,10 @@ async fn local_codex_identity(
             })
             .map(|row| row.info.id)
     };
-    // Only the explicit title-bar check enters this path. Managed CLI
+    if expected_account.is_some() && target != expected_account {
+        return Ok(Some(json!({"identityChanged":true})));
+    }
+    // Only an explicit desktop check enters this path. Managed CLI
     // refreshes, switches and background reconciliation never call it.
     let mut verified = None;
     let mut quota = None;
@@ -1063,13 +1067,24 @@ async fn restore_backup(
             return Ok(None);
         };
         let (mut incoming, history) = Vault::open_backup(&path, &password)?;
+        let _devices = state
+            .devices
+            .try_lock()
+            .map_err(|_| "设备同步中，请稍后再恢复。")?;
         let _scan = state.usage_scan.lock().map_err(|_| "无法锁定消费账本。")?;
         let mut inner = state.guard()?;
         inner.expire();
         if generation != inner.generation {
             return Err(LOCKED.into());
         }
+        if let Some(v) = inner.current.as_ref() {
+            device_book::protect_restore(v, &state.path, &mut incoming.book)?;
+        }
         incoming.prepare_restore(inner.current.as_ref())?;
+        if let Some(v) = inner.current.as_ref() {
+            // prepare_restore strips desktop observations from portable rows.
+            device_book::protect_restore(v, &state.path, &mut incoming.book)?;
+        }
         state.team.guard_restore(
             inner.current.as_ref().unwrap_or(&incoming),
             &incoming.book.accounts,

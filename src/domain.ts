@@ -209,12 +209,13 @@ export interface DeviceState {
   devices:Machine[];
   accounts:Record<string,{
     origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
-    candidate?:string;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
+    candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
     activity?:Record<string,number>;
     claim?:{pending:string[];approved?:string[];steward:string|null;history?:SpaceEvent[];introduced?:number}|null
   }>;
 }
 export interface Account {
+  pendingEmail?:string;
   numberLocked?:boolean;
   deleteLocked?:boolean;
   deviceName?:string;
@@ -416,13 +417,14 @@ function recovered(account:Account,time:number) {
 export function displayObservation(account:Account,time=Math.floor(Date.now()/1000)):Observation|null {
   const local=activeObservation(account), other=account.deviceReading;
   if(!other || isManuallyUnavailable(account) || account.pendingDisconnect || connectionState(account)==='identityMismatch' || (local?.onlineVerifiedAt??0)>=other.at)return local;
+  if(local?.identityUnverified)return local;
   if(local && local.state!=='connected' && !recovered(account,time))return local;
-  return {state:'connected',checkedAt:other.at,onlineVerifiedAt:other.at,lastSuccessAt:null,email:null,plan:null,
+  return {state:'connected',checkedAt:other.at,onlineVerifiedAt:other.at,lastSuccessAt:null,email:null,plan:account.plan,
     detail:other.name+' 核验',quota:other.quota};
 }
 
 export function detectedPlan(account: Account) {
-  const plan = connectionState(account) === 'identityMismatch' ? null : account.observed?.plan;
+  const plan = displayObservation(account)?.plan;
   return plan && plan.toLowerCase() !== 'unknown' ? plan : null;
 }
 
@@ -456,7 +458,8 @@ export function cardsStale(observation: Observation, time: number) {
 }
 
 export function positiveResetCards(account: Account) {
-  return (activeObservation(account)?.quota?.resetCards ?? 0) > 0;
+  const reading = displayObservation(account);
+  return !!reading && !cardsStale(reading,seconds()) && (reading.quota?.resetCards ?? 0) > 0;
 }
 
 export type AccountStatus = {label: string; kind: StatusFilter; tone: 'good' | 'bad' | 'warm'};

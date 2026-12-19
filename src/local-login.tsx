@@ -25,9 +25,8 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const executable = book?.codexPath;
   const monitoring = book?.settings.desktopMonitor;
   const [login, setLogin] = useState<Login>('idle');
-  const loginRef = useRef<Login>('idle');
-  const updateLogin = (value:Login) => { loginRef.current=value; setLogin(value); };
-  const refresh = useRef(() => {});
+  const updateLogin = setLogin;
+  const refresh = useRef<(expectedAccount?:string)=>void>(() => {});
   const pending = useRef(false);
   const [checking, setChecking] = useState(false);
   const [switched, setSwitched] = useState(false);
@@ -40,16 +39,16 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
     let active = true;
     let timer:number|undefined;
     let delay=60000;
-    async function sample() {
+    async function sample(expectedAccount?:string) {
       if (!active) return;
       if (!pending.current) {
         pending.current=true;
         try {
-          const result=await invoke<Identity|null>('monitor_desktop');
-          if(active && result) updateLogin(result);
+          const result=await invoke<Identity|null>('monitor_desktop',{expectedAccount:expectedAccount??null});
+          if(active) updateLogin(result ?? 'idle');
           delay=60000;
         } catch {
-          if(active && (typeof loginRef.current !== 'object' || 'status' in loginRef.current))
+          if(active)
             updateLogin({status:'temporary',message:'只读监控未能核验当前额度，保留上次数据并稍后重试。'});
           delay=Math.min(900000,delay*2);
         } finally { pending.current=false; }
@@ -57,23 +56,33 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
       if (active) timer=window.setTimeout(sample,delay);
     }
     if(monitoring)timer=window.setTimeout(sample,1500);
-    async function check() {
-      if(!executable){window.clearTimeout(timer);void sample();return;}
+    async function check(expectedAccount?: string) {
       if (pending.current) return;
+      if(!executable){
+        window.clearTimeout(timer);
+        setChecking(true);
+        try { await sample(expectedAccount); } finally { setChecking(false); }
+        return;
+      }
+      window.clearTimeout(timer);
       pending.current = true;
       setChecking(true);
       try {
-        const result = await invoke<Identity | Issue | {identityChanged: true} | null>('local_codex_identity', {force: true});
+        const result = await invoke<Identity | Issue | {identityChanged: true} | null>('local_codex_identity', {force: true, expectedAccount:expectedAccount??null});
         if (active) updateLogin(result && 'identityChanged' in result ? 'changed' : result ?? 'signed-out');
       } catch {
         if (active) updateLogin('unavailable');
       } finally {
         pending.current = false;
         setChecking(false);
+        if(active && monitoring){
+          delay=60000;
+          timer=window.setTimeout(sample,delay);
+        }
       }
     }
     // Even account/read with refreshToken=false can cause a managed OAuth refresh.
-    // Only the title-bar button may launch an app-server in the desktop profile.
+    // Only an explicit user check may launch an app-server in the desktop profile.
     refresh.current = check;
     return () => {
       active = false;
@@ -83,7 +92,7 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   }, [generation, executable, switching, monitoring]);
 
   const issue = typeof login === 'object' && 'status' in login ? login : null;
-  const identity = book && !switching && !checking && typeof login === 'object' && !('status' in login) ? login : null;
+  const identity = book && !switching && typeof login === 'object' && !('status' in login) ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
   const localVerified = !!(account && identity?.verifiedAccount === account.id && !account.pendingDisconnect &&
     !isManuallyUnavailable(account) && account.observed?.state === 'connected' &&
@@ -95,12 +104,12 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const title = issue ? issue.message : identity ? identity.email + (verified ? ' · 上次检查时额度可读' : ' · 授权未核验')
     + (account ? '' : ' · 未匹配台账账号') + (identity.teamError ? ' · 设备同步失败 ' + identity.teamError : identity.teamChecked ? ' · 已同步设备额度' : '') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
   const status = book && (executable || monitoring) && <button type="button" className="local-login-status"
-    title={`本机 Codex · ${title}。${monitoring?'已开启每分钟只读监控。':''}${executable?'手动检测可能刷新授权。':'点击只读检测。'}${book.devices?.enabled?'核验成功后，当前账号的额度和状态将同步到已配对设备。':''}`} onClick={() => refresh.current()} disabled={switching || checking}>
+    title={`本机 Codex · ${title}。${monitoring?'已开启每分钟只读监控。':''}${executable?'手动检测可能刷新授权。':'点击只读检测。'}${book.devices?.enabled?'核验成功后，团队账号的套餐、额度和状态会同步到已配对设备。':''}`} onClick={() => refresh.current()} disabled={switching || checking}>
     {checking ? <LoaderCircle className="spin" size={15}/> : issue || (identity && !verified)
       ? <CircleAlert size={15} aria-label={issue?.message ?? identity?.quotaError ?? '授权未核验'}/> : <Monitor size={15}/>}
     本机 Codex <span>{label}</span>
   </button>;
-  return {accountId: localVerified && account ? account.id : undefined, status, markSwitched: () => setSwitched(true)};
+  return {accountId: localVerified && account ? account.id : undefined, status, checking, refresh: (id:string) => refresh.current(id), markSwitched: () => setSwitched(true)};
 }
 
 export function LocalLoginBadge({account}: {account: Account}) {

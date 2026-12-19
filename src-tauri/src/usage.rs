@@ -1774,6 +1774,13 @@ pub struct Index {
     daily_rollup: OnceLock<Option<Arc<DailyRollup>>>,
 }
 
+pub(crate) fn desktop_folders(home: Option<&Path>) -> Vec<PathBuf> {
+    ["sessions", "archived_sessions"]
+        .into_iter()
+        .filter_map(|name| home?.join(name).canonicalize().ok())
+        .collect()
+}
+
 struct DiscoveredFile {
     path: PathBuf,
     account: Option<Uuid>,
@@ -1871,8 +1878,7 @@ impl Index {
         let mut discovered = Vec::new();
         let mut inaccessible = 0u64;
         let mut scanned = HashSet::new();
-        let desktop =
-            crate::codex::local_home().and_then(|home| home.join("sessions").canonicalize().ok());
+        let desktop = desktop_folders(crate::codex::local_home().as_deref());
         for source in sources.iter().chain(managed) {
             let Ok(root) = fs::canonicalize(&source.folder) else {
                 inaccessible += 1;
@@ -1920,7 +1926,7 @@ impl Index {
                             .map_or(source.account_id, |owner| owner.account_id);
                         let mixed_desktop = account.is_none()
                             && (source.id.is_nil()
-                                || desktop.as_ref().is_some_and(|root| path.starts_with(root)));
+                                || desktop.iter().any(|root| path.starts_with(root)));
                         discovered.push(DiscoveredFile {
                             path,
                             account,
@@ -2024,7 +2030,7 @@ impl Index {
             };
             match entry {
                 Ok(cached) => next_cache.push(cached),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                // A changing file has already been retried. Skip only that file.
                 Err(_) => {
                     inaccessible += 1;
                 }

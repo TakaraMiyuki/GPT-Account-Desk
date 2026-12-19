@@ -137,6 +137,7 @@ fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static st
 pub async fn monitor_desktop(
     app: AppHandle,
     state: State<'_, AppState>,
+    expected_account: Option<uuid::Uuid>,
 ) -> Result<Option<Value>, String> {
     let _desktop = state.reserve_desktop()?;
     let (generation, proxy) = {
@@ -166,6 +167,9 @@ pub async fn monitor_desktop(
         };
         row.info.id
     };
+    if expected_account.is_some_and(|expected| expected != target) {
+        return Ok(None);
+    }
     let client = proxy
         .quota_client(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
@@ -191,7 +195,7 @@ pub async fn monitor_desktop(
     }
     let v: Value = serde_json::from_slice(&raw).map_err(|_| FAILED)?;
     let time = now();
-    let mut quota = measurement(&v, &id, time)?;
+    let quota = measurement(&v, &id, time)?;
     if !session().is_some_and(|s| {
         s.account_id == auth.account_id
             && s.access_token == auth.access_token
@@ -216,11 +220,7 @@ pub async fn monitor_desktop(
         if old.checked_at > time {
             return Ok(None);
         }
-        if let Some(q) = &old.quota {
-            quota.reset_cards = q.reset_cards;
-            quota.next_card_expiry = q.next_card_expiry;
-            quota.card_expiries.clone_from(&q.card_expiries);
-        }
+        // The read-only endpoint does not verify reset cards. Do not re-date old inventory.
     }
     if let Some(plan) = v["plan_type"].as_str() {
         id.plan = Some(plan.into());

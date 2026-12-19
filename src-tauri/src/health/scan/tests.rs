@@ -3,6 +3,19 @@ use crate::health::{change_log, finish_switch, start_switch, verified, AppState,
 use rusqlite::params;
 
 #[test]
+fn compressed_archive_preserves_history_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let path = root.path().join("rollout-test.jsonl.zst");
+    let line=serde_json::json!({"type":"session_meta","timestamp":"2026-12-01T12:00:00Z","payload":{"id":id}}).to_string();
+    fs::write(&path, zstd::encode_all(line.as_bytes(), 1).unwrap()).unwrap();
+    let mut files = HashMap::new();
+    discover(root.path(), 0, 0, &mut files).unwrap();
+    assert!(files.contains_key(&path));
+    assert_eq!(read_file(&path, 0).unwrap().thread, Some(id));
+}
+
+#[test]
 fn resumed_thread_uses_the_current_sample_and_abstains_on_conflicts() {
     let (a, b, first, id) = (
         Uuid::new_v4(),

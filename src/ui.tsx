@@ -52,11 +52,13 @@ export function RebindPill({account}: {account: Account}) {
 }
 
 export function ConnectionPill({account}: {account: Account}) {
+  const local = useContext(LocalAccount) === account.id;
+  if (account.pendingEmail) return <Pill tone="warm">换绑待核对</Pill>;
   if (account.pendingDisconnect) return <Pill tone="warm">断开待核对</Pill>;
   const status = connectionState(account);
   if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm">身份待核对</Pill>;
-  if (status !== 'reauth' && !account.linkProfile && status) {
-    return <span className="plain-indicator"><i />本机额度</span>;
+  if (!account.linkProfile) {
+    return <span className="plain-indicator" title={local?'正在使用本机 Codex，未连接独立 CLI':status?'保留上次核验的历史额度，未连接独立 CLI':undefined}><i />{local?'本机登录中':'未连接'}</span>;
   }
   if (!status) return <span className="plain-indicator"><i />未连接</span>;
   const tone = status === 'connected' ? 'good' : status === 'unreachable' ? 'bad' : 'warm';
@@ -340,8 +342,8 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
   </Modal>;
 }
 
-export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
-  {account: Account; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
+export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
+  {account: Account; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
@@ -427,6 +429,12 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
       <article className="dossier-record">
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
         <div className="connection-panel">
+          {account.pendingEmail && <div className="connection-note" role="alert">
+            团队邮箱已变更为 {account.pendingEmail}。此账号暂停同步。确认后将使用团队资料覆盖本机资料，保留历史用量。
+            {account.linkProfile ? '请先断开旧邮箱的独立 CLI。' :
+              <Button disabled={busyAny || syncBusy} onClick={acceptEmail}>确认换绑并采用团队资料</Button>}
+            {syncError && <p>{syncError}</p>}
+          </div>}
           {account.pendingDisconnect ? <>
             <ConnectionPill account={account}/>
             <p className="connection-note">{busy === 'disconnect' ? '正在断开，已暂停检查。' :
@@ -462,8 +470,8 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
             </> : <Button disabled={busyAny || (codexReady && unavailable)} onClick={codexReady ? () => connect(false) : jumpSettings}>
               <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : account.linkProfile ? '重新连接' : '连接 Codex'}
             </Button>}
-            {account.linkProfile && observation && observation.state !== 'reauth' && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
-            {desktopLogin && !account.linkProfile && !signingIn && <small>点击标题栏「本机 Codex」更新额度</small>}
+            {(account.linkProfile || desktopLogin) && observation && observation.state !== 'reauth' && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : account.linkProfile ? '刷新' : '刷新本机额度'}</Button>}
+            {!desktopLogin && observation && !account.linkProfile && !signingIn && !unavailable && <small>仅保留历史额度。连接独立 CLI 后可单独刷新。</small>}
             {account.linkProfile && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>

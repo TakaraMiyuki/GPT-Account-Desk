@@ -119,6 +119,9 @@ struct Machine {
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Intent {
+    // Pre-beta.6 intents were already submitted to the server.
+    #[serde(default)]
+    draft: bool,
     #[serde(default)]
     receipt: Option<Uuid>,
     id: Uuid,
@@ -166,6 +169,12 @@ struct Local {
     receiving: HashSet<Uuid>,
     #[serde(default)]
     leaving: bool,
+    #[serde(default)]
+    leave_requested: bool,
+    #[serde(default)]
+    held: HashSet<Uuid>,
+    #[serde(default)]
+    publishing: BTreeMap<Uuid, String>,
     // Kept in the encrypted pairing file while the server refuses team access.
     #[serde(default)]
     parked: Option<Vec<Account>>,
@@ -192,6 +201,11 @@ impl Intent {
 impl Local {
     fn shared(&self, id: &Uuid) -> bool {
         self.base.contains_key(id) && !self.private_collisions.contains(id)
+    }
+    fn submitted(&self, group: &str) -> bool {
+        self.claims[group]["pending"]
+            .as_array()
+            .is_some_and(|ids| ids.contains(&json!(self.device)))
     }
     fn end(&self) -> Option<u64> {
         self.devices
@@ -244,6 +258,7 @@ impl Local {
     }
     fn can_manage(&self, id: Uuid) -> bool {
         self.shared(&id)
+            && !self.held.contains(&id)
             && self.base.get(&id).is_some_and(|r| {
                 self.index_allowed(
                     r,
@@ -292,6 +307,7 @@ impl Local {
             .filter(|(id,_)| self.shared(id))
             .map(|(id, r)| (id, json!({"origin":r.origin,"manager":self.manager(r),"canManage":self.index_allowed(r, counts[&r.info.email.trim().to_lowercase()]==1),
                 "candidate":self.intents.get(&self.group(r)).map(|i|i.id),
+                "localClaim":self.intents.get(&self.group(r)).is_some_and(|i| i.draft),
                 "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
@@ -317,17 +333,68 @@ impl Local {
         self.retain_manager = res.retain_manager;
         self.primary_account_control = self.primary && res.primary_account_control;
         self.claims = res.claims.clone();
-        self.intents.retain(|g, intent| {
-            intent.completed(&self.claims[g], self.device)
-                || self.claims[g]["pending"]
-                    .as_array()
-                    .is_some_and(|list| list.contains(&json!(self.device)))
-        });
         self.devices = res.devices.clone();
+        let temporary = self.end().is_some();
+        self.intents.retain(|g, intent| {
+            let submitted = self.claims[g]["pending"]
+                .as_array()
+                .is_some_and(|list| list.contains(&json!(self.device)));
+            if submitted && temporary {
+                intent.draft = false;
+            }
+            intent.draft || submitted || intent.completed(&self.claims[g], self.device)
+        });
+        normalize_names(&mut self.devices);
         self.expires = res.expires;
         Ok(())
     }
 }
+fn device_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 12 || name.chars().any(char::is_control) {
+        return Err("设备名称须为 1 至 12 个 UTF-8 字节。".into());
+    }
+    Ok(name)
+}
+
+// Match migration 0015 when displaying an old cache or connecting to an older server.
+// Reserve existing names and unclaimed badge numbers before resolving collisions.
+fn normalize_names(devices: &mut [Machine]) {
+    let mut used = HashSet::new();
+    let mut pending = Vec::new();
+    for d in devices {
+        if d.name.len() > 12 {
+            pending.push(d);
+        } else {
+            used.insert(d.name.clone());
+        }
+    }
+    pending.sort_by_key(|d| (d.badge, d.id));
+    pending.retain_mut(|d| {
+        let preferred = format!("设备{:02}", d.badge);
+        if d.badge > 0 && preferred.len() <= 12 && used.insert(preferred.clone()) {
+            d.name = preferred;
+            return false;
+        }
+        true
+    });
+    let mut next = 1u64;
+    for d in pending {
+        loop {
+            let candidate = if next <= 999999 {
+                format!("设备{next:02}")
+            } else {
+                format!("D{next}")
+            };
+            next += 1;
+            if used.insert(candidate.clone()) {
+                d.name = candidate;
+                break;
+            }
+        }
+    }
+}
+
 fn load(vault: &Vault, path: &Path) -> Result<Option<Local>> {
     let (key, file) = vault.device_store(path)?;
     if !file.try_exists().map_err(|_| BAD)? {
@@ -339,6 +406,7 @@ fn load(vault: &Vault, path: &Path) -> Result<Option<Local>> {
             state = *next;
         }
     }
+    normalize_names(&mut state.devices);
     Ok(Some(state))
 }
 fn store(vault: &Vault, path: &Path, local: &Local) -> Result<()> {
@@ -353,6 +421,12 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
             .and_then(|ds| ds.iter().find(|d| d["id"] == *id))
             .map_or(json!("—"), |d| d["name"].clone())
     };
+    if let Some(email) = entry["pendingEmail"].as_str() {
+        out["pendingEmail"] = json!(email);
+        out["numberLocked"] = json!(true);
+        out["deleteLocked"] = json!(true);
+        return;
+    }
     if !entry.is_null() {
         out["deviceName"] = label(&entry["manager"]);
     }
@@ -379,6 +453,12 @@ pub fn summary(v: &Vault, p: &Path) -> Value {
                 return view;
             }
             for (id, r) in &s.base {
+                if s.held.contains(id) {
+                    let entry = &mut view["accounts"][id.to_string()];
+                    entry["pendingEmail"] = json!(r.info.email);
+                    entry["reading"] = Value::Null;
+                    entry["canManage"] = json!(false);
+                }
                 let group = s.group(r);
                 if let Some(i) = s.intents.get(&group) {
                     if let Ok(a) = crate::get_account(&v.book.accounts, i.id) {
@@ -395,6 +475,23 @@ pub fn summary(v: &Vault, p: &Path) -> Value {
         Err(e) => json!({"error":e}),
     }
 }
+// A backup contains neither the pairing state nor a record of intentional team deletions.
+// Reconcile only personal rows. The live shared rows (including local observations) win.
+pub fn protect_restore(v: &Vault, path: &Path, incoming: &mut crate::model::Book) -> Result<()> {
+    let Some(s) = load(v, path)? else {
+        return Ok(());
+    };
+    if s.parked.is_some() || s.leaving || s.leave_requested {
+        return Err("请先完成设备恢复访问或断开操作，再恢复备份。".into());
+    }
+    let keep = |id: &Uuid| s.shared(id) || s.saved.contains_key(id) || s.receiving.contains(id);
+    incoming.accounts.retain(|a| !keep(&a.info.id));
+    incoming
+        .accounts
+        .extend(v.book.accounts.iter().filter(|a| keep(&a.info.id)).cloned());
+    Ok(())
+}
+
 fn random() -> Key {
     let mut k = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *k);
@@ -449,6 +546,8 @@ fn open(key: &Key, aad: &str, cipher: &str) -> Result<Zeroizing<Vec<u8>>> {
 }
 #[derive(Deserialize)]
 struct Response {
+    #[serde(default, rename = "directClaim")]
+    direct_claim: bool,
     #[serde(default)]
     protocol: u8,
     #[serde(default, rename = "primaryAccountControl")]
@@ -470,6 +569,19 @@ struct Response {
     wrapped: Option<String>,
     payload: Option<String>,
 }
+// A proxy may use chunked encoding. Require the same small, structured
+// response in either case before changing pairing or suspension state.
+async fn control_reply(mut response: reqwest::Response) -> Option<Value> {
+    let mut body = Vec::new();
+    while let Some(part) = response.chunk().await.ok()? {
+        if part.len() > 4096 - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&part);
+    }
+    serde_json::from_slice(&body).ok()
+}
+
 async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
     let mut res = crate::team::http_client()?
         .post(format!("{server}/v1/device-books"))
@@ -482,10 +594,10 @@ async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
     match res.status().as_u16() {
         200 => {}
         410 => return Err(EXPIRED.into()),
-        423 if res.content_length().is_some_and(|n| n <= 4096) => {
-            let body = res.bytes().await.map_err(|_| OFFLINE)?;
-            if serde_json::from_slice::<Value>(&body)
-                .is_ok_and(|b| b["error"]["code"] == "suspended")
+        423 => {
+            if control_reply(res)
+                .await
+                .is_some_and(|v| v["error"]["code"] == "suspended")
             {
                 return Err(SUSPENDED.into());
             }
@@ -493,13 +605,11 @@ async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
         }
         401 => {
             // A reverse proxy sign-in page is not evidence of revocation.
-            if res.content_length().is_some_and(|n| n <= 4096) {
-                let body = res.bytes().await.map_err(|_| OFFLINE)?;
-                if serde_json::from_slice::<Value>(&body)
-                    .is_ok_and(|b| b["error"]["code"] == "unauthorized")
-                {
-                    return Err(REMOVED.into());
-                }
+            if control_reply(res)
+                .await
+                .is_some_and(|v| v["error"]["code"] == "unauthorized")
+            {
+                return Err(REMOVED.into());
             }
             return Err("服务端身份校验失败，未更改本机数据。".into());
         }
@@ -588,11 +698,18 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
             return Err(BAD.into());
         }
         // Propagate a deliberate local deletion only against an unchanged row.
-        if !local.contains_key(id) && s.shared(id) && s.base.get(id).is_some_and(|b| b.same(r)) {
+        if !s.held.contains(id)
+            && !local.contains_key(id)
+            && s.shared(id)
+            && s.base.get(id).is_some_and(|b| b.same(r))
+        {
             out.remove(id);
         }
     }
     for (id, mine) in local {
+        if s.held.contains(id) && remote.contains_key(id) {
+            continue;
+        }
         let old = s.base.get(id);
         let edited = old.is_none_or(|b| !b.same(mine));
         let Some(other) = remote.get(id) else {
@@ -611,10 +728,7 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
         }
         let mut row = if edited { mine.clone() } else { other.clone() };
         if protected.contains(id) && !row.info.email.eq_ignore_ascii_case(&mine.info.email) {
-            return Err(format!(
-                "{} 在本机有关联记录，请先核对两端的登录邮箱。",
-                mine.info.number
-            ));
+            return Err(CHANGED.into());
         }
         if edited
             && changed
@@ -636,7 +750,7 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
         out.insert(*id, row);
     }
     for (id, (email, reading)) in &s.pending {
-        if !s.shared(id) {
+        if !s.shared(id) || s.held.contains(id) {
             continue;
         }
         if let Some(r) = out.get_mut(id).filter(|r| {
@@ -679,6 +793,7 @@ fn restore_profile(a: &mut Account, original: &Account) {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resolve {
+    candidate: Option<Uuid>,
     account: Uuid,
     source: Uuid,
     manager: Uuid,
@@ -718,10 +833,15 @@ fn resolve_rows(
             .is_some_and(|list| list.contains(&json!(s.device)))
     };
     let retaining = s.retain_manager && s.claims[&group]["steward"] == json!(action.manager);
-    if applying && (!pending("pending") || (action.manager != s.device && !retaining)) {
+    if action.candidate != candidate.map(|a| a.info.id) || s.held.contains(&keep) {
         return Err(CHANGED.into());
     }
-    if s.end().is_some() && (!applying || !pending("approved") || ids.len() != 1) {
+    if applying && action.manager != s.device && !retaining {
+        return Err(CHANGED.into());
+    }
+    if s.end().is_some()
+        && (!applying || !pending("pending") || !pending("approved") || ids.len() != 1)
+    {
         return Err("请等待审批或由管理设备先处理旧版重复记录。".into());
     }
     if !applying
@@ -966,9 +1086,16 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             }
         }
     }
+    // Drop drafts only when their team group ceases to exist, never just
+    // because another device has completed its own claim.
+    if !s.intents.is_empty() {
+        let groups: HashSet<_> = merged.values().map(|r| s.group(r)).collect();
+        s.intents.retain(|key, _| groups.contains(key));
+    }
     s.base = merged;
     s.version = version;
     s.receiving.clear();
+    s.publishing.clear();
     s.pending.clear();
     s.last = now();
     if changed {
@@ -990,6 +1117,9 @@ pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
     if !s.shared(&a.info.id) {
         return Ok(());
     }
+    if s.held.contains(&a.info.id) {
+        return Err("请先在详情中核对团队换绑。".into());
+    }
     let previous = &s.base[&a.info.id];
     if !previous.info.email.eq_ignore_ascii_case(&a.info.email)
         && (!s.can_manage(a.info.id)
@@ -1005,6 +1135,9 @@ pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
 pub fn guard_number(v: &Vault, path: &Path, id: Uuid, number: Option<&str>) -> Result<()> {
     let state = load(v, path)?;
     if let Some(s) = &state {
+        if s.held.contains(&id) {
+            return Err("请先在详情中核对团队换绑。".into());
+        }
         if number.is_none() && s.shared(&id) && s.manager(&s.base[&id]) != s.device {
             return Err("请在设备工作台从团队移除账号，保留各设备的本地记录。".into());
         }
@@ -1263,6 +1396,27 @@ async fn sync_inner(
     }
     let mut res = request(&s.server, &s.token, pull).await?;
     s.update(&res)?;
+    // Recover requests made by an older client or interrupted between the
+    // two legacy calls. Only withdraw this permanent device's own requests.
+    if s.end().is_none() {
+        let pending: Vec<_> = s
+            .intents
+            .keys()
+            .filter(|group| s.submitted(group))
+            .cloned()
+            .collect();
+        for group in pending {
+            let intent = s.intents.get_mut(&group).ok_or(BAD)?;
+            intent.draft = true;
+            intent.receipt.get_or_insert_with(Uuid::new_v4);
+            unlocked(state, g, |v| store(v, &state.path, s))?;
+            res = request(&s.server, &s.token, json!({"op":"retract","group":group})).await?;
+            s.update(&res)?;
+            if s.end().is_some() {
+                return Err(CHANGED.into());
+            }
+        }
+    }
     if s.protocol < 2 && (resolve.is_some() || !selected.is_empty()) {
         return Err("请先升级设备同步服务，再同步本地账号或认领。".into());
     }
@@ -1292,6 +1446,20 @@ async fn sync_inner(
         park(state, g, s, false)?;
     }
     let (mut local, protected_ids, initial, candidate) = unlocked(state, g, |v| {
+        // Record personal ownership before recovering a first upload into the shared baseline.
+        remember_local(s, &v.book.accounts);
+        // An earlier push may have committed on the server but lost its reply.
+        // Only adopt its exact, unchanged personal row from this device.
+        for (id, version) in &s.publishing {
+            if let (Some(r), Ok(a)) = (remote.get(id), crate::get_account(&v.book.accounts, *id)) {
+                if r.origin == s.device
+                    && v.check_edit_version(a, Some(version)).is_ok()
+                    && a.info.email.eq_ignore_ascii_case(&r.info.email)
+                {
+                    s.base.insert(*id, r.clone());
+                }
+            }
+        }
         let mut emails: HashSet<_> = remote
             .values()
             .map(|r| r.info.email.trim().to_lowercase())
@@ -1324,7 +1492,6 @@ async fn sync_inner(
         } else {
             None
         };
-        remember_local(s, &v.book.accounts);
         for a in &v.book.accounts {
             let id = a.info.id;
             if remote.contains_key(&id)
@@ -1349,7 +1516,7 @@ async fn sync_inner(
                 .iter()
                 .filter(|a| protected(a))
                 .map(|a| a.info.id)
-                .collect(),
+                .collect::<HashSet<_>>(),
             digest(&v.book.accounts)?,
             candidate,
         ))
@@ -1367,6 +1534,21 @@ async fn sync_inner(
             }
         }
     }
+    // A verified local association must not move to a different address implicitly.
+    // Keep the remote baseline current, but isolate this row from both directions.
+    s.held
+        .retain(|id| remote.contains_key(id) && local.contains_key(id));
+    for (id, mine) in &local {
+        if protected_ids.contains(id)
+            && remote.get(id).is_some_and(|r| !same_email(mine, r))
+            && s.base
+                .get(id)
+                .is_some_and(|b| same_email(mine, b) || !same_email(b, &remote[id]))
+        {
+            s.held.insert(*id);
+        }
+    }
+    original.retain(|id, _| !s.held.contains(id));
     let mut merged = merge(s, &local, &remote, &protected_ids)?;
     // Concurrent edits cannot produce a second shared identity. Keep the
     // alternative as a private conflict copy on this device.
@@ -1395,7 +1577,10 @@ async fn sync_inner(
             .and_then(|c| c.as_ref()?.activity(g))
         {
             for (id, at) in times {
-                if let Some(row) = merged.get_mut(&id).filter(|_| s.shared(&id)) {
+                if let Some(row) = merged
+                    .get_mut(&id)
+                    .filter(|_| s.shared(&id) && !s.held.contains(&id))
+                {
                     let since = s.claims[&s.group(row)]["introduced"]
                         .as_u64()
                         .unwrap_or(s.last);
@@ -1500,12 +1685,51 @@ async fn sync_inner(
         if payload.len() > 4 * 1024 * 1024 {
             return Err("账号簿超出同步容量，已保留本机记录。".into());
         }
-        unlocked(state, g, |v| check(v))?;
+        unlocked(state, g, |v| {
+            check(v)?;
+            if !selected.is_empty() {
+                let mut previous = load(v, &state.path)?.ok_or(BAD)?;
+                previous.publishing.extend(selected.clone());
+                store(v, &state.path, &previous)?;
+            }
+            Ok(())
+        })?;
         let mut body = json!({"op":"sync","version":res.version,"payload":payload,"registry":s.registry(&wire)});
-        if let Some(r) = resolution {
+        let mut legacy_group = None;
+        if let Some(mut r) = resolution {
+            if candidate.is_some() && s.end().is_none() {
+                if res.direct_claim {
+                    r["direct"] = json!(true);
+                } else {
+                    legacy_group = Some(r["group"].as_str().ok_or(BAD)?.to_owned());
+                }
+            }
             body["resolve"] = r;
         }
-        res = request(&s.server, &s.token, body).await?;
+        // Older servers require an outstanding request. Only create it after
+        // explicit confirmation and after the local merge has been validated.
+        let pushed = async {
+            if let Some(group) = &legacy_group {
+                let ack = request(&s.server, &s.token, json!({"op":"claim","group":group})).await?;
+                if ack.version != res.version
+                    || !ack
+                        .devices
+                        .iter()
+                        .any(|d| d.id == s.device && d.end.is_none())
+                {
+                    return Err(CHANGED.into());
+                }
+                unlocked(state, g, |v| check(v))?;
+            }
+            request(&s.server, &s.token, body).await
+        }
+        .await;
+        if pushed.is_err() {
+            if let Some(group) = legacy_group {
+                let _ = request(&s.server, &s.token, json!({"op":"retract","group":group})).await;
+            }
+        }
+        res = pushed?;
         s.update(&res)?;
         if res.version != next || res.registry.as_ref() != Some(&s.registry(&wire)) {
             return Err(BAD.into());
@@ -1537,7 +1761,7 @@ pub async fn report(state: &AppState, g: u64, id: Uuid, quota: Quota) -> Result<
         let Some(mut s) = load(v, &state.path)? else {
             return Ok(None);
         };
-        if !s.shared(&id) {
+        if s.leave_requested || !s.shared(&id) || s.held.contains(&id) {
             return Ok(None);
         }
         let row = crate::get_account(&v.book.accounts, id)?;
@@ -1608,6 +1832,10 @@ pub enum Action {
         local: Uuid,
         version: String,
     },
+    SubmitApproval {
+        account: Uuid,
+        local: Uuid,
+    },
     Retract {
         account: Uuid,
     },
@@ -1629,6 +1857,12 @@ pub enum Action {
     },
     Remove {
         id: Uuid,
+    },
+    AcceptEmail {
+        account: Uuid,
+        email: String,
+        version: i64,
+        edit: String,
     },
     Detach,
 }
@@ -1653,6 +1887,37 @@ pub async fn device_action(
     }
     result
 }
+// Persist only locally generated material before the one-time server transaction.
+// Retrying the same server and code after a crash uses the same device and book key.
+#[derive(Serialize, Deserialize)]
+struct Enrollment {
+    token: Secret,
+    key: Key,
+}
+
+fn enrollment(
+    v: &Vault,
+    path: &Path,
+    server: &str,
+    code: &str,
+    create: bool,
+) -> Result<(Enrollment, std::path::PathBuf)> {
+    let (storage, file) = v.device_store(path)?;
+    let id = HEXLOWER.encode(&Sha256::digest(
+        serde_json::to_vec(&(server, code, create)).map_err(|_| BAD)?,
+    ));
+    let file = file.with_extension(format!("{id}.pending"));
+    if file.try_exists().map_err(|_| BAD)? {
+        return Ok((storage.read(&file).ok_or(BAD)?, file));
+    }
+    let pending = Enrollment {
+        token: Zeroizing::new(HEXLOWER.encode(&*random())),
+        key: random(),
+    };
+    storage.write(&file, &pending)?;
+    Ok((pending, file))
+}
+
 async fn process(state: &AppState, action: Action, generation: u64) -> Result<Value> {
     let _guard = state.devices.lock().await;
     let current = unlocked(state, generation, |v| load(v, &state.path))?;
@@ -1668,7 +1933,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
             if server.is_empty() {
                 return Err("请输入设备同步服务地址。".into());
             }
-            let token = Zeroizing::new(HEXLOWER.encode(&*random()));
+            let name = device_name(&name)?;
             let code = code.trim();
             let body = if create {
                 if HEXLOWER
@@ -1684,12 +1949,22 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 }
                 json!({"op":"join","name":name,"ticket":ticket(code)})
             };
-            let res = request(&server, &token, body).await?;
+            let (
+                Enrollment {
+                    token,
+                    key: creation_key,
+                },
+                pending,
+            ) = unlocked(state, generation, |v| {
+                enrollment(v, &state.path, &server, code, create)
+            })?;
+            let mut res = request(&server, &token, body).await?;
+            normalize_names(&mut res.devices);
             if create && !res.primary {
                 return Err(BAD.into());
             }
             let key = if create {
-                random()
+                creation_key
             } else {
                 let bytes = open(
                     &wrap_key(code),
@@ -1714,6 +1989,9 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 owned: Some(BTreeMap::new()),
                 receiving: HashSet::new(),
                 leaving: false,
+                leave_requested: false,
+                held: HashSet::new(),
+                publishing: BTreeMap::new(),
                 parked: None,
                 device_access: res.device_access,
                 wire: BTreeMap::new(),
@@ -1728,6 +2006,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 pending: BTreeMap::new(),
             };
             unlocked(state, generation, |v| store(v, &state.path, &s))?;
+            let _ = std::fs::remove_file(pending);
             s
         }
         other => {
@@ -1736,7 +2015,12 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 disconnect(state, generation, &mut s)?;
                 return Err(LEFT.into());
             }
-            if matches!(other, Action::Detach) {
+            if matches!(other, Action::Detach) || s.leave_requested {
+                let retry = s.leave_requested;
+                if !retry && s.primary {
+                    s.leave_requested = true;
+                    unlocked(state, generation, |v| store(v, &state.path, &s))?;
+                }
                 let result = crate::team::http_client()?
                     .post(format!("{}/v1/device-books", s.server))
                     .bearer_auth(&*s.token)
@@ -1747,19 +2031,33 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     .await;
                 if let Ok(res) = result {
                     if res.status().as_u16() == 403 {
+                        s.leave_requested = false;
+                        unlocked(state, generation, |v| store(v, &state.path, &s))?;
                         return Err("请先保留至少一台其他主设备。".into());
                     }
+                    if retry && res.status().as_u16() == 401 {
+                        // Older servers answer a repeated, already committed leave with a structured 401.
+                        if control_reply(res)
+                            .await
+                            .is_some_and(|v| v["error"]["code"] == "unauthorized")
+                        {
+                            disconnect(state, generation, &mut s)?;
+                            return Err(LEFT.into());
+                        }
+                        return Err(OFFLINE.into());
+                    }
                     if res.status().is_success()
-                        && res.bytes().await.is_ok_and(|b| {
-                            serde_json::from_slice::<Value>(&b).is_ok_and(|v| v["left"] == true)
-                        })
+                        && control_reply(res).await.is_some_and(|v| v["left"] == true)
                     {
                         disconnect(state, generation, &mut s)?;
+                        if retry {
+                            return Err(LEFT.into());
+                        }
                         return Ok(Value::Null);
                     }
                 }
                 if s.primary {
-                    return Err("请联网确认其他主设备后再断开。".into());
+                    return Err("退出请求待确认，将自动重试。请联网并保留另一台主设备。".into());
                 }
                 disconnect(state, generation, &mut s)?;
                 return Ok(Value::Null);
@@ -1768,6 +2066,44 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 return Err(SUSPENDED.into());
             }
             let body = match other {
+                Action::AcceptEmail {
+                    account,
+                    email,
+                    version,
+                    edit,
+                } => {
+                    unlocked(state, generation, |v| {
+                        let incoming = s.base.get(&account).ok_or(CHANGED)?;
+                        if s.version != version
+                            || incoming.info.email != email
+                            || !s.held.contains(&account)
+                        {
+                            return Err(CHANGED.into());
+                        }
+                        let row = crate::get_account(&v.book.accounts, account)?;
+                        v.check_edit_version(row, Some(&edit))?;
+                        if row.link.is_some() {
+                            return Err("请先断开旧邮箱的独立 CLI，再确认团队换绑。".into());
+                        }
+                        let mut book = v.book.clone();
+                        let updated = crate::get_account_mut(&mut book.accounts, account)?;
+                        // Keep the verified owner and local UUID as historical anchors only.
+                        updated.info = incoming.info.clone();
+                        updated.password = incoming.password.clone();
+                        updated.totp = incoming.totp.clone();
+                        updated.desktop = None;
+                        updated.desktop_windows.clear();
+                        s.held.remove(&account);
+                        s.pending.remove(&account);
+                        let mut prev = load(v, &state.path)?.ok_or(BAD)?;
+                        prev.journal = Some((digest(&book.accounts)?, Box::new(s.clone())));
+                        store(v, &state.path, &prev)?;
+                        v.commit(&state.path, book)?;
+                        state.cancel_active_login(Some(&[account]));
+                        store(v, &state.path, &s)
+                    })?;
+                    return Ok(s.view());
+                }
                 Action::Publish { versions } if !versions.is_empty() => {
                     sync_selection(state, generation, &mut s, &versions, None).await?;
                     return Ok(s.view());
@@ -1817,28 +2153,62 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         return Err("请升级设备同步服务后再认领。".into());
                     }
                     let base = s.base.get(&account).ok_or(BAD)?;
+                    let group = s.group(base);
+                    let email = base.info.email.clone();
+                    if s.held.contains(&account)
+                        || s.intents.contains_key(&group)
+                        || s.submitted(&group)
+                    {
+                        return Err("该账号已有待办或换绑待核对，请先处理。".into());
+                    }
                     unlocked(state, generation, |v| {
                         let a = crate::get_account(&v.book.accounts, local)?;
                         v.check_edit_version(a, Some(&version))?;
+                        if !a.info.email.eq_ignore_ascii_case(&email) {
+                            return Err(CHANGED.into());
+                        }
+                        s.intents.insert(
+                            group,
+                            Intent {
+                                id: local,
+                                version,
+                                receipt: Some(Uuid::new_v4()),
+                                draft: true,
+                            },
+                        );
+                        store(v, &state.path, &s)
+                    })?;
+                    return Ok(s.view());
+                }
+                Action::SubmitApproval { account, local }
+                    if s.shared(&account) && s.end().is_some() =>
+                {
+                    let base = &s.base[&account];
+                    let group = s.group(base);
+                    let intent = s
+                        .intents
+                        .get(&group)
+                        .filter(|i| i.draft && i.id == local)
+                        .ok_or(CHANGED)?;
+                    if s.held.contains(&account) || s.shared(&local) || s.submitted(&group) {
+                        return Err(CHANGED.into());
+                    }
+                    unlocked(state, generation, |v| {
+                        let a = crate::get_account(&v.book.accounts, local)?;
+                        v.check_edit_version(a, Some(&intent.version))?;
                         if !a.info.email.eq_ignore_ascii_case(&base.info.email) {
                             return Err(CHANGED.into());
                         }
                         Ok(())
                     })?;
-                    let group = s.group(base);
-                    s.intents.insert(
-                        group.clone(),
-                        Intent {
-                            id: local,
-                            version,
-                            receipt: Some(Uuid::new_v4()),
-                        },
-                    );
                     Some(json!({"op":"claim","group":group}))
                 }
                 Action::Retract { account } if s.shared(&account) => {
                     let group = s.group(&s.base[&account]);
-                    s.intents.remove(&group);
+                    if s.intents.remove(&group).is_some_and(|i| i.draft) && !s.submitted(&group) {
+                        unlocked(state, generation, |v| store(v, &state.path, &s))?;
+                        return Ok(s.view());
+                    }
                     Some(json!({"op":"retract","group":group}))
                 }
                 Action::Resolve { decision } => {
@@ -1883,7 +2253,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 Action::Remove { id } if s.primary && id != s.device => {
                     Some(json!({"op":"remove","id":id}))
                 }
-                Action::Rename { name } => Some(json!({"op":"rename","name":name})),
+                Action::Rename { name } => Some(json!({"op":"rename","name":device_name(&name)?})),
                 Action::Sync => None,
                 _ => return Err("只有主设备可以管理配对。".into()),
             };
@@ -1909,11 +2279,100 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
 mod tests {
     use super::*;
     #[test]
+    fn utf8_device_names_preserve_short_names_and_resolve_collisions() {
+        for name in ["书房电脑", "abcdefgh1234", "🖥🖥🖥", " 一号 "] {
+            assert_eq!(device_name(name).unwrap(), name.trim());
+        }
+        for name in ["书房电脑1", "abcdefgh12345", "🖥🖥🖥a", "  ", "a\nb"] {
+            assert!(device_name(name).is_err());
+        }
+        let mut devices: Vec<Machine> = ["设备02", "旧的设备名称", "旧的设备名称二", "主机"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                serde_json::from_value(json!({
+                    "id":Uuid::new_v4(),"badge":i+1,"seen":1,"joined":1,"name":name,"primary":false
+                }))
+                .unwrap()
+            })
+            .collect();
+        normalize_names(&mut devices);
+        devices.reverse();
+        normalize_names(&mut devices);
+        assert_eq!(
+            devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["主机", "设备03", "设备01", "设备02"]
+        );
+    }
+
+    #[test]
+    fn restore_preserves_team_and_pending_enrollment_is_repeatable() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("book");
+        let mut vault = Vault::new("test-only-backup").unwrap();
+        let mut s = test_local();
+        vault.book.accounts =
+            crate::import::plan("a@example.com----sample----", &[], &Default::default())
+                .unwrap()
+                .0;
+        let row = &vault.book.accounts[0];
+        let id = row.info.id;
+        s.base.insert(id, Portable::local(row, s.device, None));
+        store(&vault, &path, &s).unwrap();
+        let mut incoming = crate::model::Book::default();
+        protect_restore(&vault, &path, &mut incoming).unwrap();
+        assert_eq!(incoming.accounts.len(), 1);
+        incoming.accounts[0].info.notes = "outdated".into();
+        protect_restore(&vault, &path, &mut incoming).unwrap();
+        let local = rows(&s, &incoming.accounts, &BTreeMap::new());
+        assert!(local[&id].same(&s.base[&id]));
+        assert!(merge(&s, &local, &s.base, &HashSet::new())
+            .unwrap()
+            .contains_key(&id));
+        let next = || {
+            enrollment(&vault, &path, "https://example.invalid", "setup", true)
+                .unwrap()
+                .0
+        };
+        let a = next();
+        let b = next();
+        assert!(a.key == b.key && a.token == b.token);
+    }
+
+    #[test]
+    fn held_rebind_does_not_block_independent_changes_or_publish_stale_data() {
+        let mut s = test_local();
+        let rows = crate::import::plan(
+            "a@example.com----sample----\nb@example.com----sample----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap()
+        .0;
+        let id = rows[0].info.id;
+        let other = rows[1].info.id;
+        for row in &rows {
+            s.base
+                .insert(row.info.id, Portable::local(row, s.device, None));
+        }
+        let mut remote = s.base.clone();
+        remote.get_mut(&id).unwrap().info.email = "new@example.com".into();
+        let mut local = s.base.clone();
+        local.get_mut(&other).unwrap().info.notes = "update".into();
+        s.held.insert(id);
+        let merged = merge(&s, &local, &remote, &HashSet::from([id])).unwrap();
+        assert_eq!(merged[&id].info.email, "new@example.com");
+        assert_eq!(merged[&other].info.notes, "update");
+        assert!(merged.len() == 2);
+    }
+
+    #[test]
     fn only_a_matching_receipt_can_finish_an_interrupted_claim() {
         let id = Uuid::new_v4();
         let device = Uuid::new_v4();
         let receipt = Uuid::new_v4();
         let i = Intent {
+            draft: true,
             id,
             version: String::new(),
             receipt: Some(receipt),
@@ -1953,6 +2412,9 @@ mod tests {
             owned: Some(BTreeMap::new()),
             receiving: HashSet::new(),
             leaving: false,
+            leave_requested: false,
+            held: HashSet::new(),
+            publishing: BTreeMap::new(),
             parked: None,
             device_access: true,
             wire: BTreeMap::new(),

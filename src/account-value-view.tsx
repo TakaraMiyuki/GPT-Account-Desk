@@ -1,6 +1,6 @@
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { accountValue } from './account-value';
-import { formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
+import { displayObservation, formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
 import { QuotaMeter, QuotaUseBadge } from './quota-ui';
 import { Button } from './ui';
 import { LocalLoginBadge } from './local-login';
@@ -105,7 +105,7 @@ export function AccountValueView({accounts, now, usedAt, refreshing, refreshDisa
           <thead><tr><th>账号</th><th>原因</th><th>上次成功核验</th><th>剩余寿命</th><th><span className="sr-only">详情</span></th></tr></thead>
           <tbody>{rows.map(({account, reason}) => <tr key={account.id} onClick={event=>{if(!(event.target as Element).closest('button')) onOpen(account.id);}}>
             <td>{identity(account)}</td><td>{reason}</td>
-            <td>{formatDate(account.observed?.onlineVerifiedAt, true)}</td><td><Lifetime account={account} now={now}/></td><td>{openButton(account)}</td>
+            <td>{formatDate(displayObservation(account,now)?.onlineVerifiedAt, true)}</td><td><Lifetime account={account} now={now}/></td><td>{openButton(account)}</td>
           </tr>)}</tbody>
         </table></div>
       </section>;

@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { createServer as createTestServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
@@ -25,7 +26,38 @@ async function port() {
   return number;
 }
 const address = '127.0.0.1:' + await port();
-const url = 'http://' + address;
+const origin = 'http://' + address;
+const lostReplies=process.env.QA_LOST_REPLIES==='1';
+const legacyClaims=process.env.QA_LEGACY_CLAIMS==='1';
+let url=origin,drop='';
+const fixture=createTestServer(async(req,res)=>{
+  try{
+    if(req.url!=='/v1/device-books'||req.method!=='POST')return res.writeHead(404).end();
+    const parts=[];
+    for await(const chunk of req)parts.push(chunk);
+    const body=Buffer.concat(parts);
+    const {op,payload}=JSON.parse(body);
+    const result=await fetch(origin+'/v1/device-books',{method:'POST',body,
+      headers:{'content-type':'application/json',authorization:req.headers.authorization},redirect:'error'});
+    let answer=Buffer.from(await result.arrayBuffer());
+    if(legacyClaims&&result.ok){
+      const data=JSON.parse(answer);
+      delete data.directClaim;
+      answer=Buffer.from(JSON.stringify(data));
+    }
+    if(result.ok && drop===op && (op!=='sync'||payload)){
+      drop='';
+      return res.destroy();
+    }
+    // Exercise error handling without Content-Length, including suspension and removal.
+    res.writeHead(result.status,{'content-type':'application/json'}).end(answer);
+  }catch(error){console.error(error.message);res.destroy();}
+});
+async function lose(page,op,fields,request=op){
+  drop=request;
+  await assert.rejects(()=>command(page,op,fields));
+  assert.equal(drop,'','expected a successful server commit before simulating the lost response');
+}
 function launch(file,args,env = process.env) {
   const child = spawn(file,args,{env,windowsHide:true,stdio:['ignore','ignore','inherit']});
   children.push(child);
@@ -48,7 +80,7 @@ async function until(check,description) {
 }
 async function serve(path = config) {
   const child = launch(server,['--config',path,'serve']);
-  await until(async()=> (await fetch(url+'/readyz').catch(()=>null))?.ok,'server');
+  await until(async()=> (await fetch(origin+'/readyz').catch(()=>null))?.ok,'server');
   return child;
 }
 const invoke = (page,cmd,args = {}) => page.evaluate(([cmd,args]) => window.__TAURI_INTERNALS__.invoke(cmd,args), [cmd,args]);
@@ -85,14 +117,14 @@ const snap=p=>invoke(p,'snapshot');
 async function command(p,op,fields={}){
   return invoke(p,'device_action',{action:{op,...fields},generation:(await snap(p)).vaultGeneration});
 }
-async function start(name) {
+async function start(name,resume=false) {
   const data=join(dir,name);
   const debugPort = await port();
   const endpoint = 'http://127.0.0.1:'+debugPort;
   const env = {...process.env,NO_PROXY:'127.0.0.1,localhost',CODEX_HOME:join(data,'default-codex'),
     WEBVIEW2_USER_DATA_FOLDER:join(data,'webview'),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-address=127.0.0.1 --remote-debugging-port='+debugPort};
-  execFileSync(process.execPath,['tools/desktop-smoke.mjs',name==='A'?'fixture':'team-live-fixture',data],{windowsHide:true,
+  if(!resume)execFileSync(process.execPath,['tools/desktop-smoke.mjs',name==='A'?'fixture':'team-live-fixture',data],{windowsHide:true,
     env:{...env,QA_TEAM_ACCOUNT_IDS:'',TEAM_JOIN_FIXTURE:'1',QA_SECOND_DEVICE:name==='B'?'1':''}});
   launch(desktop,['--data-dir',data],env);
   await until(async()=> {
@@ -109,14 +141,17 @@ async function start(name) {
   await page.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
   page.setDefaultTimeout(22000);
   page.on('pageerror',error=>console.error(error.message));
-  assert.equal((await snap(page)).devices,null);
+  if(!resume)assert.equal((await snap(page)).devices,null);
   return page;
 }
 async function enroll(page,name,code,joining){
   await nav(page,'同步管理');
   if(joining)await click(page,'加入已有空间');
   await page.getByLabel('服务地址',{exact:true}).fill(url);
-  await page.getByLabel('设备名称',{exact:true}).fill(name);
+  const field=page.getByLabel('设备名称',{exact:true});
+  await field.fill('超长设备名');
+  await page.getByText('15 / 12 字节 · 名称过长，请缩短').waitFor();
+  await field.fill(name);
   await page.getByLabel(joining?'一次性配对码':'服务端开通码',{exact:true}).fill(code);
   await page.getByRole('checkbox').check();
   await click(page,joining?'连接设备':'创建团队空间');
@@ -130,11 +165,19 @@ try{
   await writeFile(config,'bind = "'+address+'"\ndatabase = '+JSON.stringify(join(dir,'pair.sqlite'))+
     '\ntoken_pepper = "'+randomBytes(32).toString('hex')+'"\ndevice_setup_hash = "'+hash+'"\n');
   await serve();
-  const a=await start('A'), b=await start('B');
+  if(lostReplies||legacyClaims){
+    fixture.listen(0,'127.0.0.1');
+    await once(fixture,'listening');
+    url='http://127.0.0.1:'+fixture.address().port;
+  }
+  const a=await start('A');
+  let b=await start('B');
   const original=await snap(a),second=await snap(b);
+  if(lostReplies)await lose(a,'create',{server:url,name:'书房电脑',code:setup});
   await enroll(a,'书房电脑',setup,false);
   const code=await issue(a);
   assert.equal(code.length,43);
+  if(lostReplies)await lose(b,'join',{server:url,name:'随身电脑',code});
   await enroll(b,'随身电脑',code,true);
   await pull(a);
   assert.equal(Object.keys((await snap(a)).devices.accounts).length,0);
@@ -142,7 +185,13 @@ try{
   assert.equal((await invoke(a,'local_codex_identity',{force:true})).teamChecked,false);
   const secret=original.accounts[0];
   await assert.rejects(()=>command(a,'publish',{versions:{[secret.id]:'stale'}}));
-  await publish(a,['atlas@example.com','haven@example.com']);
+  if(lostReplies){
+    const rows=(await snap(a)).accounts.filter(r=>['atlas@example.com','haven@example.com'].includes(r.email));
+    await lose(a,'publish',{versions:Object.fromEntries(rows.map(r=>[r.id,r.editVersion]))},'sync');
+    await command(a,'sync');
+    assert.equal((await snap(a)).accounts.length,original.accounts.length);
+    console.log('PASS: create, join and first upload recovered from lost replies');
+  }else await publish(a,['atlas@example.com','haven@example.com']);
   await pull(b);
   const before=await snap(b);
   assert.equal(before.accounts.length,second.accounts.length+2);
@@ -158,11 +207,24 @@ try{
   await b.locator('.wb-group').filter({hasText:'haven@example.com'}).waitFor();
   assert.deepEqual(await b.locator('.wb-modes button').allTextContents(),['设备工作台','服务器连接']);
   await b.screenshot({path:join(dir,'inline-claim.png')});
+  assert.equal((await snap(b)).devices.accounts[first].localClaim,true);
+  assert.equal(await b.getByRole('button',{name:'提交审批'}).count(),0);
+  await click(b,'取消本机认领');
+  await b.locator('.wb-inbox').waitFor({state:'detached'});
+  assert(!(await snap(b)).devices.accounts[first].candidate);
+  await publish(b,[email],true);
+  await browsers.pop().close();
+  await stop(children.pop());
+  b=await start('B',true);
+  await pull(b);
+  await click(b,'处理同名账号');
+  assert.equal((await snap(b)).devices.accounts[first].localClaim,true);
   await pull(a);
   const held=await snap(a);
-  assert.equal(held.devices.accounts[first].canManage,false);
-  await assert.rejects(()=>command(a,'renumber',{account:first,number:'GPT-991'}),/认领/);
-  await assert.rejects(()=>command(a,'withdraw',{account:first}),/认领/);
+  assert.equal(held.devices.accounts[first].canManage,true);
+  assert.deepEqual(held.devices.accounts[first].claim.pending,[]);
+  assert(!held.devices.accounts[first].claim.history.some(e=>e.kind==='request'));
+  assert.equal(await a.locator('.wb-inbox').count(),0);
   assert.equal(Object.keys(held.devices.accounts).length,2);
   assert.equal(held.accounts.filter(r=>r.email===email).length,1);
   assert.equal((await snap(b)).accounts.filter(r=>r.email===email).length,2);
@@ -177,6 +239,7 @@ try{
   await b.locator('.wb-inbox').waitFor({state:'detached'});
   await a.locator('.wb-inbox').waitFor({state:'detached'});
   const result=await snap(b);
+  assert.equal(result.devices.accounts[mine].claim.history.some(e=>e.kind==='request'),legacyClaims);
   assert.equal(result.devices.accounts[mine].manager,result.devices.device);
   assert.equal(result.devices.accounts[mine].origin,held.devices.device);
   assert.equal(result.accounts.find(r=>r.id===mine).number,original.accounts.find(r=>r.id===first).number);
@@ -224,7 +287,13 @@ try{
   assert.equal(await b.getByRole('button',{name:'管理权限'}).count(),0);
   await machine(b,'本机').click();
   await click(b,'本机资料');
-  await b.getByLabel('设备名称',{exact:true}).fill('出差电脑');
+  const rename=b.getByLabel('设备名称',{exact:true});
+  await rename.fill('出差电脑A');
+  assert(await b.getByRole('button',{name:'保存名称'}).isDisabled());
+  await assert.rejects(()=>command(b,'rename',{name:'出差电脑A'}),/12 个 UTF-8 字节/);
+  await rename.fill('出差电脑');
+  assert(await b.getByRole('button',{name:'保存名称'}).isEnabled());
+  console.log('PASS: desktop enforces 12 UTF-8 bytes when creating, pairing and renaming');
   await click(b,'保存名称');
   await b.locator('.wb-fleet').filter({hasText:'出差电脑'}).waitFor();
   await command(a,'sync');
@@ -249,12 +318,19 @@ try{
   assert.equal(thawed.availability,'available');
   assert(!thawed.freezeUntil);
   console.log('PASS: account freeze reminder syncs and clears only after manual release');
+  const localFile=join(dir,'A','default-codex','login.json');
+  const desktopFixture=JSON.parse(await readFile(localFile,'utf8'));
+  desktopFixture.limits.planType='team';
+  await writeFile(localFile,JSON.stringify(desktopFixture));
   const verified=await invoke(a,'local_codex_identity',{force:true});
   assert.equal(verified?.verifiedAccount,imported.id);
   assert(verified.teamChecked);
   await command(b,'sync');
   const updated=(await snap(b)).accounts.find(r=>r.id===imported.id);
   assert.equal(updated.deviceReading?.quota.windows[0].usedPercent,32);
+  assert.equal(updated.plan,'team');
+  assert.equal((await snap(a)).accounts.find(r=>r.id===imported.id).plan,'team');
+  console.log('PASS: desktop verification changed Pro to Team on both devices without copying a CLI link');
   assert(!updated.observed&&!updated.linkProfile);
   await nav(b,'账号枢纽');
   await b.getByLabel('账号来源',{exact:true}).selectOption(av.devices.device);
@@ -331,7 +407,17 @@ try{
   await assert.rejects(()=>command(b,'renumber',{account:first,number:'GPT-999'}));
   await assert.rejects(()=>command(b,'review',{account:first,id:bv.devices.device,approve:true}));
   await publish(b,[email],true);
+  const draft=(await snap(b)).devices;
+  assert.equal(draft.accounts[first].localClaim,true);
+  assert.equal(await b.getByRole('button',{name:'确认合并'}).count(),0);
+  await command(b,'sync');
+  await pull(a);
+  assert.deepEqual((await snap(a)).devices.accounts[first].claim.pending,[]);
+  assert.equal(await a.locator('.wb-inbox').count(),0);
+  await assert.rejects(()=>command(b,'resolve',{decision:{account:first,candidate:mine,source:first,manager:draft.device,version:draft.version}}),/审批/);
+  await click(b,'提交审批');
   await until(async()=> (await snap(b)).devices.accounts[first].claim?.pending.length,'pending claim');
+  assert.equal((await snap(b)).devices.accounts[first].localClaim,false);
   await pull(a);
   await click(a,'处理同名账号');
   await click(a,'同意');
@@ -422,10 +508,39 @@ try{
   await pull(b);
   assert((await snap(b)).devices.primary);
   await assert.rejects(()=>command(b,'remove',{id:leader}));
+  await writeFile(join(dir,'B','default-codex','login.json'),JSON.stringify(desktopFixture));
+  const beforeRebind=await invoke(b,'local_codex_identity',{force:true});
+  assert.equal(beforeRebind?.verifiedAccount,imported.id,beforeRebind?.quotaError);
+  await command(a,'sync');
+  const old=await snap(a);
+  const newEmail='updated-atlas@example.com';
+  await invoke(a,'record_rebind',{id:imported.id,editVersion:old.accounts.find(r=>r.id===imported.id).editVersion,
+    email:newEmail,vaultGeneration:old.vaultGeneration});
+  await command(a,'sync');
+  await command(b,'sync');
+  const pendingRebind=(await snap(b)).accounts.find(r=>r.id===imported.id);
+  assert.equal(pendingRebind.pendingEmail,newEmail);
+  assert.equal(pendingRebind.email,imported.email);
+  await invoke(a,'mark_accounts',{ids:[first],availability:'available'});
+  await command(a,'sync');await command(b,'sync');
+  const waiting=await snap(b);
+  assert.equal(waiting.accounts.find(r=>r.email===email).availability,'available');
+  await command(b,'acceptEmail',{account:imported.id,email:newEmail,edit:pendingRebind.editVersion,version:waiting.devices.version});
+  const accepted=(await snap(b)).accounts.find(r=>r.id===imported.id);
+  assert.equal(accepted.email,newEmail);
+  assert(!accepted.pendingEmail && !accepted.observed);
+  console.log('PASS: a protected rebind waits for confirmation while other rows sync');
   await nav(b,'同步管理');
   await click(b,'服务器连接');
-  await click(b,'断开连接');
-  await click(b,'确认断开');
+  if(lostReplies){
+    await lose(b,'detach',{},'leave');
+    assert((await snap(b)).devices.primary);
+    await assert.rejects(()=>command(b,'sync'),/已断开团队空间/);
+    console.log('PASS: primary leave recovered on next sync after a lost reply');
+  }else{
+    await click(b,'断开连接');
+    await click(b,'确认断开');
+  }
   await localOnly();
   await command(a,'sync');
   assert.equal((await snap(a)).devices.devices.length,1);
@@ -434,6 +549,7 @@ try{
 
   console.log('PASS: removal blocks future sync, local data retained');
 }finally{
+  fixture.close();
   for (const browser of browsers)await browser.close();
   for (const child of children.reverse())await stop(child);
 }

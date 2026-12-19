@@ -51,6 +51,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0011_device_roles.sql"),
     include_str!("../../../migrations/0012_device_performance.sql"),
     include_str!("../../../migrations/0013_device_access.sql"),
+    include_str!("../../../migrations/0014_device_receipts.sql"),
+    include_str!("../../../migrations/0015_device_names.sql"),
 ];
 
 pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
@@ -1158,6 +1160,64 @@ mod upgrade_tests {
     use super::*;
 
     #[tokio::test]
+    async fn v14_device_names_keep_valid_names_and_resolve_duplicates_per_book() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for migration in &MIGRATIONS[..14] {
+            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+        }
+        for book in ["a", "b"] {
+            sqlx::query("INSERT INTO device_books(id,enrollment,changed) VALUES(?,?,0)")
+                .bind(book)
+                .bind(book)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for (i, label) in [
+                "设备02",
+                "1234567890123",
+                "五个中文字",
+                "书房电脑",
+                "😀😀😀",
+                "工作站ABC",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let id = format!("{book}{i}");
+                sqlx::query("INSERT INTO book_devices(id,book,label,auth,principal,seen,badge) VALUES(?,?,?,?,0,0,?)")
+                    .bind(&id).bind(book).bind(label).bind(&id).bind(i as i64+1).execute(&pool).await.unwrap();
+            }
+        }
+        for _ in 0..2 {
+            sqlx::raw_sql(MIGRATIONS[14]).execute(&pool).await.unwrap();
+            for book in ["a", "b"] {
+                let names: Vec<String> = sqlx::query_scalar(
+                    "SELECT label FROM book_devices WHERE book=? ORDER BY badge",
+                )
+                .bind(book)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    names,
+                    [
+                        "设备02",
+                        "设备01",
+                        "设备03",
+                        "书房电脑",
+                        "😀😀😀",
+                        "工作站ABC"
+                    ]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn v8_snapshot_restores_committed_wal_and_can_be_upgraded_again() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config {
@@ -1181,7 +1241,7 @@ mod upgrade_tests {
             .unwrap();
         migrate(&pool).await.unwrap();
         migrate(&pool).await.unwrap();
-        assert_eq!(schema_version(&pool).await.unwrap(), 13);
+        assert_eq!(schema_version(&pool).await.unwrap(), 15);
         let copies: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -1189,7 +1249,7 @@ mod upgrade_tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("pre-v8-to-v13-")
+                    .starts_with("pre-v8-to-v15-")
             })
             .collect();
         assert_eq!(copies.len(), 1);
@@ -1207,7 +1267,7 @@ mod upgrade_tests {
             team.id
         );
         migrate(&restored).await.unwrap();
-        assert_eq!(schema_version(&restored).await.unwrap(), 13);
+        assert_eq!(schema_version(&restored).await.unwrap(), 15);
         assert!(!crate::grades::enabled(&restored, &team.id).await.unwrap());
     }
 }

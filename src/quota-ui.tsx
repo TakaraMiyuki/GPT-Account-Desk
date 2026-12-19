@@ -43,7 +43,7 @@ export function remainingPercent(used: number) {
 
 export function QuotaMeter({account, now, compact = false, dashboard=false}: {account: Account; now: number; compact?: boolean;dashboard?:boolean}) {
   if (isManuallyUnavailable(account)) return <span className="quota-empty">—</span>;
-  const observation = displayObservation(account);
+  const observation = displayObservation(account,now);
   const raw = observation?.quota?.windows ?? [];
   const windows=dashboard&&!hasDashboardShortWindow(planGroup(account))?raw.filter(w=>w.durationMinutes===10080):raw;
   if (!windows.length) return <span className="quota-empty" title={observation?.detail ?? undefined}>
@@ -71,7 +71,7 @@ export function QuotaMeter({account, now, compact = false, dashboard=false}: {ac
 }
 
 export function ResetCard({account, now}: {account: Account; now: number}) {
-  const observation = displayObservation(account);
+  const observation = displayObservation(account,now);
   const quota = observation?.quota;
   const count = quota?.resetCards;
   if (!observation || !quota || typeof count !== 'number' || count <= 0) return null;
