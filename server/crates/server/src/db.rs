@@ -51,6 +51,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0011_device_roles.sql"),
     include_str!("../../../migrations/0012_device_performance.sql"),
     include_str!("../../../migrations/0013_device_access.sql"),
+    include_str!("../../../migrations/0014_device_color.sql"),
 ];
 
 pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
@@ -1181,7 +1182,7 @@ mod upgrade_tests {
             .unwrap();
         migrate(&pool).await.unwrap();
         migrate(&pool).await.unwrap();
-        assert_eq!(schema_version(&pool).await.unwrap(), 13);
+        assert_eq!(schema_version(&pool).await.unwrap(), 14);
         let copies: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -1189,7 +1190,7 @@ mod upgrade_tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("pre-v8-to-v13-")
+                    .starts_with("pre-v8-to-v14-")
             })
             .collect();
         assert_eq!(copies.len(), 1);
@@ -1207,7 +1208,7 @@ mod upgrade_tests {
             team.id
         );
         migrate(&restored).await.unwrap();
-        assert_eq!(schema_version(&restored).await.unwrap(), 13);
+        assert_eq!(schema_version(&restored).await.unwrap(), 14);
         assert!(!crate::grades::enabled(&restored, &team.id).await.unwrap());
     }
 }
