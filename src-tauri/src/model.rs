@@ -136,6 +136,8 @@ pub struct Account {
     pub totp: Zeroizing<String>,
     pub link: Option<Link>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<Observation>,
     // Local-only anchor for historical usage. Never inferred from team marks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,6 +326,7 @@ pub struct AccountView<'a> {
     pub info: &'a AccountInfo,
     pub has_password: bool,
     pub has_totp: bool,
+    pub archived_at: Option<u64>,
     pub observed: Option<&'a Observation>,
     pub observed_on_desktop: bool,
     pub linked_email: Option<&'a str>,
@@ -483,6 +486,7 @@ impl Account {
             info: &self.info,
             has_password: !self.password.is_empty(),
             has_totp: !self.totp.is_empty(),
+            archived_at: self.archived_at,
             observed: self.observation(),
             observed_on_desktop: self
                 .observation()
@@ -698,6 +702,7 @@ impl AccountInput {
             .filter(|account| account.info.email.eq_ignore_ascii_case(&email))
             .and_then(Account::tracked_quota);
         Ok(Account {
+            archived_at: existing.and_then(|row| row.archived_at),
             owner: existing.and_then(|e| e.owner.clone()),
             desktop_windows: existing
                 .filter(|e| e.info.email.eq_ignore_ascii_case(&email))

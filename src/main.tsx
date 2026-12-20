@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
+  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
   ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
@@ -52,6 +52,7 @@ import './night.css';
 import './page-layout.css';
 import './owner-colors.css';
 import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
+import { ArchivedAccounts } from './archived-accounts';
 
 const desktop = isTauri();
 const defaultQuickFilters = {query: '', plan: '', availability: ''};
@@ -82,7 +83,7 @@ function restoredFilters(filters: AccountFilters) {
 }
 const HistoryView = lazy(() => import('./health-view'));
 
-type Page = 'accounts' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
+type Page = 'accounts' | 'archive' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
 type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; workers: number; cancelling: boolean};
@@ -91,6 +92,7 @@ const FINGERPRINT_BATCH_CONCURRENCY_DEFAULT = 8;
 const FINGERPRINT_TOAST_MS = 12000;
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
+  archive: {title: '归档账号', subtitle: ''},
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
   health: {title: '历史记录', subtitle: '按时间查看账号切换和本机 Codex 记录。'},
   value: {title: '使用价值', subtitle: '优先消耗快重置的额度，并考虑自然重置前能否用卡多跑一轮。'},
@@ -103,6 +105,7 @@ const strings: Record<Page, {title: string; subtitle: string}> = {
 };
 const sections = [
   {page: 'pool', icon: LayoutDashboard}, {page: 'accounts', icon: BookOpen},
+  {page: 'archive', icon: Archive},
   {page: 'value', icon: ListOrdered}, {page: 'review', icon: ClipboardCheck},
   {page: 'health', icon: History},
   {page: 'usage', icon: ChartNoAxesCombined}, {page: 'prices', icon: ChartCandlestick},
@@ -506,7 +509,8 @@ function App() {
   const usageKey = usageScope(current);
   const usageCache = useMemo(createUsageCache, [usageKey, current?.vaultGeneration]);
   const ledger = useLedger(usageCache.receipts, !!current);
-  const accounts = current?.accounts ?? [];
+  const allAccounts = current?.accounts ?? [];
+  const accounts = useMemo(() => (current?.accounts ?? []).filter(account => !account.archivedAt), [current?.accounts]);
   const [origin,setOrigin]=useState('all');
   const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}));
   const deviceLabels=new Map(current?.devices?.devices?.map(d=>[d.id,d.name]));
@@ -551,10 +555,10 @@ function App() {
     void deviceSync.run({ op: 'color', color: legacy });
   }, [current?.vaultGeneration, current?.devices?.deviceColor, deviceSync.busy]);
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
-  const freezeTargets=accounts.filter(row=>freezeIds.includes(row.id));
-  const active = accounts.find(account => account.id === activeId) ?? null;
-  const editingAccount = accounts.find(account => account.id === editing) ?? null;
-  const attention = useMemo(() => (current?.accounts ?? []).filter(needsAttention), [current]);
+  const freezeTargets=allAccounts.filter(row=>freezeIds.includes(row.id));
+  const active = allAccounts.find(account => account.id === activeId) ?? null;
+  const editingAccount = allAccounts.find(account => account.id === editing) ?? null;
+  const attention = useMemo(() => accounts.filter(needsAttention), [accounts]);
   const totalLinked = accounts.filter(row => row.linkProfile && row.observed && row.observed.state !== 'reauth' && !isManuallyUnavailable(row)).length;
   const [report,setReport] = useState<RefreshReport|null>(null);
   const [showReport,setShowReport] = useState(false);
@@ -596,14 +600,15 @@ function App() {
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
   const manualRefreshing = refreshing || (!totalLinked && localLogin.checking);
-  const manualDisabled = (!totalLinked && !localLogin.accountId) || !!busy || manualRefreshing;
+  const localActiveId = accounts.find(account => account.id === localLogin.accountId)?.id;
+  const manualDisabled = (!totalLinked && !localActiveId) || !!busy || manualRefreshing;
   function refreshManual() {
-    if (!totalLinked && localLogin.accountId) localLogin.refresh(localLogin.accountId);
+    if (!totalLinked && localActiveId) localLogin.refresh(localActiveId);
     else void refresh();
   }
 
   function refreshOne(id:string) {
-    if (localLogin.accountId === id && !accounts.find(a=>a.id===id)?.linkProfile) {
+    if (localLogin.accountId === id && !allAccounts.find(a=>a.id===id)?.linkProfile) {
       localLogin.refresh(id);
     } else if (installReady) void refresh([id]);
   }
@@ -623,7 +628,7 @@ function App() {
       if (started !== epoch.current || result.phase !== 'unlocked') return;
       const completed=new Map(result.checkedProfiles??[]);
       const checked=result.accounts.filter(row=>row.linkProfile && completed.get(row.id)===row.linkProfile);
-      const originals=new Map(accounts.map(row=>[row.id,row]));
+      const originals=new Map(allAccounts.map(row=>[row.id,row]));
       const observations=new Map(checked.map(row=>[row.id,row]));
       setBook(latest => latest?.phase !== 'unlocked' || latest.vaultGeneration!==result.vaultGeneration ? latest :
         {...latest,accounts:latest.accounts.map(row=>{
@@ -641,7 +646,7 @@ function App() {
       const now=seconds();
       setQuotaNow(now);
       if(!automatic){
-        const scope=result.accounts.filter(row=>!ids||ids.includes(row.id));
+        const scope=result.accounts.filter(row=>ids ? ids.includes(row.id) : !row.archivedAt);
         const resultReport=makeReport(accounts, scope, checked, now);
         const {full,used}=resultReport.counts;
         const {summary}=resultReport;
@@ -703,7 +708,7 @@ function App() {
   const matchingRows = useMemo(() => {
     if (!current || (page !== 'accounts' && page !== 'review')) return [];
     const needle = query.trim().toLocaleLowerCase();
-    const rows = (page === 'review' ? attention : current.accounts).filter(row => {
+    const rows = (page === 'review' ? attention : accounts).filter(row => {
       if(page==='accounts'&&origin!=='all'&&(origin==='team'?originOf(row)==='personal':origin!==originOf(row)))return false;
       const group = planGroup(row);
       const status = effectiveStatus(row, quotaNow).kind;
@@ -718,7 +723,7 @@ function App() {
     });
     if (current.manualOrder) return rows;
     return rows.sort((a, b) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true}) * (descending ? -1 : 1));
-  }, [current, attention, page, query, plan, availability, detailed, descending, quotaNow, origin]);
+  }, [current, accounts, attention, page, query, plan, availability, detailed, descending, quotaNow, origin]);
 
   const displayRows = page === 'review' && lane !== 'all'
     ? matchingRows.filter(row => reviewLane(row) === lane)
@@ -856,7 +861,7 @@ function App() {
     if (ids.every((key, index) => key === group.rows[index].id)) return;
     // Replace only the visible slots of the dragged subgroup. Hidden
     // and other-owner/plan accounts keep their positions in the full local order.
-    const full = current?.manualOrder ? accounts : [...accounts].sort((a,b) =>
+    const full = current?.manualOrder ? allAccounts : [...allAccounts].sort((a,b) =>
       a.number.localeCompare(b.number, 'zh-CN', {numeric:true}) * (descending ? -1 : 1));
     let index = 0;
     const order = full.map(row => slots.has(row.id) ? ids[index++] : row.id);
@@ -902,6 +907,19 @@ function App() {
       setBook(result);
       setSelected(previous => new Set([...previous].filter(id => !ids.includes(id))));
       setNotice({text: '已更新 ' + ids.length + ' 条账号的人工状态。'});
+    });
+  }
+
+  function archiveAccount(account: Account) {
+    if (!current) return;
+    const archived = !account.archivedAt;
+    void run<Unlocked>('archive-account', () => invoke('set_account_archived', {
+      id: account.id, archived, vaultGeneration: current.vaultGeneration,
+    }), result => {
+      applySnapshot(result);
+      setActiveId(null);
+      setSelected(previous => new Set([...previous].filter(id => id !== account.id)));
+      setNotice({text: archived ? '已移到归档账号。' : '已恢复到账号列表。'});
     });
   }
 
@@ -1224,7 +1242,7 @@ function App() {
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
-        {Object.entries({监控:['pool'],账号管理:['accounts','review','value','health'],团队空间:['team','teamSettings'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
+        {Object.entries({监控:['pool'],账号管理:['accounts','archive','review','value','health'],团队空间:['team','teamSettings'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
           <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
           aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
           <Icon size={16}/><span>{strings[destination].title}</span>
@@ -1273,7 +1291,8 @@ function App() {
         </header>}
         {page === 'review' && <ReviewDesk rows={displayRows} candidates={matchingRows} lane={lane}
           change={next => {setLane(next); setSelected(new Set());}} open={setActiveId}/>}
-        {page === 'health' ? <Suspense fallback={<p>正在载入历史记录…</p>}><HistoryView key={current.vaultGeneration} accounts={accounts} generation={current.vaultGeneration}/></Suspense>
+        {page === 'archive' ? <ArchivedAccounts accounts={allAccounts} label={labelOf} open={setActiveId}/>
+        : page === 'health' ? <Suspense fallback={<p>正在载入历史记录…</p>}><HistoryView key={current.vaultGeneration} accounts={allAccounts} generation={current.vaultGeneration}/></Suspense>
         : page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={manualRefreshing}
           refreshDisabled={manualDisabled} onRefresh={refreshManual} onOpen={setActiveId}/>
         : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={manualRefreshing} feed={priceFeed}
@@ -1490,8 +1509,9 @@ function App() {
     {active && editing === null && !confirmation && <Detail key={active.id} account={active} syncBusy={deviceSync.busy} syncError={deviceSync.error} acceptEmail={()=>{
         if(active.pendingEmail && current.devices && active.editVersion)
           void deviceSync.run({op:'acceptEmail',account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
-      }} autoRefresh={refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
+      }} autoRefresh={!active.archivedAt && refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
+       archive={() => archiveAccount(active)}
       remove={() => setConfirmation('remove')} rebind={() => setConfirmation('rebind')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}
       switchDesktop={() => setConfirmation('switch-desktop')}
