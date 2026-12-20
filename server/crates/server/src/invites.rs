@@ -73,7 +73,7 @@ async fn create(
     {
         return Err(ApiError::bad_request("邀请权限、有效期或次数不合法。"));
     }
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = db::begin_immediate(&s.pool).await?;
     admin(&mut tx, &user).await?;
     let now = now_seconds();
     let count:i64=sqlx::query_scalar("SELECT count(*) FROM team_invites WHERE team_id=? AND revoked_at IS NULL AND expires_at>? AND uses<max_uses")
@@ -120,7 +120,7 @@ async fn revoke(
     if !user.can_manage() {
         return Err(ApiError::forbidden());
     }
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = db::begin_immediate(&s.pool).await?;
     admin(&mut tx, &user).await?;
     let n = sqlx::query(
         "UPDATE team_invites SET revoked_at=? WHERE id=? AND team_id=? AND revoked_at IS NULL",
@@ -172,7 +172,7 @@ async fn join(State(s): State<AppState>, Json(input): Json<Join>) -> Result<Json
         auth::hash_token(&s.pepper, &format!("invite-v1:{code_hash}:{request}"))
     );
     let hash = auth::hash_token(&s.pepper, &token);
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = db::begin_immediate(&s.pool).await?;
     let row=sqlx::query("SELECT id,role,uses,max_uses FROM team_invites WHERE code_hash=? AND team_id=? AND expires_at>? AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM users u WHERE u.id=team_invites.creator AND u.disabled=0 AND (u.contract_end IS NULL OR u.contract_end>unixepoch()))")
         .bind(&code_hash).bind(&input.team_id).bind(now_seconds()).fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
     let id: String = row.get("id");

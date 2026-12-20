@@ -4,7 +4,9 @@ Run build and installation commands from `server/`. The systemd example uses `/e
 
 ## Upgrade and local administration
 
-For join and leave recovery, device name normalization and direct claim confirmation, back up the database and deploy 0.3.0-dev.11. Verify that `/readyz` reports database version 16. Rolling back to an earlier schema requires restoring the pre-upgrade snapshot before starting the old binary. Existing devices have no performance data until their updated client syncs.
+For 0.3.0-dev.11 instances, deploy 0.3.0-dev.12 to prevent cancelled requests from leaving an open SQLite write transaction in the pool. This is a server-only update with no change to protocol 2 or schema 16. Pause writes, back up the matching database, configuration and executable, then replace the executable and restart the service. Verify version 0.3.0-dev.12 on /readyz and run paired-device syncs. Check the journal for recurring transaction depth errors or discarded connections. A healthy /readyz response alone does not test the write path. To roll back to dev.11 with a healthy schema 16 database, stop the service and restore the old executable while retaining the current data and configuration. The old binary remains vulnerable to request cancellation.
+
+For earlier schemas, back up the database before deployment. Verify that `/readyz` reports database version 16. Rolling back to an earlier schema requires restoring the pre-upgrade snapshot before starting the old binary. Existing devices have no performance data until their updated client syncs.
 
 Back up the database, configuration and matching executable before upgrading. Normal startup migrates the SQLite schema under one write transaction. The third migration moves active token hashes to the devices table. Reverting requires the matching pre-upgrade database and configuration. The backup command skips migration and checks SQLite integrity after copying.
 
@@ -126,7 +128,7 @@ systemctl status account-desk-server
 
 1. Stop the service.
 2. Restore the previous binary from `/opt/account-desk-server/account-desk-server.previous`.
-3. Restore the database only from a backup taken before the deploy.
+3. If the schema changed, preserve the new database and its WAL files separately, then restore the matching pre-deploy database and configuration. For dev.12 to dev.11 on schema 16, keep the healthy live data.
 4. Start and check `/healthz` + SSE.
 
 Never roll back a database after a newer client wrote data without a verified backup.
