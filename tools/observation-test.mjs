@@ -41,6 +41,21 @@ assert.equal(domain.displayObservation({...row,observed:{...observed,state:'iden
 assert.equal(domain.planGroup(row),'plus');
 console.log('PASS: dashboard, ranking and list agree on remote readings without inventing a local login');
 
+const inventory = {...quota(10),resetCards:2,nextCardExpiry:now+3600,cardExpiries:[now+3600,now+7200]};
+const quotaOnly = {...quota(10),resetCards:null};
+const teamQuotaOnly = {...row,observed:{...observed,quota:inventory},deviceReading:{...row.deviceReading,quota:quotaOnly}};
+const combined = domain.displayObservation(teamQuotaOnly,now);
+assert.equal(combined.onlineVerifiedAt,now-1);
+assert.equal(combined.quota.cardsCheckedAt,now-100);
+assert.equal(combined.quota.resetCards,2);
+assert.equal(domain.positiveResetCards(teamQuotaOnly),true);
+const localQuotaOnly = {...row,observed:{...observed,checkedAt:now,onlineVerifiedAt:now,quota:quotaOnly},
+  deviceReading:{...row.deviceReading,quota:inventory}};
+assert.equal(domain.positiveResetCards(localQuotaOnly),true);
+const emptyStock = {...teamQuotaOnly,deviceReading:{...row.deviceReading,quota:quota(10)}};
+assert.equal(domain.positiveResetCards(emptyStock),false);
+console.log('PASS: quota-only readings keep the last verified card stock and its own timestamp');
+
 let cursor=0, effects=[];
 const state=[],callbacks=[];
 const react={

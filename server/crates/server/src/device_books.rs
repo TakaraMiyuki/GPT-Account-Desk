@@ -409,7 +409,6 @@ pub async fn handle(
             c.log(now, "cancel", &device, None);
         }
         Request::ClearClaims { group } if deadline.is_none() => {
-            let mut cleared = false;
             for (tag, c) in claims.iter_mut() {
                 if group.as_ref().is_some_and(|wanted| wanted != tag) {
                     continue;
@@ -420,9 +419,7 @@ pub async fn handle(
                 c.pending.clear();
                 c.approved.clear();
                 c.log(now, "cancel", &device, None);
-                cleared = true;
             }
-            let _ = cleared;
         }
         Request::Review { group, id, approve } if deadline.is_none() && device != id => {
             let c = claims.get_mut(&group).ok_or_else(ApiError::forbidden)?;
@@ -697,7 +694,7 @@ pub async fn handle(
     }
     tx.commit().await?;
     Ok(Json(
-        json!({"protocol":2,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"retainManager":true,"idleManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        json!({"protocol":2,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }

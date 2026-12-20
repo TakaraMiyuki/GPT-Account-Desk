@@ -4,12 +4,14 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 use tauri::{State, WebviewWindow};
-use tokio::process::Command;
 use uuid::Uuid;
+
+#[path = "fingerprint_runtime.rs"]
+mod runtime;
+pub(crate) use runtime::Runtime;
 
 const DEFAULT_MODEL: &str = "gpt-6.3-astra";
 const DEFAULT_EFFORT: &str = "low";
@@ -83,7 +85,7 @@ pub struct FingerprintRecord {
 #[serde(rename_all = "camelCase")]
 pub struct FingerprintSaveResult {
     pub fingerprint: FingerprintRecord,
-    pub snapshot: Value,
+    pub fingerprint_history: Vec<FingerprintRecord>,
 }
 
 struct ProfileConfigGuard {
@@ -142,66 +144,6 @@ impl Drop for ProfileConfigGuard {
             }
         }
     }
-}
-
-enum NpxRunner {
-    Node { node: PathBuf, cli: PathBuf },
-    Cmd { npx: PathBuf },
-}
-
-fn find_npx_runner() -> Result<NpxRunner, String> {
-    let mut directories: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        directories.push(PathBuf::from(local).join("Programs/nodejs"));
-    }
-    if let Some(program_files) = std::env::var_os("ProgramFiles") {
-        directories.push(PathBuf::from(program_files).join("nodejs"));
-    }
-    for directory in &directories {
-        let node = directory.join("node.exe");
-        let cli = directory.join("node_modules/npm/bin/npx-cli.js");
-        if node.is_file() && cli.is_file() {
-            return Ok(NpxRunner::Node { node, cli });
-        }
-    }
-    for directory in &directories {
-        for name in ["npx.cmd", "npx.exe"] {
-            let candidate = directory.join(name);
-            if candidate.is_file() {
-                return Ok(NpxRunner::Cmd { npx: candidate });
-            }
-        }
-    }
-    Err("未找到 Node.js / npx。请安装 Node.js 22+ 并加入 PATH 后重试。".into())
-}
-
-fn quote_windows_arg(value: &str) -> String {
-    if value.is_empty() {
-        return "\"\"".into();
-    }
-    if !value.chars().any(|ch| ch.is_whitespace() || ch == '"') {
-        return value.to_owned();
-    }
-    let mut quoted = String::from("\"");
-    let mut backslashes = 0usize;
-    for ch in value.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-            quoted.push(ch);
-        } else if ch == '"' {
-            quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
-            quoted.push('"');
-            backslashes = 0;
-        } else {
-            backslashes = 0;
-            quoted.push(ch);
-        }
-    }
-    quoted.push_str(&"\\".repeat(backslashes * 2));
-    quoted.push('"');
-    quoted
 }
 
 fn validate_token(value: &str, label: &str) -> Result<String, String> {
@@ -420,8 +362,10 @@ fn save_record(
     state: &State<'_, AppState>,
     id: Uuid,
     generation: u64,
+    profile: Uuid,
+    email: &str,
     record: &FingerprintRecord,
-) -> Result<Value, String> {
+) -> Result<Vec<FingerprintRecord>, String> {
     let mut inner = state.guard()?;
     if inner.generation != generation {
         return Err(crate::LOCKED.into());
@@ -429,6 +373,12 @@ fn save_record(
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, id)?;
+    if !row.info.email.eq_ignore_ascii_case(email)
+        || row.link.as_ref().is_none_or(|link| link.profile != profile)
+    {
+        return Err("账号或 Codex 连接已变化，未保存本次指纹。".into());
+    }
+    row.require_stable_link()?;
     let mut history = row.fingerprint_history.clone();
     // One result per test timestamp/model/effort; syncing the same result
     // repeatedly must never create extra history entries.
@@ -450,11 +400,11 @@ fn save_record(
         let excess = history.len() - 50;
         history.drain(0..excess);
     }
-    row.fingerprint_history = history;
+    row.fingerprint_history = history.clone();
     row.fingerprint = Some(record.clone());
     vault.commit(&state.path, book)?;
     vault.activity();
-    Ok(state.view(&inner))
+    Ok(history)
 }
 
 #[tauri::command]
@@ -467,6 +417,7 @@ pub async fn run_fingerprint_test(
     window: WebviewWindow,
     state: State<'_, AppState>,
     id: Uuid,
+    generation: u64,
     model: Option<String>,
     effort: Option<String>,
 ) -> Result<Option<FingerprintSaveResult>, String> {
@@ -496,7 +447,7 @@ pub async fn run_fingerprint_test(
         account: id,
         id: job_id,
     };
-    let (executable, profile_home, proxy, generation) = {
+    let (executable, profile, email, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
         let executable = inner
@@ -504,7 +455,9 @@ pub async fn run_fingerprint_test(
             .clone()
             .filter(|path| path.is_file())
             .ok_or("请先在设置中选择可用的 Codex CLI。")?;
-        let generation = inner.generation;
+        if generation != inner.generation {
+            return Err(crate::LOCKED.into());
+        }
         let vault = inner.vault()?;
         vault.activity();
         let row = get_account(&vault.book.accounts, id)?;
@@ -515,107 +468,59 @@ pub async fn run_fingerprint_test(
             .ok_or("请先连接此账号的 Codex CLI，再运行指纹测试。")?;
         (
             executable,
-            state.profile(link.profile),
+            link.profile,
+            row.info.email.clone(),
             vault.book.settings.codex_proxy,
-            generation,
         )
     };
+    let profile_home = state.profile(profile);
     if !profile_home.is_dir() {
         return Err("此账号的 Codex profile 不存在，请重新连接后再试。".into());
     }
-    let runner = find_npx_runner()?;
-    let _config_guard = ProfileConfigGuard::apply(&profile_home)?;
-    let args = vec![
-        "--yes".to_string(),
-        "lmfpd@latest".to_string(),
-        "--codex-cli".to_string(),
-        "--codex-cli-path".to_string(),
-        executable.to_string_lossy().into_owned(),
-        "-m".to_string(),
-        model.clone(),
-        "-e".to_string(),
-        effort.clone(),
-        "--timeout".to_string(),
-        SAMPLE_TIMEOUT_SECONDS.to_string(),
-        "--retries".to_string(),
-        "0".to_string(),
-        "--json".to_string(),
-        "--no-update-check".to_string(),
-    ];
-    let mut command = match &runner {
-        NpxRunner::Node { node, cli } => {
-            let mut command = Command::new(node);
-            command.arg(cli);
-            for arg in &args {
-                command.arg(arg);
-            }
-            command
-        }
-        NpxRunner::Cmd { npx } => {
-            let line = std::iter::once(quote_windows_arg(&npx.to_string_lossy()))
-                .chain(args.iter().map(|arg| quote_windows_arg(arg)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let mut command = Command::new("cmd.exe");
-            command.args(["/D", "/S", "/C"]).arg(line);
-            command
-        }
+    let cancelled = async {
+        let _ = cancel.wait_for(|value| *value).await;
     };
-    command
-        .env("CODEX_HOME", &profile_home)
-        .env("FPD_NO_UPDATE_CHECK", "1")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("CODEX_API_KEY")
-        .env_remove("CODEX_ACCESS_TOKEN")
-        .env_remove("OPENAI_BASE_URL")
-        .env_remove("CODEX_HOME_OVERRIDE")
-        .current_dir(&profile_home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    proxy
-        .apply(&mut command)
-        .map_err(|reason| reason.to_string())?;
-    if *cancel.borrow() {
-        return Ok(None);
+    tokio::pin!(cancelled);
+    let runtime = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Ok(None),
+        runtime = state.fingerprint_runtime.get_or_try_init(|| Runtime::install(proxy)) => runtime?,
+    };
+    {
+        let mut inner = state.guard()?;
+        inner.expire();
+        if generation != inner.generation {
+            return Err(crate::LOCKED.into());
+        }
+        let row = get_account(&inner.vault()?.book.accounts, id)?;
+        if !row.info.email.eq_ignore_ascii_case(&email)
+            || row.link.as_ref().is_none_or(|link| link.profile != profile)
+        {
+            return Err("账号或 Codex 连接已变化，未启动指纹测试。".into());
+        }
+        row.require_stable_link()?;
     }
-    let child = command
-        .spawn()
-        .map_err(|_| "无法启动 Dubias CLI，请检查 Node.js / npx 安装。".to_string())?;
-    let pid = child.id();
-    let output_future = child.wait_with_output();
-    tokio::pin!(output_future);
-    let cancel_future = async {
-        loop {
-            if *cancel.borrow() {
-                return;
-            }
-            if cancel.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    tokio::pin!(cancel_future);
-    let timed = tokio::time::timeout(TEST_TIMEOUT, &mut output_future);
-    tokio::pin!(timed);
+    let _config_guard = ProfileConfigGuard::apply(&profile_home)?;
+    let mut command = runtime.command(&profile_home, proxy)?;
+    command
+        .arg("--codex-cli")
+        .arg("--codex-cli-path")
+        .arg(&executable)
+        .args([
+            "-m",
+            &model,
+            "-e",
+            &effort,
+            "--timeout",
+            SAMPLE_TIMEOUT_SECONDS,
+        ])
+        .args(["--retries", "0", "--json", "--no-update-check"]);
     let record = tokio::select! {
-        _ = &mut cancel_future => {
-            #[cfg(windows)]
-            if let Some(pid) = pid {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            return Ok(None);
-        }
-        result = &mut timed => match result {
-            Err(_) => failure_record(&model, &effort, "overloaded", "疑似满载：超过 4 分钟未收到完整回复。"),
-            Ok(Err(_)) => return Err("无法启动 Dubias CLI，请检查 Node.js / npx 安装。".into()),
+        biased;
+        _ = &mut cancelled => return Ok(None),
+        result = tokio::time::timeout(TEST_TIMEOUT, runtime::run(command)) => match result {
+            Err(_) => failure_record(&model, &effort, "overloaded", "疑似满载：未在等待期限内收到完整回复。"),
+            Ok(Err(_)) => return Err("无法启动隔离的 Dubias CLI，请检查 Node.js 安装。".into()),
             Ok(Ok(output)) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -644,10 +549,10 @@ pub async fn run_fingerprint_test(
             }
         }
     };
-    let snapshot = save_record(&state, id, generation, &record)?;
+    let fingerprint_history = save_record(&state, id, generation, profile, &email, &record)?;
     Ok(Some(FingerprintSaveResult {
         fingerprint: record,
-        snapshot,
+        fingerprint_history,
     }))
 }
 

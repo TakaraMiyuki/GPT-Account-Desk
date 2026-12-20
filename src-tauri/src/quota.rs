@@ -23,10 +23,33 @@ pub struct QuotaWindow {
 pub struct Quota {
     pub windows: Vec<QuotaWindow>,
     pub reset_cards: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cards_checked_at: Option<u64>,
     pub next_card_expiry: Option<u64>,
     #[serde(default)]
     pub card_expiries: Vec<u64>,
     pub status: QuotaStatus,
+}
+
+impl Quota {
+    pub(crate) fn retain_card_inventory(
+        &mut self,
+        at: u64,
+        previous: &Self,
+        previous_at: u64,
+    ) -> bool {
+        let previous_at = previous.cards_checked_at.unwrap_or(previous_at);
+        if previous.reset_cards.is_some()
+            && (self.reset_cards.is_none() || self.cards_checked_at.unwrap_or(at) < previous_at)
+        {
+            self.reset_cards = previous.reset_cards;
+            self.cards_checked_at = Some(previous_at);
+            self.next_card_expiry = previous.next_card_expiry;
+            self.card_expiries.clone_from(&previous.card_expiries);
+            return true;
+        }
+        false
+    }
 }
 
 // Timestamp, window percentages used, and window reset timestamps.
@@ -295,6 +318,7 @@ pub fn read(response: &Value) -> Option<QuotaReport> {
         quota: Quota {
             windows,
             reset_cards,
+            cards_checked_at: None,
             next_card_expiry,
             card_expiries,
             status,

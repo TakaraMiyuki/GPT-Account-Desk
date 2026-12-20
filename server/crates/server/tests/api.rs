@@ -2174,6 +2174,7 @@ async fn device_claims_can_be_cleared_and_resolving_clears_other_applicants() {
         .json()
         .await
         .unwrap();
+    assert_eq!(cleared["clearClaims"], true);
     assert_eq!(cleared["claims"][&group]["pending"], json!([]));
     assert_eq!(cleared["claims"][&group]["approved"], json!([]));
     assert_eq!(

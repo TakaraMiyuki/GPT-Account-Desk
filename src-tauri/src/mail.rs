@@ -85,12 +85,26 @@ struct ParsedMessage {
 }
 
 pub(crate) struct GraphMailbox {
-    #[allow(dead_code)]
     email: String,
     client_id: String,
     refresh_token: Zeroizing<String>,
     http: reqwest::Client,
     token: Option<(Zeroizing<String>, Instant)>,
+}
+
+fn mailbox_address_matches(value: &serde_json::Value, email: &str) -> bool {
+    let primary = value["mail"].as_str();
+    let aliases = value["proxyAddresses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|alias| alias.as_str()?.split_once(':'))
+        .filter(|(kind, _)| kind.eq_ignore_ascii_case("smtp"))
+        .map(|(_, address)| address);
+    primary
+        .into_iter()
+        .chain(aliases)
+        .any(|address| address.eq_ignore_ascii_case(email))
 }
 
 impl GraphMailbox {
@@ -166,6 +180,7 @@ impl GraphMailbox {
             .and_then(|item| item.as_str())
             .filter(|token| !token.is_empty())
             .ok_or_else(|| MailError::transient("Microsoft 登录响应缺少令牌。"))?;
+        self.verify_address(access).await?;
         let expires_in = value
             .get("expires_in")
             .and_then(|item| item.as_u64())
@@ -176,6 +191,42 @@ impl GraphMailbox {
             Instant::now() + Duration::from_secs(expires_in.saturating_sub(60)),
         ));
         Ok(access.to_owned())
+    }
+
+    async fn verify_address(&self, token: &str) -> Result<(), MailError> {
+        let response = self
+            .http
+            .get(format!("{GRAPH_BASE}/me?$select=mail,proxyAddresses"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| MailError::transient("无法核对 Microsoft 邮箱归属。"))?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) {
+            return Err(MailError::fatal(
+                "邮箱授权无法核对地址，请更新含 User.Read 权限的凭证，或手动收件。",
+            ));
+        }
+        if !response.status().is_success() {
+            return Err(MailError::transient(
+                "Microsoft Graph 暂时无法核对邮箱归属。",
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_slice(
+            &response
+                .bytes()
+                .await
+                .map_err(|_| MailError::transient("无法读取 Microsoft 邮箱资料。"))?,
+        )
+        .map_err(|_| MailError::transient("Microsoft 邮箱资料格式无效。"))?;
+        if !mailbox_address_matches(&value, &self.email) {
+            return Err(MailError::fatal(
+                "邮箱授权与所选地址不匹配，请检查邮箱库或手动收件。",
+            ));
+        }
+        Ok(())
     }
 
     async fn folder_messages(
@@ -502,6 +553,30 @@ pub async fn check_rebind_mailbox(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_owner_requires_a_primary_or_smtp_alias_match() {
+        let profile = serde_json::json!({
+            "mail":"owner@hotmail.com",
+            "proxyAddresses":["SMTP:owner@hotmail.com","smtp:alias@outlook.com","SIP:chat@outlook.com"],
+            "userPrincipalName":"different@hotmail.com",
+            "otherMails":["contact@outlook.com"]
+        });
+        assert!(mailbox_address_matches(&profile, "OWNER@hotmail.com"));
+        assert!(mailbox_address_matches(&profile, "alias@outlook.com"));
+        for address in [
+            "other@hotmail.com",
+            "chat@outlook.com",
+            "different@hotmail.com",
+            "contact@outlook.com",
+        ] {
+            assert!(!mailbox_address_matches(&profile, address));
+        }
+        assert!(!mailbox_address_matches(
+            &serde_json::json!({}),
+            "owner@hotmail.com"
+        ));
+    }
 
     #[test]
     fn parses_account_line_without_exposing_secrets() {

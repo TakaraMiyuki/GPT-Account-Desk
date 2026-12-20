@@ -36,6 +36,20 @@ struct Reading {
     at: u64,
     quota: Quota,
 }
+
+impl Reading {
+    fn merge(self, other: Self) -> Self {
+        let (mut newest, older) = if self.at > other.at {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        newest
+            .quota
+            .retain_card_inventory(newest.at, &older.quota, older.at);
+        newest
+    }
+}
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Portable {
@@ -67,10 +81,14 @@ impl Portable {
         }) {
             if let (Some(at), Some(quota)) = (obs.online_verified_at, obs.quota.as_ref()) {
                 if reading.as_ref().is_none_or(|r| at > r.at) {
-                    reading = Some(Reading {
+                    let sample = Reading {
                         device,
                         at,
                         quota: quota.clone(),
+                    };
+                    reading = Some(match reading.take() {
+                        Some(old) => old.merge(sample),
+                        None => sample,
                     });
                 }
             }
@@ -164,6 +182,8 @@ struct Local {
     device_access: bool,
     #[serde(default, rename = "deviceColor")]
     device_color: bool,
+    #[serde(default, rename = "clearClaims")]
+    clear_claims: bool,
     #[serde(default)]
     journal: Option<([u8; 32], Box<Local>)>,
     server: String,
@@ -338,7 +358,7 @@ impl Local {
                 "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
-        json!({"protocol":self.protocol,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,
+        json!({"protocol":self.protocol,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"clearClaims":self.clear_claims,
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
     fn update(&mut self, res: &Response) -> Result<()> {
@@ -356,6 +376,7 @@ impl Local {
         self.primary = res.primary;
         self.device_access = res.device_access;
         self.device_color = res.device_color;
+        self.clear_claims = res.clear_claims;
         self.protocol = res.protocol;
         self.device_pass = res.device_pass;
         self.retain_manager = res.retain_manager;
@@ -469,9 +490,34 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
         out["numberLocked"] = json!(true);
     }
     let r = &entry["reading"];
-    if !r.is_null() && r["device"] != devices["device"] {
+    if r.is_null() {
+        return;
+    }
+    if r["device"] != devices["device"] {
         out["deviceReading"] = r.clone();
         out["deviceReading"]["name"] = label(&r["device"]);
+        return;
+    }
+    // This device can publish current quota windows with older inventory learned
+    // from another device. Keep showing that inventory on the publisher as well.
+    let Some(local) = account.observation().filter(|local| {
+        matches!(local.state, crate::model::ConnectionState::Connected)
+            && !local.identity_unverified
+            && local
+                .email
+                .as_ref()
+                .is_some_and(|email| email.eq_ignore_ascii_case(&account.info.email))
+    }) else {
+        return;
+    };
+    if let (Some(at), Some(mut quota), Ok(shared)) = (
+        local.online_verified_at,
+        local.quota.clone(),
+        serde_json::from_value::<Reading>(r.clone()),
+    ) {
+        if quota.retain_card_inventory(at, &shared.quota, shared.at) {
+            out["observed"]["quota"] = json!(quota);
+        }
     }
 }
 pub fn configured(v: &Vault, p: &Path) -> bool {
@@ -592,6 +638,8 @@ struct Response {
     device_access: bool,
     #[serde(default, rename = "deviceColor")]
     device_color: bool,
+    #[serde(default, rename = "clearClaims")]
+    clear_claims: bool,
     #[serde(default, rename = "idleManager")]
     idle_manager: bool,
     registry: Option<Registry>,
@@ -784,18 +832,21 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
             .iter()
             .filter(|r| r.info.email.eq_ignore_ascii_case(&row.info.email))
             .filter_map(|r| r.reading.clone())
-            .max_by_key(|r| r.at);
+            .reduce(Reading::merge);
         out.insert(*id, row);
     }
     for (id, (email, reading)) in &s.pending {
         if !s.shared(id) || s.held.contains(id) {
             continue;
         }
-        if let Some(r) = out.get_mut(id).filter(|r| {
-            r.info.email.eq_ignore_ascii_case(email)
-                && r.reading.as_ref().is_none_or(|old| old.at <= reading.at)
-        }) {
-            r.reading = Some(reading.clone());
+        if let Some(r) = out
+            .get_mut(id)
+            .filter(|r| r.info.email.eq_ignore_ascii_case(email))
+        {
+            r.reading = Some(match r.reading.take() {
+                Some(old) => old.merge(reading.clone()),
+                None => reading.clone(),
+            });
         }
     }
     for r in out.values_mut().filter(|r| r.info.availability.blocked()) {
@@ -810,11 +861,21 @@ fn latest_fingerprint(
     other: &Option<crate::fingerprint::FingerprintRecord>,
 ) -> Option<crate::fingerprint::FingerprintRecord> {
     match (mine, other) {
-        (Some(a), Some(b)) => Some(if a.detected_at >= b.detected_at {
-            a.clone()
-        } else {
-            b.clone()
-        }),
+        (Some(a), Some(b)) => Some(
+            if a.detected_at
+                .cmp(&b.detected_at)
+                .then_with(|| {
+                    serde_json::to_vec(a)
+                        .unwrap_or_default()
+                        .cmp(&serde_json::to_vec(b).unwrap_or_default())
+                })
+                .is_ge()
+            {
+                a.clone()
+            } else {
+                b.clone()
+            },
+        ),
         (Some(a), None) => Some(a.clone()),
         (None, Some(b)) => Some(b.clone()),
         (None, None) => None,
@@ -2097,6 +2158,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 parked: None,
                 device_access: res.device_access,
                 device_color: res.device_color,
+                clear_claims: res.clear_claims,
                 idle_manager: res.idle_manager,
                 wire: BTreeMap::new(),
                 saved: BTreeMap::new(),
@@ -2323,6 +2385,9 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 Action::ClearClaims { account } => {
                     if s.end().is_some() {
                         return Err("临时设备不能清空认领申请。".into());
+                    }
+                    if !s.clear_claims {
+                        return Err("当前设备同步服务不支持清空认领申请。".into());
                     }
                     let group = match account {
                         Some(id) => {
@@ -2574,6 +2639,67 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_fingerprints_choose_the_same_result_on_both_devices() {
+        let a = Some(fingerprint(10, "gpt-6.3-astra"));
+        let b = Some(fingerprint(10, "gpt-5.6-luna"));
+        let chosen = latest_fingerprint(&a, &b);
+        assert_eq!(chosen, latest_fingerprint(&b, &a));
+        assert_eq!(chosen, latest_fingerprint(&a, &chosen));
+        assert_eq!(chosen, latest_fingerprint(&b, &chosen));
+    }
+
+    #[test]
+    fn quota_readings_keep_card_inventory_until_a_new_check() {
+        let reading = |at, cards: Option<u32>| Reading {
+            device: Uuid::new_v4(),
+            at,
+            quota: Quota {
+                windows: vec![],
+                reset_cards: cards,
+                cards_checked_at: None,
+                next_card_expiry: cards.filter(|count| *count > 0).map(|_| 100),
+                card_expiries: vec![100; cards.unwrap_or_default() as usize],
+                status: crate::quota::QuotaStatus::Available,
+            },
+        };
+        // A legacy reading has no separate verification time for cards.
+        let old: Reading =
+            serde_json::from_value(serde_json::to_value(reading(10, Some(2))).unwrap()).unwrap();
+        let preserved = old.merge(reading(20, None)).merge(reading(30, None));
+        assert_eq!(preserved.at, 30);
+        assert_eq!(preserved.quota.reset_cards, Some(2));
+        assert_eq!(preserved.quota.cards_checked_at, Some(10));
+        assert_eq!(preserved.quota.next_card_expiry, Some(100));
+        let mut account =
+            crate::import::plan("owner@example.com----fixture----", &[], &Default::default())
+                .unwrap()
+                .0
+                .remove(0);
+        let mut local = crate::codex::initial_observation(&crate::codex::Identity {
+            email: account.info.email.clone(),
+            user_id: Some("fixture".into()),
+            workspace_id: None,
+            plan: None,
+        });
+        local.online_verified_at = Some(30);
+        local.quota = Some(reading(30, None).quota);
+        account.record_desktop(local);
+        let mut view = json!(account.view());
+        annotate(
+            &json!({"device": preserved.device,"accounts":{(account.info.id.to_string()):{"reading":preserved}}}),
+            &account,
+            &mut view,
+        );
+        assert_eq!(view["observed"]["quota"]["resetCards"], 2);
+        assert_eq!(view["observed"]["quota"]["cardsCheckedAt"], 10);
+        assert!(view["deviceReading"].is_null());
+        let empty = preserved.merge(reading(25, Some(0)));
+        assert_eq!(empty.at, 30);
+        assert_eq!(empty.quota.reset_cards, Some(0));
+        assert_eq!(empty.quota.cards_checked_at, Some(25));
+    }
+
+    #[test]
     fn utf8_device_names_preserve_short_names_and_resolve_collisions() {
         for name in ["书房电脑", "abcdefgh1234", "🖥🖥🖥", " 一号 "] {
             assert_eq!(device_name(name).unwrap(), name.trim());
@@ -2713,6 +2839,7 @@ mod tests {
             parked: None,
             device_access: true,
             device_color: false,
+            clear_claims: false,
             idle_manager: false,
             wire: BTreeMap::new(),
             saved: BTreeMap::new(),

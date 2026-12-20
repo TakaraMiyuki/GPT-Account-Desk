@@ -37,7 +37,7 @@ url = "2"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 zeroize = { version = "1", features = ["derive", "serde"] }
 winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 zstd = { version = "0.13", default-features = false }
 

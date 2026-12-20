@@ -1,0 +1,7 @@
+{
+  "name": "account-desk-fingerprint-runtime",
+  "private": true,
+  "dependencies": {
+    "lmfpd": "0.0.1797620751605"
+  }
+}

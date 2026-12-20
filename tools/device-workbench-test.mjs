@@ -50,6 +50,7 @@ window.mockClaims=()=>{
   render();
 };
 window.calls=[];
+window.setClearClaims = enabled => {space.clearClaims=enabled;render()};
 const sync={busy:false,error:'',run:async action=>{
   calls.push(action);
   if(action.op==='suspend'){devices.find(d=>d.id===action.id).suspended=action.suspended;render();}
@@ -166,6 +167,13 @@ for(const grade of [8,7,6]){
  assert.equal(await btn('改编号').count(),0);
  if(grade===6){assert.equal(await btn('同意').count(),0);assert.equal(await btn('确认合并').count(),0)}
  else{
+    assert.equal(await btn('清空本组申请').count(),0);
+    assert.equal(await btn(/^清空全部申请/).count(),0);
+    await page.evaluate(()=>window.setClearClaims(true));
+    await btn('清空本组申请').click();
+    assert.deepEqual(await call(),{op:'clearClaims',account:'a0'});
+    await btn(/^清空全部申请/).click();
+    assert.deepEqual(await call(),{op:'clearClaims',account:null});
    await btn('同意').click();assert.deepEqual(await call(),{op:'review',account:'a0',id:'d2',approve:true});
    await btn('驳回').click();assert.equal((await call()).approve,false);
    assert(await btn('确认合并').isDisabled());

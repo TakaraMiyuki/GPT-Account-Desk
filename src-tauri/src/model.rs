@@ -430,7 +430,27 @@ impl Account {
         }
     }
 
-    pub fn record_desktop(&mut self, observation: Observation) {
+    pub fn record_desktop(&mut self, mut observation: Observation) {
+        if let (Some(at), Some(quota)) =
+            (observation.online_verified_at, observation.quota.as_mut())
+        {
+            let managed = self.link.as_ref().map(|link| &link.observation);
+            for old in self.desktop.iter().chain(managed) {
+                if old.identity_unverified
+                    || old.user_id != observation.user_id
+                    || old.workspace_id != observation.workspace_id
+                    || !old
+                        .email
+                        .as_ref()
+                        .is_some_and(|email| email.eq_ignore_ascii_case(&self.info.email))
+                {
+                    continue;
+                }
+                if let (Some(old_at), Some(old_quota)) = (old.online_verified_at, &old.quota) {
+                    quota.retain_card_inventory(at, old_quota, old_at);
+                }
+            }
+        }
         self.track_observation(&observation);
         self.info.remember_cli_plan(&observation);
         self.desktop = Some(observation);
