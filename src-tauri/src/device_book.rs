@@ -804,6 +804,28 @@ async fn control_reply(mut response: reqwest::Response) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
+fn conflict_message(reply: Option<&Value>) -> &'static str {
+    let message = reply
+        .filter(|v| v["error"]["code"] == "conflict")
+        .and_then(|v| v["error"]["message"].as_str());
+    match message {
+        Some("另一台设备刚完成同步，请重试。") => {
+            "另一台设备刚完成同步，团队数据版本已更新。请重新同步。"
+        }
+        Some("账号编号重复或索引无效。") => {
+            "团队账号编号重复或账号索引无效，请检查团队编号后重新同步。"
+        }
+        Some("已有同名账号，请先认领。") => {
+            "团队中已有同名账号，请在同步管理中先处理认领，再重新同步。"
+        }
+        Some("认领数据已变化。") => "认领状态已变化，请刷新同步管理后重新操作。",
+        Some("设备名称已存在。") => "团队中已有同名设备，请更换设备名称。",
+        Some("该开通码已使用。") => "该开通码已使用，请使用新的开通码或配对码。",
+        Some("记录已存在。") => "团队记录已存在，请刷新同步管理后重试。",
+        _ => "服务端返回数据冲突（HTTP 409），未提供可识别的具体原因。请刷新后重试。",
+    }
+}
+
 async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
     let mut res = crate::team::http_client()?
         .post(format!("{server}/v1/device-books"))
@@ -836,7 +858,7 @@ async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
             return Err("服务端身份校验失败，未更改本机数据。".into());
         }
         403 => return Err("请检查开通码、配对码有效期或主设备权限。".into()),
-        409 => return Err("版本已变化、名称重复或开通码已使用，请检查后重试。".into()),
+        409 => return Err(conflict_message(control_reply(res).await.as_ref()).into()),
         413 => return Err("账号簿超过同步容量。".into()),
         429 => return Err("同步操作太频繁，请稍后重试。".into()),
         _ => return Err("服务未开通设备同步或请求无效，请检查地址和输入。".into()),
@@ -2866,6 +2888,31 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_conflicts_preserve_the_server_reason() {
+        for (server, expected) in [
+            ("另一台设备刚完成同步，请重试。", "团队数据版本已更新"),
+            ("账号编号重复或索引无效。", "团队账号编号重复"),
+            ("已有同名账号，请先认领。", "同名账号"),
+            ("认领数据已变化。", "认领状态已变化"),
+            ("设备名称已存在。", "同名设备"),
+            ("该开通码已使用。", "开通码已使用"),
+            ("记录已存在。", "团队记录已存在"),
+        ] {
+            let reply = json!({"error":{"code":"conflict","message":server}});
+            assert!(conflict_message(Some(&reply)).contains(expected));
+        }
+        let fallback = conflict_message(None);
+        for invalid in [
+            json!(null),
+            json!({"error":{"code":"unauthorized","message":"设备名称已存在。"}}),
+            json!({"error":{"code":"conflict","message":"unrecognized"}}),
+        ] {
+            assert_eq!(conflict_message(Some(&invalid)), fallback);
+        }
+        assert!(fallback.contains("HTTP 409"));
+    }
 
     fn fingerprint(at: u64, prediction: &str) -> crate::fingerprint::FingerprintRecord {
         crate::fingerprint::FingerprintRecord {
