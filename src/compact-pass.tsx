@@ -1,19 +1,22 @@
 import { ProductMark } from './product-mark';
-import { LocalLoginBadge } from './local-login';
+import { useContext } from 'react';
+import { LocalAccount } from './local-login';
 import { ArrowUpRight, ChevronLeft, ChevronRight, GripHorizontal, LockKeyhole, RefreshCw } from 'lucide-react';
 import { PassLight, usePassDeck } from './access-pass';
-import { activeObservation, isManuallyUnavailable, planGroup, plans, quotaStale, type Account } from './domain';
+import { displayObservation, isManuallyUnavailable, planGroup, plans, quotaStale, type Account } from './domain';
 import { QuotaMeter } from './quota-ui';
 import './compact-pass.css';
 
 type Props = {
   accounts: Account[]; now: number; selectedId: string; select: (id: string) => void;
-  locked: boolean; refreshing: boolean; refresh?: (id: string) => void; expand: () => void; error?: string;
+  cliReady:boolean; locked: boolean; refreshing: boolean; refresh?: (id: string) => void; expand: () => void; error?: string;
 };
 
-export function CompactPass({accounts, now, selectedId, select, locked, refreshing, refresh, expand, error}: Props) {
+export function CompactPass({accounts, now, selectedId, select, locked, refreshing, refresh, expand, error, cliReady}: Props) {
   const {ordered, index, account, awaitingScore} = usePassDeck(accounts, now, selectedId, refreshing);
-  const observation = account && activeObservation(account);
+  const local = useContext(LocalAccount);
+  const canRefresh = account && (account.linkProfile ? cliReady : account.id === local);
+  const observation = account && displayObservation(account, now);
   const verified = observation?.onlineVerifiedAt;
   const stale = observation && quotaStale(observation, now);
   const timestamp = verified && new Date(verified * 1000);
@@ -23,7 +26,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
   function turn(step: number) {
     if (canTurn) select(ordered[(index + step + ordered.length) % ordered.length].row.id);
   }
-  return <main className="compact-pass" aria-label="置顶账号卡" onKeyDown={event => {
+  return <main className="compact-pass" data-local-login={local&&local===account?.id||undefined} aria-label="置顶账号卡" onKeyDown={event => {
     if (event.key === 'Escape') expand();
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       event.preventDefault();
@@ -33,7 +36,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
     <header className="compact-grip" data-tauri-drag-region title="拖动置顶账号卡">
       <span><ProductMark size={15}/> ACCOUNT DESK</span>
       <GripHorizontal size={18}/>
-      <span className="compact-plan">{account && <LocalLoginBadge account={account}/>}{account ? plans[planGroup(account)] : 'Codex'}</span>
+      <span className="compact-plan">{account ? plans[planGroup(account)] : 'Codex'}</span>
     </header>
     <button className="compact-identity" type="button" onClick={expand} aria-label="返回完整工作台" title="返回完整工作台">
       <PassLight seed={account?.id ?? 'workspace'}/>
@@ -49,7 +52,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
     </section>
     <footer className="compact-foot">
       <button className="compact-status" type="button" data-fresh={!!verified && !stale} aria-label="刷新当前账号额度"
-        disabled={!account?.linkProfile || !observation || observation.state === 'reauth' || !refresh || refreshing} onClick={() => account && refresh?.(account.id)} title={account && !account.linkProfile ? "返回完整工作台，点击「本机 Codex」检测登录及额度" : "刷新当前账号额度"}>
+        disabled={!canRefresh || !observation || account?.observed?.state === 'reauth' || !refresh || refreshing} onClick={() => account && refresh?.(account.id)} title={!canRefresh ? "返回完整工作台，连接 Codex 或检测本机登录" : "刷新当前账号额度"}>
         <RefreshCw className={refreshing ? 'spin' : undefined} size={11}/>{error || (locked ? '已锁定' : account ? status : '等待账号')}
       </button>
       <div className="compact-pager">

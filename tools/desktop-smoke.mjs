@@ -79,6 +79,7 @@ async function fixture() {
       short:0, cards:0, revoked:true},
     {email: 'haven@example.com', manualPlan:'free', manualStatus:'available', purchase:-34},
   ];
+  if(endpoint==='Fingerprint')Object.assign(scenarios[4],{plan:'free',short:2,week:3,cards:0,resetMinutes:240,weekDays:6});
   if(mode==='team-live-fixture'&&process.env.QA_SECOND_DEVICE==='1'){
     for(const item of scenarios)if(item.email!=='haven@example.com')item.email='second-'+item.email;
   }
@@ -128,7 +129,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     console.error('ERROR codex_login::auth::manager: Failed to refresh token status=401 Unauthorized');
     return;
   }
-  if (method === 'account/read') result = {account: {type:'chatgpt',email:scenario.email,planType:scenario.manualPlan},userId:'user_fixture_'+scenario.index};
+  if (method === 'account/read') result = {account: {type:'chatgpt',email:scenario.email,planType:scenario.manualPlan},userId:(scenario.email.startsWith('second-')?'user_second_':'user_fixture_')+scenario.index};
   if (method === 'account/usage/read') {
     if (scenario.index === 3 || fs.existsSync('simulate-offline')) {
       console.log(JSON.stringify({id,error:{code:-32000,message:'Response unavailable'}}));
@@ -179,7 +180,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
       rebindDate:'',renewalDate:settings.renewal === undefined ? '' : day(settings.renewal),
       ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
-      twoFactor:'none',notes:'用于验证的模拟账号',tags:mode === 'fixture' && index === 0 ? ['筛选测试'] : [],
+      ...(endpoint==='Editor'&&index===0?{fingerprint:{model:'fixture',effort:'low',status:'ok',prediction:'gpt-6.3-luna-4',predictionName:'GPT-6.3 Luna 4',probability:0.971,usedOutputs:3,results:[],detectedAt:now}}:{}),
+      twoFactor:'none',notes:'用于验证的模拟账号',tags:mode === 'fixture' && index === 0 ? (endpoint==='Editor'?['筛选测试','这是旧的超长标签']:['筛选测试']) : [],
       verifiedAt:settings.manualStatus==='unchecked'?null:now,updatedAt:now,
       password:((mode === 'fixture' || mode === 'team-fixture' || mode === 'team-live-fixture') && index === 0)
         || (endpoint === 'CodexSafety' && index === 4) ? 'mock-login-password' : '',
@@ -468,8 +470,8 @@ execFileSync('powershell.exe',['-NoProfile','-OutputFormat','Text','-NonInteract
 }
 
 if (mode === 'ranking') await page.clock.install();
-// Keep live release reminders out of all isolated desktop scenarios.
-{
+// Only the explicit live check should contact GitHub.
+if (mode !== 'update-live') {
   const {version} = JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8'));
   const mockUpdates = currentVersion => {
     const fetch = window.fetch.bind(window);
@@ -516,6 +518,332 @@ if (mode === 'safety') {
   finally { await browser.close(); }
   process.exit(0);
 }
+if(mode==='editor'){
+  await button('账号枢纽').click();
+  await page.locator('.detailed-filters summary').click();
+  await button('恢复默认').click();
+  await page.keyboard.press('Escape');
+  await button('查看 GPT-001 详情').click();
+  await button('编辑账号').click();
+  const editor=page.getByRole('dialog',{name:'编辑账号'});
+  const snapshot=()=>page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+  const tag=name=>editor.getByRole('button',{name,exact:true});
+  await tag('模型满载').click();
+  await tag('观察期').click();
+  await tag('高风险').click();
+  await tag('新建预设').click();
+  const draft=editor.getByLabel('新标签名称');
+  for(const [text,valid] of [['一二三四五六七',false],['一二三四五六',true],['一二三四五😀',false],['A'.repeat(18),true],['A'.repeat(19),false]]){
+    await draft.fill(text);
+    assert.equal(await tag('添加并选中').isEnabled(),valid);
+  }
+  await draft.fill('待处理样例');
+  await tag('添加并选中').click();
+  await tag('调整顺序 模型满载').press('ArrowLeft');
+  const first=editor.locator('.order-strip button').first();
+  assert.equal(await first.innerText(),'模型满载');
+  await screenshot('editor-wide.png');
+  for(const width of [840,1060]){
+    await page.setViewportSize({width,height:560});
+    await page.waitForTimeout(230);
+    await page.screenshot({path:join(output,'editor-'+width+'.png'),animations:'disabled'});
+    assert(await editor.locator('.edit-sheets,.account-journal,.modal-frame').evaluateAll(nodes=>nodes.every(n=>n.scrollWidth<=n.clientWidth+1)));
+  }
+  await tag('调整顺序 高风险').dragTo(first);
+  assert.equal(await first.innerText(),'高风险');
+  await editor.getByLabel('备注',{exact:true}).fill('私密备注样例');
+  await tag('保存账号').click();
+  await editor.waitFor({state:'hidden'});
+  await dialog.locator('.note-text').filter({hasText:'私密备注样例'}).waitFor();
+  await button('关闭').click();
+  const row=page.locator('tr[data-row]').filter({hasText:'atlas@example.com'});
+  const badges=row.locator('.account-labels');
+  await page.locator('.toast').waitFor({state:'hidden'});
+  assert(await badges.locator(':scope > :is(.account-number,.label-chip)').count()<=3);
+  assert(!/这是旧的超长标签|指纹|本机登录/.test(await badges.innerText()));
+  const indicator=row.locator('.fingerprint-indicator');
+  assert.equal(await indicator.innerText(),'Luna 4');
+  assert.equal(await indicator.locator('svg').count(),1);
+  assert(!(await row.innerText()).includes('私密备注样例'));
+  await badges.getByText('高风险').waitFor();
+  await row.locator('.receipt-open').focus();
+  await page.keyboard.press('Tab');
+  const more=badges.locator('button.label-more');
+  assert(await more.evaluate(el=>el===document.activeElement));
+  await page.getByRole('tooltip').getByText('待处理样例',{exact:true}).waitFor();
+  await page.keyboard.press('Escape');
+  await more.hover();
+  await page.getByRole('tooltip').getByText('待处理样例',{exact:true}).waitFor();
+  await page.screenshot({path:join(output,'label-overflow.png'),animations:'disabled'});
+  await page.keyboard.press('Escape');
+  await page.getByRole('tooltip').waitFor({state:'hidden'});
+  const saved=await snapshot();
+  assert(saved.tagPresets.includes('待处理样例'));
+  const savedTags=saved.accounts.find(a=>a.number==='GPT-001').tags;
+  assert.deepEqual(savedTags.slice(0,2),['高风险','模型满载']);
+  assert(savedTags.includes('这是旧的超长标签'));
+  await page.setViewportSize({width:840,height:600});
+  await row.scrollIntoViewIfNeeded();
+  await page.waitForTimeout(220);
+  assert(await badges.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await page.screenshot({path:join(output,'labels-840.png'),animations:'disabled'});
+  await button('表格视图').click();
+  await page.evaluate(()=>window.scrollTo(0,0));
+  await page.waitForTimeout(200);
+  await page.screenshot({path:join(output,'table-toolbar-840.png'),animations:'disabled'});
+  await row.scrollIntoViewIfNeeded();
+  await page.waitForTimeout(200);
+  await page.screenshot({path:join(output,'table-labels-840.png'),animations:'disabled'});
+  assert(await page.locator('.table-scroller').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'detail action fits narrow table');
+  assert(await badges.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await button('卡片视图').click();
+  await button('锁定账号库').click();
+  await page.getByLabel('主密码',{exact:true}).fill(master);
+  await button('解锁').click();
+  await button('账号枢纽').click();
+  await button('查看 GPT-001 详情').click();
+  await button('编辑账号').click();
+  await editor.getByText('修改备注',{exact:true}).waitFor();
+  assert.equal(await tag('待处理样例').getAttribute('aria-pressed'),'true');
+  await page.screenshot({path:join(output,'editor-history.png'),animations:'disabled'});
+  await tag('移除标签 观察期').click();
+  assert.equal(await tag('观察期').getAttribute('aria-pressed'),'false');
+  await tag('调整顺序 模型满载').press('Delete');
+  assert.equal(await tag('模型满载').getAttribute('aria-pressed'),'false');
+  await tag('移入备注').click();
+  await tag('保存账号').click();
+  await editor.waitFor({state:'hidden'});
+  const moved=(await snapshot()).accounts.find(a=>a.number==='GPT-001');
+  assert(!moved.tags.includes('这是旧的超长标签'));
+  assert(!moved.tags.includes('模型满载')&&!moved.tags.includes('观察期'));
+  assert(moved.notes.includes('私密备注样例')&&moved.notes.includes('这是旧的超长标签'));
+  await button('关闭').click();
+  await button('查看 GPT-002 详情').click();
+  await button('编辑账号').click();
+  assert.equal(await tag('待处理样例').getAttribute('aria-pressed'),'false');
+  await tag('待处理样例').click();
+  await tag('移除标签 待处理样例').click();
+  await tag('删除预设 待处理样例').click();
+  assert.equal(await tag('待处理样例').count(),0);
+  await tag('撤销').click();
+  await tag('删除预设 待处理样例').click();
+  await tag('保存账号').click();
+  await editor.waitFor({state:'hidden'});
+  await button('关闭').click();
+  await button('锁定账号库').click();
+  await page.getByLabel('主密码',{exact:true}).fill(master);
+  await button('解锁').click();
+  await button('账号枢纽').click();
+  const afterDelete=await snapshot();
+  assert(!afterDelete.tagPresets.includes('待处理样例'));
+  assert(afterDelete.accounts.find(a=>a.number==='GPT-001').tags.includes('待处理样例'));
+  assert(!afterDelete.accounts.find(a=>a.number==='GPT-002').tags.includes('待处理样例'));
+  await button('查看 GPT-005 详情').click();
+  await button('编辑账号').click();
+  assert.equal(await tag('待处理样例').count(),0);
+  await editor.getByLabel('登录邮箱',{exact:true}).fill('new-address@example.test');
+  await editor.getByLabel('密码',{exact:true}).fill('fixture-password-for-event');
+  await tag('保存账号').click();
+  await editor.waitFor({state:'hidden'});
+  await button('编辑账号').click();
+  await editor.getByText('修改密码',{exact:true}).waitFor();
+  await editor.getByText('更新登录邮箱',{exact:true}).waitFor();
+  const changed=(await snapshot()).accounts.find(a=>a.number==='GPT-005');
+  const events=await page.evaluate(args=>window.__TAURI_INTERNALS__.invoke('account_history',args),
+    {id:changed.id,vaultGeneration:(await snapshot()).vaultGeneration});
+  assert(!/fixture-password-for-event|new-address/.test(JSON.stringify(events)));
+  console.log('PASS: tag removal, preset reuse/deletion/undo, drag/keyboard priority, overflow, notes, history, window sizing and encrypted reload');
+  await browser.close();
+  process.exit(0);
+}
+if (mode === 'archive') {
+  const snapshot = () => page.evaluate(() => window.__TAURI_INTERNALS__.invoke('snapshot'));
+  const original = (await snapshot()).accounts.find(account => account.number === 'GPT-001');
+  const originalRow = page.locator('tr').filter({hasText:original.email});
+  await button('账号枢纽').click();
+  await button('查看 GPT-001 详情').click();
+  await page.getByRole('dialog').getByRole('button',{name:'归档账号',exact:true}).click();
+  const prompt=page.getByRole('dialog',{name:'归档账号',exact:true});
+  assert(await button('确认归档').isDisabled());
+  await button('账号被封禁').click();
+  await button('取消').click();
+  assert(!(await snapshot()).accounts.find(a=>a.id===original.id).archivedAt);
+  await page.getByRole('dialog').getByRole('button',{name:'归档账号',exact:true}).click();
+  await button('邮箱二验').click();
+  await button('手机号二验').click();
+  await prompt.getByLabel('其他归档原因').fill('等待补充资料');
+  await page.screenshot({path:join(output,'archive-prompt.png'),animations:'disabled'});
+  await button('确认归档').click();
+  await page.getByText('已移到归档账号。',{exact:true}).waitFor();
+  assert.equal(await originalRow.count(),0);
+  const archived = (await snapshot()).accounts.find(account => account.id === original.id);
+  assert(archived.archivedAt);
+  assert.equal(archived.archiveReason,'邮箱二验、手机号二验、等待补充资料');
+  for (const key of ['number','email','availability','linkProfile','hasPassword','hasTotp','tags']) {
+    assert.deepEqual(archived[key],original[key],key+' survives archiving');
+  }
+  await button('锁定账号库').click();
+  await page.getByLabel('主密码',{exact:true}).fill(master);
+  await button('解锁').click();
+  await button('归档账号').click();
+  await button('查看归档 GPT-001 详情').waitFor();
+  const search = page.getByLabel('搜索归档账号');
+  const reasonFilter=page.getByLabel('筛选归档原因');
+  await reasonFilter.selectOption('账号被封禁');
+  await heading('没有匹配的归档账号').waitFor();
+  for(const choice of ['其他原因','手机号二验','邮箱二验']){
+    await reasonFilter.selectOption(choice);
+    await button('查看归档 GPT-001 详情').waitFor();
+  }
+  await search.fill('等待补充资料');
+  await page.getByText(archived.archiveReason,{exact:true}).waitFor();
+  await page.setViewportSize({width:840,height:600});
+  await page.screenshot({path:join(output,'archive-column.png'),animations:'disabled'});
+  await search.fill('no-match-fixture');
+  await heading('没有匹配的归档账号').waitFor();
+  await search.fill('GPT-001');
+  await button('查看归档 GPT-001 详情').click();
+  await button('恢复到账号列表').click();
+  await search.fill('');
+  await heading('暂无归档账号').waitFor();
+  assert.equal((await snapshot()).accounts.find(account => account.id === original.id).archivedAt,null);
+  assert.equal((await snapshot()).accounts.find(a=>a.id===original.id).archiveReason,null);
+  await button('账号枢纽').click();
+  await originalRow.waitFor();
+  console.log('PASS: archive is separate, survives unlock, supports search and restores the original account');
+  await browser.close();
+  process.exit(0);
+}
+if (mode === 'fingerprint') {
+  const snapshot=()=>page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+  await page.evaluate(() => {
+    const fetch = window.fetch.bind(window);
+    window.fingerprintRequests = [];
+    window.fetch = async (url, options) => {
+      if (!String(url).endsWith('/run_fingerprint_test')) return fetch(url, options);
+      const number = window.fingerprintRequests.push(JSON.parse(options.body));
+      const delayed = window.holdFingerprint;
+      if (delayed) await new Promise(resolve => {window.releaseFingerprint = resolve;});
+      const record = {
+        status: number === 1 ? 'overloaded' : 'ok', model:'fixture', effort:'low',
+        prediction:'fixture', predictionName:delayed ? '迟到的模拟结果' : '模拟指纹',
+        probability:0.9, usedOutputs:3, results:[], detectedAt:Math.floor(Date.now()/1000),
+      };
+      return new Response(JSON.stringify({fingerprint:record,fingerprintHistory:[record]}), {
+        headers:{'Content-Type':'application/json','Tauri-Response':'ok'},
+      });
+    };
+  });
+  await button('账号枢纽').click();
+  await page.locator('.detailed-filters summary').click();
+  await button('恢复默认').click();
+  await page.keyboard.press('Escape');
+  // Atlas starts with a manual Free plan. Batch defaults use its detected
+  // Pro plan only after the asynchronous fixture refresh has completed.
+  await page.locator('tr[data-row]').filter({hasText:'atlas@example.com'}).locator('.pill.plan-pro200').waitFor();
+  for (const number of ['GPT-001','GPT-002']) {
+    await page.getByRole('checkbox',{name:'选择 '+number,exact:true}).check();
+  }
+  assert.equal(await page.getByLabel('批量指纹并发数').count(),0);
+  const confirmBatch=page.getByRole('dialog',{name:'确认指纹测试'});
+  await button('测试已选（2）').click();
+  const candidates=confirmBatch.locator('li input');
+  const checked=confirmBatch.locator('li input:checked');
+  const selectAll=confirmBatch.getByRole('checkbox',{name:'全选',exact:true});
+  assert.equal(await checked.count(),2);
+  await candidates.first().uncheck();
+  assert.equal(await checked.count(),1);
+  assert(await selectAll.evaluate(el=>el.indeterminate));
+  await button('清空').click();
+  assert(await button('确认测试').isDisabled());
+  await selectAll.check();
+  assert.equal(await checked.count(),await candidates.count());
+  await candidates.first().uncheck();
+  assert.equal(await page.evaluate(()=>window.fingerprintRequests.length),0);
+  await page.screenshot({path:join(output,'batch-confirm.png'),animations:'disabled'});
+  await button('取消').click();
+  assert.equal(await page.evaluate(()=>window.fingerprintRequests.length),0);
+  await button('测试已选（2）').click();
+  await button('确认测试').click();
+  await page.getByText(/成功 1 个，失败 1 个/).waitFor();
+  const requests=()=>page.evaluate(()=>window.fingerprintRequests);
+  assert.equal((await requests()).length,2);
+  await button('取消选择').click();
+  await button('一键测试').click();
+  await confirmBatch.waitFor();
+  const freeChoice=confirmBatch.locator('li').filter({hasText:'haven@example.com'}).getByRole('checkbox');
+  await freeChoice.waitFor();
+  assert(!await freeChoice.isChecked());
+  await page.screenshot({path:join(output,'skip-free.png'),animations:'disabled'});
+  await freeChoice.check();
+  assert(await freeChoice.isChecked());
+  await page.keyboard.press('Escape');
+  assert.equal((await requests()).length,2);
+  await button('一键测试').click();
+  await button('清空').click();
+  const only=confirmBatch.locator('li').filter({hasText:'GPT-001'});
+  await only.locator('input').check();
+  await button('确认测试').click();
+  await page.waitForFunction(()=>window.fingerprintRequests.length===3);
+  assert.equal((await requests()).at(-1).id,(await snapshot()).accounts.find(row=>row.number==='GPT-001').id);
+  await page.getByText(/成功 1 个，失败 0 个/).waitFor();
+  await button('设置').click();
+  const quickModel=page.getByLabel('快捷指纹测试模型',{exact:true});
+  await quickModel.selectOption('gpt-6.2-sol');
+  await page.getByLabel('快捷指纹测试强度',{exact:true}).selectOption('high');
+  await page.screenshot({path:join(output,'quick-settings.png'),animations:'disabled'});
+  await button('账号枢纽').click();
+  const quick=button('快捷指纹测试 GPT-001');
+  const single=await page.evaluate(async()=>(await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(a=>a.number==='GPT-001'));
+  await quick.hover();
+  await page.mouse.down();
+  await page.waitForTimeout(240);
+  assert.equal(await quick.getAttribute('data-holding'),'true');
+  await page.mouse.up();
+  await page.waitForTimeout(1450);
+  assert.equal((await requests()).length,3);
+  await quick.hover();
+  await page.mouse.down();
+  await page.waitForTimeout(650);
+  assert(await quick.locator('.quick-fp-fill').evaluate(el=>el.clientHeight>=el.parentElement.clientHeight-1 && getComputedStyle(el).clipPath.includes('inset')));
+  await page.screenshot({path:join(output,'quick-hold.png')});
+  await page.waitForFunction(()=>window.fingerprintRequests.length===4);
+  await page.mouse.up();
+  const last=(await requests()).at(-1);
+  assert.equal(last.id,single.id);
+  assert.equal(last.effort,'high');
+  assert.equal(last.model,'gpt-6.2-sol');
+  const progress=()=>page.locator('.fp-toast:visible').filter({hasText:'atlas@example.com'}).locator('.fp-toast-progress')
+    .evaluate(el=>new DOMMatrix(getComputedStyle(el).transform).a);
+  await page.waitForTimeout(1450);
+  const before=await progress();
+  assert(before<.94&&before>.2);
+  await button('查看 GPT-001 详情').click();
+  await page.waitForTimeout(200);
+  const inside=await progress();
+  assert(inside<before,'countdown continued on detail');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  assert(await progress()<inside,'countdown continued after closing detail');
+  console.log('PASS: Free opt-in and continuous fingerprint notification across detail open/close');
+  await page.evaluate(() => {window.holdFingerprint = true;});
+  await button('查看 GPT-001 详情').click();
+  await button('发送指纹测试').click();
+  await page.waitForFunction(() => Boolean(window.releaseFingerprint));
+  await page.keyboard.press('Escape');
+  await button('锁定账号库').click();
+  await heading('解锁账号库').waitFor();
+  await page.evaluate(() => window.releaseFingerprint());
+  await page.waitForFunction(() => !document.body.textContent.includes('迟到的模拟结果'));
+  await page.getByLabel('主密码',{exact:true}).fill(master);
+  await button('解锁').click();
+  await heading('ChatGPT 账号簿').waitFor();
+  assert.equal(await page.getByText('迟到的模拟结果',{exact:true}).count(),0);
+  assert.equal(await page.evaluate(() => window.fingerprintRequests.length),5);
+  console.log('PASS: fingerprint batch reports a saved failure and lock discards the delayed result');
+  await browser.close();
+  process.exit(0);
+}
 if (mode === 'rebind') {
   const library = join(data,'模拟邮箱.txt');
   await writeFile(library,'first@hotmail.com----ignore----ignore----ignore\nsecond@icloud.com\nFIRST@hotmail.com');
@@ -535,6 +863,7 @@ if (mode === 'rebind') {
   await writeFile(library,'ATLAS@example.com\nfirst@hotmail.com\nsecond@icloud.com\nFIRST@HOTMAIL.COM\nlumen@example.com');
   await page.evaluate(() => {window.realRandom = Math.random; Math.random = () => 0.88;});
   await button('查看 GPT-001 详情').click();
+  await button('发送指纹测试').waitFor();
   await button('换绑').click();
   const email = page.getByLabel('新邮箱',{exact:true});
   await page.evaluate(() => {
@@ -543,7 +872,7 @@ if (mode === 'rebind') {
     window.fetch = async (url, options) => {
       if (String(url).endsWith('/open_chatgpt_page')) {
         window.testPages.push(JSON.parse(options.body));
-        return new Response('null', {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+        return new Response(JSON.stringify('clicked'), {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
       }
       return fetch(url,options);
     };
@@ -553,11 +882,17 @@ if (mode === 'rebind') {
   assert(await privacy.isChecked());
   await button('随机').waitFor();
   assert.equal(await page.getByLabel('可用邮箱顺位').locator('option').count(),2);
+  await email.fill('');
   await button('打开邮箱设置').click();
-  await page.getByText(/已打开官网设置/).waitFor();
+  await page.getByText(/已打开「编辑电子邮箱」/).waitFor();
+  assert.equal(await page.evaluate(() => window.testPages[0].targetEmail),null);
+  assert(await button('更新账号簿').isDisabled());
+  await email.fill('second@icloud.com');
+  await button('打开邮箱设置').click();
+  await page.getByText(/已打开「编辑电子邮箱」/).waitFor();
   const pages = await page.evaluate(() => window.testPages);
-  assert.equal(pages.length,1);
-  assert(pages[0].privateWindow && pages[0].targetEmail==='second@icloud.com');
+  assert.equal(pages.length,2);
+  assert(pages[1].privateWindow && pages[1].targetEmail==='second@icloud.com');
   assert.equal(await email.inputValue(),'second@icloud.com');
   await privacy.uncheck();
   await page.evaluate(() => {Math.random = () => 0.1;});
@@ -582,7 +917,7 @@ if (mode === 'rebind') {
   await screenshot('rebind.png');
   await button('随机').click();
   assert.equal(await email.inputValue(),'second@icloud.com');
-  await button('iCloud 收件箱').waitFor();
+  await page.getByText(/请确保能手动查收验证码/).waitFor();
   await check.check();
   await email.fill('third@example.com');
   assert(await save.isDisabled());
@@ -670,18 +1005,36 @@ if (mode === 'team') {
   await page.locator('.toast').waitFor({state:'hidden',timeout:16000});
   await page.screenshot({path:join(output,'personal-refresh.png'),animations:'disabled'});
   const initialSize=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
+  const grouping=page.getByLabel('分组方式',{exact:true});
+  assert.equal(await grouping.inputValue(),'plan');
+  assert.deepEqual(await grouping.locator('option').allTextContents(),['按套餐分组','按编号排序']);
+  const listRows=page.locator('tr[data-row]');
+  assert.equal(await listRows.count(),localRows.length);
+  await grouping.selectOption('number');
+  assert.equal(await page.locator('.account-plan-heading').count(),0);
+  assert.equal(await listRows.count(),localRows.length);
+  await grouping.selectOption('plan');
   for(const width of [1920,1280,960,840]){
     await page.setViewportSize({width,height:880});
+    await page.evaluate(()=>document.querySelector('.page-header').closest('.workspace')?.scrollTo(0,0));
     await page.waitForTimeout(280);
     const bounds=()=>page.evaluate(()=>['.page-header','.page-header h1','.table-heading','.account-toolbar','.table-scroller'].map(selector=>{
       const r=document.querySelector(selector).getBoundingClientRect();
       return [r.left,r.top,r.width];
     }));
     const cards=await bounds();
+    assert(await page.locator('.account-toolbar .filter-select').evaluateAll(fields=>fields.every(field=>{
+      const arrow=field.querySelector('svg').getBoundingClientRect();
+      const box=field.querySelector('select').getBoundingClientRect();
+      return arrow.left>=box.left && arrow.right<=box.right;
+    })),'dropdown arrows stay inside their controls');
     await button('表格视图').click();
     await page.locator('.table-scroller[data-cards="false"]').waitFor();
     assert.deepEqual(await bounds(),cards,'table frame at '+width);
-    if(width===1280) await page.screenshot({path:join(output,'account-table-1280.png'),animations:'disabled'});
+    const heights=async()=>listRows.evaluateAll(rows=>rows.map(r=>r.getBoundingClientRect().height));
+    const tableHeights=await heights();
+    console.log('table heights',width,Math.min(...tableHeights),Math.max(...tableHeights));
+    if(width===1280||width===840) await page.screenshot({path:join(output,'account-table-'+width+'.png'),animations:'disabled'});
     await button('卡片视图').click();
     await page.locator('.table-scroller[data-cards="true"]').waitFor();
     assert.deepEqual(await bounds(),cards,'restored card frame at '+width);
@@ -690,13 +1043,26 @@ if (mode === 'team') {
       const list=row.closest('.table-scroller');
       return {left:Math.round(row.getBoundingClientRect().left-list.getBoundingClientRect().left),
         gutter:innerWidth-right(list),inset:right(list)-right(row),overflow:list.scrollWidth-list.clientWidth,
+        clear: right(row.querySelector('.quota-reset'))<row.querySelector('.detail-col button').getBoundingClientRect().left,
         meterEnd:right(row)-right(row.querySelector('.quota-meter'))};
     });
-    console.log('Account cards',width,JSON.stringify(layout));
+    const cardHeights=await heights();
+    console.log('Account cards',width,JSON.stringify(layout),Math.min(...cardHeights),Math.max(...cardHeights));
+    assert(Math.max(...cardHeights)-Math.min(...cardHeights)<1,'consistent card heights');
+    assert(Math.max(...tableHeights)-Math.min(...tableHeights)<1,'consistent table heights');
     assert(layout.gutter<=Math.ceil(width*.032)+1 && layout.overflow===0,'card view fills the available width');
+    assert(layout.clear,'quota time leaves the detail button clear');
     assert.equal(layout.inset,0,'single account fills its row');
     if(width===1280) assert(layout.left<100,'windowed plan column leaves room for account details');
     await page.screenshot({path:join(output,'account-cards-'+width+'.png'),animations:'disabled'});
+    if(width===960||width===840){
+      const toggles=page.locator('.account-plan-toggle');
+      for(const toggle of await toggles.all())await toggle.click();
+      assert.equal(await listRows.count(),0);
+      assert(await page.locator('.account-plan-heading').evaluateAll(rows=>rows.every(r=>r.getBoundingClientRect().height<=40)));
+      await page.screenshot({path:join(output,'collapsed-'+width+'.png'),animations:'disabled'});
+      for(const toggle of await toggles.all())await toggle.click();
+    }
   }
   await page.setViewportSize(initialSize);
   await button('查看结果').click();
@@ -723,11 +1089,11 @@ if (mode === 'team') {
   await page.mouse.move(to.x+9,to.y+to.height-3,{steps:7});
   await page.locator('.row-drag-preview').waitFor();
   await page.mouse.up();
-  await first.getByText('本地 GPT-008',{exact:true}).waitFor();
+  await first.getByText('本地 008',{exact:true}).waitFor();
   const afterDrag=await page.evaluate(async()=>(await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.map(r=>r.number));
   assert.deepEqual(afterDrag.slice(5,8),['GPT-008','GPT-007','GPT-006']);
   await search.fill('');
-  await page.getByText('本地 GPT-007',{exact:true}).waitFor();
+  await page.getByText('本地 007',{exact:true}).waitFor();
   console.log('PASS: pointer drag within filtered accounts preserves hidden positions');
   await page.locator('tr[data-row]').filter({hasText:'atlas@example.com'}).locator('.avatar').click();
   const receiptCard=page.getByRole('dialog',{name:'账号用量收据'});
@@ -916,7 +1282,7 @@ if (mode === 'compact' || mode === 'desktop') {
   await localStatus.getByText('点击检测',{exact:true}).waitFor();
   await page.evaluate(()=>{window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));});
   assert(!(await readdir(localHome)).includes('local-launches.txt'));
-  assert.equal(await page.locator('.local-login-badge').count(),0);
+  assert.equal(await page.locator('[data-local-login=true]').count(),0);
   await localStatus.click();
   await localStatus.getByText('GPT-001',{exact:true}).waitFor();
 }
@@ -944,13 +1310,15 @@ if (mode === 'compact') {
   const number = panel.locator('.compact-identity strong');
   for (let i=0; i<count && await number.textContent()!=='GPT-001'; i++) await button('下一张账号卡').click();
   await panel.getByText('atlas@example.com',{exact:true}).waitFor();
-  await panel.getByText('本机登录',{exact:true}).waitFor();
-  await panel.getByText('68%',{exact:true}).waitFor();
+  await page.locator('.compact-pass[data-local-login=true]').waitFor();
+  // Pro uses the weekly window in the compact dashboard.
+  await panel.getByText('7d',{exact:true}).waitFor();
+  await panel.getByText('47%',{exact:true}).waitFor();
   checkTopmost(true);
   const first = await panel.locator('.compact-identity strong').textContent();
   await button('下一张账号卡').click();
   assert.notEqual(await panel.locator('.compact-identity strong').textContent(),first);
-  assert.equal(await panel.locator('.local-login-badge').count(),0);
+  assert.equal(await panel.getAttribute('data-local-login'),null);
   await button('上一张账号卡').click();
   assert.equal(await panel.locator('.compact-identity strong').textContent(),first);
   // Change only the synthetic provider response. The card must render a fresh backend reading.
@@ -958,7 +1326,7 @@ if (mode === 'compact') {
   for (const directory of await readdir(profiles)) {
     const path = join(profiles,directory,'fixture.json');
     const fixture = JSON.parse(await readFile(path,'utf8'));
-    if (fixture.email === 'atlas@example.com') await writeFile(path,JSON.stringify({...fixture,short:59}));
+    if (fixture.email === 'atlas@example.com') await writeFile(path,JSON.stringify({...fixture,week:59}));
   }
   await button('刷新当前账号额度').click();
   await panel.getByText('41%',{exact:true}).waitFor();
@@ -1004,7 +1372,7 @@ if (mode === 'desktop') {
     await button('下一张账号卡').click();
   }
   assert.equal(await serial.textContent(),'GPT-001');
-  await page.locator('.pass-mount .local-login-badge').waitFor();
+  await page.locator('.pass-mount .pass-rotor[data-local-login=true]').waitFor();
   await page.locator('.pass-stage').screenshot({path:join(output,'local-pass.png')});
   await pass.focus();
   await page.keyboard.press('Space');
@@ -1016,12 +1384,14 @@ if (mode === 'desktop') {
   await confirmation.waitFor({state:'hidden'});
 }
 if (mode === 'update-live') {
+  const reminder = page.getByRole('dialog',{name:/^发现新版本 v/});
+  await page.addLocatorHandler(reminder,()=>reminder.getByRole('button',{name:'稍后再说'}).click());
   await button('设置').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
   const result = panel.getByRole('status').filter({hasText:/已是最新版本|发现新版本|未能确认最新版本/});
   await result.waitFor({timeout:60000});
   if ((await result.innerText()).includes('未能确认')) throw new Error(await panel.getByRole('alert').innerText());
-  console.log('PASS: authenticated release check after unlock',await result.innerText());
+  console.log('PASS: authenticated release check after unlock',await panel.getByText(/^当前版本 v/).innerText(),await result.innerText());
   await browser.close();
   process.exit(0);
 }
@@ -1029,7 +1399,7 @@ if (mode === 'update') {
   await button('设置').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
   await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
-  await panel.getByText('已通过 GitHub CLI 验证私有仓库访问权限。',{exact:true}).waitFor();
+  await panel.getByText('已通过 GitHub CLI 检查发布版本。',{exact:true}).waitFor();
   assert.equal(await panel.locator('code').count(),0);
   await page.evaluate(() => { window.fixtureCheckFails = true; });
   await panel.getByRole('button',{name:'检查更新'}).click();
@@ -1407,6 +1777,7 @@ if (mode === 'pool') {
   assert(Number.parseFloat(await observedRow.locator('summary strong').textContent()) <= 10);
   await button('账号枢纽').click();
   assert.equal(await page.getByRole('group',{name:'账号证件夹'}).count(),0);
+  await page.getByLabel('分组方式',{exact:true}).selectOption('plan');
   const planHeadings = page.locator('.account-plan-heading .pill');
   assert.deepEqual(await planHeadings.allTextContents(),['Free','Go','Plus','Team','Business','Pro 100','Pro 200','Pro 500','未知']);
   assert.equal(new Set(await planHeadings.evaluateAll(labels => labels.map(label => getComputedStyle(label).backgroundColor))).size,9);
@@ -1459,7 +1830,7 @@ if (mode === 'pool') {
   await dialog.getByRole('button',{name:'关闭',exact:true}).click();
   await proRows.getByRole('button',{name:'移动 GPT-005',exact:true}).focus();
   await page.keyboard.press('ArrowUp');
-  await proRows.first().getByText('本地 GPT-005',{exact:true}).waitFor();
+  await proRows.first().getByText('本地 005',{exact:true}).waitFor();
   await proRows.first().getByRole('checkbox').check();
   const togglePro = proGroup.getByRole('button',{name:/Pro 200.*5 个账号/});
   await togglePro.click();
@@ -1475,7 +1846,7 @@ if (mode === 'pool') {
   await togglePro.focus();
   await page.keyboard.press('Space');
   assert.equal(await togglePro.getAttribute('aria-expanded'),'true');
-  await proRows.first().getByText('本地 GPT-005',{exact:true}).waitFor();
+  await proRows.first().getByText('本地 005',{exact:true}).waitFor();
   assert.equal(await proRows.count(),5);
   await button('仪表盘').click();
   const plusStatus = page.locator('details.pool-plan[aria-label="Plus / Team 账号池"]');
@@ -1640,24 +2011,16 @@ if (mode === 'ranking') {
   }
   await new Promise(resolve => setTimeout(resolve,1100));
   await button('刷新 Codex').click();
-  await plus.filter({hasText:'GPT-001'}).getByText('最近有消耗',{exact:true}).waitFor();
-  await plus.filter({hasText:'GPT-001'}).getByText('刚刚消耗',{exact:true}).waitFor();
-  assert.equal(await plus.filter({hasText:'GPT-002'}).getByText('最近有消耗',{exact:true}).count(),0);
+  assert.equal(await plus.getByText('最近有消耗',{exact:true}).count(),0);
   await screenshot('account-value-preview.png');
   await button('查看 GPT-001 详情').click();
   await dialog.waitFor();
   await button('关闭').click();
   await button('账号枢纽').click();
   const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr[data-row]');
-  const activeRow = accountRows.filter({hasText:'GPT-001'});
-  await activeRow.getByText('最近有消耗',{exact:true}).waitFor();
-  await activeRow.getByText('刚刚消耗',{exact:true}).waitFor();
-  await page.clock.fastForward(20 * 60 * 1000);
-  await activeRow.getByText(/^2[01] 分钟前消耗$/).waitFor();
-  await page.clock.fastForward(11 * 60 * 1000);
-  await activeRow.getByText('最近有消耗',{exact:true}).waitFor({state:'hidden'});
-  assert.equal(await accountRows.filter({hasText:'GPT-002'}).getByText('最近有消耗',{exact:true}).count(),0);
-  console.log('PASS: quota ranking, multiple card expiries, expiry priority, and recent consumption detection');
+  await button('查看 GPT-001 详情').waitFor();
+  assert.equal(await accountRows.getByText('最近有消耗',{exact:true}).count(),0);
+  console.log('PASS: quota ranking, multiple card expiries, expiry priority, and no legacy consumption badges');
   await browser.close();
   process.exit(0);
 }
@@ -1699,13 +2062,21 @@ if (mode === 'empty' || mode === 'store') {
   assert.equal(await logs.count(),3);
   assert.equal(await logs.filter({hasText:'未归属'}).count(),3);
   await button('日志设置').first().click();
+  const historyDisabled=()=>page.evaluate(async()=>{
+    const invoke=window.__TAURI_INTERNALS__.invoke;
+    const {vaultGeneration:generation}=await invoke('snapshot');
+    return (await invoke('read_history',{generation,includeLogs:true})).warnings.some(w=>w.includes('默认 Codex 日志已停用'));
+  });
   await page.getByRole('button',{name:/移除日志来源/}).click();
   await button('完成').click();
   await page.getByText(/已扫描 0 个会话日志/).waitFor();
   assert.equal(await logs.count(),3);
   assert.equal(await card('Token 消耗').textContent(),'3,740');
+  assert(await historyDisabled());
   await button('接入默认 Codex 日志').click();
   await page.getByText(/已扫描 3 个会话日志/).waitFor();
+  assert.equal(await historyDisabled(),false);
+  console.log('PASS: reconnecting default logs also re-enables history');
   assert.equal(await card('Token 消耗').textContent(),'3,740');
   await button('全部').click();
   await card('Token 消耗').filter({hasText:'4,400,003,840'}).waitFor();
@@ -1765,7 +2136,7 @@ await detailedPanel.waitFor({state:'hidden'});
 await page.getByText('Codex 可用',{exact:true}).first().waitFor();
 await page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('Codex 可用',{exact:true}).waitFor();
 const atlasRow = accountRow('atlas@example.com');
-const marked = accountRows.locator('.local-login-badge');
+const marked = page.locator('tr[data-row][data-local-login=true]');
 await accountRow('mira@example.com').getByText('需重新登录',{exact:true}).first().waitFor();
 const rejectedProfile = await page.evaluate(async () =>
   (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.email==='mira@example.com').linkProfile);
@@ -1773,26 +2144,32 @@ await page.evaluate(()=>{window.dispatchEvent(new Event('focus')); document.disp
 await button('刷新 Codex').click();
 await page.getByText(/1 个账号需重新登录/).waitFor();
 assert.equal(await readFile(join(data,'codex',rejectedProfile,'rejected-checks.txt'),'utf8'),'x');
-await atlasRow.getByText('本机登录',{exact:true}).waitFor();
+await marked.filter({hasText:'atlas@example.com'}).waitFor();
 assert.equal(await readFile(join(localHome,'local-launches.txt'),'utf8'),'x');
 console.log('PASS: rejected identity stops before quota, bulk refresh skips it, only click starts local Codex');
 assert.equal(await marked.count(),1);
-const cardFill = row => row.evaluate(el => getComputedStyle(el).backgroundImage);
+const cardBackground = row => row.evaluate(el => getComputedStyle(el).backgroundImage);
 const lumenRow = accountRow('lumen@example.com');
-const normalFill = await cardFill(lumenRow);
-const loginFill = await cardFill(atlasRow);
-assert.notEqual(loginFill,normalFill);
+await page.mouse.move(1,1);
+const loginFill = await cardBackground(atlasRow);
+assert.match(loginFill,/224, 246, 238|20, 47, 48/);
+assert.notEqual(loginFill,await cardBackground(lumenRow));
+assert.equal(await atlasRow.evaluate(el=>getComputedStyle(el).outlineStyle),'none');
 await atlasRow.hover();
-assert.notEqual(await cardFill(atlasRow),loginFill);
+assert.notEqual(await cardBackground(atlasRow),loginFill);
 await atlasRow.getByRole('checkbox').check();
-assert.equal(await atlasRow.evaluate(el => getComputedStyle(el).outlineStyle),'solid');
 await atlasRow.getByRole('checkbox').uncheck();
 await asTable.click();
-await atlasRow.getByText('本机登录',{exact:true}).waitFor();
-const rowColors = row => row.locator('td').evaluateAll(cells => cells.map(cell => getComputedStyle(cell).backgroundColor));
-const highlighted = await rowColors(atlasRow);
-assert.equal(new Set(highlighted).size,1);
-assert.notEqual(highlighted[0],(await rowColors(lumenRow))[0]);
+await marked.filter({hasText:'atlas@example.com'}).waitFor();
+const pinnedLabels=atlasRow.locator('.account-labels');
+assert.equal(await pinnedLabels.locator(':scope > :first-child').textContent(),'本地 001');
+assert.equal(await pinnedLabels.locator(':scope > :nth-child(2)').textContent(),'本机登录');
+assert(!/指纹/.test(await pinnedLabels.innerText()));
+assert.equal(await atlasRow.locator('.fingerprint-column').count(),1);
+assert.notEqual(await atlasRow.locator('td').first().evaluate(el=>getComputedStyle(el).backgroundColor),
+  await lumenRow.locator('td').first().evaluate(el=>getComputedStyle(el).backgroundColor));
+await atlasRow.scrollIntoViewIfNeeded();
+await page.locator('.toast').waitFor({state:'hidden'});
 await screenshot('local-login-table.png');
 await asCards.click();
 async function changeLocalLogin(login, label) {
@@ -1805,9 +2182,10 @@ await changeLocalLogin({email:'lumen@example.com'},'lumen@example.com');
 assert.equal(await marked.count(),0);
 await changeLocalLogin({email:'lumen@example.com',userId:'user_fixture_1',limits:{planType:'plus',
   primary:{usedPercent:100,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3600}}},'GPT-002');
-await lumenRow.getByText('本机登录',{exact:true}).waitFor();
-assert.equal(await cardFill(lumenRow),loginFill);
-assert.equal(await cardFill(atlasRow),normalFill);
+await marked.filter({hasText:'lumen@example.com'}).waitFor();
+await page.mouse.move(1,1);
+assert.equal(await cardBackground(lumenRow),loginFill);
+assert.notEqual(await cardBackground(atlasRow),loginFill);
 assert.equal(await marked.count(),1);
 await changeLocalLogin({email:'atlas@example.com',userId:'different_user'},'atlas@example.com');
 assert.equal(await marked.count(),0);
@@ -1816,9 +2194,9 @@ assert.equal(await marked.count(),0);
 await changeLocalLogin(null,'未登录 ChatGPT');
 assert.equal(await marked.count(),0);
 await changeLocalLogin({...atlasLogin,email:'atlas@example.com'},'GPT-001');
-await atlasRow.getByText('本机登录',{exact:true}).waitFor();
+await marked.filter({hasText:'atlas@example.com'}).waitFor();
 await screenshot('local-login.png');
-console.log('PASS: local login badge follows the default profile, rejects conflicting identities and clears on sign-out');
+console.log('PASS: local login highlight follows the default profile, rejects conflicting identities and clears on sign-out');
 await atlasRow.getByRole('button',{name:/atlas@example\.com/}).click();
 const receipt = page.getByRole('dialog',{name:'账号用量收据',exact:true});
 const receiptFront = receipt.locator('.receipt-front');
@@ -2109,6 +2487,15 @@ assert.equal(await page.getByLabel('Pro 200 账号池',{exact:true}).count(),0);
 await button('账号枢纽').click();
 const unavailableAtlas = page.locator('tbody tr').filter({hasText:'atlas@example.com'});
 await unavailableAtlas.locator('.avatar-unavailable').waitFor();
+const visibleStatusEdge = row => row.evaluate(async el=>{
+  const card = el.closest('.table-scroller').dataset.cards==='true';
+  const edge = card ? el : el.cells[0];
+  // Wait for the border transition after changing account availability.
+  await Promise.allSettled(edge.getAnimations().map(animation=>animation.finished));
+  return card ? getComputedStyle(edge).borderLeftColor : getComputedStyle(edge).boxShadow;
+});
+assert.equal(await unavailableAtlas.getAttribute('data-availability'),'frozen');
+assert.match(await visibleStatusEdge(unavailableAtlas),/rgb\(221, 162, 38\)/);
 const atlasFrozen = await atlasState();
 assert.equal(atlasFrozen.plan,'pro200');
 assert(!atlasFrozen.linkProfile);
@@ -2144,6 +2531,30 @@ assert(await connectionSection.getByRole('button',{name:'连接 Codex',exact:tru
 await button('关闭').click();
 await changeLocalLogin(atlasLogin,'GPT-001');
 await atlasRow.locator('.avatar.plan-pro200').waitFor();
+await button('查看 GPT-001 详情').click();
+await dialog.getByText('本机登录中',{exact:true}).waitFor();
+const refreshLocal=dialog.getByRole('button',{name:'刷新本机额度',exact:true});
+const differentQuota=structuredClone(atlasLogin);
+differentQuota.limits.primary.usedPercent=37;
+await writeFile(localLoginFile,JSON.stringify(differentQuota));
+await refreshLocal.click();
+await localStatus.getByText('GPT-001',{exact:true}).waitFor();
+assert.equal((await atlasState()).observed.quota.windows[0].usedPercent,37);
+// If Codex changed accounts between render and click, do not refresh either row.
+await writeFile(localLoginFile,JSON.stringify({...atlasLogin,email:'lumen@example.com',userId:'user_fixture_1'}));
+await refreshLocal.click();
+await localStatus.getByText('登录已变化，请重新检测',{exact:true}).waitFor();
+assert.equal((await atlasState()).observed.quota.windows[0].usedPercent,37);
+assert.equal(await refreshLocal.count(),0);
+await button('关闭').click();
+await changeLocalLogin(null,'未登录 ChatGPT');
+await button('查看 GPT-001 详情').click();
+await dialog.locator('.connection-panel').getByText('未连接',{exact:true}).waitFor();
+assert.equal(await dialog.getByRole('button',{name:'刷新本机额度'}).count(),0);
+assert((await atlasState()).observed?.onlineVerifiedAt);
+await button('关闭').click();
+await changeLocalLogin(atlasLogin,'GPT-001');
+console.log('PASS: desktop-only manual refresh, sign-out clears connection, historical quota retained');
 console.log('PASS: freeze reminders require manual release, CLI stays disconnected and the verified plan persists');
 await button('使用价值').click();
 await atlasRank.waitFor();
@@ -2474,6 +2885,8 @@ await uncheckedRow.getByText('待核验',{exact:true}).waitFor();
 await hiddenRow.getByRole('checkbox').check();
 await button('标记不可用').click();
 await hiddenRow.getByText('不可用',{exact:true}).waitFor();
+assert.equal(await hiddenRow.getAttribute('data-availability'),'unavailable');
+assert.match(await visibleStatusEdge(hiddenRow),/rgb\(220, 71, 86\)/);
 await quickFilter('状态').selectOption('unavailable');
 await hiddenRow.waitFor();
 await uncheckedRow.waitFor({state:'hidden'});
@@ -2624,7 +3037,7 @@ assert(await readDenied(batchSnapshot.vaultGeneration,batchAccount.editVersion))
 const newGeneration = await page.evaluate(async()=>(await window.__TAURI_INTERNALS__.invoke('snapshot')).vaultGeneration);
 assert(await readDenied(newGeneration,'stale'));
 for (const [number,email] of [['GPT-006','batch-first@example.test'],['GPT-007','batch-second@example.test']]) {
-  await accountRow(email).getByText('本地 '+number,{exact:true}).waitFor();
+  await accountRow(email).getByText('本地 '+number.replace(/^GPT-/,''),{exact:true}).waitFor();
   await button('查看 '+number+' 详情').click();
   await dialog.getByText('2028-02-29',{exact:true}).waitFor();
   await dialog.getByText('2028-03-30',{exact:true}).waitFor();
@@ -2633,7 +3046,7 @@ for (const [number,email] of [['GPT-006','batch-first@example.test'],['GPT-007',
   const seed = editor.getByLabel('验证器密钥',{exact:true});
   const editCredentials = async (password,totp) => {
     await dialog.getByRole('button',{name:'编辑账号',exact:true}).click();
-    await editor.getByRole('button',{name:'登录凭据'}).click();
+    await editor.getByRole('heading',{name:'登录凭据'}).scrollIntoViewIfNeeded();
     await editor.locator('input[type=password]:enabled').first().waitFor();
     assert.equal(await pass.getAttribute('type'),'password');
     assert.equal(await seed.getAttribute('type'),'password');
@@ -2674,7 +3087,7 @@ for (const [number,email] of [['GPT-006','batch-first@example.test'],['GPT-007',
   await dialog.getByRole('button',{name:'关闭',exact:true}).click();
 }
 console.log('PASS: masked imported credentials after unlock, edit, replacement, removal and stale read rejection');
-await accountRow('haven@example.com').getByText('本地 GPT-005',{exact:true}).waitFor();
+await accountRow('haven@example.com').getByText('本地 005',{exact:true}).waitFor();
 assert.equal(await accountRows.count(),beforeImport+2);
 await page.clock.install();
 const overdueDays = async (region) => {
@@ -2727,6 +3140,7 @@ await changeLocalLogin({email:'haven@example.com',userId:'user_haven',limits:{pl
 const manualDesktop = await page.evaluate(async () =>
   (await window.__TAURI_INTERNALS__.invoke('snapshot')).accounts.find(row=>row.email==='haven@example.com'));
 assert(!manualDesktop.linkProfile);
+assert.equal(manualDesktop.plan,'plus');
 assert.equal(manualDesktop.observed?.quota?.windows[0].usedPercent,17);
 assert.equal(await localStarts(),beforeIdle+'x');
 console.log('PASS: no idle desktop detection and manual quota without a linked profile');
@@ -2761,11 +3175,11 @@ console.log('PASS: local detection and desktop switching stay exclusive across l
 await changeLocalLogin({email:'haven@example.com',userId:'user_haven',limits:{planType:'plus',
   primary:{usedPercent:91,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3600}},
   switchTo:{email:'other@example.com'}},'登录已变化，请重新检测');
-assert.equal(await page.locator('.local-login-badge').count(),0);
+assert.equal(await page.locator('[data-local-login=true]').count(),0);
 const snapshot = () => page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
 const original = (await snapshot()).accounts;
 assert.equal(original.find(row=>row.email==='haven@example.com').observed.quota.windows[0].usedPercent,17);
-console.log('PASS: changed desktop login clears the badge and discards the unverified quota');
+console.log('PASS: changed desktop login clears the highlight and discards the unverified quota');
 
 // Stop the batch between a confirmed rejection and another profile's response.
 const [slow,denied] = original.filter(row=>row.linkProfile && row.observed?.state==='connected' && row.availability!=='unavailable');
@@ -2801,5 +3215,17 @@ for (let i=0; i<50 && batchError==='已有 Codex 操作，请稍候。'; i++) {
 assert.equal(batchError,null);
 assert.equal(await readFile(join(deniedDir,'rejected-checks.txt'),'utf8'),'x');
 console.log('PASS: locking during a slow batch preserves earlier 401 and blocks retry');
+const archivedId=original.find(r=>r.email==='atlas@example.com').id;
+await page.evaluate(id=>window.__TAURI_INTERNALS__.invoke('remove_account',{id}),archivedId);
+await button('锁定账号库').click();
+await page.getByLabel('主密码',{exact:true}).fill(master);
+await button('解锁').click();
+await button('用量统计').click();
+await button('全部').click();
+const historicalLabel='历史账号 · '+archivedId.slice(0,8);
+await page.getByLabel('筛选账号').selectOption({label:historicalLabel});
+await logs.filter({hasText:historicalLabel}).first().waitFor();
+assert.equal(await logs.filter({hasText:'未归属'}).count(),0);
+console.log('PASS: deleted account history has its own selectable group');
 console.log('PASS: account receipts, plan-linked contour avatars, Codex status, review, filters, quick import, overdue days, quota, usage and prices');
 await browser.close();

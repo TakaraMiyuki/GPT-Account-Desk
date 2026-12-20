@@ -11,6 +11,38 @@ use std::io::Read;
 use tauri::{AppHandle, Emitter, State};
 use zeroize::Zeroizing;
 
+// In-memory only. A quota sample or the last desktop history event is not
+// evidence of a current desktop login. Never start Codex to renew presence.
+pub(crate) struct VerifiedDesktop {
+    generation: u64,
+    account: uuid::Uuid,
+    verified_at: u64,
+    modified: Option<std::time::SystemTime>,
+}
+impl VerifiedDesktop {
+    fn stamp() -> Option<std::time::SystemTime> {
+        std::fs::metadata(codex::local_home()?.join("auth.json"))
+            .ok()?
+            .modified()
+            .ok()
+    }
+    pub fn new(generation: u64, account: uuid::Uuid) -> Self {
+        Self {
+            generation,
+            account,
+            verified_at: now(),
+            modified: Self::stamp(),
+        }
+    }
+    pub fn account(&self, generation: u64) -> Option<uuid::Uuid> {
+        // Without a file-backed session we can only attest to a recent check.
+        (generation == self.generation
+            && self.modified == Self::stamp()
+            && (self.modified.is_some() || now().saturating_sub(self.verified_at) < 120))
+            .then_some(self.account)
+    }
+}
+
 const FAILED: &str = "本机额度暂时无法核验，稍后自动重试。";
 const CHANGED: &str = "登录身份或工作区变化，已忽略此次额度。";
 
@@ -128,6 +160,7 @@ fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static st
         windows,
         status,
         reset_cards: None,
+        cards_checked_at: None,
         next_card_expiry: None,
         card_expiries: Vec::new(),
     })
@@ -137,6 +170,7 @@ fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static st
 pub async fn monitor_desktop(
     app: AppHandle,
     state: State<'_, AppState>,
+    expected_account: Option<uuid::Uuid>,
 ) -> Result<Option<Value>, String> {
     let _desktop = state.reserve_desktop()?;
     let (generation, proxy) = {
@@ -166,6 +200,9 @@ pub async fn monitor_desktop(
         };
         row.info.id
     };
+    if expected_account.is_some_and(|expected| expected != target) {
+        return Ok(None);
+    }
     let client = proxy
         .quota_client(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
@@ -191,7 +228,7 @@ pub async fn monitor_desktop(
     }
     let v: Value = serde_json::from_slice(&raw).map_err(|_| FAILED)?;
     let time = now();
-    let mut quota = measurement(&v, &id, time)?;
+    let quota = measurement(&v, &id, time)?;
     if !session().is_some_and(|s| {
         s.account_id == auth.account_id
             && s.access_token == auth.access_token
@@ -212,15 +249,8 @@ pub async fn monitor_desktop(
     }
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, target)?;
-    if let Some(old) = row.observation() {
-        if old.checked_at > time {
-            return Ok(None);
-        }
-        if let Some(q) = &old.quota {
-            quota.reset_cards = q.reset_cards;
-            quota.next_card_expiry = q.next_card_expiry;
-            quota.card_expiries.clone_from(&q.card_expiries);
-        }
+    if row.observation().is_some_and(|old| old.checked_at > time) {
+        return Ok(None);
     }
     if let Some(plan) = v["plan_type"].as_str() {
         id.plan = Some(plan.into());
@@ -232,7 +262,9 @@ pub async fn monitor_desktop(
     obs.quota = Some(quota);
     crate::ownership::pin(row, &obs);
     row.record_desktop(obs);
+    book.desktop_seen(vault, &state.path, target);
     vault.commit(&state.path, book)?;
+    inner.verified_desktop = Some(VerifiedDesktop::new(generation, target));
     drop(inner);
     let _ = app.emit("personal-changed", ());
     Ok(Some(

@@ -175,7 +175,7 @@ pub async fn disconnect_codex(
 ) -> Result<Value, String> {
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let (exe, intent, proxy) = {
         let mut inner = state.guard()?;
@@ -214,6 +214,13 @@ pub async fn disconnect_codex(
     let mut book = vault.book.clone();
     let row = get_account_mut(&mut book.accounts, id)?;
     if finish(row, intent) {
+        book.log_change(
+            vault,
+            &state.path,
+            id,
+            &[crate::account_activity::Kind::Disconnect],
+            crate::model::now(),
+        );
         vault.commit(&state.path, book)?;
         let _ = app.emit("personal-changed", ());
     } else if row.link.is_some() {

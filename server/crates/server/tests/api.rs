@@ -1503,6 +1503,20 @@ async fn independent_primaries_and_reversible_guest_suspension() {
     assert_eq!(req("1", pair("2", true, None)).await.unwrap().status(), 200);
     let b: Value = req("2", join("2")).await.unwrap().json().await.unwrap();
     assert_eq!(b["primary"], true);
+    let retried: Value = req("2", join("2")).await.unwrap().json().await.unwrap();
+    assert_eq!(retried["device"], b["device"]);
+    assert_eq!(retried["wrapped"], b["wrapped"]);
+    assert!(!req("3", join("2")).await.unwrap().status().is_success());
+    let created: Value = req(
+        "1",
+        json!({"op":"create","name":"one","setup":"a".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(created["device"], a["device"]);
     for op in ["remove", "access", "suspend"] {
         let mut action = json!({"op":op,"id":a["device"]});
         if op == "suspend" {
@@ -1544,6 +1558,7 @@ async fn independent_primaries_and_reversible_guest_suspension() {
     for op in [
         sync.clone(),
         json!({"op":"rename","name":"x"}),
+        json!({"op":"color","color":"#123456"}),
         json!({"op":"sync","version":0,"payload":"A".repeat(96),"registry":{}}),
     ] {
         let denied = req("3", op).await.unwrap();
@@ -1562,8 +1577,119 @@ async fn independent_primaries_and_reversible_guest_suspension() {
     let restored: Value = req("3", sync).await.unwrap().json().await.unwrap();
     assert_eq!(restored["device"], c["device"]);
     assert_eq!(restored["devices"].as_array().unwrap().len(), 4);
-    assert_eq!(req("2", json!({"op":"leave"})).await.unwrap().status(), 200);
+    for _ in 0..2 {
+        assert_eq!(req("2", json!({"op":"leave"})).await.unwrap().status(), 200);
+    }
     assert_eq!(req("1", json!({"op":"leave"})).await.unwrap().status(), 403);
+}
+
+#[tokio::test]
+async fn local_claim_commits_once_and_keeps_temporary_approvals() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let req = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let a: Value = req(
+        "1",
+        json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(a["directClaim"], true);
+    let mut joined = vec![];
+    for key in ["2", "3"] {
+        let ticket = key.repeat(64);
+        req(
+            "1",
+            json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)}),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        let peer: Value = req(key, json!({"op":"join","ticket":ticket,"name":key}))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        joined.push(peer["device"].clone());
+    }
+    let end = account_desk_protocol::now_seconds() + 900;
+    req("1", json!({"op":"access","id":joined[1],"end":end}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let group = "b".repeat(64);
+    let mut sync = json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":{(id.clone()):["a".repeat(64),group]}});
+    req("1", sync.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    sync["version"] = json!(1);
+    sync["resolve"] = json!({"group":group,"keep":id,"manager":joined[1],"direct":true,"receipt":uuid::Uuid::new_v4().to_string()});
+    assert_eq!(req("3", sync.clone()).await.unwrap().status(), 403);
+    assert_eq!(req("2", sync.clone()).await.unwrap().status(), 403);
+    req("3", json!({"op":"claim","group":group}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    req(
+        "1",
+        json!({"op":"review","group":group,"id":joined[1],"approve":true}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    sync["resolve"]["manager"] = joined[0].clone();
+    let result: Value = req("2", sync.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let claim = &result["claims"][&group];
+    assert_eq!(claim["steward"], joined[0]);
+    assert_eq!(claim["pending"], json!([joined[1]]));
+    assert_eq!(claim["approved"], json!([joined[1]]));
+    let history = claim["history"].as_array().unwrap();
+    assert!(!history
+        .iter()
+        .any(|e| e["actor"] == joined[0] && e["kind"] == "request"));
+    assert_eq!(
+        history.last().unwrap()["receipt"],
+        sync["resolve"]["receipt"]
+    );
+    assert_eq!(req("2", sync.clone()).await.unwrap().status(), 409);
+    sync["version"] = result["version"].clone();
+    sync["resolve"]["manager"] = a["device"].clone();
+    sync["resolve"]["receipt"] = json!(uuid::Uuid::new_v4().to_string());
+    let reclaimed: Value = req("1", sync)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reclaimed["claims"][&group]["steward"], a["device"]);
 }
 
 #[tokio::test]
@@ -1588,6 +1714,22 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
         .unwrap();
     assert_eq!(a["primary"], true);
     assert_eq!(request("2", create).await.unwrap().status(), 409);
+    for name in ["四个汉字", "😀😀😀", "123456789012", "工作站ABC"] {
+        assert_eq!(
+            request("1", json!({"op":"rename","name":name}))
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            request("1", json!({"op":"rename","name":format!("{name}x")}))
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
     let offer = json!({"op":"pair","ticket":"e".repeat(64),"wrapped":"A".repeat(96)});
     assert_eq!(request("1", offer.clone()).await.unwrap().status(), 200);
     let join = json!({"op":"join","name":"Notebook","ticket":"e".repeat(64)});
@@ -1824,6 +1966,377 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
 }
 
 #[tokio::test]
+async fn device_color_is_validated_shared_between_devices_and_clearable() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let a: Value = request(
+        "1",
+        json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(a["deviceColor"], true);
+    assert!(a["devices"][0]["color"].is_null());
+    let ticket = "b".repeat(64);
+    assert_eq!(
+        request(
+            "1",
+            json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)})
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    let b: Value = request("2", json!({"op":"join","name":"Notebook","ticket":ticket}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(b["deviceColor"], true);
+    assert_eq!(
+        request("1", json!({"op":"color","color":"red"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        request("1", json!({"op":"color","color":"#12345"}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let updated: Value = request("1", json!({"op":"color","color":"#A1b2C3"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["deviceColor"], true);
+    let device_a = updated["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == a["device"])
+        .unwrap();
+    assert_eq!(device_a["color"], "#a1b2c3");
+    let device_b = updated["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == b["device"])
+        .unwrap();
+    assert!(device_b["color"].is_null());
+    let pulled: Value = request("2", json!({"op":"sync","version":0}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seen_a = pulled["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == a["device"])
+        .unwrap();
+    assert_eq!(seen_a["color"], "#a1b2c3");
+    let updated_b: Value = request("2", json!({"op":"color","color":"#ff00aa"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seen_b = updated_b["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == b["device"])
+        .unwrap();
+    assert_eq!(seen_b["color"], "#ff00aa");
+    let cleared: Value = request("1", json!({"op":"color","color":null}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cleared_a = cleared["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == a["device"])
+        .unwrap();
+    assert!(cleared_a["color"].is_null());
+    let cleared_b = cleared["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == b["device"])
+        .unwrap();
+    assert_eq!(cleared_b["color"], "#ff00aa");
+}
+
+#[tokio::test]
+async fn device_claims_can_be_cleared_and_resolving_clears_other_applicants() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let a: Value = request(
+        "1",
+        json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let mut joined = vec![];
+    for (token, name, ticket) in [
+        ("2", "Notebook", "b".repeat(64)),
+        ("3", "Tablet", "c".repeat(64)),
+    ] {
+        assert_eq!(
+            request(
+                "1",
+                json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)})
+            )
+            .await
+            .unwrap()
+            .status(),
+            200
+        );
+        let joined_device: Value = request(token, json!({"op":"join","name":name,"ticket":ticket}))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        joined.push(joined_device);
+    }
+    let group = "d".repeat(64);
+    let id = uuid::Uuid::new_v4().to_string();
+    let registry = json!({(id.clone()):["a".repeat(64),group.clone()]});
+    let seed = json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":registry});
+    assert_eq!(request("1", seed).await.unwrap().status(), 200);
+    assert_eq!(
+        request("2", json!({"op":"claim","group":group}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        request("3", json!({"op":"claim","group":group}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let cleared: Value = request("1", json!({"op":"clearClaims","group":group}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["clearClaims"], true);
+    assert_eq!(cleared["claims"][&group]["pending"], json!([]));
+    assert_eq!(cleared["claims"][&group]["approved"], json!([]));
+    assert_eq!(
+        request("2", json!({"op":"claim","group":group}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        request("3", json!({"op":"claim","group":group}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let cleared_all: Value = request("1", json!({"op":"clearClaims"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared_all["claims"][&group]["pending"], json!([]));
+    assert_eq!(
+        request("2", json!({"op":"claim","group":group}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        request("3", json!({"op":"claim","group":group}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let receipt = uuid::Uuid::new_v4().to_string();
+    let manager = joined[0]["device"].clone();
+    let resolved: Value = request(
+        "2",
+        json!({"op":"sync","version":1,"payload":"A".repeat(160),"registry":registry,
+            "resolve":{"group":group,"keep":id,"manager":manager,"receipt":receipt}}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(resolved["claims"][&group]["pending"], json!([]));
+    assert_eq!(resolved["claims"][&group]["approved"], json!([]));
+    assert_eq!(resolved["claims"][&group]["steward"], joined[0]["device"]);
+    assert_ne!(resolved["device"], a["device"]);
+}
+
+#[tokio::test]
+async fn device_accounts_can_be_transferred_to_and_from_idle_manager() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let created: Value = request(
+        "1",
+        json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(created["idleManager"], true);
+    assert_eq!(
+        request(
+            "1",
+            json!({"op":"pair","ticket":"b".repeat(64),"wrapped":"A".repeat(96)})
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    let joined: Value = request(
+        "2",
+        json!({"op":"join","name":"Notebook","ticket":"b".repeat(64)}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let group = "e".repeat(64);
+    let id = uuid::Uuid::new_v4().to_string();
+    let registry = json!({(id.clone()):["a".repeat(64),group.clone()]});
+    let seed =
+        json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":registry.clone()});
+    assert_eq!(request("1", seed).await.unwrap().status(), 200);
+    let resolve = |version: i64, manager: &str| {
+        json!({"op":"sync","version":version,"payload":"A".repeat(160),"registry":registry.clone(),
+            "resolve":{"group":group,"keep":id,"manager":manager}})
+    };
+    // A non-primary device that does not manage the account cannot release it.
+    assert_eq!(
+        request("2", resolve(1, "idle")).await.unwrap().status(),
+        403
+    );
+    let idle: Value = request("1", resolve(1, "idle"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idle["claims"][&group]["steward"], "idle");
+    assert_eq!(idle["version"], 2);
+    // Device cleanup must keep the idle sentinel instead of falling back to the primary.
+    let pulled: Value = request("2", json!({"op":"sync","version":1}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pulled["claims"][&group]["steward"], "idle");
+    let second = joined["device"].as_str().unwrap();
+    let reassigned: Value = request("1", resolve(2, second))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reassigned["claims"][&group]["steward"], second);
+    // The account's current manager can release its own account back to idle.
+    let released: Value = request("2", resolve(3, "idle"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(released["claims"][&group]["steward"], "idle");
+    assert_eq!(released["version"], 4);
+}
+
+#[tokio::test]
 async fn health_is_static_and_ready_checks_the_database() {
     let server = spawn().await;
     for path in ["/healthz", "/readyz"] {
@@ -1836,7 +2349,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 13);
+            assert_eq!(body["databaseVersion"], 16);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }

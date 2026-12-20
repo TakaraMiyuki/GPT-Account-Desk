@@ -29,7 +29,7 @@ pub enum Availability {
     Frozen,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Rebind {
     #[serde(alias = "unknown", alias = "pending")]
@@ -38,7 +38,7 @@ pub enum Rebind {
     Native,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TwoFactor {
     Unknown,
@@ -121,6 +121,10 @@ pub struct AccountInfo {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked_quota: Option<crate::quota::QuotaConsumption>,
+    // Team-sync copy of the latest fingerprint result, kept inside AccountInfo
+    // so older clients ignore it instead of rejecting the wire payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_fingerprint: Option<crate::fingerprint::FingerprintRecord>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -132,6 +136,11 @@ pub struct Account {
     pub totp: Zeroizing<String>,
     pub link: Option<Link>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
+    // Local only, like archived_at. Never include in shared AccountInfo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<Observation>,
     // Local-only anchor for historical usage. Never inferred from team marks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +149,10 @@ pub struct Account {
     // quota chart rolls over. Kept under the original encrypted field name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub desktop_windows: Vec<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<crate::fingerprint::FingerprintRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fingerprint_history: Vec<crate::fingerprint::FingerprintRecord>,
 }
 
 impl Availability {
@@ -236,6 +249,7 @@ pub struct DetailedFilters {
     pub rebinds: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
     pub connections: Option<Vec<String>>,
+    pub fingerprints: Option<Vec<String>>,
 }
 
 // The vault predates the UI's 0 = off convention. Keep a valid fallback
@@ -287,6 +301,12 @@ mod vault_settings {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Book {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_presets: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub history: std::collections::BTreeMap<Uuid, Vec<crate::account_activity::Event>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_desktop: Option<Uuid>,
     // Only a local commit can select a restored ledger file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger_revision: Option<Uuid>,
@@ -315,6 +335,8 @@ pub struct AccountView<'a> {
     pub info: &'a AccountInfo,
     pub has_password: bool,
     pub has_totp: bool,
+    pub archived_at: Option<u64>,
+    pub archive_reason: Option<&'a str>,
     pub observed: Option<&'a Observation>,
     pub observed_on_desktop: bool,
     pub linked_email: Option<&'a str>,
@@ -322,6 +344,8 @@ pub struct AccountView<'a> {
     pub pending_disconnect: Option<Uuid>,
     pub quota_history: &'a [crate::quota::QuotaSample],
     pub quota_consumption: Option<crate::quota::QuotaConsumption>,
+    pub fingerprint: Option<&'a crate::fingerprint::FingerprintRecord>,
+    pub fingerprint_history: &'a [crate::fingerprint::FingerprintRecord],
 }
 
 impl AccountInfo {
@@ -368,6 +392,24 @@ impl AccountInfo {
 }
 
 impl Account {
+    pub fn set_archived(&mut self, archived: bool, reason: Option<String>) -> Result<bool, String> {
+        if self.archived_at.is_some() == archived {
+            return Ok(false);
+        }
+        let reason = if archived {
+            let text = reason.as_deref().unwrap_or_default().trim();
+            if text.chars().count() > 160 || text.chars().any(char::is_control) {
+                return Err("归档原因限 160 字，请勿使用换行符。".into());
+            }
+            (!text.is_empty()).then(|| text.to_owned())
+        } else {
+            None
+        };
+        self.archive_reason = reason;
+        self.archived_at = archived.then(crate::now);
+        Ok(true)
+    }
+
     pub fn pending_disconnect(&self) -> Option<Uuid> {
         self.link.as_ref()?.pending_disconnect
     }
@@ -419,8 +461,29 @@ impl Account {
         }
     }
 
-    pub fn record_desktop(&mut self, observation: Observation) {
+    pub fn record_desktop(&mut self, mut observation: Observation) {
+        if let (Some(at), Some(quota)) =
+            (observation.online_verified_at, observation.quota.as_mut())
+        {
+            let managed = self.link.as_ref().map(|link| &link.observation);
+            for old in self.desktop.iter().chain(managed) {
+                if old.identity_unverified
+                    || old.user_id != observation.user_id
+                    || old.workspace_id != observation.workspace_id
+                    || !old
+                        .email
+                        .as_ref()
+                        .is_some_and(|email| email.eq_ignore_ascii_case(&self.info.email))
+                {
+                    continue;
+                }
+                if let (Some(old_at), Some(old_quota)) = (old.online_verified_at, &old.quota) {
+                    quota.retain_card_inventory(at, old_quota, old_at);
+                }
+            }
+        }
         self.track_observation(&observation);
+        self.info.remember_cli_plan(&observation);
         self.desktop = Some(observation);
     }
 
@@ -451,6 +514,8 @@ impl Account {
             info: &self.info,
             has_password: !self.password.is_empty(),
             has_totp: !self.totp.is_empty(),
+            archived_at: self.archived_at,
+            archive_reason: self.archive_reason.as_deref(),
             observed: self.observation(),
             observed_on_desktop: self
                 .observation()
@@ -464,6 +529,8 @@ impl Account {
                 .as_ref()
                 .map_or(&[], |link| link.quota_history.as_slice()),
             quota_consumption: self.tracked_quota(),
+            fingerprint: self.fingerprint.as_ref(),
+            fingerprint_history: self.fingerprint_history.as_slice(),
         }
     }
 }
@@ -589,6 +656,16 @@ fn valid_time(text: &str) -> bool {
         && bytes[3..] < b"60"[..]
 }
 
+pub const TAG_BYTES: usize = 18;
+
+// Keep existing long labels readable and removable without allowing a new
+// oversized tag to enter the book via an editor or an older frontend.
+pub fn valid_tag(tag: &str, previous: &[String]) -> bool {
+    !tag.trim().is_empty()
+        && !tag.chars().any(char::is_control)
+        && (tag.len() <= TAG_BYTES || previous.iter().any(|old| old == tag))
+}
+
 impl AccountInput {
     pub fn into_account(self, existing: Option<&Account>) -> Result<Account, String> {
         let number = self.number.trim().to_string();
@@ -625,12 +702,9 @@ impl AccountInput {
                 tags.push(tag.into());
             }
         }
-        if tags.len() > 10
-            || tags
-                .iter()
-                .any(|tag| tag.chars().count() > 20 || tag.chars().any(char::is_control))
-        {
-            return Err("最多添加 10 个标签，每个标签最多 20 字。".into());
+        let previous = existing.map_or(&[][..], |row| row.info.tags.as_slice());
+        if tags.len() > 10 || tags.iter().any(|tag| !valid_tag(tag, previous)) {
+            return Err("最多添加 10 个标签，每个标签限 18 个 UTF-8 字节（约 6 个汉字）。".into());
         }
         let password = self
             .password
@@ -664,6 +738,8 @@ impl AccountInput {
             .filter(|account| account.info.email.eq_ignore_ascii_case(&email))
             .and_then(Account::tracked_quota);
         Ok(Account {
+            archived_at: existing.and_then(|row| row.archived_at),
+            archive_reason: existing.and_then(|row| row.archive_reason.clone()),
             owner: existing.and_then(|e| e.owner.clone()),
             desktop_windows: existing
                 .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
@@ -705,10 +781,15 @@ impl AccountInput {
                 verified_at,
                 updated_at,
                 tracked_quota,
+                team_fingerprint: None,
             },
             password,
             totp,
             link: existing.and_then(|e| e.link.clone()),
+            fingerprint: existing.and_then(|e| e.fingerprint.clone()),
+            fingerprint_history: existing
+                .map(|e| e.fingerprint_history.clone())
+                .unwrap_or_default(),
         })
     }
 }
@@ -742,6 +823,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archive_reason_is_local_and_optional_for_legacy_rows() {
+        let (mut rows, _) =
+            crate::import::plan("qa@example.com----example----", &[], &Default::default()).unwrap();
+        let mut row = rows.pop().unwrap();
+        let mut legacy = serde_json::to_value(&row).unwrap();
+        legacy["archivedAt"] = serde_json::json!(100);
+        let old: Account = serde_json::from_value(legacy).unwrap();
+        assert!(old.archive_reason.is_none());
+        assert!(row.set_archived(true, Some("a".repeat(161))).is_err());
+        assert!(row.archived_at.is_none());
+        assert!(row.set_archived(true, Some(" 邮箱二验 ".into())).unwrap());
+        let mut loaded: Account =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(loaded.view().archive_reason, Some("邮箱二验"));
+        assert!(serde_json::to_value(&loaded.info)
+            .unwrap()
+            .get("archiveReason")
+            .is_none());
+        assert!(loaded.set_archived(false, None).unwrap());
+        assert!(loaded.view().archive_reason.is_none());
+    }
+
+    #[test]
+    fn tag_limit_counts_utf8_bytes_and_preserves_existing_labels() {
+        assert!(valid_tag("一二三四五六", &[]));
+        assert!(valid_tag("123456789012345678", &[]));
+        assert!(valid_tag("一二三四😀ab", &[]));
+        assert!(!valid_tag("一二三四😀abc", &[]));
+        let old = vec!["这是一条旧长标签".to_string()];
+        assert!(valid_tag(&old[0], &old));
+        assert!(!valid_tag("这是一条新长标签", &old));
+        assert!(!valid_tag("1234567890123456789", &[]));
+    }
+
+    #[test]
     fn freeze_deadlines_only_remind_and_are_optional_on_legacy_rows() {
         let frozen = Availability::Frozen;
         assert!(frozen.freeze_deadline(Some(20), 20).is_err());
@@ -772,6 +888,30 @@ mod tests {
         let saved: Account = serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
         assert!(saved.is_manually_unavailable());
         assert_eq!(saved.info.freeze_until, Some(21));
+    }
+
+    #[test]
+    fn desktop_plan_survives_sync_and_ignores_unverified_changes() {
+        let mut row =
+            crate::import::plan("one@example.com----example----", &[], &Default::default())
+                .unwrap()
+                .0
+                .remove(0);
+        row.info.plan = Plan::Free;
+        let mut obs = crate::codex::initial_observation(&crate::codex::Identity {
+            email: row.info.email.clone(),
+            user_id: Some("test".into()),
+            workspace_id: None,
+            plan: Some("plus".into()),
+        });
+        obs.online_verified_at = Some(7);
+        row.record_desktop(obs.clone());
+        assert_eq!(row.info.plan, Plan::Plus);
+        obs.plan = Some("free".into());
+        obs.identity_unverified = true;
+        row.record_desktop(obs);
+        assert_eq!(row.info.plan, Plan::Plus);
+        assert!(row.link.is_none());
     }
 
     #[test]

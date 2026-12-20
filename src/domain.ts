@@ -37,6 +37,7 @@ export interface QuotaWindow {
 export interface Quota {
   windows: QuotaWindow[];
   resetCards: number | null;
+  cardsCheckedAt?: number;
   nextCardExpiry: number | null;
   cardExpiries?: number[];
   status: QuotaStatus;
@@ -188,11 +189,14 @@ export interface DevicePerformance {
   micros:number;priced:number;unpriced:number;
   days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
 }
-export interface Machine {suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null}
+export interface Machine {login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
   suspended?: boolean;
   deviceAccess?: boolean;
+  deviceColor?: boolean;
+  clearClaims?: boolean;
+  idleManager?: boolean;
   protocol?:number;
   primaryAccountControl?:boolean;
   retainManager?:boolean;
@@ -209,12 +213,41 @@ export interface DeviceState {
   devices:Machine[];
   accounts:Record<string,{
     origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
-    candidate?:string;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
+    candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
     activity?:Record<string,number>;
     claim?:{pending:string[];approved?:string[];steward:string|null;history?:SpaceEvent[];introduced?:number}|null
   }>;
 }
+export interface FingerprintCandidate {
+  model: string;
+  displayName: string;
+  probability: number | null;
+  score: number | null;
+}
+export interface FingerprintRecord {
+  model: string;
+  effort: string;
+  status: 'ok' | 'overloaded' | 'timeout' | 'failed' | string;
+  prediction: string;
+  predictionName: string;
+  probability: number | null;
+  usedOutputs: number;
+  decision: string | null;
+  reason: string | null;
+  results: FingerprintCandidate[];
+  detectedAt: number;
+}
+export type FingerprintJob = {
+  account: string;
+  model: string;
+  effort: string;
+  cancelling: boolean;
+};
+
 export interface Account {
+  archivedAt?: number | null;
+  archiveReason?: string | null;
+  pendingEmail?:string;
   numberLocked?:boolean;
   deleteLocked?:boolean;
   deviceName?:string;
@@ -248,9 +281,11 @@ export interface Account {
   linkedEmail: string | null;
   linkProfile: string | null;
   pendingDisconnect?: string | null;
+  fingerprint?: FingerprintRecord | null;
+  fingerprintHistory?: FingerprintRecord[] | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint' | 'fingerprintHistory' | 'archivedAt' | 'archiveReason'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -280,11 +315,27 @@ export interface DetailedFilters {
   rebinds: string[] | null;
   tags: string[] | null;
   connections: string[] | null;
+  fingerprints: string[] | null;
+}
+
+export function fingerprintFilterKey(fingerprint: FingerprintRecord | null | undefined): string {
+  if (!fingerprint) return 'none';
+  if (fingerprint.status === 'ok') {
+    const text = `${fingerprint.prediction} ${fingerprint.predictionName}`;
+    if (/astra/i.test(text)) return 'astra';
+    if (/luna/i.test(text)) return 'luna';
+    return 'other';
+  }
+  if (fingerprint.status === 'overloaded') return 'overloaded';
+  if (fingerprint.status === 'timeout') return 'timeout';
+  return 'failed';
 }
 
 export type SavedDetailedFilters = DetailedFilters & {plans: Plan[] | null; availabilities: Availability[] | null};
 
+export interface EditorOptions {presets:string[]; personalNumber?:string; previousNumber?:string|null; vaultGeneration:number}
 export interface Unlocked {
+  tagPresets?:string[];
   phase: 'unlocked';
   vaultGeneration: number;
   accounts: Account[];
@@ -294,8 +345,8 @@ export interface Unlocked {
   devices?:DeviceState|null;
   codexPath: string | null;
   proxyReport: {
-    source: 'process' | 'user' | 'off';
-    process: string[]; user: string[] | null; effective: string[] | null;
+    source: 'process' | 'user' | 'system' | 'off';
+    process: string[]; user: string[] | null; system?: string[] | null; effective: string[] | null;
     matchesUser: boolean | null;
   };
   deviceTrusted: boolean;
@@ -415,14 +466,26 @@ function recovered(account:Account,time:number) {
 
 export function displayObservation(account:Account,time=Math.floor(Date.now()/1000)):Observation|null {
   const local=activeObservation(account), other=account.deviceReading;
-  if(!other || isManuallyUnavailable(account) || account.pendingDisconnect || connectionState(account)==='identityMismatch' || (local?.onlineVerifiedAt??0)>=other.at)return local;
+  if(!other || isManuallyUnavailable(account) || account.pendingDisconnect || connectionState(account)==='identityMismatch')return local;
+  if(local?.identityUnverified)return local;
+  if(local && (local.onlineVerifiedAt??0)>=other.at)return withCardInventory(local, other.quota, other.at);
   if(local && local.state!=='connected' && !recovered(account,time))return local;
-  return {state:'connected',checkedAt:other.at,onlineVerifiedAt:other.at,lastSuccessAt:null,email:null,plan:null,
+  const remote:Observation = {state:'connected',checkedAt:other.at,onlineVerifiedAt:other.at,lastSuccessAt:null,email:null,plan:account.plan,
     detail:other.name+' 核验',quota:other.quota};
+  return local ? withCardInventory(remote, local.quota, local.onlineVerifiedAt) : remote;
+}
+
+function withCardInventory(reading: Observation, inventory: Quota | null, verifiedAt: number | null) {
+  const balance = reading.quota;
+  const cardsCheckedAt = inventory?.cardsCheckedAt ?? verifiedAt;
+  if (!balance || !inventory || inventory.resetCards == null || !cardsCheckedAt ||
+      (balance.resetCards != null && (balance.cardsCheckedAt ?? reading.onlineVerifiedAt ?? 0) >= cardsCheckedAt)) return reading;
+  return {...reading, quota: {...balance, cardsCheckedAt, resetCards: inventory.resetCards,
+    nextCardExpiry: inventory.nextCardExpiry, cardExpiries: inventory.cardExpiries}};
 }
 
 export function detectedPlan(account: Account) {
-  const plan = connectionState(account) === 'identityMismatch' ? null : account.observed?.plan;
+  const plan = displayObservation(account)?.plan;
   return plan && plan.toLowerCase() !== 'unknown' ? plan : null;
 }
 
@@ -456,7 +519,8 @@ export function cardsStale(observation: Observation, time: number) {
 }
 
 export function positiveResetCards(account: Account) {
-  return (activeObservation(account)?.quota?.resetCards ?? 0) > 0;
+  const reading = displayObservation(account);
+  return !!reading && !cardsStale(reading,seconds()) && (reading.quota?.resetCards ?? 0) > 0;
 }
 
 export type AccountStatus = {label: string; kind: StatusFilter; tone: 'good' | 'bad' | 'warm'};

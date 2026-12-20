@@ -1,29 +1,31 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
-  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
+  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck,
+  ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
-import { FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, formatDate, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
+  Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, fingerprintFilterKey, formatDate, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { InboxButton, RebindEmail } from './rebind';
 import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
 import { AccountAvatar } from './account-avatar';
-import { LocalAccount, LocalLoginBadge, useLocalLogin } from './local-login';
+import { AccountLabels, isShortTag } from "./account-labels";
+import type { EditorOptions } from "./domain";
+import { LocalAccount, useLocalLogin, loginMarks } from './local-login';
 import { AccountReceipt } from './account-receipt';
-import { QuotaMeter, QuotaUseBadge } from './quota-ui';
+import { QuotaMeter } from './quota-ui';
 import {makeReport, RefreshResults, type RefreshReport} from './refresh-report';
 import { useRowReorder } from './reorder';
 import { UsageView } from './usage-view';
 import { createUsageCache, useLedger, usageScope } from './usage-cache';
 import { PriceView } from './price-view';
 import { usePriceFeed } from './price-feed';
-import { quotaWasConsumed } from './account-value';
+
 import { AccountValueView } from './account-value-view';
 import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
@@ -32,7 +34,14 @@ import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from '
 import { DeviceDesk, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
-import { Brand, Button, ConnectionPill, Detail, Editor, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill } from './ui';
+import {
+  IDLE_OWNER,
+  normalizeOwnerColor,
+  readOwnerColors,
+  resolveOwnerColor, teamNumberStyle,
+  type OwnerColorMap,
+} from './owner-colors';
+import { Brand, Button, ConnectionPill, Detail, Editor, FingerprintPill, FINGERPRINT_TOAST_MS, FingerprintToastStack, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill, type FingerprintToastItem } from './ui';
 import './style.css';
 import './fluent.css';
 import './workspace.css';
@@ -42,7 +51,12 @@ import './monitor.css';
 import './account-deck.css';
 import './night.css';
 import './page-layout.css';
+import './owner-colors.css';
+import './account-editor.css';
 import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
+import { QuickFingerprint, QuickPreferences, fingerprintBlock, readQuickDefaults } from './quick-fingerprint';
+import './account-actions.css';
+import { ArchivePrompt, ArchivedAccounts } from './archived-accounts';
 
 const desktop = isTauri();
 const defaultQuickFilters = {query: '', plan: '', availability: ''};
@@ -57,7 +71,7 @@ function restoreDetailed(filters: SavedDetailedFilters | null): DetailedFilters 
   const {availabilities, plans, ...detail} = filters;
   const legacyPlans = plans?.flatMap(plan => plan === 'pro' ? ['pro', 'pro100', 'pro200', 'pro500']
     : plan === 'business' ? ['business', 'team'] : [plan]) ?? null;
-  return {...detail, planGroups: detail.planGroups ?? legacyPlans, statuses: detail.statuses ?? restoreStatuses(availabilities)};
+  return {...detail, planGroups: detail.planGroups ?? legacyPlans, statuses: detail.statuses ?? restoreStatuses(availabilities), fingerprints: detail.fingerprints ?? null};
 }
 
 function restoredFilters(filters: AccountFilters) {
@@ -73,11 +87,14 @@ function restoredFilters(filters: AccountFilters) {
 }
 const HistoryView = lazy(() => import('./health-view'));
 
-type Page = 'accounts' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
+type Page = 'accounts' | 'archive' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
+type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
+const FINGERPRINT_WORKERS = 8;
 const strings: Record<Page, {title: string; subtitle: string}> = {
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
+  archive: {title: '归档账号', subtitle: ''},
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
   health: {title: '历史记录', subtitle: '按时间查看账号切换和本机 Codex 记录。'},
   value: {title: '使用价值', subtitle: '优先消耗快重置的额度，并考虑自然重置前能否用卡多跑一轮。'},
@@ -90,6 +107,7 @@ const strings: Record<Page, {title: string; subtitle: string}> = {
 };
 const sections = [
   {page: 'pool', icon: LayoutDashboard}, {page: 'accounts', icon: BookOpen},
+  {page: 'archive', icon: Archive},
   {page: 'value', icon: ListOrdered}, {page: 'review', icon: ClipboardCheck},
   {page: 'health', icon: History},
   {page: 'usage', icon: ChartNoAxesCombined}, {page: 'prices', icon: ChartCandlestick},
@@ -98,13 +116,29 @@ const sections = [
 
 const errText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
 
+function readStoredStringArray(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 function App() {
   const [book, setBook] = useState<Snapshot | null>(null);
   const [theme, setTheme] = useTheme();
   const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
   const [lane, setLane] = useState<ReviewLane>('all');
-  const [cardView, setCardView] = useState(true);
+  const [cardView, setCardView] = useState(() => {
+    try {
+      return localStorage.getItem('accountdesk.accountCardView') !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [compact, setCompact] = useState(false);
   const [passId, setPassId] = useState('');
   const modeChanging = useRef(false);
@@ -130,7 +164,37 @@ function App() {
   const filterPage = page === 'review' ? 'review' : 'accounts';
   const detailed = accountPreset ? defaultDetailedFilters : savedFilters[filterPage];
   const [descending, setDescending] = useState(false);
-  const [collapsedPlans, setCollapsedPlans] = useState<Set<Plan>>(new Set());
+  const [groupMode, setGroupMode] = useState<'plan' | 'number'>(() => {
+    try {
+      const saved = localStorage.getItem('accountdesk.accountGrouping');
+      return saved === 'number' ? 'number' : 'plan';
+    } catch {
+      return 'plan';
+    }
+  });
+  const [collapsedPlans, setCollapsedPlans] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedPlans.v1')));
+  const localOwnerColors = useMemo(() => readOwnerColors(), []);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.accountGrouping', groupMode);
+    } catch {
+      // Persisting the preferred grouping is optional.
+    }
+  }, [groupMode]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.accountCardView', String(cardView));
+    } catch {
+      // Persisting the preferred layout is optional.
+    }
+  }, [cardView]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.collapsedPlans.v1', JSON.stringify([...collapsedPlans]));
+    } catch {
+      // Persisting collapsed subgroups is optional.
+    }
+  }, [collapsedPlans]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [quickSwitchId, setQuickSwitchId] = useState<string | null>(null);
   const passOrigin = useRef<DOMRect | null>(null);
@@ -139,13 +203,23 @@ function App() {
   const [editing, setEditing] = useState<string | null>(null);
   const [showReminders,setShowReminders] = useState(false);
   const [freezeIds,setFreezeIds] = useState<string[]>([]);
-  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | null>(null);
+  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | {ids:Set<string>; checked:Set<string>; manual:boolean; total:number} | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
   const [privateWindow, setPrivateWindow] = useState(true);
   const [login, setLogin] = useState<PendingLogin | null>(null);
+  const [fingerprintJobs, setFingerprintJobs] = useState<Record<string, FingerprintJob>>({});
+  const fingerprintJobsRef = useRef<Set<string>>(new Set());
+  const [fingerprintBatch, setFingerprintBatch] = useState<FingerprintBatch | null>(null);
+  const [quickDefaults,setQuickDefaults]=useState(readQuickDefaults);
+  const fingerprintBatchRef = useRef<{stop: boolean} | null>(null);
+  const [fingerprintErrors, setFingerprintErrors] = useState<Record<string, string>>({});
+  const [fingerprintToasts, setFingerprintToasts] = useState<FingerprintToastItem[]>([]);
+  const fingerprintToastsRef = useRef<FingerprintToastItem[]>([]);
+  fingerprintToastsRef.current = fingerprintToasts;
+  const fingerprintToastTimers = useRef(new Map<string, number>());
   const busyRef = useRef('');
   const [notice, setNotice] = useState<Notice | null>(null);
   const [gateError, setGateError] = useState('');
@@ -155,7 +229,8 @@ function App() {
   const filterWrites = useRef(Promise.resolve());
   const pendingFilters = useRef<typeof defaultSavedFilters | null>(null);
   const currentPhase = useRef<Snapshot['phase'] | null>(null);
-  currentPhase.current = book?.phase ?? null;
+  const vaultGeneration = useRef<number | null>(null);
+  const vaultLocking = useRef(false);
 
   function changeDetailedFilters(next: DetailedFilters) {
     const saved = {...savedFilters, [filterPage]: next};
@@ -179,6 +254,39 @@ function App() {
 
   const updateQuickFilters = (patch: Partial<typeof defaultQuickFilters>) => setQuickFilters(previous => ({...previous, ...patch}));
 
+  function clearFingerprintToastTimer(key: string) {
+    const timer = fingerprintToastTimers.current.get(key);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      fingerprintToastTimers.current.delete(key);
+    }
+  }
+
+  function clearFingerprintToasts() {
+    for (const timer of fingerprintToastTimers.current.values()) window.clearTimeout(timer);
+    fingerprintToastTimers.current.clear();
+    setFingerprintToasts([]);
+  }
+
+  function dismissFingerprintToast(key: string) {
+    clearFingerprintToastTimer(key);
+    setFingerprintToasts(previous => previous.filter(item => item.key !== key));
+  }
+
+  function pushFingerprintToast(account: Account, fingerprint: FingerprintRecord) {
+    for (const existing of fingerprintToastsRef.current) {
+      if (existing.accountId === account.id) clearFingerprintToastTimer(existing.key);
+    }
+    const key = `${account.id}:${fingerprint.detectedAt}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
+    const item: FingerprintToastItem = {key, startedAt:performance.now(), accountId: account.id, number: account.number, email: account.email, fingerprint};
+    setFingerprintToasts(previous => [...previous.filter(existing => existing.accountId !== account.id), item].slice(-4));
+    const timer = window.setTimeout(() => {
+      fingerprintToastTimers.current.delete(key);
+      setFingerprintToasts(previous => previous.filter(toast => toast.key !== key));
+    }, FINGERPRINT_TOAST_MS);
+    fingerprintToastTimers.current.set(key, timer);
+  }
+
   function resetView() {
     setShowReminders(false); setFreezeIds([]); setReport(null); setShowReport(false);
     setPassId('');
@@ -187,6 +295,8 @@ function App() {
     setReceiptId(null);
     setSavedFilters(defaultSavedFilters); pendingFilters.current = null;
     setEditing(null); setImportOpen(false); setConfirmation(null); setBackupPassword(''); setNotice(null); setGateError('');
+    clearFingerprintToasts();
+    setFingerprintErrors({});
   }
 
   function applySnapshot(snapshot: Snapshot) {
@@ -197,12 +307,13 @@ function App() {
       setSavedFilters(restoredFilters(snapshot.accountFilters));
     }
     currentPhase.current = snapshot.phase;
+    vaultGeneration.current = snapshot.phase === 'unlocked' ? snapshot.vaultGeneration : null;
     setBook(snapshot);
   }
 
   function refreshSnapshot() {
     const started = epoch.current;
-    void invoke<Snapshot>('snapshot').then(snapshot => {
+    return invoke<Snapshot>('snapshot').then(snapshot => {
       if (started === epoch.current) applySnapshot(snapshot);
     }).catch(() => {});
   }
@@ -214,7 +325,12 @@ function App() {
     invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); })
       .catch(reason => { if (alive) setGateError(errText(reason)); });
     const subscription = listen('vault-locked', () => {
-      invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); }).catch(() => {});
+      if (!alive) return;
+      const started = ++epoch.current;
+      vaultGeneration.current = null;
+      invoke<Snapshot>('snapshot').then(snapshot => {
+        if (alive && started === epoch.current) applySnapshot(snapshot);
+      }).catch(() => {});
     });
     const disconnected = listen<string>('device-disconnected',event=>{
       if(!alive)return;
@@ -249,6 +365,11 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  useEffect(() => () => {
+    for (const timer of fingerprintToastTimers.current.values()) window.clearTimeout(timer);
+    fingerprintToastTimers.current.clear();
+  }, []);
+
   useEffect(() => {
     if (!desktop || book?.phase !== 'unlocked') return;
     let alive = true;
@@ -280,6 +401,21 @@ function App() {
     window.scrollTo(0, 0);
     setPublishLocal(false);setOrigin('all'); setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
     setLane('all'); setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
+  }
+
+  function jumpToFingerprintAccount(item: FingerprintToastItem) {
+    dismissFingerprintToast(item.key);
+    if (!accounts.some(account => account.id === item.accountId)) {
+      setNotice({text: '对应账号已不存在。', error: true});
+      return;
+    }
+    const visible = page === 'accounts' && displayRows.some(row => row.id === item.accountId);
+    setEditing(null); setImportOpen(false); setReceiptId(null); setConfirmation(null); setShowReminders(false); setFreezeIds([]); setBackupPassword('');
+    if (!visible) go('accounts');
+    setActiveId(item.accountId);
+    window.setTimeout(() => {
+      document.querySelector(`tr[data-row="${item.accountId}"]`)?.scrollIntoView({block: 'center', behavior: 'smooth'});
+    }, 120);
   }
 
   async function perform<T>(key: string, action: () => Promise<T>): Promise<T | undefined> {
@@ -328,8 +464,16 @@ function App() {
   }
 
   async function lock() {
-    await filterWrites.current;
-    try { applySnapshot(await invoke<Snapshot>('lock')); } catch (reason) { setNotice({text: errText(reason), error: true}); }
+    if (vaultLocking.current) return;
+    vaultLocking.current = true;
+    try {
+      await filterWrites.current;
+      applySnapshot(await invoke<Snapshot>('lock'));
+    } catch (reason) {
+      setNotice({text: errText(reason), error: true});
+    } finally {
+      vaultLocking.current = false;
+    }
   }
 
   const current = book?.phase === 'unlocked' ? book : null;
@@ -337,40 +481,53 @@ function App() {
   const usageKey = usageScope(current);
   const usageCache = useMemo(createUsageCache, [usageKey, current?.vaultGeneration]);
   const ledger = useLedger(usageCache.receipts, !!current);
-  const accounts = current?.accounts ?? [];
+  const allAccounts = current?.accounts ?? [];
+  const accounts = useMemo(() => (current?.accounts ?? []).filter(account => !account.archivedAt), [current?.accounts]);
   const [origin,setOrigin]=useState('all');
   const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}));
   const deviceLabels=new Map(current?.devices?.devices?.map(d=>[d.id,d.name]));
   const originOf=(row:Account)=>current?.devices?.accounts?.[row.id]?.manager ?? 'personal';
-  const labelOf=(row:Account)=>originOf(row)==='personal'?'本地':(deviceLabels.get(originOf(row)) ?? '—');
+  const labelOf=(row:Account)=>originOf(row)==='personal'?'本地':originOf(row)===IDLE_OWNER?'空闲':(deviceLabels.get(originOf(row)) ?? '—');
   for (const row of accounts) if(!deviceLabels.has(originOf(row)))deviceLabels.set(originOf(row),labelOf(row));
+  const configuredOwners = (current?.devices?.devices ?? []).map(d => d.id);
+  for (const row of accounts) {
+    const owner = originOf(row);
+    if (owner !== 'personal' && !configuredOwners.includes(owner)) configuredOwners.push(owner);
+  }
+  const serverOwnerColors: OwnerColorMap = {};
+  for (const device of current?.devices?.devices ?? []) {
+    const color = normalizeOwnerColor(device.color);
+    if (color) serverOwnerColors[device.id] = color;
+  }
+  const ownerColors: OwnerColorMap = current?.devices?.deviceColor
+    ? serverOwnerColors
+    : { ...localOwnerColors, ...serverOwnerColors };
+  const numberColor=(row:Account)=>resolveOwnerColor(originOf(row),configuredOwners,ownerColors);
+  const migratedOwnerColor = useRef('');
+  useEffect(() => {
+    const devices = current?.devices;
+    if (!devices?.deviceColor || !current || deviceSync.busy) return;
+    const key = current.vaultGeneration + ':' + devices.device;
+    if (migratedOwnerColor.current === key) return;
+    migratedOwnerColor.current = key;
+    const own = devices.devices?.find(d => d.id === devices.device);
+    if (!own || normalizeOwnerColor(own.color)) return;
+    const legacy = normalizeOwnerColor(readOwnerColors()[devices.device]);
+    if (!legacy) return;
+    void deviceSync.run({ op: 'color', color: legacy });
+  }, [current?.vaultGeneration, current?.devices?.deviceColor, deviceSync.busy]);
   const priceFeed = usePriceFeed(!!current && (page === 'prices' || page === 'pool'));
-  const freezeTargets=accounts.filter(row=>freezeIds.includes(row.id));
-  const active = accounts.find(account => account.id === activeId) ?? null;
-  const editingAccount = accounts.find(account => account.id === editing) ?? null;
-  const attention = useMemo(() => (current?.accounts ?? []).filter(needsAttention), [current]);
+  const freezeTargets=allAccounts.filter(row=>freezeIds.includes(row.id));
+  const active = allAccounts.find(account => account.id === activeId) ?? null;
+  const [editorRevision,reviseEditor]=useState(0);
+  const editingAccount = allAccounts.find(account => account.id === editing) ?? null;
+  const attention = useMemo(() => accounts.filter(needsAttention), [accounts]);
   const totalLinked = accounts.filter(row => row.linkProfile && row.observed && row.observed.state !== 'reauth' && !isManuallyUnavailable(row)).length;
   const [report,setReport] = useState<RefreshReport|null>(null);
   const [showReport,setShowReport] = useState(false);
   const [quotaNow, setQuotaNow] = useState(seconds);
+  const logins=loginMarks(current?.devices, localLogin.accountId, quotaNow, id=>resolveOwnerColor(id,configuredOwners,ownerColors));
   const dueFreezes = accounts.filter(row=>row.availability==='frozen' && row.freezeUntil && row.freezeUntil<=quotaNow);
-  const previousQuotaAccounts = useRef(new Map<string, Account>());
-  const [usedAt, setUsedAt] = useState<ReadonlyMap<string, number>>(new Map());
-  useEffect(() => {
-    const previous = previousQuotaAccounts.current;
-    const next = new Map((current?.accounts ?? []).map(account => [account.id, account]));
-    previousQuotaAccounts.current = next;
-    setUsedAt(known => {
-      const observed = new Map<string, number>();
-      for (const [id, account] of next) {
-        const old = previous.get(id);
-        if (!old || old.linkProfile !== account.linkProfile || isManuallyUnavailable(account)) continue;
-        const at = quotaWasConsumed(old, account) ? account.observed?.onlineVerifiedAt : known.get(id);
-        if (at) observed.set(id, at);
-      }
-      return observed.size === known.size && [...observed].every(([id, at]) => known.get(id) === at) ? known : observed;
-    });
-  }, [current]);
   useEffect(() => {
     if (!current) return;
     const updateClock = () => setQuotaNow(seconds());
@@ -386,8 +543,22 @@ function App() {
   const refreshAccounts = current?.settings.autoRefreshAccounts;
   const refreshScope = refreshAccounts?.join(',') ?? 'all';
   const installReady = Boolean(current?.codexPath);
-  const tags = Array.from(new Set([...accounts.flatMap(row => row.tags), ...(savedFilters[filterPage].tags ?? []).filter(Boolean)]))
+  const tags = Array.from(new Set([...accounts.flatMap(row => row.tags.filter(isShortTag)), ...(savedFilters[filterPage].tags ?? []).filter(Boolean)]))
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
+
+  const manualRefreshing = refreshing || (!totalLinked && localLogin.checking);
+  const localActiveId = accounts.find(account => account.id === localLogin.accountId)?.id;
+  const manualDisabled = (!totalLinked && !localActiveId) || !!busy || manualRefreshing;
+  function refreshManual() {
+    if (!totalLinked && localActiveId) localLogin.refresh(localActiveId);
+    else void refresh();
+  }
+
+  function refreshOne(id:string) {
+    if (localLogin.accountId === id && !allAccounts.find(a=>a.id===id)?.linkProfile) {
+      localLogin.refresh(id);
+    } else if (installReady) void refresh([id]);
+  }
 
   async function refresh(ids?: string[], automatic = false) {
     if (!installReady) {
@@ -404,7 +575,7 @@ function App() {
       if (started !== epoch.current || result.phase !== 'unlocked') return;
       const completed=new Map(result.checkedProfiles??[]);
       const checked=result.accounts.filter(row=>row.linkProfile && completed.get(row.id)===row.linkProfile);
-      const originals=new Map(accounts.map(row=>[row.id,row]));
+      const originals=new Map(allAccounts.map(row=>[row.id,row]));
       const observations=new Map(checked.map(row=>[row.id,row]));
       setBook(latest => latest?.phase !== 'unlocked' || latest.vaultGeneration!==result.vaultGeneration ? latest :
         {...latest,accounts:latest.accounts.map(row=>{
@@ -422,7 +593,7 @@ function App() {
       const now=seconds();
       setQuotaNow(now);
       if(!automatic){
-        const scope=result.accounts.filter(row=>!ids||ids.includes(row.id));
+        const scope=result.accounts.filter(row=>ids ? ids.includes(row.id) : !row.archivedAt);
         const resultReport=makeReport(accounts, scope, checked, now);
         const {full,used}=resultReport.counts;
         const {summary}=resultReport;
@@ -484,35 +655,41 @@ function App() {
   const matchingRows = useMemo(() => {
     if (!current || (page !== 'accounts' && page !== 'review')) return [];
     const needle = query.trim().toLocaleLowerCase();
-    const rows = (page === 'review' ? attention : current.accounts).filter(row => {
+    const rows = (page === 'review' ? attention : accounts).filter(row => {
       if(page==='accounts'&&origin!=='all'&&(origin==='team'?originOf(row)==='personal':origin!==originOf(row)))return false;
       const group = planGroup(row);
       const status = effectiveStatus(row, quotaNow).kind;
       if ((plan && plan !== group) || (detailed.planGroups && !detailed.planGroups.includes(group))) return false;
       if ((availability && availability !== status) || (detailed.statuses && !detailed.statuses.includes(status))) return false;
       if (detailed.rebinds && !detailed.rebinds.includes(row.rebind)) return false;
-      if (detailed.tags && !(row.tags.length ? row.tags.some(tag => detailed.tags?.includes(tag)) : detailed.tags.includes(''))) return false;
+      if (detailed.tags) {
+        const short=row.tags.filter(isShortTag);
+        if(!(short.length?short.some(tag=>detailed.tags?.includes(tag)):detailed.tags.includes('')))return false;
+      }
       if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
+      if (detailed.fingerprints && !detailed.fingerprints.includes(fingerprintFilterKey(row.fingerprint))) return false;
       return !needle || [labelOf(row)+' '+row.number, row.email, row.previousEmail, row.notes, ...row.tags]
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
     if (current.manualOrder) return rows;
     return rows.sort((a, b) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true}) * (descending ? -1 : 1));
-  }, [current, attention, page, query, plan, availability, detailed, descending, quotaNow, origin]);
+  }, [current, accounts, attention, page, query, plan, availability, detailed, descending, quotaNow, origin]);
 
   const displayRows = page === 'review' && lane !== 'all'
     ? matchingRows.filter(row => reviewLane(row) === lane)
     : matchingRows;
-  const rowGroups = page === 'accounts'
-    ? planOrder.map(plan => ({
-            key: plan,
-            label: plans[plan],
-            pillClass: `plan-${plan}`,
-            rows: displayRows.filter(row => planGroup(row) === plan),
-            expanded: !collapsedPlans.has(plan),
-          })).filter(group => group.rows.length)
-      : [{key: 'review', label: null, pillClass: '', rows: displayRows, expanded: true}];
-  const visibleRows = rowGroups.flatMap(({rows, expanded}) => expanded ? rows : []);
+  const planOnlyGroups = page === 'accounts' && groupMode === 'plan'
+    ? planOrder.map(planKey => ({
+        key: `plan::${planKey}`,
+        label: plans[planKey],
+        pillClass: `plan-${planKey}`,
+        rows: displayRows.filter(row => planGroup(row) === planKey),
+      })).filter(group => group.rows.length)
+    : [];
+  const visiblePlanGroups = groupMode === 'plan'
+    ? planOnlyGroups.filter(group => !collapsedPlans.has(group.key))
+    : [{ key: 'number', rows: displayRows }];
+  const visibleRows = page === 'accounts' ? visiblePlanGroups.flatMap(group => group.rows) : displayRows;
   const visibleRowIdSet = useMemo(() => new Set(visibleRows.map(row => row.id)), [visibleRows]);
   useEffect(() => {
     setSelected(previous => {
@@ -547,16 +724,22 @@ function App() {
     });
   }
 
-  function togglePlan(plan: Plan, expanded: boolean) {
+  function clearSelected(ids: string[]) {
+    if (!ids.length) return;
+    const removing = new Set(ids);
+    setSelected(previous => {
+      const next = new Set([...previous].filter(id => !removing.has(id)));
+      return next.size === previous.size ? previous : next;
+    });
+  }
+
+  function togglePlanGroup(key: string, rows: Account[], expanded: boolean) {
     setCollapsedPlans(previous => {
       const next = new Set(previous);
-      if (expanded) next.add(plan); else next.delete(plan);
+      if (expanded) next.add(key); else next.delete(key);
       return next;
     });
-    if (expanded && selected.size) {
-      const groupIds = new Set(accounts.filter(row => planGroup(row) === plan).map(row => row.id));
-      setSelected(previous => new Set([...previous].filter(id => !groupIds.has(id))));
-    }
+    if (expanded) clearSelected(rows.map(row => row.id));
   }
 
   const hasDetailedFilters = Object.values(detailed).some(values => values !== null);
@@ -564,7 +747,7 @@ function App() {
   const canReorder = page === 'accounts' && !busy;
   function reorder(id: string, target: {id: string; after: boolean}) {
     if (!canReorder || id === target.id) return;
-    const group = rowGroups.find(g => g.expanded && g.rows.some(row => row.id === id));
+    const group = visiblePlanGroups.find(g => g.rows.some(row => row.id === id));
     if (!group || !group.rows.some(row => row.id === target.id)) return;
     const ids = group.rows.map(row => row.id);
     const slots = new Set(ids);
@@ -573,16 +756,15 @@ function App() {
     if (destination < 0) return;
     ids.splice(destination + (target.after ? 1 : 0), 0, id);
     if (ids.every((key, index) => key === group.rows[index].id)) return;
-    // Replace only the visible slots of the dragged plan. Hidden
-    // and other-plan accounts keep their positions in the full local order.
-    const full = current?.manualOrder ? accounts : [...accounts].sort((a,b) =>
+    // Replace only the visible slots of the dragged subgroup. Hidden
+    // and other groups’ accounts keep their positions in the full local order.
+    const full = current?.manualOrder ? allAccounts : [...allAccounts].sort((a,b) =>
       a.number.localeCompare(b.number, 'zh-CN', {numeric:true}) * (descending ? -1 : 1));
     let index = 0;
     const order = full.map(row => slots.has(row.id) ? ids[index++] : row.id);
     void run('reorder', () => invoke<Snapshot>('reorder_accounts', {ids:order}), applySnapshot);
   }
   const {hold, drag, preview: dragPreview, blocksClick} = useRowReorder(canReorder, reorder);
-
   function setOrder(manual: boolean) {
     setDescending(false);
     if (manual === current?.manualOrder) return;
@@ -601,10 +783,10 @@ function App() {
     return result;
   }
 
-  async function save(input: AccountInput) {
+  async function save(input: AccountInput, editor:EditorOptions) {
     if (!current) return;
     const {editVersion, ...account} = input;
-    const result = await perform('save', () => invoke<Saved>('save_account', {account, editVersion}));
+    const result = await perform('save', () => invoke<Saved>('save_account', {account, editVersion, editor}));
     if (!result) return;
     setBook(result.snapshot); setEditing(null); setActiveId(result.id); setNotice({text: '账号已保存。'});
   }
@@ -617,6 +799,20 @@ function App() {
       setBook(result);
       setSelected(previous => new Set([...previous].filter(id => !ids.includes(id))));
       setNotice({text: '已更新 ' + ids.length + ' 条账号的人工状态。'});
+    });
+  }
+
+  function archiveAccount(account: Account, reason?:string) {
+    if (!current) return;
+    const archived = !account.archivedAt;
+    void run<Unlocked>('archive-account', () => invoke('set_account_archived', {
+      id: account.id, archived, reason, vaultGeneration: current.vaultGeneration,
+    }), result => {
+      applySnapshot(result);
+      setConfirmation(null);
+      setActiveId(null);
+      setSelected(previous => new Set([...previous].filter(id => id !== account.id)));
+      setNotice({text: archived ? '已移到归档账号。' : '已恢复到账号列表。'});
     });
   }
 
@@ -678,6 +874,161 @@ function App() {
       const accepted = await invoke<boolean>('cancel_codex_login', {attempt});
       if (accepted) setLogin(current => current?.attempt === attempt ? {...current, stage: 'cancelling'} : current);
     } catch (reason) { setNotice({text: errText(reason), error: true}); }
+  }
+
+  function fingerprintSessionActive(session: {epoch: number; generation: number}) {
+    return !vaultLocking.current && session.epoch === epoch.current && session.generation === vaultGeneration.current;
+  }
+
+  async function runFingerprintAccount(account: Account, model: string, effort: string, session: {epoch: number; generation: number}) {
+    if (fingerprintJobsRef.current.has(account.id)) {
+      return 'failed';
+    }
+    fingerprintJobsRef.current.add(account.id);
+    setFingerprintJobs(jobs => ({...jobs, [account.id]: {account: account.id, model, effort, cancelling: false}}));
+    setFingerprintErrors(errors => {
+      if (!(account.id in errors)) return errors;
+      const next = {...errors};
+      delete next[account.id];
+      return next;
+    });
+    try {
+      const result = await invoke<{fingerprint: FingerprintRecord; fingerprintHistory: FingerprintRecord[]} | null>(
+        'run_fingerprint_test', {id: account.id, model, effort, generation: session.generation},
+      );
+      if (!fingerprintSessionActive(session)) return 'stale';
+      if (!result) return 'cancelled';
+      const {fingerprint, fingerprintHistory} = result;
+      setBook(latest => {
+        if (!fingerprintSessionActive(session) || latest?.phase !== 'unlocked' || latest.vaultGeneration !== session.generation) return latest;
+        return {...latest, accounts: latest.accounts.map(row =>
+          row.id === account.id && row.email === account.email && row.linkProfile === account.linkProfile &&
+          (row.fingerprint?.detectedAt ?? 0) <= fingerprint.detectedAt ? {...row, fingerprint, fingerprintHistory} : row,
+        )};
+      });
+      pushFingerprintToast(account, fingerprint);
+      return fingerprint.status === 'ok' ? 'ok' : 'recordedFailure';
+    } catch (reason) {
+      if (!fingerprintSessionActive(session)) return 'stale';
+      setFingerprintErrors(errors => ({...errors, [account.id]: errText(reason)}));
+      return 'failed';
+    } finally {
+      fingerprintJobsRef.current.delete(account.id);
+      setFingerprintJobs(jobs => {
+        if (!(account.id in jobs)) return jobs;
+        const next = {...jobs};
+        delete next[account.id];
+        return next;
+      });
+    }
+  }
+
+  async function startFingerprint(account: Account, model: string, effort: string) {
+    if (!current || fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
+    const session = {epoch: epoch.current, generation: current.vaultGeneration};
+    if (!fingerprintSessionActive(session)) return;
+    const outcome = await runFingerprintAccount(account, model, effort, session);
+    if (!fingerprintSessionActive(session)) return;
+    if (outcome === 'ok' || outcome === 'recordedFailure') {
+      setNotice({text: outcome === 'ok' ? '指纹测试完成，结果已保存。' : '指纹测试未成功，结果已保存。', error: outcome !== 'ok'});
+    } else if (outcome === 'failed') {
+      setNotice({text:'指纹测试失败，请在账号详情中查看原因。',error:true});
+    } else if (outcome === 'cancelled') {
+      setNotice({text: '已取消指纹测试。'});
+    }
+  }
+
+  function canBatchTest(row:Account,manual:boolean) {
+    return !fingerprintBlock(row) && (manual || effectiveStatus(row,quotaNow).kind==='available');
+  }
+
+  function previewFingerprintBatch() {
+    const manual=selected.size>0;
+    const pool=accounts.filter(row=>canBatchTest(row,manual && selected.has(row.id)));
+    const ids=new Set(pool.map(row=>row.id));
+    const checked=new Set(pool.filter(row=>planGroup(row)!=='free' && (!manual||selected.has(row.id))).map(row=>row.id));
+    if(ids.size)setConfirmation({ids,checked,manual,total:accounts.length});
+  }
+
+  async function startFingerprintBatch(eligible:Account[],skipped:number) {
+    if (!current || !eligible.length || fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
+    const session = {epoch: epoch.current, generation: current.vaultGeneration};
+    if (!fingerprintSessionActive(session)) return;
+    setConfirmation(null);
+    fingerprintBatchRef.current = {stop: false};
+    const concurrency = Math.min(FINGERPRINT_WORKERS, eligible.length);
+    let succeeded = 0;
+    let failed = 0;
+    let cancelled = 0;
+    let done = 0;
+    let next = 0;
+    const running = new Set<string>();
+    const updateBatch = () => setFingerprintBatch(batch => fingerprintSessionActive(session) && batch ? {
+      ...batch, done, succeeded, failed, running: [...running],
+    } : batch);
+    setFingerprintBatch({total: eligible.length, done: 0, succeeded: 0, failed: 0, skipped, running: [], cancelling: false});
+    try {
+      const workers = Array.from({length: concurrency}, async () => {
+        while (fingerprintSessionActive(session) && !fingerprintBatchRef.current?.stop) {
+          const account = eligible[next++];
+          if (!account) return;
+          running.add(account.number);
+          updateBatch();
+          try {
+            const outcome = await runFingerprintAccount(account, quickDefaults.model, quickDefaults.effort, session);
+            if (outcome === 'ok') {
+              succeeded += 1;
+            } else if (outcome === 'cancelled') {
+              cancelled += 1;
+            } else if (outcome !== 'stale') {
+              failed += 1;
+            }
+          } finally {
+            running.delete(account.number);
+            done += 1;
+            updateBatch();
+          }
+        }
+      });
+      await Promise.all(workers);
+    } finally {
+      const stopped = fingerprintBatchRef.current?.stop ?? false;
+      fingerprintBatchRef.current = null;
+      setFingerprintBatch(null);
+      if (fingerprintSessionActive(session)) setNotice({
+        text: `${stopped ? '已取消批量指纹测试' : '批量指纹测试完成'}：成功 ${succeeded} 个，失败 ${failed} 个，取消 ${cancelled} 个${skipped ? `，跳过 ${skipped} 个不符合条件的账号` : ''}。`,
+        error: failed > 0,
+      });
+    }
+  }
+
+  async function cancelFingerprintBatch() {
+    if (!fingerprintBatchRef.current || !fingerprintBatch) return;
+    fingerprintBatchRef.current.stop = true;
+    setFingerprintBatch(batch => batch ? {...batch, cancelling: true} : batch);
+    const active = [...fingerprintJobsRef.current];
+    if (!active.length) return;
+    setFingerprintJobs(jobs => {
+      const next = {...jobs};
+      for (const id of active) {
+        if (next[id]) next[id] = {...next[id], cancelling: true};
+      }
+      return next;
+    });
+    await Promise.all(active.map(id => invoke<boolean>('cancel_fingerprint_test', {id}).catch(() => false)));
+  }
+
+  async function cancelFingerprint(accountId: string) {
+    const job = fingerprintJobs[accountId];
+    if (!job || job.cancelling) return;
+    setFingerprintJobs(jobs => jobs[accountId] ? {...jobs, [accountId]: {...jobs[accountId], cancelling: true}} : jobs);
+    try {
+      const accepted = await invoke<boolean>('cancel_fingerprint_test', {id: accountId});
+      if (!accepted) setFingerprintJobs(jobs => jobs[accountId]?.cancelling ? {...jobs, [accountId]: {...jobs[accountId], cancelling: false}} : jobs);
+    } catch (reason) {
+      setFingerprintJobs(jobs => jobs[accountId]?.cancelling ? {...jobs, [accountId]: {...jobs[accountId], cancelling: false}} : jobs);
+      setNotice({text: errText(reason), error: true});
+    }
   }
 
   async function copyLoginLink() {
@@ -743,9 +1094,11 @@ function App() {
   const alert = notice && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}>
     {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>} <span>{notice.text}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
   </div>;
+  const fingerprintToastNode = <FingerprintToastStack items={fingerprintToasts} open={jumpToFingerprintAccount} dismiss={dismissFingerprintToast}/>;
+  const notices = <>{alert}{fingerprintToastNode}</>;
   const restoreModal = confirmation === 'restore' && <Modal title="恢复加密备份" close={() => { setConfirmation(null); setBackupPassword(''); }}>
     <form onSubmit={restore}>
-      <div className="modal-body small-modal-body"><p>{current ? '账号资料和设置会按备份恢复。消费账本按请求合并去重，保留本机已有记录。旧版备份不影响本机账本。请输入备份主密码。' : '输入备份创建时使用的主密码，然后选择备份文件。'}</p>
+      <div className="modal-body small-modal-body">{current?.devices?.enabled && <p>已配对设备只恢复个人记录，保留当前团队账号和配对关系。</p>}<p>{current ? '账号资料和设置会按备份恢复。消费账本按请求合并去重，保留本机已有记录。旧版备份不影响本机账本。请输入备份主密码。' : '输入备份创建时使用的主密码，然后选择备份文件。'}</p>
         <label className="field"><span>备份主密码</span><input autoFocus type="password" required maxLength={1024} autoComplete="off"
           value={backupPassword} onChange={event => setBackupPassword(event.target.value)}/></label>
       </div><div className="modal-footer"><Button onClick={() => { setConfirmation(null); setBackupPassword(''); }}>取消</Button><Button type="submit" kind="primary">选择备份文件</Button></div>
@@ -758,7 +1111,7 @@ function App() {
   if (!book) return <>{frame}<p className="loading" role="status">{gateError || '正在打开账号簿…'}</p></>;
   if (compact) return <LocalAccount.Provider value={localLogin.accountId}>
     <CompactPass accounts={accounts} now={quotaNow} selectedId={passId} select={setPassId}
-      locked={!current} refreshing={refreshing} refresh={installReady && !busy ? id=>void refresh([id]) : undefined} expand={() => void changeMode(false)} error={notice?.error ? notice.text : undefined}/>
+      locked={!current} refreshing={refreshing || localLogin.checking} refresh={!busy ? refreshOne : undefined} cliReady={installReady} expand={() => void changeMode(false)} error={notice?.error ? notice.text : undefined}/>
   </LocalAccount.Provider>;
   if (!current) return <NoticeContext.Provider value={alert}>{frame}<Gate key={book.phase} create={book.phase === 'new'} working={!!busy} error={gateError} onUnlock={unlock}
     trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}
@@ -781,12 +1134,20 @@ function App() {
     {label: '付费套餐', count: countPaid, icon: KeyRound, tone: 'blue'},
     {label: '待复核', count: attention.length, icon: Hourglass, tone: 'gold', action: () => go('review')},
   ];
+  const fingerprintBlocked = !installReady ? '请先在设置中配置 Codex CLI' :
+    (busy || fingerprintBatch || Object.keys(fingerprintJobs).length) ? '请等待当前操作完成' : '';
+  const batchDisabled = !!fingerprintBlocked || !accounts.some(row=>canBatchTest(row,selected.has(row.id)));
+  const batchPreview=confirmation && typeof confirmation==='object' ? confirmation : null;
+  const previewRows=batchPreview ? accounts.filter(row=>batchPreview.ids.has(row.id)&&canBatchTest(row,batchPreview.manual && selected.has(row.id))) : [];
+  const chosenRows=previewRows.filter(row=>batchPreview?.checked.has(row.id));
+  const hasFreeCandidate=previewRows.some(row=>planGroup(row)==='free');
+  const batchAllChecked=chosenRows.length>0 && chosenRows.length===previewRows.length;
 
-  return <LocalAccount.Provider value={localLogin.accountId}><NoticeContext.Provider value={alert}>{frame}<div className="shell">
+  return <LocalAccount.Provider value={localLogin.accountId}><NoticeContext.Provider value={notices}>{frame}<div className="shell">
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
-        {Object.entries({监控:['pool'],账号管理:['accounts','review','value','health'],团队空间:['team','teamSettings'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
+        {Object.entries({监控:['pool'],账号管理:['accounts','archive','review','value','health'],团队空间:['team','teamSettings'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
           <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
           aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
           <Icon size={16}/><span>{strings[destination].title}</span>
@@ -803,10 +1164,19 @@ function App() {
     <div className="workspace">
       {!desktop && <>{updateAction}</>}
       <main key={page} className="main-content" data-page={page}>
+        {fingerprintBatch && <div className="fingerprint-batch-bar" role="status">
+          <Fingerprint size={16}/>
+          <span>批量指纹测试 {fingerprintBatch.done}/{fingerprintBatch.total} · 运行中 {fingerprintBatch.running.length}{fingerprintBatch.running.length ? `（${fingerprintBatch.running.slice(0, 8).join('、')}${fingerprintBatch.running.length > 8 ? ` 等 ${fingerprintBatch.running.length} 个` : ''}）` : ''} · 成功 {fingerprintBatch.succeeded} / 失败 {fingerprintBatch.failed}{fingerprintBatch.skipped ? ` · 跳过 ${fingerprintBatch.skipped}` : ''}</span>
+          <Button onClick={() => void cancelFingerprintBatch()} disabled={fingerprintBatch.cancelling}><X size={14}/>{fingerprintBatch.cancelling ? '正在取消…' : '取消批量测试'}</Button>
+        </div>}
         {page === 'accounts' && <header className="page-header account-directory"><h1>账号枢纽</h1>
           <div className="page-actions"><Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
             <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
             <InboxButton/>
+            <Button onClick={previewFingerprintBatch} disabled={batchDisabled}
+              title={fingerprintBlocked || (selected.size ? '确认后测试已选账号' : '确认后测试所有已连接且可用的账号')}>
+              <Fingerprint size={16}/>{fingerprintBatch ? '测试中 '+fingerprintBatch.done+'/'+fingerprintBatch.total : selected.size ? '测试已选（'+selected.size+'）' : '一键测试'}
+            </Button>
             {current.devices?.enabled&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
           <section aria-label="账号概览" className="stats-grid">
           {stats.map(({label, count, icon: Icon, tone, action}) => {
@@ -819,11 +1189,12 @@ function App() {
         </header>}
         {page === 'review' && <ReviewDesk rows={displayRows} candidates={matchingRows} lane={lane}
           change={next => {setLane(next); setSelected(new Set());}} open={setActiveId}/>}
-        {page === 'health' ? <Suspense fallback={<p>正在载入历史记录…</p>}><HistoryView key={current.vaultGeneration} accounts={accounts} generation={current.vaultGeneration}/></Suspense>
-        : page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} usedAt={usedAt} refreshing={refreshing}
-          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} onOpen={setActiveId}/>
-        : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={refreshing} feed={priceFeed}
-          refreshDisabled={!totalLinked || !!busy || refreshing} onRefresh={() => void refresh()} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
+        {page === 'archive' ? <ArchivedAccounts logins={logins} accounts={allAccounts} color={numberColor} label={labelOf} open={setActiveId}/>
+        : page === 'health' ? <Suspense fallback={<p>正在载入历史记录…</p>}><HistoryView key={current.vaultGeneration} accounts={allAccounts} generation={current.vaultGeneration}/></Suspense>
+        : page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} refreshing={manualRefreshing}
+          refreshDisabled={manualDisabled} onRefresh={refreshManual} onOpen={setActiveId}/>
+        : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={manualRefreshing} feed={priceFeed}
+          refreshDisabled={manualDisabled} onRefresh={refreshManual} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
         : page === 'usage' ? <UsageView book={current} busy={busy} cache={usageCache.reports} connected={!!usageKey}
           addSource={(account, useDefault) => run<Snapshot | null>('add-usage-source', () => invoke('add_usage_source', {account, useDefault}), result => {
             if (result) applySnapshot(result);
@@ -834,6 +1205,7 @@ function App() {
         : page === 'team' || page==='teamSettings' ? <DeviceDesk key={current.vaultGeneration+'-'+page} book={current} settings={page==='teamSettings'}
           sync={deviceSync} open={next=>go(next)} publishLocal={publishLocal}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
+          quickPreferences={<QuickPreferences value={quickDefaults} change={setQuickDefaults}/>}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           theme={theme} setTheme={setTheme}
           onSave={settings => run<Unlocked>('settings', () => invoke('save_settings', {settings}),
@@ -848,12 +1220,51 @@ function App() {
           })}
           restore={() => setConfirmation('restore')}/> : (() => {
           const headingCount = displayRows.length;
+          const renderAccountRow = (row: Account, siblings: Account[], index: number) => {
+            const login=logins.get(row.id);
+            return <tr data-login-color={login?.color} style={teamNumberStyle(login?.color)} data-row={row.id} key={row.id} data-local-login={localLogin.accountId===row.id||undefined}
+              aria-current={localLogin.accountId===row.id?'true':undefined}
+              data-availability={row.availability}
+              onPointerDown={event => hold(event, row.id)}
+              className={[selected.has(row.id) ? 'selected-row' : '', drag?.from === row.id ? 'dragging-row' : '',
+                drag?.target?.id === row.id && drag.from !== row.id ? drag.target.after ? 'drop-after' : 'drop-before' : ''].join(' ')}>
+              <td className="check-col"><input type="checkbox" aria-label={`选择 ${row.number}`} checked={selected.has(row.id)} onChange={() => toggle(row.id)}/></td>
+              <td className="identity-col"><div className="identity-actions">
+                {page==='accounts' && <button type="button" className="drag-grip" aria-disabled={!canReorder || siblings.length<2}
+                  title={siblings.length<2?'当前分组只显示一个账号，暂无可交换的位置':'拖动可在当前分组内排序，也可使用上下方向键'} aria-label={`移动 ${row.number}`}
+                  onKeyDown={event => {
+                    const offset = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
+                    const target = siblings[index + offset];
+                    if (offset && target) { event.preventDefault(); reorder(row.id, {id: target.id, after: offset > 0}); }
+                  }}><GripVertical size={18} strokeWidth={2.6}/></button>}
+                <div className="identity-button" onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
+                  <AccountAvatar account={row}/>
+                  <div className="table-id">
+                    <button type="button" className="receipt-open" title={`查看 ${row.email} 的用量收据`} aria-haspopup="dialog"><strong>{row.email}</strong></button>
+                    <AccountLabels login={login} account={row} owner={labelOf(row)} color={numberColor(row)}/>
+                  </div>
+                </div></div></td>
+              <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
+              <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
+              <td className="fingerprint-column">
+                <QuickFingerprint account={row} defaults={quickDefaults} blocked={fingerprintBlock(row)||fingerprintBlocked}
+                  running={!!fingerprintJobs[row.id]} start={()=>void startFingerprint(row,quickDefaults.model,quickDefaults.effort)}>
+                  <FingerprintPill fingerprint={row.fingerprint}/>
+                </QuickFingerprint>
+              </td>
+              {page === 'review' ? <td><div className="review-action">
+                <Button disabled={!!busy} onClick={() => mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
+                <Button disabled={!!busy} onClick={() => mark([row.id], 'frozen')}>冻结账号</Button>
+            <Button disabled={!!busy} onClick={() => mark([row.id], 'unavailable')}>标记不可用</Button>
+              </div></td> : <td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/></td>}
+              <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>;
+          };
           return <section className="table-card account-hub" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
           <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{headingCount}</span></h2>
             {page === 'accounts' && <p>{report ? <>{report.summary}<button type="button" className="report-link" onClick={()=>{setNotice(null);setShowReport(true);}}>查看结果<ChevronRight size={13}/></button></>
-              : refreshing ? '正在逐个核对托管 Codex 的额度…' : '拖动把手可在同套餐内排序，筛选外的账号保持原位。'}</p>}</div>
-            <Button onClick={() => refresh()} disabled={!totalLinked || !!busy || refreshing}><RefreshCw size={16} className={refreshing ? 'spin' : ''}/>
-              {refreshing ? '检查中…' : '刷新 Codex'}</Button></header>
+              : refreshing ? '正在逐个核对托管 Codex 的额度…' : '拖动可在当前分组内调整顺序，筛选外的账号保持原位。'}</p>}</div>
+            <Button onClick={refreshManual} disabled={manualDisabled}><RefreshCw size={16} className={manualRefreshing ? 'spin' : ''}/>
+              {manualRefreshing ? '检查中…' : '刷新 Codex'}</Button></header>
           <div className="toolbar account-toolbar">
             {page === 'accounts' && <div className="view-switch" role="group" aria-label="账号布局">
               <button type="button" aria-label="卡片视图" title="卡片视图" aria-pressed={cardView} onClick={() => setCardView(true)}><PanelsTopLeft size={16}/></button>
@@ -873,12 +1284,23 @@ function App() {
               <Filter label="状态" value={availability} onChange={availability => updateQuickFilters({availability})} options={statusFilterLabels}/>
               <DetailedFilterPanel key={page} filters={savedFilters[filterPage]} tags={tags} active={hasDetailedFilters}
                 onOpen={() => setAccountPreset(false)} onChange={changeDetailedFilters}/>
+              {page === 'accounts' && <label className="filter-select group-control"><span className="sr-only">分组方式</span>
+                <select aria-label="分组方式" value={groupMode} onChange={event => {
+                  const next = event.target.value === 'number' ? 'number' : 'plan';
+                  setGroupMode(next);
+                  setCollapsedPlans(new Set());
+                  setSelected(new Set());
+                }}>
+                  <option value="plan">按套餐分组</option>
+                  <option value="number">按编号排序</option>
+                </select><ChevronDown size={13}/></label>}
               {page === 'accounts' && <label className="filter-select order-control"><span className="sr-only">排序方式</span>
                 <select aria-label="排序方式" disabled={!!busy} value={current.manualOrder ? 'manual' : 'number'} onChange={event => setOrder(event.target.value === 'manual')}>
                   <option value="number">按账号编号</option><option value="manual" disabled={!current.hasCustomOrder}>自定义顺序</option>
                 </select><ChevronDown size={13}/></label>}
           </div>
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
+            {page==='review'&&<Button disabled={batchDisabled} onClick={previewFingerprintBatch}><Fingerprint size={15}/>测试已选</Button>}
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'frozen')}>冻结账号</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
@@ -887,49 +1309,36 @@ function App() {
           <div className="table-scroller" data-cards={page === 'accounts' && cardView}><table>
             <thead><tr><th className="check-col"><input ref={selectAll} type="checkbox" aria-label="选择当前列表所有账号" checked={allChecked} disabled={!visibleRows.length} onChange={toggleAll}/></th>
               <th><button type="button" className="sort-button" aria-label="按账号编号排序" onClick={() => current.manualOrder ? setOrder(false) : setDescending(!descending)}>账号 {!current.manualOrder && (descending ? <ArrowDown size={13}/> : <ArrowUp size={13}/>)}</button></th>
-              <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th>
+              <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th><th className="fingerprint-column">模型指纹</th>
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
-            {rowGroups.map(({key, label, pillClass, rows, expanded}) => <tbody key={key} aria-label={label ?? undefined}
-              data-slots={expanded ? Math.min(3, rows.length) : 1}
-              className={drag ? 'dragging-rows' : ''}>
-              {label && <tr className="account-plan-heading"><th scope="rowgroup" colSpan={8}>
-                <button type="button" className="account-plan-toggle" aria-expanded={expanded} onClick={() => togglePlan(key as Plan, expanded)}>
-                  <span className={`pill ${pillClass}`}>{label}</span>
-                  <span className="account-plan-count">{rows.length} 个账号</span>
-                  <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
-                </button>
-              </th></tr>}
-              {expanded && rows.map((row, index) => <tr data-row={row.id} key={row.id}
-              onPointerDown={event => hold(event, row.id)}
-              className={[selected.has(row.id) ? 'selected-row' : '', drag?.from === row.id ? 'dragging-row' : '',
-                drag?.target?.id === row.id && drag.from !== row.id ? drag.target.after ? 'drop-after' : 'drop-before' : ''].join(' ')}>
-              <td className="check-col"><input type="checkbox" aria-label={`选择 ${row.number}`} checked={selected.has(row.id)} onChange={() => toggle(row.id)}/></td>
-              <td className="identity-col"><div className="identity-actions">
-                {page==='accounts' && <button type="button" className="drag-grip" aria-disabled={!canReorder || rows.length<2}
-                  title={rows.length<2?'当前套餐只显示一个账号，暂无可交换的位置':'拖动可在同套餐内排序，也可使用上下方向键'} aria-label={`移动 ${row.number}`}
-                  onKeyDown={event => {
-                    const offset = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
-                    const target = rows[index + offset];
-                    if (offset && target) { event.preventDefault(); reorder(row.id, {id: target.id, after: offset > 0}); }
-                  }}><GripVertical size={18} strokeWidth={2.6}/></button>}
-                <button type="button" className="identity-button" title={`查看 ${row.email} 的用量收据`} aria-haspopup="dialog"
-                  onClick={() => { if (!blocksClick(row.id)) setReceiptId(row.id); }}>
-                <AccountAvatar account={row}/>
-                <span className="table-id"><strong>{row.email}</strong><small>{page==='accounts'?<span className={"account-number "+(row.deviceName?"team-number":"personal-number")} title={labelOf(row)}>{labelOf(row)} {row.number}</span>:row.number}
-                  <LocalLoginBadge account={row}/>
-                  {page === 'accounts' && !isManuallyUnavailable(row) && <QuotaUseBadge at={usedAt.get(row.id)} now={quotaNow}/>}
-                  {row.tags[0] ? ' · ' + row.tags[0] : ''}</small>
-                  </span></button></div></td>
-              <td data-caption="套餐"><PlanPill account={row}/></td><td data-caption="状态"><StatusPill account={row} now={quotaNow}/></td><td data-caption="邮箱改绑"><RebindPill account={row}/></td>
-              <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
-              {page === 'review' ? <td><div className="review-action">
-                <Button disabled={!!busy} onClick={() => mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
-                <Button disabled={!!busy} onClick={() => mark([row.id], 'frozen')}>冻结账号</Button>
-            <Button disabled={!!busy} onClick={() => mark([row.id], 'unavailable')}>标记不可用</Button>
-              </div></td> : <td className="quota-column"><QuotaMeter account={row} now={quotaNow} compact/></td>}
-              <td className="detail-col"><button type="button" aria-label={`查看 ${row.number} 详情`} onClick={() => setActiveId(row.id)}><ChevronRight size={17}/></button></td></tr>)}</tbody>)}
-          </table></div>
+            {page === 'accounts' && groupMode === 'plan' && planOnlyGroups.map(group => {
+              const expanded = !collapsedPlans.has(group.key);
+              return <tbody key={group.key} aria-label={group.label}
+                className={drag ? 'dragging-rows' : ''}>
+                <tr className="account-plan-heading">
+                  <th scope="rowgroup" colSpan={9}>
+                    <button type="button" className="account-plan-toggle" aria-expanded={expanded}
+                      onClick={() => togglePlanGroup(group.key, group.rows, expanded)}>
+                      <span className={`pill ${group.pillClass}`}>{group.label}</span>
+                      <span className="account-plan-count">{group.rows.length} 个账号</span>
+                      <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
+                    </button>
+                  </th>
+                </tr>
+                {expanded && group.rows.map((row, index) => renderAccountRow(row, group.rows, index))}
+              </tbody>;
+            })}
+            {page === 'accounts' && groupMode === 'number' && (
+              <tbody className={drag ? 'dragging-rows' : ''}>
+                {displayRows.map((row, index) => renderAccountRow(row, displayRows, index))}
+              </tbody>
+            )}
+            {page !== 'accounts' && (
+              <tbody className={drag ? 'dragging-rows' : ''} data-slots={Math.min(3, displayRows.length)}>
+                {displayRows.map((row, index) => renderAccountRow(row, displayRows, index))}
+              </tbody>
+            )}          </table></div>
           {!headingCount && <div className="empty"><div className="section-icon">{hasFilters ? <Search size={22}/> : <BookOpen size={22}/>}</div>
             <h3>{hasFilters ? '没有符合筛选的账号' : page === 'review' ? '目前没有待复核的账号' : '还没有账号记录'}</h3>
             {!hasFilters && (page === 'accounts'
@@ -943,13 +1352,17 @@ function App() {
     </div>
 
     {report && showReport && current && <RefreshResults report={report} visible={visibleRowIdSet}
-      teamNumbers={new Map(accounts.filter(a=>a.deviceName).map(a=>[a.id,labelOf(a)+' '+a.number]))} close={()=>setShowReport(false)}/>}
+      teamNumbers={new Map(accounts.filter(a=>a.deviceName).map(a=>[a.id,{label:labelOf(a)+' '+a.number,color:numberColor(a)}]))} close={()=>setShowReport(false)}/>}
     {drag && <div className="row-drag-preview" ref={dragPreview} aria-hidden="true"><GripVertical size={15}/>
       <strong>{accounts.find(row=>row.id===drag.from)?.number}</strong></div>}
     {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
       ledger={ledger} connected={!!usageKey}/>}
-    {active && editing === null && !confirmation && <Detail key={active.id} account={active} autoRefresh={refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
+    {active && editing === null && !confirmation && <Detail key={active.id} account={active} syncBusy={deviceSync.busy} syncError={deviceSync.error} acceptEmail={()=>{
+        if(active.pendingEmail && current.devices && active.editVersion)
+          void deviceSync.run({op:'acceptEmail',account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
+      }} autoRefresh={!active.archivedAt && refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
+       archive={() => active.archivedAt ? archiveAccount(active) : setConfirmation('archive')}
       remove={() => setConfirmation('remove')} rebind={() => setConfirmation('rebind')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}
       switchDesktop={() => setConfirmation('switch-desktop')}
@@ -958,7 +1371,12 @@ function App() {
       privateWindow={privateWindow} setPrivateWindow={setPrivateWindow}
       loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
-      refresh={() => refresh([active.id])} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing} codexReady={installReady} quotaNow={quotaNow}
+      refresh={() => refreshOne(active.id)} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing || localLogin.checking} codexReady={installReady} quotaNow={quotaNow}
+      fingerprintJob={fingerprintJobs[active.id] ?? null}
+      fingerprintOtherBusy={Object.keys(fingerprintJobs).some(id => id !== active.id) || (!!fingerprintBatch && !fingerprintJobs[active.id])}
+      fingerprintError={fingerprintErrors[active.id] ?? ''}
+      startFingerprint={(model, effort) => void startFingerprint(active, model, effort)}
+      cancelFingerprint={() => void cancelFingerprint(active.id)}
       />}
     {showReminders && <Modal title="冻结到期提醒" close={()=>setShowReminders(false)} variant="freeze-dialog">
       <div className="modal-body">
@@ -970,6 +1388,36 @@ function App() {
     </Modal>}
     {freezeIds.length>0 && freezeTargets.length===freezeIds.length && <FreezeDialog targets={freezeTargets}
       close={()=>setFreezeIds([])} busy={!!busy} confirm={time=>mark(freezeIds,'frozen',time)}/>}
+    {confirmation==='archive'&&active&&<ArchivePrompt key={active.id} account={active} busy={!!busy}
+      close={()=>{if(!busy)setConfirmation(null);}} confirm={reason=>archiveAccount(active,reason)}/>}
+    {batchPreview&&<Modal title="确认指纹测试" close={()=>setConfirmation(null)} variant="account-prompt">
+      <div className="modal-body">
+        <div className="prompt-identity"><Fingerprint size={20}/><strong>{quickDefaults.model}</strong>
+          <small>推理强度 · {quickDefaults.effort}</small></div>
+        <div className="batch-controls">
+          <label><input type="checkbox" checked={batchAllChecked} disabled={!previewRows.length}
+            ref={el=>{if(el)el.indeterminate=!!chosenRows.length&&!batchAllChecked;}}
+            onChange={e=>setConfirmation({...batchPreview,checked:new Set(e.target.checked?previewRows.map(r=>r.id):[])})}/>全选</label>
+          <span aria-live="polite">已选 <b>{chosenRows.length}</b> / {previewRows.length}</span>
+          {hasFreeCandidate&&<small>Free 默认不选</small>}
+          <button type="button" disabled={!chosenRows.length} onClick={()=>setConfirmation({...batchPreview,checked:new Set()})}>清空</button>
+        </div>
+        <ul className="batch-preview" aria-label="选择测试账号">{previewRows.map(row=><li key={row.id}>
+          <label><input type="checkbox" checked={batchPreview.checked.has(row.id)}
+            onChange={e=>{
+              const checked=new Set(batchPreview.checked);
+              if(e.target.checked)checked.add(row.id);else checked.delete(row.id);
+              setConfirmation({...batchPreview,checked});
+            }}/>
+            <b>{labelOf(row)} {row.number}</b><span>{row.email}</span>{planGroup(row)==='free'&&<small>Free</small>}</label>
+        </li>)}</ul>
+        <p>仅测试上方勾选的账号，确认后会消耗对应额度。全选包含筛选外的账号{hasFreeCandidate?'和 Free 账号':''}。
+          {batchPreview.total>previewRows.length&&'已排除 '+(batchPreview.total-previewRows.length)+' 个不符合条件的账号。'}</p>
+      </div>
+      <div className="modal-footer"><Button onClick={()=>setConfirmation(null)}>取消</Button>
+        <Button kind="primary" disabled={!chosenRows.length||!!fingerprintBlocked}
+          onClick={()=>void startFingerprintBatch(chosenRows,batchPreview.total-previewRows.length)}>确认测试</Button></div>
+    </Modal>}
     {confirmation === 'rebind' && active && <RebindEmail key={active.id} account={active}
       close={() => setConfirmation(null)} save={async (source, email) => {
         const result = await perform('rebind', () => invoke<Unlocked>('record_rebind', {
@@ -984,7 +1432,7 @@ function App() {
     {importOpen && <QuickImport busy={!!busy} close={() => setImportOpen(false)}
       inspect={input => quickImport(input, false)} commit={(input, options) => quickImport(input, true, options)}
       updateBatch={updateImportBatch}/>}
-    {editing !== null && <Editor key={editing} account={editingAccount} vaultGeneration={current.vaultGeneration}
+    {editing !== null && <Editor key={editing+":"+editorRevision} account={editingAccount} book={current} sync={deviceSync} onTeamUpdate={()=>reviseEditor(n=>n+1)}
       suggested={suggested} onSave={save} onClose={() => setEditing(null)} busy={!!busy}/>}
     {(confirmation === 'remove' || confirmation === 'disconnect') && active && <Modal title={confirmation === 'remove' ? '删除账号' : '断开 Codex'} close={() => setConfirmation(null)}>
       <div className="modal-body small-modal-body"><p>{confirmation === 'remove' ? '将永久删除以下账号记录及已保存的凭据。' :
@@ -995,7 +1443,7 @@ function App() {
     </Modal>}
     {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id + switchTarget.editVersion}
       target={switchTarget} dismiss={dismissSwitch} confirm={confirmAction}/>}
-    {restoreModal}{alert}{update.installing && <UpdateInProgress/>}
+    {restoreModal}{alert}{fingerprintToastNode}{update.installing && <UpdateInProgress/>}
     {!update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
       <UpdateReminder update={update} view={() => go('settings')}/>}
   </div></NoticeContext.Provider></LocalAccount.Provider>;

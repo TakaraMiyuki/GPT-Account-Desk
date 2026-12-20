@@ -52,6 +52,9 @@ cd F:\GPT-Account-Desk-example
 ./tools/desktop-smoke.ps1 -Scenario Update
 ./tools/desktop-smoke.ps1 -Scenario UpdateLive
 ./tools/desktop-smoke.ps1 -Scenario Team
+./tools/desktop-smoke.ps1 -Scenario Editor -SkipClipboard
+./tools/desktop-smoke.ps1 -Scenario Fingerprint
+./tools/desktop-smoke.ps1 -Scenario Rebind
 ./tools/update-smoke.ps1
 ./tools/update-smoke.ps1 -SimulateFailure
 ./tools/codex-login-smoke.ps1 -Executable src-tauri/target/release/account-desk.exe -Output .qa/login
@@ -65,6 +68,12 @@ node tools/edge-email-smoke.mjs
 `DefaultLogs` 验证从模拟的默认 Codex 目录导入。 `LivePrice` 访问 PriceAI 官方数据源，需要联网。登录取消脚本使用模拟 Codex App Server。旧版升级回归脚本 `windows-smoke.ps1` 和 `quota-smoke.ps1` 需额外提供相应的历史可执行文件。
 
 `Team` 用 `tools/team-mock.mjs` 启动本地 HTTP 模拟团队服务器（端口为 `-Port + 1`），用模拟账号验证旧配置隔离、工牌翻面、个人绑定和配对确认。检查本机资料未被覆盖、后台未请求密文、个人操作未上报标记或额度。
+
+`Editor` 验证旧库打开、跨账号标签预设及删除、账号标签移除、UTF-8 字节上限、旧长标签移入备注、键盘和拖动优先级、独立指纹列、窗口缩放、悬浮层、备注位置、改密与换邮历史。双客户端脚本另测管理设备名、团队编号颜色预览、跨设备登录标记与退出后清除、个人编号恢复、团队改号、管理移交和操作设备归属。
+
+`Archive` 验证取消归档、原因多选、组合筛选与搜索、重新解锁和恢复账号。
+
+`Fingerprint` 和 `Rebind` 使用模拟指纹结果和换绑页面响应。前者还会检查快捷设置、长按单账号测试、短按取消、整块填色动效、批量测试默认跳过 Free、全选、清空及按勾选清单执行，同时验证打开和关闭账号详情时指纹提示的倒计时保持连续。指纹工具的版本、传递依赖及完整性校验值记录在 `src-tauri/src/fingerprint_runtime/package-lock.json`。实际使用时需要 Node.js 22+ 和随附的 npm，每次启动账号簿后首次运行指纹测试会通过 npm 公共仓库安装锁定依赖。
 
 ### Codex 联动回归
 
@@ -89,9 +98,11 @@ foreach ($case in 'Inherited','Missing','Override','Empty') {
 - 冷启动脚本使用从指定端口开始的 5 个端口。它只中断自己启动的测试进程，验证注销前、注销中、清理完成后和写回前的恢复。保留目录时只允许明确清理本地关联。
 - 更新脚本在模拟安装目录中替换程序。`Inherited` 保留调用者的环境，`Missing` 删除四项进程变量，`Override` 模拟部分覆盖，`Empty` 模拟显式空值。每组均由模拟 CLI 核对自动、关闭、进程与用户四种模式。只输出来源、字段数量与相等性。普通终端继承测试无法证明其父进程是 Explorer，复核启动链时应另行记录父进程。
 
+运行 `node tools/observation-test.mjs` 验证多设备额度汇总、空读数撤销登录徽标和更新提醒到期。桌面 Offline 场景还会在模拟库内验证本机刷新、退出登录和历史账号筛选。DefaultLogs 验证移除再接入默认目录会同步恢复历史记录。
+
 ### 双客户端回归
 
-配对只接收团队记录。A 同步两个账号，B 选中本地同名账号后先验证团队库只有原记录，再由 B 选择资料、确认认领。回归还核对退出和停止同步后两端原始 ID、不同个人编号、备注、凭据是否恢复。运行 `node tools/device-workbench-test.mjs` 检查三种角色和旧库合并交互。手动验收请从「账号枢纽 → 同步本地账号」开始。
+配对只接收团队记录。A 同步两个账号，B 发起同名认领、取消、重新发起并重启后，核对 A 没有申请记录且仍可管理账号。K7 直接确认合并，K6 另点「提交审批」后 A 才能看到申请。设置环境变量 `QA_LEGACY_CLAIMS=1` 可模拟没有直接合并能力的协议 2 响应。回归还核对退出和停止同步后两端原始 ID、不同个人编号、备注、凭据是否恢复。运行 `node tools/device-workbench-test.mjs` 检查三种角色和旧库合并交互。手动验收请从「账号枢纽 → 同步本地账号」开始。
 
 在仓库根目录运行。服务端是 `server/` 下独立构建的 Rust 工作区。测试自动在 `.qa/pair-*` 分配本地数据库、临时设备、模拟账号库和独立端口。两个桌面实例通过本地服务验证同一人多设备配对、角色调整、唯一编号、认领审批、额度隔离、合同到期、主动断连、主设备移除和重新配对，并检查个人账号 ID 与编号恢复，不会实际切换 Codex。先运行 `Build` 以确保桌面程序对应当前源码。非默认构建目录可用 `ACCOUNT_DESK_SMOKE_SERVER` 和 `ACCOUNT_DESK_SMOKE_CLIENT` 指定两个可执行文件。
 
@@ -102,7 +113,9 @@ cargo build --manifest-path server/Cargo.toml --locked
 node ./tools/team-pair-smoke.mjs
 ```
 
-`Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，使用当前用户已登录的 gh 验证真实的后台版本检查，不执行安装。实际请求调用已登录的 `gh.exe api --hostname github.com`，仅访问固定仓库的最新正式版和附件。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理。如果 Windows 手动代理指向回环地址，遇到临时网络错误时，第一次重试仅让 api.github.com 直连，附件重定向仍走代理。最后一次重试恢复原路由。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。
+为双客户端脚本设置 `QA_LOST_REPLIES=1` 可在本机模拟服务提交后丢失响应，检查创建、加入、首次同步和主设备退出能否恢复。
+
+`Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，使用当前用户已登录的 gh 验证真实的后台版本检查，不执行安装。实际请求调用已登录的 `gh.exe api --hostname github.com`，只访问固定仓库的版本信息和附件。正式版使用最新正式发布，Beta 客户端从最近 50 条发布中按 SemVer 选择更高的正式版或标记为预发布的 `vX.Y.Z-beta.N`，忽略草稿、服务端标签和其他预发布类型。安装时重新检查版本并校验附件 SHA-256。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理。如果 Windows 手动代理指向回环地址，遇到临时网络错误时，第一次重试仅让 api.github.com 直连，附件重定向仍走代理。最后一次重试恢复原路由。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。
 
 通过 `gh auth login --hostname github.com` 登录有私有仓库访问权限的账号后，可运行以下真实网络测试。它们读取最新版本、下载附件，并在临时目录校验解压，不会安装或重启客户端。
 

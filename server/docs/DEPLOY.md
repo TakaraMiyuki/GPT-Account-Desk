@@ -4,7 +4,7 @@ Run build and installation commands from `server/`. The systemd example uses `/e
 
 ## Upgrade and local administration
 
-For independent primary devices and temporary device suspension, deploy 0.3.0-dev.6 before updating the clients. Verify that `/readyz` reports database version 13. Existing devices have no performance data until their updated client syncs.
+For join and leave recovery, device name normalization and direct claim confirmation, back up the database and deploy 0.3.0-dev.11. Verify that `/readyz` reports database version 16. Rolling back to an earlier schema requires restoring the pre-upgrade snapshot before starting the old binary. Existing devices have no performance data until their updated client syncs.
 
 Back up the database, configuration and matching executable before upgrading. Normal startup migrates the SQLite schema under one write transaction. The third migration moves active token hashes to the devices table. Reverting requires the matching pre-upgrade database and configuration. The backup command skips migration and checks SQLite integrity after copying.
 

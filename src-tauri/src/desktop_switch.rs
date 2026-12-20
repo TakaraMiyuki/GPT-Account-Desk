@@ -424,6 +424,7 @@ mod tests {
         let version = vault.edit_version(&accounts[0]).unwrap();
         vault.book.accounts = accounts;
         let mut inner = crate::Inner {
+            verified_desktop: None,
             current: Some(vault),
             generation: 2,
             notify_lock: false,

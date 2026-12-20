@@ -64,41 +64,6 @@
   .window-frame .window-controls button {width:29px;}
   .window-frame .window-controls :is(.local-login-status,.button) {padding:0 5px;font-size:10px;gap:3px;}
 }
-.local-login-badge {
-  display:inline-flex; align-items:center; padding:1px 5px; white-space:nowrap;
-  background:#dcf4eb; color:#126047; border-radius:5px; font:650 10px/1.45 var(--display); letter-spacing:0;
-}
-.table-id .local-login-badge,.value-panel .local-login-badge {margin-left:6px;background:#08765d;color:#fff;}
-:is(.table-scroller,.value-panel) tr:has(.local-login-badge) {
-  --login-fill:#e0f6ee;
-  --login-edge:#0a9475;
-}
-:is(.table-scroller,.value-panel) tr:has(.local-login-badge):hover {
-  --login-fill:#d1f1e5;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tr:has(.local-login-badge) {
-  border-color:#79c8af;
-  border-left-color:var(--login-edge);
-  background:linear-gradient(105deg,var(--login-fill),#f1fbf8);
-}
-:is(.table-scroller[data-cards="false"],.value-panel) tr:has(.local-login-badge) > td {
-  background:var(--login-fill);
-}
-:is(.table-scroller[data-cards="false"],.value-panel) tr:has(.local-login-badge) > td:first-child {
-  background-image:linear-gradient(to right,var(--login-edge) 4px,transparent 4px);
-}
-.table-scroller[data-cards="false"] tr.selected-row:has(.local-login-badge) > td {
-  background-color:var(--accent-soft);
-}
-.pass-rotor > .local-login-badge {
-  position:absolute; top:-9px; left:8px; z-index:3; pointer-events:none;
-  backface-visibility:hidden; transform:translateZ(var(--control-depth));
-  background:#b5f1de; color:#124839; box-shadow:0 1px 4px #112c3b24;
-}
-.pass-rotor[data-flipped="true"] > .local-login-badge {
-  left:auto; right:8px; transform:rotateY(180deg) translateZ(var(--control-depth));
-}
-.compact-grip .local-login-badge {color:#aaf4d9; background:#15463f; letter-spacing:0;}
 .shell {--rail-width:var(--desktop-rail);grid-template-columns:var(--rail-width) minmax(0,1fr);min-height:100dvh;}
 .window-frame~.shell {--window-inset:0px;}
 .shell .workspace {min-height:100dvh;background:var(--canvas);}
@@ -226,14 +191,14 @@ body:has(.pinned-credential) {min-width:0;background:var(--canvas);}
 .account-toolbar .source-filter select { min-width:96px }
 @media(min-width:901px){
   .account-toolbar .search-box{flex:1 1 154px;min-width:154px;max-width:360px}
-  .account-toolbar .filter-select:not(.source-filter):not(.order-control) select{max-width:132px}
+  [data-page=review] .account-toolbar .filter-select:not(.source-filter):not(.order-control) select{max-width:132px}
   .account-toolbar .order-control{margin-left:auto}
 }
 @media(min-width:901px) and (max-width:1100px){
   .account-toolbar{gap:6px}
   .account-toolbar .search-box kbd{display:none}
   .account-toolbar .filter-select select{padding-left:9px;padding-right:23px}
-  .account-toolbar .filter-select:not(.source-filter):not(.order-control) select{max-width:99px}
+  [data-page=review] .account-toolbar .filter-select:not(.source-filter):not(.order-control) select{max-width:99px}
 }
 
 .table-heading .report-link{display:inline-flex;align-items:center;vertical-align:middle;margin-left:8px;padding:2px 4px;

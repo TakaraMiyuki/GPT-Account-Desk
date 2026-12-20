@@ -92,8 +92,16 @@
   .text-bad,.pool-health-score[data-tone=bad],.form-error,.id-file-content .form-error,.detail-footer .delete-button {color:var(--bad);}
   .tone-neutral {background:var(--subtle);color:#cbd6e6;}
   .tone-purple {background:#352d50;color:#d2baff;}
-  .tone-blue,.quota-use-badge {background:var(--accent-soft);color:var(--accent-hover);}
-  .tone-good,.toast,.local-login-badge,.team-test-result {background:var(--good-bg);color:var(--good);border-color:#305a53;}
+  .fp-toast-astra {background:#2c2247;border-color:#5d478f;color:#e2d2ff;}
+  .fp-toast-astra .fp-toast-icon {background:#8d68dc;color:#fff;}
+  .fp-toast-luna {background:#431d23;border-color:#8c3b44;color:#ffd7d5;}
+  .fp-toast-luna .fp-toast-icon {background:#d54a52;color:#fff;}
+  .fp-toast-good {background:#1d3329;border-color:#356150;color:#c4efd8;}
+  .fp-toast-warm {background:#3a2f1c;border-color:#715b33;color:#ffe2b3;}
+  .fp-toast-failed {background:#252c36;border-color:#475467;color:#d7e0ec;}
+  .fp-toast-close:hover {background:#ffffff1a;}
+  .tone-blue {background:var(--accent-soft);color:var(--accent-hover);}
+  .tone-good,.toast,.team-test-result {background:var(--good-bg);color:var(--good);border-color:#305a53;}
   .tone-warm,.price-source-tag,.settings-team .team-consent {background:var(--warm-bg);color:var(--warm);border-color:#705736;}
   .tone-bad,.toast-error,.detail-footer .delete-button:hover,.team-status-error {background:var(--bad-bg);color:var(--bad);border-color:#72404b;}
   .team-test-result span {color:var(--good);}
@@ -139,11 +147,6 @@
     background:linear-gradient(115deg,var(--paper),var(--panel));border-color:var(--line);border-left-color:#526e93;
   }
   [data-page=accounts] .table-scroller[data-cards=true] tr[data-row]:hover {border-color:#5979a3;}
-  :is(.table-scroller,.value-panel) tr:has(.local-login-badge) {--login-fill:#142f30;--login-edge:#50c5a3;}
-  :is(.table-scroller,.value-panel) tr:has(.local-login-badge):hover {--login-fill:#1b3a3a;}
-  [data-page=accounts] .table-scroller[data-cards=true] tr:has(.local-login-badge) {
-    background:linear-gradient(105deg,var(--login-fill),#192c31);border-color:#27564f;border-left-color:var(--login-edge);
-  }
   .value-first {background:var(--accent-soft);}
   .pill[class*="plan-"] {
     background:color-mix(in srgb,var(--plan-ink) 36%,var(--paper));
@@ -161,15 +164,14 @@
   /* Dialogs, editor, quick import and credentials. */
   .modal::backdrop,.account-receipt-dialog::backdrop {background:#030810a8;}
   .modal,dialog.modal>.modal-frame,.dossier-modal .detail-body {background:var(--paper);color:var(--ink);border-color:var(--stroke);}
-  .modal .modal-heading,.modal .modal-footer,.edit-index,.import-preview {background:var(--panel);border-color:var(--line);}
+  .modal .modal-heading,.modal .modal-footer,.import-preview {background:var(--panel);border-color:var(--line);}
   .edit-sheets .form-section,.detail-section,.form-section+.form-section,.detail-quota,
   .dossier-record .connection-title,.dossier-record :is(.connection-panel dl,.details-list)>div {border-color:var(--edge);}
-  .edit-proof,.dossier-pass.detail-identity {
+  .dossier-pass.detail-identity {
     color:var(--ink);background:linear-gradient(120deg,#1d2d44,color-mix(in srgb,var(--plan-ink,#3b6096) 45%,#182534));
     border-color:var(--stroke);box-shadow:0 4px 14px #0002;
   }
-  .edit-proof small,.edit-index nav button,.dossier-record dt,dt,.connection-title,.connection-panel p,.note-text {color:var(--muted);}
-  .edit-index nav button[aria-current] {color:var(--accent);background:var(--accent-soft);border-color:var(--accent);}
+  .dossier-record dt,dt,.connection-title,.connection-panel p,.note-text {color:var(--muted);}
   .edit-sheets h3,.dossier-record .detail-section h4,.dossier-record dd,dd,.dossier-record .note-text {color:var(--ink);}
   .credential-item,.connection-panel {background:var(--panel);border-color:var(--edge);}
   .credential-item .otp-code,.intake-route li[data-complete=true],.import-body code {color:var(--good);}

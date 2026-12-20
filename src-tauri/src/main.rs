@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account_activity;
+use account_activity::Kind;
 mod autostart;
 mod browser;
+mod cli;
 mod clipboard;
 mod codex;
 mod codex_proxy;
@@ -12,10 +15,12 @@ mod desktop_switch;
 mod device;
 mod device_book;
 mod disconnect;
+mod fingerprint;
 mod health;
 mod import;
 mod inbox;
 mod login;
+mod mail;
 mod model;
 mod ownership;
 mod prices;
@@ -58,6 +63,7 @@ fn cli_block_reason(status: Availability) -> &'static str {
 }
 
 struct Inner {
+    verified_desktop: Option<desktop_monitor::VerifiedDesktop>,
     current: Option<Vault>,
     generation: u64,
     notify_lock: bool,
@@ -73,6 +79,7 @@ impl Inner {
     }
 
     fn lock(&mut self) {
+        self.verified_desktop = None;
         self.current = None;
         self.generation += 1;
         self.notify_lock = false;
@@ -90,9 +97,11 @@ struct AppState {
     executable_config: PathBuf,
     device_token: PathBuf,
     inner: Mutex<Inner>,
-    codex_jobs: tokio::sync::Mutex<()>,
+    codex_jobs: tokio::sync::RwLock<()>,
     desktop_job: tokio::sync::Mutex<()>,
     login_attempt: Mutex<Option<PendingLogin>>,
+    fingerprint_jobs: Mutex<HashMap<Uuid, fingerprint::FingerprintJob>>,
+    fingerprint_runtime: tokio::sync::OnceCell<fingerprint::Runtime>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
     usage_scan: Mutex<()>,
     health_scan: Mutex<health::Scanner>,
@@ -118,6 +127,10 @@ struct Clipboard {
 
 impl AppState {
     fn new(directory: &Path) -> Result<Self, String> {
+        Self::open(directory, true)
+    }
+
+    fn open(directory: &Path, recover: bool) -> Result<Self, String> {
         fs::create_dir_all(directory).map_err(|_| "无法创建本地数据目录。")?;
         let file = OpenOptions::new()
             .read(true)
@@ -141,7 +154,7 @@ impl AppState {
         } else {
             None
         };
-        if let Some(vault) = current.as_mut() {
+        if let Some(vault) = current.as_mut().filter(|_| recover) {
             // A read-only book still exposes the pending marker for review.
             let _ = disconnect::recover(vault, &path, &directory.join("codex"));
         }
@@ -151,14 +164,17 @@ impl AppState {
             executable_config,
             device_token,
             inner: Mutex::new(Inner {
+                verified_desktop: None,
                 current,
                 generation: 0,
                 notify_lock: false,
                 codex_exe,
             }),
-            codex_jobs: tokio::sync::Mutex::new(()),
+            codex_jobs: tokio::sync::RwLock::new(()),
             desktop_job: tokio::sync::Mutex::new(()),
             login_attempt: Mutex::new(None),
+            fingerprint_jobs: Mutex::new(HashMap::new()),
+            fingerprint_runtime: tokio::sync::OnceCell::new(),
             usage_cache: Mutex::new(None),
             usage_scan: Mutex::new(()),
             health_scan: Mutex::new(health::Scanner::default()),
@@ -197,7 +213,7 @@ impl AppState {
                     .collect();
                 json!({
                     "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": accounts,
-                    "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
+                    "tagPresets": vault.book.tag_presets,"settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
                     "proxyReport": vault.book.settings.codex_proxy.report(),
                     "usageSources": usage_commands::selected_sources(&vault.book), "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
                     "team": self.team.view(), "devices":devices
@@ -236,12 +252,32 @@ impl AppState {
         }
     }
 
+    fn cancel_fingerprint(&self, accounts: Option<&[Uuid]>) -> bool {
+        let Ok(jobs) = self.fingerprint_jobs.lock() else {
+            return false;
+        };
+        let mut cancelled = false;
+        for (account, job) in jobs.iter() {
+            if accounts.is_none_or(|ids| ids.contains(account)) && job.cancel() {
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+
     // This guard outlives a vault lock/unlock or a remounted title bar. Managed
     // profiles have their own directories and do not use the desktop login.
     fn reserve_desktop(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, &'static str> {
-        self.desktop_job
+        let guard = self
+            .desktop_job
             .try_lock()
-            .map_err(|_| "本机 Codex 正在检测登录或切换账号，请稍后再试。")
+            .map_err(|_| "本机 Codex 正在检测登录或切换账号，请稍后再试。")?;
+        // A switch or an unsuccessful verification must retire the prior report.
+        self.inner
+            .lock()
+            .map_err(|_| "无法读取账号库。")?
+            .verified_desktop = None;
+        Ok(guard)
     }
 
     fn profile(&self, id: Uuid) -> PathBuf {
@@ -334,6 +370,7 @@ async fn local_codex_identity(
     app: AppHandle,
     state: State<'_, AppState>,
     force: Option<bool>,
+    expected_account: Option<Uuid>,
 ) -> Result<Option<Value>, String> {
     let _desktop = state.reserve_desktop()?;
     let (executable, generation, proxy) = {
@@ -402,7 +439,10 @@ async fn local_codex_identity(
             })
             .map(|row| row.info.id)
     };
-    // Only the explicit title-bar check enters this path. Managed CLI
+    if expected_account.is_some() && target != expected_account {
+        return Ok(Some(json!({"identityChanged":true})));
+    }
+    // Only an explicit desktop check enters this path. Managed CLI
     // refreshes, switches and background reconciliation never call it.
     let mut verified = None;
     let mut quota = None;
@@ -435,8 +475,13 @@ async fn local_codex_identity(
                             ownership::pin(row, &observation);
                         }
                         row.record_desktop(observation);
+                        if identified {
+                            book.desktop_seen(vault, &state.path, id);
+                        }
                         vault.commit(&state.path, book)?;
                         if identified {
+                            inner.verified_desktop =
+                                Some(desktop_monitor::VerifiedDesktop::new(generation, id));
                             verified = Some(id);
                         } else {
                             error = Some(ownership::NO_ID);
@@ -656,6 +701,7 @@ async fn lock(app: AppHandle) -> Result<Value, String> {
         state.view(&inner)
     };
     state.cancel_active_login(None);
+    state.cancel_fingerprint(None);
     state.clear_usage_cache();
     state.clear_clipboard(None);
     credential_window::close_all(&app);
@@ -675,8 +721,27 @@ fn save_account(
     state: State<AppState>,
     account: AccountInput,
     edit_version: Option<String>,
+    editor: Option<account_activity::EditorOptions>,
 ) -> Result<Value, String> {
+    let personal = editor.as_ref().filter(|e| e.personal_number.is_some());
+    let _devices = if personal.is_some() {
+        Some(
+            state
+                .devices
+                .try_lock()
+                .map_err(|_| "团队正在同步，请稍后保存个人编号。")?,
+        )
+    } else {
+        None
+    };
     let mut inner = state.guard()?;
+    inner.expire();
+    if editor
+        .as_ref()
+        .is_some_and(|e| e.vault_generation != inner.generation)
+    {
+        return Err(LOCKED.into());
+    }
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let existing = account
@@ -686,7 +751,7 @@ fn save_account(
     if let Some(current) = existing {
         vault.check_edit_version(current, edit_version.as_deref())?;
     }
-    let updated = account.into_account(existing)?;
+    let mut updated = account.into_account(existing)?;
     device_book::guard_email(vault, &state.path, &updated)?;
     device_book::guard_number(
         vault,
@@ -695,18 +760,79 @@ fn save_account(
         Some(&updated.info.number),
     )?;
     let id = updated.info.id;
+    let mut changes = account_activity::diff(existing, &updated);
+    if let Some(old) = existing.filter(|old| {
+        editor.is_some() && changes.is_empty() && old.info.number == updated.info.number
+    }) {
+        // Local-only presets and personal numbering must
+        // not bump the team's edit version or rewrite credentials.
+        updated = old.clone();
+    }
+    if personal.is_some() || existing.is_some_and(|a| a.info.number != updated.info.number) {
+        changes.push(Kind::PersonalNumber);
+    }
+    if let Some(options) = &editor {
+        options.apply(&mut book)?;
+    }
+    book.log_change(vault, &state.path, id, &changes, now());
     let unavailable = updated.is_manually_unavailable();
     if let Some(row) = book.accounts.iter_mut().find(|e| e.info.id == id) {
         *row = updated;
     } else {
         book.accounts.push(updated);
     }
-    vault.commit(&state.path, book)?;
+    if let Some(options) = personal {
+        device_book::save_personal(
+            vault,
+            &state.path,
+            id,
+            options.previous_number.as_deref(),
+            options.personal_number.as_deref().unwrap_or_default(),
+            book,
+        )?;
+    } else {
+        vault.commit(&state.path, book)?;
+    }
     vault.activity();
     if unavailable {
         state.cancel_active_login(Some(&[id]));
+        state.cancel_fingerprint(Some(&[id]));
     }
     Ok(json!({ "id": id, "snapshot": state.view(&inner) }))
+}
+
+#[tauri::command]
+fn set_account_archived(
+    state: State<'_, AppState>,
+    id: Uuid,
+    archived: bool,
+    reason: Option<String>,
+    vault_generation: u64,
+) -> Result<Value, String> {
+    let mut inner = state.guard()?;
+    inner.expire();
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let mut book = vault.book.clone();
+    let row = get_account_mut(&mut book.accounts, id)?;
+    if row.set_archived(archived, reason)? {
+        book.log_change(
+            vault,
+            &state.path,
+            id,
+            &[if archived {
+                Kind::Archived
+            } else {
+                Kind::Restored
+            }],
+            now(),
+        );
+        vault.commit(&state.path, book)?;
+    }
+    vault.activity();
+    Ok(state.view(&inner))
 }
 
 #[tauri::command]
@@ -723,6 +849,7 @@ fn mark_accounts(
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let time = now();
+    let actor = device_book::event_actors(vault, &state.path);
     for id in &ids {
         let row = get_account_mut(&mut book.accounts, *id)?;
         row.info.unavailable_since = availability.unavailable_since(Some(&row.info), time);
@@ -735,11 +862,18 @@ fn mark_accounts(
             Some(time)
         };
         row.info.updated_at = time;
+        book.append_events(
+            *id,
+            actor(*id),
+            &[account_activity::status(availability)],
+            time,
+        );
     }
     vault.commit(&state.path, book)?;
     vault.activity();
     if availability.blocked() {
         state.cancel_active_login(Some(&ids));
+        state.cancel_fingerprint(Some(&ids));
     }
     Ok(state.view(&inner))
 }
@@ -770,7 +904,7 @@ async fn release_profile(
 async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, String> {
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
     let (profile, exe, proxy) = {
         let mut inner = state.guard()?;
@@ -790,6 +924,10 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
             return Err("请先恢复 Codex CLI 路径，以便移除此账号的本地授权。".into());
         }
         book.accounts.retain(|row| row.info.id != id);
+        book.history.remove(&id);
+        if book.last_desktop == Some(id) {
+            book.last_desktop = None;
+        }
         if let Some(ids) = &mut book.settings.auto_refresh_accounts {
             ids.remove(&id);
         }
@@ -914,6 +1052,22 @@ fn copy_credential(app: AppHandle, id: Uuid, kind: String) -> Result<(), String>
     let value = credential_window::Kind::from_key(&kind)?.read(account, now())?;
 
     copy_and_clear(app.clone(), &value)
+}
+
+#[tauri::command]
+fn copy_mail_code(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    code: String,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在账号簿主窗口复制验证码。".into());
+    }
+    let code = code.trim();
+    if code.is_empty() || code.len() > 12 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("验证码格式无效。".into());
+    }
+    copy_and_clear(app, &code)
 }
 
 fn copy_and_clear(app: AppHandle, value: &str) -> Result<(), String> {
@@ -1049,7 +1203,7 @@ async fn restore_backup(
         let state = app.state::<AppState>();
         let _job = state
             .codex_jobs
-            .try_lock()
+            .try_write()
             .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
         let generation = state.guard()?.generation;
         let selection = selected_path(
@@ -1063,13 +1217,24 @@ async fn restore_backup(
             return Ok(None);
         };
         let (mut incoming, history) = Vault::open_backup(&path, &password)?;
+        let _devices = state
+            .devices
+            .try_lock()
+            .map_err(|_| "设备同步中，请稍后再恢复。")?;
         let _scan = state.usage_scan.lock().map_err(|_| "无法锁定消费账本。")?;
         let mut inner = state.guard()?;
         inner.expire();
         if generation != inner.generation {
             return Err(LOCKED.into());
         }
+        if let Some(v) = inner.current.as_ref() {
+            device_book::protect_restore(v, &state.path, &mut incoming.book)?;
+        }
         incoming.prepare_restore(inner.current.as_ref())?;
+        if let Some(v) = inner.current.as_ref() {
+            // prepare_restore strips desktop observations from portable rows.
+            device_book::protect_restore(v, &state.path, &mut incoming.book)?;
+        }
         state.team.guard_restore(
             inner.current.as_ref().unwrap_or(&incoming),
             &incoming.book.accounts,
@@ -1136,7 +1301,7 @@ async fn connect_codex(
     let private_window = private_window || automatic;
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
     let pending = Arc::new(login::Attempt::new());
     let (exe, expected_email, generation, old_profile, browser, proxy) = {
@@ -1250,6 +1415,7 @@ async fn connect_codex(
             usage: None,
         });
         row.info.tracked_quota = row.tracked_quota();
+        book.log_change(vault, &state.path, id, &[Kind::Login], now());
         vault.commit(&state.path, book)?;
         vault.activity();
         Ok(())
@@ -1306,8 +1472,9 @@ async fn refresh_accounts(
     let automatic = automatic.unwrap_or(false);
     let _job = state
         .codex_jobs
-        .try_lock()
+        .try_write()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
+    let include_archived = !automatic && ids.is_some();
     let (exe, connections, generation, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
@@ -1323,6 +1490,7 @@ async fn refresh_accounts(
             .book
             .accounts
             .iter()
+            .filter(|row| include_archived || row.archived_at.is_none())
             .filter(|row| !automatic || vault.book.settings.refresh_selected(row.info.id))
             .filter(|row| !row.is_manually_unavailable())
             .filter_map(|row| {
@@ -1393,6 +1561,7 @@ async fn refresh_accounts(
                 }
                 if !book.accounts.iter().any(|row| {
                     row.info.id == id
+                        && (include_archived || row.archived_at.is_none())
                         && !row.is_manually_unavailable()
                         && row.info.email.eq_ignore_ascii_case(&email)
                         && row.pending_disconnect().is_none()
@@ -1536,8 +1705,12 @@ fn commit_refresh_results(
 }
 
 fn main() {
+    if let Some(code) = cli::run() {
+        std::process::exit(code);
+    }
     let app = tauri::Builder::default()
         .manage(updater::Updater::default())
+        .manage(rebind::PageJob::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let mut args = std::env::args_os();
@@ -1585,6 +1758,7 @@ fn main() {
                     });
                     if expired {
                         state.cancel_active_login(None);
+                        state.cancel_fingerprint(None);
                         state.clear_usage_cache();
                         state.clear_clipboard(None);
                         credential_window::close_all(&handle);
@@ -1617,11 +1791,18 @@ fn main() {
             lock,
             keep_active,
             save_account,
+            account_activity::account_history,
             rebind::choose_rebind_file,
             rebind::open_chatgpt_page,
+            rebind::cancel_chatgpt_page,
             rebind::prepare_rebind,
             rebind::record_rebind,
+            mail::fetch_mailbox,
+            mail::check_rebind_mailbox,
+            fingerprint::run_fingerprint_test,
+            fingerprint::cancel_fingerprint_test,
             mark_accounts,
+            set_account_archived,
             remove_account,
             save_settings,
             save_account_filters,
@@ -1629,6 +1810,7 @@ fn main() {
             reveal_password,
             read_totp,
             copy_credential,
+            copy_mail_code,
             copy_receipt_image,
             autostart::get_autostart,
             autostart::set_autostart,

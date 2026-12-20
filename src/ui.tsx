@@ -1,15 +1,20 @@
+import { TagEditor, isShortTag } from './account-labels';
+import { AccountHistory, TeamControls } from './account-history';
+import type {Sync} from './device-desk';
+import type {EditorOptions} from './domain';
 import { ProductMark } from './product-mark';
-import { LocalAccount, LocalLoginBadge } from './local-login';
+import { fingerprintModels, fingerprintEfforts } from './quick-fingerprint';
+import { LocalAccount } from './local-login';
 import { presentDossier } from './dossier-motion';
 import {
-  ArchiveRestore, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard,
+  Archive, ArchiveRestore, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleAlert, Clipboard,
   Code2, Eye, EyeOff, Fingerprint, KeyRound, Link2, LockKeyhole, Monitor, Pin, Plus, RefreshCw, ShieldCheck,
   Trash2, Unlink, X, MailCheck,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, isManuallyUnavailable, LoginStage, localDateTime,
+  Account, AccountInput, availabilityLabels, Code, connectionLabels, connectionState, detectedPlan, effectiveStatus, factorLabels, formatDate, FingerprintJob, FingerprintRecord, isManuallyUnavailable, LoginStage, localDateTime,
   desktopSwitchBlock, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
@@ -52,21 +57,112 @@ export function RebindPill({account}: {account: Account}) {
 }
 
 export function ConnectionPill({account}: {account: Account}) {
+  const local = useContext(LocalAccount) === account.id;
+  if (account.pendingEmail) return <Pill tone="warm">换绑待核对</Pill>;
   if (account.pendingDisconnect) return <Pill tone="warm">断开待核对</Pill>;
   const status = connectionState(account);
   if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm">身份待核对</Pill>;
-  if (status !== 'reauth' && !account.linkProfile && status) {
-    return <span className="plain-indicator"><i />本机额度</span>;
+  if (!account.linkProfile) {
+    return <span className="plain-indicator" title={local?'正在使用本机 Codex，未连接独立 CLI':status?'保留上次核验的历史额度，未连接独立 CLI':undefined}><i />{local?'本机登录中':'未连接'}</span>;
   }
   if (!status) return <span className="plain-indicator"><i />未连接</span>;
   const tone = status === 'connected' ? 'good' : status === 'unreachable' ? 'bad' : 'warm';
   return <span className={`plain-indicator text-${tone}`}><i />{connectionLabels[status]}</span>;
 }
 
+// Keep an integer generation attached to the family (Luna 4), while
+// discarding the protocol's GPT version and the confidence score.
+function fingerprintCode(record: FingerprintRecord) {
+  const names = [record.predictionName, record.prediction].filter(Boolean);
+  const families = names.map(name => name.match(/\b(astra|luna|ultra|sol|terra|reserve)(?:[-_ ]?(\d+)(?![.\d]))?\b/i));
+  const matched = families.find(match => match?.[2]) ?? families.find(Boolean);
+  if (matched) {
+    const [,family,generation] = matched;
+    return family[0].toUpperCase()+family.slice(1).toLowerCase()+(generation?' '+generation:'');
+  }
+  for (const name of names) {
+    const code = name.replace(/^gpt[-_ ]?(?:\d+(?:\.\d+)*)?[-_ ]*/i,'')
+      .replace(/\d+(?:\.\d+)+%?|\d+%/g,'').replace(/[-_ ]+/g,' ').trim();
+    if (code) return code[0].toUpperCase()+code.slice(1);
+  }
+  return '已测';
+}
+
+export function FingerprintPill({fingerprint}: {fingerprint: Account['fingerprint']}) {
+  const status = fingerprint?.status;
+  const label = !fingerprint ? '未测' : status==='ok' ? fingerprintCode(fingerprint)
+    : status==='overloaded' ? '疑似满载' : status==='timeout' ? '超时' : '失败';
+  const tone = !fingerprint ? 'idle' : status==='ok' ? fingerprintFamily(fingerprint)
+    : status==='overloaded'||status==='timeout' ? 'wait' : 'error';
+  const title = fingerprint ? '模型指纹 · '+label+' · '+formatDate(fingerprint.detectedAt,true) : '尚未运行模型指纹测试';
+  return <span className="fingerprint-indicator" data-result={tone} title={title} aria-label={'模型指纹 '+label}>
+    <Fingerprint size={17} strokeWidth={1.8} aria-hidden="true"/><span>{label}</span>
+  </span>;
+}
+
+export const FINGERPRINT_TOAST_MS = 12_000;
+export type FingerprintToastItem = {
+  startedAt: number;
+  key: string;
+  accountId: string;
+  number: string;
+  email: string;
+  fingerprint: FingerprintRecord;
+};
+
+function fingerprintFamily(fingerprint: FingerprintRecord) {
+  const raw = `${fingerprint.prediction || ''} ${fingerprint.predictionName || ''}`;
+  if (/astra/i.test(raw)) return 'astra';
+  if (/luna/i.test(raw)) return 'luna';
+  return 'other';
+}
+
+// Each native dialog mounts its own notification layer. Resume from the
+// original result time, including when opening another dialog on top of it.
+function FingerprintCountdown({startedAt}: {startedAt:number}) {
+  const [delay]=useState(()=>Math.min(0,startedAt-performance.now()));
+  return <span className="fp-toast-progress" aria-hidden="true"
+    style={{animationDuration:FINGERPRINT_TOAST_MS+'ms',animationDelay:delay+'ms'}}/>;
+}
+
+export function FingerprintToastStack({items, open, dismiss}: {
+  items: FingerprintToastItem[];
+  open: (item: FingerprintToastItem) => void;
+  dismiss: (key: string) => void;
+}) {
+  if (!items.length) return null;
+  return <div className="fp-toast-stack" role="region" aria-label="指纹测试结果">
+    {items.map(item => {
+      const fingerprint = item.fingerprint;
+      const family = fingerprintFamily(fingerprint);
+      const tone = fingerprint.status === 'ok'
+        ? family === 'astra' ? 'astra' : family === 'luna' ? 'luna' : 'good'
+        : fingerprint.status === 'overloaded' || fingerprint.status === 'timeout' ? 'warm' : 'failed';
+      const result = fingerprint.status === 'ok'
+        ? fingerprintCode(fingerprint)
+        : fingerprint.status === 'overloaded' ? '疑似满载' : fingerprint.status === 'timeout' ? '超时' : '测试失败';
+      return <div key={item.key} className={`fp-toast fp-toast-${tone}`}>
+        <button type="button" className="fp-toast-open" onClick={() => open(item)}
+          aria-label={`${item.number} 指纹测试结果 ${result}，点击跳转到对应账号`}>
+          <span className="fp-toast-icon" aria-hidden="true"><Fingerprint size={18}/></span>
+          <span className="fp-toast-copy">
+            <span className="fp-toast-heading"><b>{item.number}</b><small>指纹测试结果</small></span>
+            <strong className="fp-toast-result">{result}</strong>
+            <span className="fp-toast-detail">{item.email} · 点击跳转到账号</span>
+          </span>
+        </button>
+        <button type="button" className="fp-toast-close" aria-label="关闭指纹结果提示"
+          onClick={event => { event.stopPropagation(); dismiss(item.key); }}><X size={14}/></button>
+        <FingerprintCountdown startedAt={item.startedAt}/>
+      </div>;
+    })}
+  </div>;
+}
+
 export const NoticeContext = createContext<ReactNode>(null);
 
-export function Modal({title, children, close, variant = '', onPresent}: {
-  title: string; children: ReactNode; close: () => void; variant?: string; onPresent?: (dialog: HTMLDialogElement) => (() => void) | undefined;
+export function Modal({title, caption, children, close, variant = '', onPresent}: {
+  title: string; caption?:string; children: ReactNode; close: () => void; variant?: string; onPresent?: (dialog: HTMLDialogElement) => (() => void) | undefined;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const activeNotice = useContext(NoticeContext);
@@ -81,7 +177,7 @@ export function Modal({title, children, close, variant = '', onPresent}: {
     onCancel={event => { event.preventDefault(); close(); }}
     onClick={event => { if (event.target === event.currentTarget) close(); }}>
     <div className="modal-frame">
-      <div className="modal-heading"><h2>{title}</h2><Button kind="ghost" className="icon-button" aria-label="关闭" onClick={close}><X size={19}/></Button></div>
+      <div className="modal-heading"><h2>{title}</h2>{caption&&<span className="editor-caption" title={caption}>{caption}</span>}<Button kind="ghost" className="icon-button" aria-label="关闭" onClick={close}><X size={19}/></Button></div>
       {children}
     </div>
     {activeNotice}
@@ -222,15 +318,20 @@ function CredentialField({kind, value, disabled, placeholder, onChange}: {
   </div>;
 }
 
-export function Editor({account, vaultGeneration, suggested, onSave, onClose, busy}: {
-  account: Account | null; vaultGeneration: number; suggested: string; onSave: (input: AccountInput) => Promise<void>; onClose: () => void; busy: boolean;
+export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, onClose, busy}: {
+  account: Account | null; book:Unlocked; sync:Sync; onTeamUpdate:()=>void; suggested: string; onSave: (input: AccountInput, editor:EditorOptions) => Promise<void>; onClose: () => void; busy: boolean;
 }) {
+  const {vaultGeneration}=book;
+  const team=account?book.devices?.accounts?.[account.id]:undefined;
+  const [dirty,setDirty]=useState(false);
+  const [teamDraft,setTeamDraft]=useState(false);
   // Keep the version of the form, even if a team refresh replaces the prop.
   const [source] = useState(() => ({
+    team:!!team, personal:team?.personalNumber, activeNumber:account?.number,
     id: account?.id ?? null, editVersion: account?.editVersion, vaultGeneration,
     hasPassword: !!account?.hasPassword, hasTotp: !!account?.hasTotp,
   }));
-  const [number, setNumber] = useState(account?.number ?? suggested);
+  const [number, setNumber] = useState(team ? team.personalNumber??"" : account?.number ?? suggested);
   const [email, setEmail] = useState(account?.email ?? '');
   const [previousEmail, setPreviousEmail] = useState(account?.previousEmail ?? '');
   const [plan, setPlan] = useState(account?.plan ?? 'unknown');
@@ -242,7 +343,18 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
   const [subscriptionPurchaseTime, setSubscriptionPurchaseTime] = useState(account?.subscriptionPurchaseTime ?? '');
   const [factor, setFactor] = useState(account?.twoFactor ?? 'unknown');
   const [notes, setNotes] = useState(account?.notes ?? '');
-  const [tags, setTags] = useState(account?.tags.join('，') ?? '');
+  const [originalTags]=useState(()=>account?.tags??[]);
+  const [items,setItems]=useState(()=>originalTags.filter(isShortTag));
+  const [legacy,setLegacy]=useState(()=>originalTags.filter(tag=>!isShortTag(tag)));
+  function moveToNotes(tag:string){
+    const updated=[notes,tag].filter(Boolean).join('\n');
+    if(updated.length>2000){setError('移入后备注超过 2000 字，请先缩短备注。');return;}
+    setError('');
+    setNotes(updated);
+    setLegacy(old=>old.filter(t=>t!==tag));
+    setDirty(true);
+  }
+  const [presets,setPresets]=useState(book.tagPresets??[]);
   const [saved, setSaved] = useState<{password: string; totp: string}>();
   const [password, setPassword] = useState<string>();
   const [totp, setTotp] = useState<string>();
@@ -264,46 +376,43 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (loading) return;
+    if (loading||teamDraft) return;
+    if(source.team!==!!team||source.personal!==team?.personalNumber||source.id!==(account?.id??null)){
+      setError('账号归属或个人编号已变化，请重新打开编辑页。');return;
+    }
     setError('');
+    // Preserve the original order on unrelated edits to a legacy account.
+    const unchanged=originalTags.length===items.length+legacy.length
+      && originalTags.filter(isShortTag).every((t,i)=>items[i]===t);
     try {
       await onSave({
-        id: source.id, editVersion: source.editVersion, number, email, previousEmail, plan, availability, freezeUntil:availability!=='frozen'?null:freeze===freezeValue(account)?account?.freezeUntil??null:deadline(freeze), rebind, rebindDate,
+        id: source.id, editVersion: source.editVersion, number:source.team?source.activeNumber!:number, email, previousEmail, plan, availability, freezeUntil:availability!=='frozen'?null:freeze===freezeValue(account)?account?.freezeUntil??null:deadline(freeze), rebind, rebindDate,
         subscriptionPurchaseDate, subscriptionPurchaseTime: subscriptionPurchaseDate ? subscriptionPurchaseTime : '',
-        twoFactor: factor, notes, tags: tags.split(/[,，]/), verifiedAt: account?.availability === availability ? account.verifiedAt : null,
+        twoFactor: factor, notes, tags:unchanged?originalTags:[...items,...legacy], verifiedAt: account?.availability === availability ? account.verifiedAt : null,
         password: removePassword ? '' : password && password !== saved?.password ? password : undefined,
         totp: removeTotp ? '' : totp && totp !== saved?.totp ? totp : undefined,
-      });
+      },{presets,vaultGeneration:source.vaultGeneration,
+          personalNumber:source.personal&&number.trim()!==source.personal?number.trim():undefined,previousNumber:source.personal});
     } catch (error) { setError(String(error instanceof Error ? error.message : error)); }
   }
 
-  const chapters = ['基本资料','订阅与改绑','登录凭据','标签与备注'];
-  const [chapter,setChapter] = useState(0);
-  function jump(index: number) {
-    const target = document.getElementById('edit-chapter-'+index);
-    target?.scrollIntoView({block:'nearest'});
-    target?.querySelector<HTMLElement>('input,select,textarea')?.focus({preventScroll:true});
-  }
-  return <Modal title={account ? '编辑账号' : '新增账号'} close={onClose} variant="editor-modal studio-editor">
+  return <Modal title={account ? '编辑账号' : '新增账号'} close={onClose} caption={account?.email} variant="editor-modal studio-editor">
     <form onSubmit={submit} autoComplete="off">
-      <div className="modal-body editor-body">
-        <aside className="edit-index"><div className={'edit-proof plan-'+plan}><span><Fingerprint size={19}/> 资料预览</span>
-          <b>{number || '—'}</b><strong>{email || '待填写邮箱'}</strong><small>{plans[plan]} · {availabilityLabels[availability]}</small></div>
-          <nav aria-label="编辑章节">{chapters.map((label,i)=><button type="button" key={label} aria-current={chapter===i ? 'location' : undefined}
-            onClick={()=>jump(i)}>{label}<ChevronDown size={13}/></button>)}</nav></aside>
-        <div className="edit-sheets" onFocusCapture={event=>{
-          const block=event.target.closest<HTMLElement>('[data-chapter]');
-          if(block) setChapter(Number(block.dataset.chapter));
-        }}>
-        <div id="edit-chapter-0" data-chapter="0" className="form-section"><h3>基本资料</h3><div className="field-grid">
-          <label className="field"><span>账号编号</span><input disabled={account?.numberLocked} title={account?.numberLocked?"认领结束后，主设备或管理该账号的辅助设备可改号":undefined} required value={number} maxLength={32} onChange={e => setNumber(e.target.value)}/></label>
+      <div className={'modal-body editor-body'+(!account?' creating':'')}>
+        <div className="edit-sheets" inert={teamDraft} onChangeCapture={e=>{if(!(e.target as Element).closest(".tag-editor"))setDirty(true);}}>
+        <TagEditor account={account} legacyCount={legacy.length} number={source.team?source.activeNumber!:number} items={items} presets={presets}
+          onItems={value=>{setItems(value);setDirty(true);}} onPresets={value=>{setPresets(value);setDirty(true);}}/>
+        <div className="form-section"><h3>基本资料</h3><div className="field-grid">
+          <label className="field"><span>个人编号</span><input aria-label="个人编号" disabled={source.team&&!source.personal} placeholder={source.team?'仅团队持有':''}
+            required value={number} maxLength={32} onChange={e => setNumber(e.target.value)}/>
+            {source.team&&<small>{source.personal?'仅本机使用，退出团队后恢复显示':'本机没有对应的个人副本'}</small>}</label>
           <label className="field"><span>登录邮箱</span><input required value={email} maxLength={320} inputMode="email" autoComplete="off"
             onChange={e => setEmail(e.target.value)} placeholder="name@example.com"/></label>
           <SelectField label="套餐" value={plan} options={plans} onChange={setPlan}/>
           <SelectField label="手动状态" value={availability} options={availabilityLabels} onChange={setAvailability}/>
           {availability==='frozen'&&<FreezeTime value={freeze} onChange={setFreeze}/>}
         </div></div>
-        <div id="edit-chapter-1" data-chapter="1" className="form-section"><h3>订阅与改绑</h3><div className="field-grid">
+        <div className="form-section"><h3>订阅与改绑</h3><div className="field-grid">
           <SelectField label="邮箱改绑" value={rebind} options={rebindLabels} onChange={setRebind}/>
           <div className="field">
             <label className="field"><span>订阅购买日</span><input type="date" value={subscriptionPurchaseDate}
@@ -316,7 +425,7 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
           {subscriptionPurchaseDate && <label className="field"><span>订阅购买时间</span><input type="time" value={subscriptionPurchaseTime}
             onChange={e => setSubscriptionPurchaseTime(e.target.value)}/><small>选填，留空按当天 00:00 计算</small></label>}
         </div></div>
-        <div id="edit-chapter-2" data-chapter="2" className="form-section"><h3>登录凭据</h3><div className="field-grid">
+        <div className="form-section"><h3>登录凭据</h3><div className="field-grid">
           <CredentialField kind="password" onChange={setPassword}
             value={removePassword ? '' : password ?? saved?.password ?? ''} disabled={loading || removePassword}
             placeholder={removePassword ? '保存后清除密码' : source.hasPassword ? '留空保留已保存密码' : '选填'}/>
@@ -327,29 +436,58 @@ export function Editor({account, vaultGeneration, suggested, onSave, onClose, bu
           {source.hasPassword && <label className="checkbox-text"><input type="checkbox" checked={removePassword} onChange={e => setRemovePassword(e.target.checked)}/> 清除已保存密码</label>}
           {source.hasTotp && <label className="checkbox-text"><input type="checkbox" checked={removeTotp} onChange={e => setRemoveTotp(e.target.checked)}/> 清除已保存密钥</label>}
         </div></div>
-        <div id="edit-chapter-3" data-chapter="3" className="form-section"><h3>标签与备注</h3><div className="field-grid">
-          <label className="field span-two"><span>标签</span><input value={tags} onChange={e => setTags(e.target.value)} placeholder="例如「工作，主用」"/></label>
-          <label className="field span-two"><span>备注</span><textarea rows={3} maxLength={2000} value={notes} onChange={e => setNotes(e.target.value)} placeholder="补充账号情况"/></label>
+        <div className="form-section"><h3>账号备注</h3><div className="field-grid">
+          <label className="field span-two"><textarea aria-label="备注" rows={5} maxLength={2000} value={notes} onChange={e => setNotes(e.target.value)} placeholder="补充账号情况、处理经过或后续安排"/></label>
+          {legacy.length>0&&<div className="legacy-labels span-two">
+            <b>旧版长标签</b><small>已从列表隐藏。移入备注后，保存账号才会生效。</small>
+            {legacy.map(t=><div key={t}><span>{t}</span><Button onClick={()=>moveToNotes(t)}>移入备注</Button></div>)}
+          </div>}
         </div></div>
-        {error && <p className="form-error" role="alert">{error}</p>}
         </div>
+        {account&&<aside className="account-journal">
+          {team&&<TeamControls account={account} book={book} dirty={dirty||busy} sync={sync} onUpdate={onTeamUpdate} onDraft={setTeamDraft}/>}
+          <AccountHistory account={account} book={book}/>
+        </aside>}
       </div>
-      <div className="modal-footer"><Button onClick={onClose}>取消</Button>
-        <Button type="submit" kind="primary" disabled={busy || loading}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
+      <div className="modal-footer">{teamDraft&&<small>请先确认或撤销团队修改</small>}{error&&!teamDraft&&<p className="form-error" role="alert">{error}</p>}<Button onClick={onClose}>取消</Button>
+        <Button type="submit" kind="primary" disabled={busy || loading || teamDraft}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
     </form>
   </Modal>;
 }
 
-export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink}:
-  {account: Account; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
-    remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
+function fingerprintStatusLabel(status: string) {
+  if (status === 'ok') return '测试完成';
+  if (status === 'overloaded') return '疑似满载，未收到有效回复';
+  if (status === 'timeout') return '测试超时，未收到有效回复';
+  return '测试失败，未收到有效回复';
+}
+function fingerprintRecordSummary(record: FingerprintRecord) {
+  if (record.status === 'ok') {
+    const name = record.predictionName || record.prediction || '已评分';
+    const percent = record.probability == null ? '' : ` · ${(record.probability * 100).toFixed(1)}%`;
+    return `${name}${percent}${record.usedOutputs < 3 ? ` · ${record.usedOutputs}/3 样本` : ''}`;
+  }
+  const label = record.status === 'overloaded' ? '疑似满载' : record.status === 'timeout' ? '超时' : '失败';
+  return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
+}
+
+export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
+  {account: Account; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
+    archive: () => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
-    cancelLogin: () => void; copyLoginLink: () => void;}) {
+    cancelLogin: () => void; copyLoginLink: () => void; fingerprintJob: FingerprintJob | null; fingerprintOtherBusy: boolean; fingerprintError: string;
+    startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
   const [error, setError] = useState('');
+  const [fingerprintModel, setFingerprintModel] = useState(account.fingerprint?.model || 'gpt-6.3-astra');
+  const [fingerprintEffort, setFingerprintEffort] = useState(account.fingerprint?.effort || 'low');
+  const fingerprint = account.fingerprint ?? null;
+  const ownFingerprintJob = fingerprintJob?.account === account.id ? fingerprintJob : null;
+  const fingerprintBusy = !!ownFingerprintJob;
+  const fingerprintCancelling = ownFingerprintJob?.cancelling ?? false;
   const busyAny = !!busy;
   const signingIn = busy === 'connect';
   const canCancel = !!loginStage && loginStage !== 'cancelling' && loginStage !== 'committing';
@@ -390,7 +528,7 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
 
       <div className={'detail-identity dossier-pass plan-'+planGroup(account)}>
         <span className="pass-mast"><Fingerprint size={18}/> Codex ID</span><AccountAvatar account={account}/>
-        <div><p>{account.number}</p><h3>{account.email}</h3><div className="row-chips"><LocalLoginBadge account={account}/><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/>
+        <div><p>{account.deviceName&&account.deviceName+" "}{account.number}</p><h3>{account.email}</h3><div className="row-chips"><PlanPill account={account}/><StatusPill account={account} now={quotaNow}/><RebindPill account={account}/>
           </div></div>
       </div>
       <div className="id-file-content">
@@ -427,6 +565,12 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
       <article className="dossier-record">
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
         <div className="connection-panel">
+          {account.pendingEmail && <div className="connection-note" role="alert">
+            团队邮箱已变更为 {account.pendingEmail}。此账号暂停同步。确认后将使用团队资料覆盖本机资料，保留历史用量。
+            {account.linkProfile ? '请先断开旧邮箱的独立 CLI。' :
+              <Button disabled={busyAny || syncBusy} onClick={acceptEmail}>确认换绑并采用团队资料</Button>}
+            {syncError && <p>{syncError}</p>}
+          </div>}
           {account.pendingDisconnect ? <>
             <ConnectionPill account={account}/>
             <p className="connection-note">{busy === 'disconnect' ? '正在断开，已暂停检查。' :
@@ -462,16 +606,74 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
             </> : <Button disabled={busyAny || (codexReady && unavailable)} onClick={codexReady ? () => connect(false) : jumpSettings}>
               <Link2 size={15}/>{!codexReady ? '设置 Codex CLI' : account.linkProfile ? '重新连接' : '连接 Codex'}
             </Button>}
-            {account.linkProfile && observation && observation.state !== 'reauth' && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新'}</Button>}
-            {desktopLogin && !account.linkProfile && !signingIn && <small>点击标题栏「本机 Codex」更新额度</small>}
+            {(account.linkProfile || desktopLogin) && observation && observation.state !== 'reauth' && !signingIn && <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : account.linkProfile ? '刷新' : '刷新本机额度'}</Button>}
+            {!desktopLogin && observation && !account.linkProfile && !signingIn && !unavailable && <small>仅保留历史额度。连接独立 CLI 后可单独刷新。</small>}
             {account.linkProfile && !signingIn && <Button disabled={busyAny} kind="ghost" className="icon-button" aria-label="断开 Codex" title="断开 Codex" onClick={disconnect}><Unlink size={16}/></Button>}
 
           </div>
           </>}
         </div>
       </div>
+      <div className="detail-section fingerprint-section">
+        <h4><Fingerprint size={16}/> 模型指纹测试</h4>
+        <p className="connection-note">使用此账号的托管 Codex profile 调用 Dubias CLI；结果和检测时间会保存在账号详情中。</p>
+        <div className="fingerprint-controls">
+          <label className="field"><span>测试模型</span>
+            <select aria-label="指纹测试模型" disabled={fingerprintBusy} value={fingerprintModel} onChange={event => setFingerprintModel(event.target.value)}>
+              {!fingerprintModels.includes(fingerprintModel) && <option value={fingerprintModel}>{fingerprintModel}</option>}
+              {fingerprintModels.map(model => <option key={model} value={model}>{model}</option>)}
+            </select>
+          </label>
+          <label className="field"><span>推理强度</span>
+            <select aria-label="指纹测试推理强度" disabled={fingerprintBusy} value={fingerprintEffort} onChange={event => setFingerprintEffort(event.target.value)}>
+              {!fingerprintEfforts.includes(fingerprintEffort) && <option value={fingerprintEffort}>{fingerprintEffort}</option>}
+              {fingerprintEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+            </select>
+          </label>
+          {fingerprintBusy ? <Button disabled={fingerprintCancelling} onClick={cancelFingerprint}>
+            <X size={15}/>取消测试
+          </Button> : <Button kind="primary" disabled={busyAny || fingerprintOtherBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}>
+            <Fingerprint size={15}/>发送指纹测试
+          </Button>}
+          {fingerprint && !fingerprintBusy && <Button disabled={busyAny || fingerprintOtherBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}><RefreshCw size={15}/>重新测试</Button>}
+        </div>
+        {!account.linkProfile && <small>请先连接 Codex CLI 后再运行指纹测试。</small>}
+        {fingerprintBusy && <p className="login-progress" role="status">{fingerprintCancelling ? '正在取消指纹测试…' : '正在通过 Dubias CLI 发送 3 个指纹挑战。首次运行需先校验并准备工具，测试超时会保存结果。'}</p>}
+        {fingerprintOtherBusy && <small>其他账号正在运行指纹测试，仅对应账号可取消。</small>}
+        {fingerprintError && <p className="form-error" role="alert">{fingerprintError}</p>}
+        {fingerprint && <div className="fingerprint-result">
+          <div className="fingerprint-meta">
+            <span>{fingerprint.model} · {fingerprint.effort}</span>
+            <span>检测时间：{formatDate(fingerprint.detectedAt, true)}</span>
+          </div>
+          {fingerprint.status === 'ok' ? <>
+            <div className="fingerprint-summary">
+              <div><span>预测模型</span><strong>{fingerprint.predictionName || fingerprint.prediction || '未评分'}</strong></div>
+              <div><span>模型 ID</span><strong>{fingerprint.prediction || '—'}</strong></div>
+              <div><span>概率</span><strong>{fingerprint.probability == null ? '—' : `${(fingerprint.probability * 100).toFixed(1)}%`}</strong></div>
+              <div><span>有效样本</span><strong>{fingerprint.usedOutputs}/3</strong></div>
+            </div>
+            {fingerprint.results.length > 0 && <ol className="fingerprint-candidates">
+              {fingerprint.results.slice(0, 5).map((candidate, index) => <li key={candidate.model || index}>
+                <span>{candidate.displayName || candidate.model}</span>
+                <small>{candidate.model}{candidate.probability == null ? '' : ` · ${(candidate.probability * 100).toFixed(1)}%`}{candidate.score == null ? '' : ` · score ${candidate.score.toFixed(3)}`}</small>
+              </li>)}
+            </ol>}
+            {fingerprint.reason && <small>{fingerprint.reason}</small>}
+          </> : <p className="form-error" role="alert">{fingerprintStatusLabel(fingerprint.status)}{fingerprint.reason ? `：${fingerprint.reason}` : ''}</p>}
+        </div>}
+        {(account.fingerprintHistory?.length ?? 0) > 0 && <details className="fingerprint-history">
+          <summary>历史指纹日志（共 {account.fingerprintHistory!.length} 次）</summary>
+          <ol>
+            {[...account.fingerprintHistory!].reverse().map((record, index) => <li key={`${record.detectedAt}-${index}`}>
+              <span>{formatDate(record.detectedAt, true)} · {record.model} · {record.effort}</span>
+              <small>{fingerprintRecordSummary(record)}</small>
+            </li>)}
+          </ol>
+        </details>}
+      </div>
       <ResetCard account={account} now={quotaNow}/>
-      <div className="detail-section"><h4><ArchiveRestore size={15}/> 复核与备注</h4>
+      <div className="detail-section"><h4><ArchiveRestore size={15}/> 复核与订阅</h4>
         <dl className="details-list">
           {observation && <div><dt>已保存套餐 / 状态</dt><dd>{plans[account.plan]} · {availabilityLabels[account.availability]}</dd></div>}
           {account.availability==='frozen'&&<div><dt>冻结期限</dt><dd>{account.freezeUntil?freezeDescription(account.freezeUntil,quotaNow):'不设期限，需手动解除'}</dd></div>}
@@ -482,14 +684,27 @@ export function Detail({account, autoRefresh, takeOrigin, close, edit, mark, rem
           <div><dt>原登录邮箱</dt><dd>{account.previousEmail || '—'}</dd></div>
           <div><dt>邮箱改绑日期</dt><dd>{account.rebindDate || '—'}</dd></div>
         </dl>
-        {account.tags.length > 0 && <div className="row-chips wrap">{account.tags.map(tag => <Pill key={tag}>{tag}</Pill>)}</div>}
-        <p className="note-text">{account.notes || '暂无备注'}</p>
         <div className="connection-actions">
           <Button onClick={() => mark('available')} disabled={busyAny}><Check size={16}/> {account.availability==='frozen'?'解除冻结':'确认可用'}</Button>
           <Button onClick={() => mark('frozen')} disabled={busyAny}>{account.availability==='frozen'?'调整冻结时间':'冻结账号'}</Button>
           <Button onClick={() => mark('unavailable')} disabled={busyAny}><CircleAlert size={16}/> 标记不可用</Button>
         </div>
       </div>
+       {account.tags.some(isShortTag)&&<div className="detail-section">
+         <h4>账号标签</h4><div className="row-chips wrap">{account.tags.filter(isShortTag).map(tag=><Pill key={tag}>{tag}</Pill>)}</div>
+       </div>}
+       {account.archivedAt&&<div className="detail-section"><h4>归档原因</h4><p className="note-text">{account.archiveReason||'未记录'}</p></div>}
+       <div className="detail-section">
+         <h4>账号备注</h4><p className="note-text">{account.notes||'暂无备注'}</p>
+         {account.tags.some(t=>!isShortTag(t))&&<div className="legacy-labels">
+           <b>旧版长标签</b>{account.tags.filter(t=>!isShortTag(t)).map(t=><span key={t}>{t}</span>)}
+         </div>}
+       </div>
+       <div className="detail-section">
+         <Button onClick={archive} disabled={busyAny}>
+           {account.archivedAt ? <><ArchiveRestore size={16}/> 恢复到账号列表</> : <><Archive size={16}/> 归档账号</>}
+         </Button>
+       </div>
       </article>
       </div>
     </div>
@@ -565,12 +780,12 @@ function WindowSetting({busy}: {busy: boolean}) {
   </>;
 }
 
-export function SettingsView({book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard, theme, setTheme}:
-  {book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
+export function SettingsView({quickPreferences, book, onSave, choose, discover, trust, exportBackup, restore, busy, updateCard, theme, setTheme}:
+  {quickPreferences: ReactNode; book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
   const proxy = book.proxyReport;
-  const proxySource = {process: '启动环境', user: 'Windows 用户环境', off: '已关闭传递'}[proxy.source];
+  const proxySource = {process: '启动环境', user: 'Windows 用户环境', system: 'Windows 系统代理', off: '已关闭传递'}[proxy.source];
   const variables = (names: string[] | null) => names === null ? '无法读取' : names.join('、') || '未设置';
   const changed = Object.keys(settings).some(key => JSON.stringify(settings[key as keyof Settings]) !== JSON.stringify(book.settings[key as keyof Settings]));
   const selection = settings.autoRefreshAccounts;
@@ -598,6 +813,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
       <WindowSetting busy={!!busy}/>
       <StartupSetting busy={!!busy}/>
     </section>
+    {quickPreferences}
     <section id="pref-1" className="settings-card" aria-label="锁定与刷新"><div className="settings-heading"><div className="section-icon"><LockKeyhole size={19}/></div><h3>锁定与刷新</h3></div>
       {select('闲置后自动锁定', 'lockMinutes', [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [30, '30 分钟'], [0, '永不']])}
       <label className="settings-row">
@@ -652,7 +868,7 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         </select><ChevronDown size={14}/></span></label>
       <label className="settings-row">
         <span className="path-info"><strong>Codex 代理变量</strong>
-          <small>仅影响本应用下次启动的 Codex CLI。自动模式在启动环境整组缺失时读取 Windows 用户设置。</small>
+          <small>仅影响本应用下次启动的 Codex CLI。自动模式在启动环境和用户环境都未设置时读取 Windows 系统代理。</small>
         </span>
         <span className="select-wrap"><select aria-label="Codex 代理变量" value={settings.codexProxy} disabled={!!busy}
           onChange={event => setSettings({...settings, codexProxy: event.target.value as Settings['codexProxy']})}>
@@ -666,10 +882,11 @@ export function SettingsView({book, onSave, choose, discover, trust, exportBacku
         <strong>当前来源 · {proxySource}</strong>
         <small>{variables(proxy.effective)}</small>
         <small>{proxy.matchesUser === null ? '无法核对 Windows 用户环境。' :
+          proxy.source === 'system' ? '启动环境与用户环境都未设置代理变量，已采用 Windows 系统代理。' :
           proxy.matchesUser ? '启动环境与用户环境一致。' : proxy.source === 'user' ? '启动环境与用户环境不同，已整组采用用户设置。' :
           proxy.source === 'off' ? '已关闭代理变量传递。' : '启动环境与用户环境不同。请核对启动参数，环境更新后可重新打开应用。'}</small>
         <details className="settings-help"><summary>查看变量来源</summary>
-          <p>启动环境 · {variables(proxy.process)}<br/>用户环境 · {variables(proxy.user)}</p>
+          <p>启动环境 · {variables(proxy.process)}<br/>用户环境 · {variables(proxy.user)}<br/>系统代理 · {variables(proxy.system ?? null)}</p>
           <p>仅列出非空变量名。代理与绕行规则来自同一组设置。实际网络路径还取决于 CLI 自身配置和系统代理。</p>
         </details>
       </div>

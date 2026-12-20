@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { CircleAlert, LoaderCircle, Monitor } from 'lucide-react';
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { isManuallyUnavailable, type Account, type Unlocked } from './domain';
+import { createContext, useEffect, useRef, useState } from 'react';
+import { isManuallyUnavailable, type Account, type Unlocked, type DeviceState } from './domain';
 
 type Identity = {teamNumber?:number|null; teamChecked?: boolean; teamError?: string | null; email: string; userId: string | null; quotaError?: string | null; verifiedAccount: string | null; };
 const issues = {reauth:'需重新授权', signedOut:'未登录 ChatGPT', temporary:'刷新暂不可用', quotaDenied:'额度被拒绝',
@@ -9,6 +9,31 @@ const issues = {reauth:'需重新授权', signedOut:'未登录 ChatGPT', tempora
 type Issue = {status: keyof typeof issues; message: string};
 type Login = Identity | Issue | 'idle' | 'signed-out' | 'unavailable' | 'changed';
 export const LocalAccount = createContext<string | undefined>(undefined);
+
+export type LoginMark = {label:string; title:string; color?:string};
+export function loginMarks(space:DeviceState|null|undefined, localId:string|undefined, now:number, color:(id:string)=>string) {
+  const marks=new Map<string,LoginMark>();
+  if(localId)marks.set(localId,{label:'本机登录',title:'本机登录'});
+  if(!space?.enabled||space.suspended)return marks;
+  const users=new Map<string,{name:string;title:string;color:string}[]>();
+  // Stable order on every client, even when a single account is open on several devices.
+  for(const device of [...space.devices].sort((a,b)=>a.badge-b.badge||a.id.localeCompare(b.id))){
+    const local=device.id===space.device;
+    const login=device.login;
+    const id=local?localId:login?.account;
+    if(!id||device.suspended||(device.end&&device.end<=now))continue;
+    if(!local&&(!login||!space.accounts[id]||now-login.at>=120||now-device.seen>=120))continue;
+    const list=users.get(id)??[];
+    list.push({name:local?'本机':device.name,title:device.name+(local?'（本机）':''),color:color(device.id)});
+    users.set(id,list);
+  }
+  for(const [id,list] of users){
+    const first=list[0];
+    marks.set(id,{color:first.color,label:first.name+'登录'+(list.length>1?' +'+(list.length-1):''),
+      title:'正在使用 · '+list.map(u=>u.title).join('、')});
+  }
+  return marks;
+}
 
 function matchAccount(accounts: Account[], identity: Identity) {
   const email = identity.email.toLowerCase();
@@ -25,9 +50,8 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const executable = book?.codexPath;
   const monitoring = book?.settings.desktopMonitor;
   const [login, setLogin] = useState<Login>('idle');
-  const loginRef = useRef<Login>('idle');
-  const updateLogin = (value:Login) => { loginRef.current=value; setLogin(value); };
-  const refresh = useRef(() => {});
+  const updateLogin = setLogin;
+  const refresh = useRef<(expectedAccount?:string)=>void>(() => {});
   const pending = useRef(false);
   const [checking, setChecking] = useState(false);
   const [switched, setSwitched] = useState(false);
@@ -40,16 +64,16 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
     let active = true;
     let timer:number|undefined;
     let delay=60000;
-    async function sample() {
+    async function sample(expectedAccount?:string) {
       if (!active) return;
       if (!pending.current) {
         pending.current=true;
         try {
-          const result=await invoke<Identity|null>('monitor_desktop');
-          if(active && result) updateLogin(result);
+          const result=await invoke<Identity|null>('monitor_desktop',{expectedAccount:expectedAccount??null});
+          if(active) updateLogin(result ?? 'idle');
           delay=60000;
         } catch {
-          if(active && (typeof loginRef.current !== 'object' || 'status' in loginRef.current))
+          if(active)
             updateLogin({status:'temporary',message:'只读监控未能核验当前额度，保留上次数据并稍后重试。'});
           delay=Math.min(900000,delay*2);
         } finally { pending.current=false; }
@@ -57,23 +81,33 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
       if (active) timer=window.setTimeout(sample,delay);
     }
     if(monitoring)timer=window.setTimeout(sample,1500);
-    async function check() {
-      if(!executable){window.clearTimeout(timer);void sample();return;}
+    async function check(expectedAccount?: string) {
       if (pending.current) return;
+      if(!executable){
+        window.clearTimeout(timer);
+        setChecking(true);
+        try { await sample(expectedAccount); } finally { setChecking(false); }
+        return;
+      }
+      window.clearTimeout(timer);
       pending.current = true;
       setChecking(true);
       try {
-        const result = await invoke<Identity | Issue | {identityChanged: true} | null>('local_codex_identity', {force: true});
+        const result = await invoke<Identity | Issue | {identityChanged: true} | null>('local_codex_identity', {force: true, expectedAccount:expectedAccount??null});
         if (active) updateLogin(result && 'identityChanged' in result ? 'changed' : result ?? 'signed-out');
       } catch {
         if (active) updateLogin('unavailable');
       } finally {
         pending.current = false;
         setChecking(false);
+        if(active && monitoring){
+          delay=60000;
+          timer=window.setTimeout(sample,delay);
+        }
       }
     }
     // Even account/read with refreshToken=false can cause a managed OAuth refresh.
-    // Only the title-bar button may launch an app-server in the desktop profile.
+    // Only an explicit user check may launch an app-server in the desktop profile.
     refresh.current = check;
     return () => {
       active = false;
@@ -83,7 +117,7 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   }, [generation, executable, switching, monitoring]);
 
   const issue = typeof login === 'object' && 'status' in login ? login : null;
-  const identity = book && !switching && !checking && typeof login === 'object' && !('status' in login) ? login : null;
+  const identity = book && !switching && typeof login === 'object' && !('status' in login) ? login : null;
   const account = book && identity ? matchAccount(book.accounts, identity) : undefined;
   const localVerified = !!(account && identity?.verifiedAccount === account.id && !account.pendingDisconnect &&
     !isManuallyUnavailable(account) && account.observed?.state === 'connected' &&
@@ -95,16 +129,10 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
   const title = issue ? issue.message : identity ? identity.email + (verified ? ' · 上次检查时额度可读' : ' · 授权未核验')
     + (account ? '' : ' · 未匹配台账账号') + (identity.teamError ? ' · 设备同步失败 ' + identity.teamError : identity.teamChecked ? ' · 已同步设备额度' : '') + (identity.quotaError ? ' · ' + identity.quotaError : '') : label;
   const status = book && (executable || monitoring) && <button type="button" className="local-login-status"
-    title={`本机 Codex · ${title}。${monitoring?'已开启每分钟只读监控。':''}${executable?'手动检测可能刷新授权。':'点击只读检测。'}${book.devices?.enabled?'核验成功后，当前账号的额度和状态将同步到已配对设备。':''}`} onClick={() => refresh.current()} disabled={switching || checking}>
+    title={`本机 Codex · ${title}。${monitoring?'已开启每分钟只读监控。':''}${executable?'手动检测可能刷新授权。':'点击只读检测。'}${book.devices?.enabled?'核验成功后，团队账号的套餐、额度和状态会同步到已配对设备。':''}`} onClick={() => refresh.current()} disabled={switching || checking}>
     {checking ? <LoaderCircle className="spin" size={15}/> : issue || (identity && !verified)
       ? <CircleAlert size={15} aria-label={issue?.message ?? identity?.quotaError ?? '授权未核验'}/> : <Monitor size={15}/>}
     本机 Codex <span>{label}</span>
   </button>;
-  return {accountId: localVerified && account ? account.id : undefined, status, markSwitched: () => setSwitched(true)};
-}
-
-export function LocalLoginBadge({account}: {account: Account}) {
-  return useContext(LocalAccount) === account.id
-    ? <span className="local-login-badge" title="上次核验时额度可读。旧会话是否能恢复仍需在 Codex 中确认。">本机登录</span>
-    : null;
+  return {accountId: localVerified && account ? account.id : undefined, status, checking, refresh: (id:string) => refresh.current(id), markSwitched: () => setSwitched(true)};
 }

@@ -357,6 +357,8 @@ impl Vault {
                 info.review_confirmed,
                 info.verified_at,
                 info.updated_at,
+                row.archived_at,
+                row.archive_reason.clone(),
             )
         };
         if decoded

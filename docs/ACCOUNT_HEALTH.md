@@ -22,7 +22,7 @@
 
 ## 范围及保存方式
 
-默认目录为 CODEX_HOME 或用户目录下的 .codex。按需只读打开 logs_2.sqlite 和 thread_history_1.sqlite，从 sessions 和 archived_sessions 的 rollout 文件提取匹配信息。单次最多读取最近 12000 轮和 20000 条重试日志。日志轮换、格式变化或文件缺失会影响完整性。禁用默认用量目录时不读取这些日志。
+默认目录为 CODEX_HOME 或用户目录下的 .codex。按需只读打开 logs_2.sqlite 和 thread_history_1.sqlite，从 sessions 和 archived_sessions 的普通和压缩 rollout 文件（.jsonl 和 .jsonl.zst）提取匹配信息。单次最多读取最近 12000 轮和 20000 条重试日志。日志轮换、格式变化或文件缺失会影响完整性。禁用默认用量目录时不读取这些日志。
 
 本机历史沿用旧版加密记录文件 health-*.cache，可读取上一版记录，独立于账号库备份和团队同步。使用时清理超过 7 天的 Codex 事件和超过 30 天的切换记录，切换记录上限约 2000 条。记录不包含原始提示词、邮箱、密码、令牌或原始会话 ID。历史功能不发起模型请求，不修改额度检查计划。上一版临时暂停不再生效，检查沿用账号簿原有设置。
 

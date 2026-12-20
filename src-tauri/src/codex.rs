@@ -94,8 +94,11 @@ fn identity_field(result: &Value, name: &str) -> RpcResult<Option<String>> {
 }
 
 fn workspace_field(result: &Value) -> RpcResult<Option<String>> {
-    let mut workspace =
-        identity_field(result, "workspaceId")?.or(identity_field(result, "accountId")?);
+    let routing = &result["workspaceRouting"];
+    let mut workspace = identity_field(result, "workspaceId")?
+        .or(identity_field(result, "accountId")?)
+        .or(identity_field(routing, "chatgptAccountId")?)
+        .or(identity_field(routing, "workspaceId")?);
     for list in [&result["workspaces"], &result["account"]["workspaces"]] {
         if list.is_null() {
             continue;
@@ -825,6 +828,13 @@ mod tests {
                 .as_deref(),
             Some("two")
         );
+        assert_eq!(
+            workspace_field(&json!({"workspaceRouting":{"chatgptAccountId":"acct-one"}}))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("acct-one")
+        );
         for (user, scope) in [
             (None, Some("one")),
             (Some("b"), Some("one")),
@@ -1226,6 +1236,7 @@ mod tests {
             quota: Some(quota::Quota {
                 windows: vec![],
                 reset_cards: Some(7),
+                cards_checked_at: None,
                 next_card_expiry: None,
                 card_expiries: Vec::new(),
                 status: quota::QuotaStatus::Unknown,

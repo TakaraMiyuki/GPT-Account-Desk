@@ -162,7 +162,13 @@ fn label(text: &str) -> String {
     }
 }
 fn read_file(path: &Path, cut: u64) -> io::Result<FileData> {
-    let mut file = BufReader::with_capacity(65536, fs::File::open(path)?);
+    let raw = fs::File::open(path)?;
+    let stream: Box<dyn io::Read> = if path.extension().is_some_and(|ext| ext == "zst") {
+        Box::new(zstd::stream::read::Decoder::new(raw)?)
+    } else {
+        Box::new(raw)
+    };
+    let mut file = BufReader::with_capacity(65536, stream);
     let mut data = FileData::default();
     let mut turn = None;
     let mut line = Vec::new();
@@ -262,10 +268,12 @@ fn discover(
         }
         if m.is_dir() {
             discover(&e.path(), depth + 1, cut, files)?
-        } else if m.is_file()
-            && e.file_name().to_string_lossy().starts_with("rollout-")
-            && e.path().extension().is_some_and(|s| s == "jsonl")
-        {
+        } else if m.is_file() && {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("rollout-")
+                && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+        } {
             let time = m.modified()?;
             if time
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -560,7 +568,11 @@ impl Scanner {
             if self.files.contains_key(&path) {
                 continue;
             }
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let stem = name
+                .strip_suffix(".jsonl.zst")
+                .or_else(|| name.strip_suffix(".jsonl"))
+                .unwrap_or(&name);
             if let Some(id) = stem
                 .get(stem.len().saturating_sub(36)..)
                 .and_then(|s| Uuid::parse_str(s).ok())

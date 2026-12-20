@@ -1,3 +1,4 @@
+import {teamNumberStyle} from './owner-colors';
 import {useState} from 'react';
 import {type Account, activeObservation, effectiveStatus, formatDate, isManuallyUnavailable, planGroup, plans, quotaStale} from './domain';
 import {duration, remainingPercent} from './quota-ui';
@@ -59,7 +60,7 @@ export function makeReport(previous:Account[], scope:Account[], checked:Account[
 export type RefreshReport = ReturnType<typeof makeReport>;
 
 export function RefreshResults({report, visible, teamNumbers, close}:{
-  report:RefreshReport; visible:Set<string>; teamNumbers:Map<string,string>; close:()=>void;
+  report:RefreshReport; visible:Set<string>; teamNumbers:Map<string,{label:string;color:string}>; close:()=>void;
 }) {
   const [tab,setTab]=useState<Category>(report.counts.used?'used':report.counts.full?'full':'missing');
   const rows = report.rows.filter(r=>tab==='all'||r.category===tab);
@@ -79,7 +80,7 @@ export function RefreshResults({report, visible, teamNumbers, close}:{
       {rows.map(row=>{
         const team=teamNumbers.get(row.id);
         return <div key={row.id} className="report-grid report-row">
-          <div><span className={'account-number '+(team?'team-number':'personal-number')}>{team||'本地 '+row.number}</span>
+          <div><span style={teamNumberStyle(team?.color)} className={'account-number '+(team?'team-number':'personal-number')}>{team?.label||'本地 '+row.number}</span>
             <small>{row.plan}{team?' · 本地读数':visible.has(row.id)?'':' · 列表未显示'}</small></div>
           <div>{row.status}<small>{row.at}</small></div>
           <div className="report-limits">{row.windows.map((w,i)=>
