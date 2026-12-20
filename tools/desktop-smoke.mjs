@@ -470,8 +470,8 @@ execFileSync('powershell.exe',['-NoProfile','-OutputFormat','Text','-NonInteract
 }
 
 if (mode === 'ranking') await page.clock.install();
-// Keep live release reminders out of all isolated desktop scenarios.
-{
+// Only the explicit live check should contact GitHub.
+if (mode !== 'update-live') {
   const {version} = JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8'));
   const mockUpdates = currentVersion => {
     const fetch = window.fetch.bind(window);
@@ -1384,12 +1384,14 @@ if (mode === 'desktop') {
   await confirmation.waitFor({state:'hidden'});
 }
 if (mode === 'update-live') {
+  const reminder = page.getByRole('dialog',{name:/^发现新版本 v/});
+  await page.addLocatorHandler(reminder,()=>reminder.getByRole('button',{name:'稍后再说'}).click());
   await button('设置').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
   const result = panel.getByRole('status').filter({hasText:/已是最新版本|发现新版本|未能确认最新版本/});
   await result.waitFor({timeout:60000});
   if ((await result.innerText()).includes('未能确认')) throw new Error(await panel.getByRole('alert').innerText());
-  console.log('PASS: authenticated release check after unlock',await result.innerText());
+  console.log('PASS: authenticated release check after unlock',await panel.getByText(/^当前版本 v/).innerText(),await result.innerText());
   await browser.close();
   process.exit(0);
 }
