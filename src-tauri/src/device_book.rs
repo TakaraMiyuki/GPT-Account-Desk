@@ -110,6 +110,7 @@ impl Portable {
             password: self.password.clone(),
             totp: self.totp.clone(),
             link: None,
+            archived_at: None,
             owner: None,
             desktop: None,
             desktop_windows: vec![],
@@ -1477,6 +1478,123 @@ async fn sync(state: &AppState, g: u64, s: &mut Local) -> Result<()> {
 enum IndexEdit {
     Withdraw(Uuid),
     Renumber(Uuid, String),
+    Compact(BTreeMap<Uuid, String>),
+}
+
+fn checked_index_row(s: &Local, remote: &Rows, id: Uuid) -> Result<()> {
+    if !s.can_manage(id) {
+        return Err("认领完成后，仅主设备或有权限的当前管理设备可改号或从团队移除。".into());
+    }
+    if !remote.get(&id).is_some_and(|r| r.same(&s.base[&id])) {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+fn apply_numbers(
+    s: &Local,
+    remote: &Rows,
+    merged: &mut Rows,
+    changes: BTreeMap<Uuid, String>,
+) -> Result<()> {
+    for id in changes.keys() {
+        checked_index_row(s, remote, *id)?;
+        if !merged.contains_key(id) {
+            return Err(CHANGED.into());
+        }
+    }
+    // Check the final index, so numbers freed by this same batch can be reused.
+    let mut taken = HashSet::new();
+    if merged.iter().any(|(id, row)| {
+        !taken.insert(
+            changes
+                .get(id)
+                .unwrap_or(&row.info.number)
+                .trim()
+                .to_lowercase(),
+        )
+    }) {
+        return Err("此编号已被占用。".into());
+    }
+    let updated = now();
+    for (id, number) in changes {
+        let row = merged.get_mut(&id).ok_or(CHANGED)?;
+        row.info.number = number;
+        row.info.updated_at = updated;
+    }
+    Ok(())
+}
+
+fn compact_numbers(s: &Local) -> Result<Vec<(Uuid, String, String)>> {
+    let mut rows: Vec<_> = s.base.iter().collect();
+    let numeric = |number: &str| {
+        number
+            .to_ascii_uppercase()
+            .strip_prefix("GPT-")
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u64>().ok())
+    };
+    rows.sort_by(|(a_id, a), (b_id, b)| {
+        let a_number = a.info.number.trim();
+        let b_number = b.info.number.trim();
+        match (numeric(a_number), numeric(b_number)) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a_number.to_lowercase().cmp(&b_number.to_lowercase()),
+        }
+        .then_with(|| a_id.cmp(b_id))
+    });
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(index, (id, row))| {
+            let next = format!("GPT-{:03}", index + 1);
+            (row.info.number != next).then(|| (*id, row.info.number.clone(), next))
+        })
+        .map(|(id, old, next)| {
+            if !s.can_manage(id) {
+                return Err(format!("当前设备无法改动团队编号 {old}，本批没有写入。"));
+            }
+            Ok((id, old, next))
+        })
+        .collect()
+}
+
+pub(crate) async fn compact_team_numbers(
+    state: &AppState,
+    apply: bool,
+    show_plan: impl FnOnce(i64, &[(Uuid, String, String)]),
+) -> Result<()> {
+    let _guard = state.devices.lock().await;
+    let generation = state.guard()?.generation;
+    let mut local = unlocked(state, generation, |vault| load(vault, &state.path))?
+        .ok_or("当前账号库尚未配对团队空间。")?;
+    if local.protocol < 2
+        || local.parked.is_some()
+        || local.leaving
+        || local.leave_requested
+        || local.end().is_some()
+    {
+        return Err("当前设备或配对状态不允许整理团队编号。".into());
+    }
+    let plan = compact_numbers(&local)?;
+    show_plan(local.version, &plan);
+    if !apply || plan.is_empty() {
+        return Ok(());
+    }
+    let changes = plan
+        .into_iter()
+        .map(|(id, _, number)| (id, number))
+        .collect();
+    sync_inner(
+        state,
+        generation,
+        &mut local,
+        &BTreeMap::new(),
+        Some(IndexEdit::Compact(changes)),
+        None,
+    )
+    .await
 }
 async fn sync_selection(
     state: &AppState,
@@ -1500,6 +1618,7 @@ async fn sync_inner(
     edit: Option<IndexEdit>,
     resolve: Option<&Resolve>,
 ) -> Result<()> {
+    let compact = matches!(&edit, Some(IndexEdit::Compact(_)));
     let mut pull = json!({"op":"sync","version":s.version});
     if s.device_pass && s.parked.is_none() {
         let ledger = state
@@ -1526,9 +1645,12 @@ async fn sync_inner(
     }
     let mut res = request(&s.server, &s.token, pull).await?;
     s.update(&res)?;
+    if compact && res.version != s.version {
+        return Err("团队账号已变化，请在客户端同步后重新预览编号。".into());
+    }
     // Recover requests made by an older client or interrupted between the
     // two legacy calls. Only withdraw this permanent device's own requests.
-    if s.end().is_none() {
+    if !compact && s.end().is_none() {
         let pending: Vec<_> = s
             .intents
             .keys()
@@ -1741,30 +1863,21 @@ async fn sync_inner(
         }
     }
     if let Some(edit) = edit {
-        let id = match &edit {
-            IndexEdit::Withdraw(id) | IndexEdit::Renumber(id, _) => *id,
-        };
-        if !s.can_manage(id) {
-            return Err("认领完成后，仅主设备或有权限的当前管理设备可改号或从团队移除。".into());
-        }
-        if !remote.get(&id).is_some_and(|r| r.same(&s.base[&id])) {
-            return Err(CHANGED.into());
-        }
         // Apply the number to the proposed snapshot only. A rejected write must
         // not leave an unsynced number in the local vault.
         match edit {
-            IndexEdit::Withdraw(_) => {
+            IndexEdit::Withdraw(id) => {
+                checked_index_row(s, &remote, id)?;
                 merged.remove(&id);
             }
-            IndexEdit::Renumber(_, number) => {
-                if merged.iter().any(|(other, r)| {
-                    *other != id && r.info.number.to_lowercase() == number.to_lowercase()
-                }) {
-                    return Err("此编号已被占用。".into());
+            IndexEdit::Renumber(id, number) => {
+                apply_numbers(s, &remote, &mut merged, BTreeMap::from([(id, number)]))?;
+            }
+            IndexEdit::Compact(changes) => {
+                if !conflicts.is_empty() || digest(&merged)? != digest(&remote)? {
+                    return Err("有待同步的团队资料，请在客户端同步后重新预览编号。".into());
                 }
-                let row = merged.get_mut(&id).ok_or(CHANGED)?;
-                row.info.number = number;
-                row.info.updated_at = now();
+                apply_numbers(s, &remote, &mut merged, changes)?;
             }
         }
     }
@@ -2853,6 +2966,44 @@ mod tests {
             pending: BTreeMap::new(),
         }
     }
+    #[test]
+    fn compact_preview_preserves_number_order_and_reuses_freed_slots() {
+        let mut s = test_local();
+        let (accounts, _) = crate::import::plan(
+            "one@example.com----fixture----\ntwo@example.com----fixture----\nthree@example.com----fixture----",
+            &[],
+            &Default::default(),
+        ).unwrap();
+        for (account, number) in accounts.iter().zip(["GPT-001", "GPT-003", "GPT-010"]) {
+            let mut row = Portable::local(account, s.device, None);
+            row.info.number = number.to_owned();
+            s.base.insert(row.info.id, row);
+        }
+        let plan = compact_numbers(&s).unwrap();
+        assert_eq!(
+            plan.iter()
+                .map(|(_, old, new)| (old.as_str(), new.as_str()))
+                .collect::<Vec<_>>(),
+            [("GPT-003", "GPT-002"), ("GPT-010", "GPT-003")],
+        );
+        let changes = plan
+            .into_iter()
+            .map(|(id, _, new)| (id, new))
+            .collect::<BTreeMap<_, _>>();
+        let remote = s.base.clone();
+        let mut merged = remote.clone();
+        let blocked_id = accounts[2].info.id;
+        let group = s.group(&s.base[&blocked_id]);
+        s.claims = json!({(group):{"pending":[Uuid::new_v4()]}});
+        assert!(compact_numbers(&s).is_err());
+        assert!(apply_numbers(&s, &remote, &mut merged, changes.clone()).is_err());
+        assert_eq!(merged[&accounts[1].info.id].info.number, "GPT-003");
+        s.claims = Value::Null;
+        apply_numbers(&s, &remote, &mut merged, changes).unwrap();
+        assert_eq!(merged[&accounts[1].info.id].info.number, "GPT-002");
+        assert_eq!(merged[&blocked_id].info.number, "GPT-003");
+    }
+
     #[test]
     fn primary_index_permission_preserves_steward_and_claim_locks() {
         let mut s = test_local();

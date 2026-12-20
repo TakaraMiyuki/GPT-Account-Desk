@@ -1,6 +1,6 @@
 // Two independent synthetic vaults, one loopback server, no real account sign-in.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -8,6 +8,7 @@ import { createServer } from 'node:net';
 import { createServer as createTestServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { chromium } from 'playwright-core';
 
 const server = resolve(process.env.ACCOUNT_DESK_SMOKE_SERVER ?? 'server/target/debug/account-desk-server.exe');
@@ -136,9 +137,14 @@ async function start(name,resume=false) {
   const page=await until(()=>browser.contexts().flatMap(c=>c.pages()).find(p=>p.url().includes('tauri.localhost')),name+' ready page');
   const upgrade = page.getByRole('dialog',{name:/^发现新版本 v/});
   await page.addLocatorHandler(upgrade,()=>click(upgrade,'稍后再说'));
-  await page.getByLabel('主密码',{exact:true}).fill('Synthetic quota regression vault!42');
-  await page.getByRole('button',{name:'解锁',exact:true}).click();
-  await page.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
+  const password=page.getByLabel('主密码',{exact:true});
+  const dashboard=page.getByRole('heading',{name:'ChatGPT 账号簿'});
+  await password.or(dashboard).first().waitFor();
+  if(await password.isVisible()){
+    await password.fill('Synthetic quota regression vault!42');
+    await page.getByRole('button',{name:'解锁',exact:true}).click();
+  }
+  await dashboard.waitFor();
   page.setDefaultTimeout(22000);
   page.on('pageerror',error=>console.error(error.message));
   if(!resume)assert.equal((await snap(page)).devices,null);
@@ -171,6 +177,7 @@ try{
     url='http://127.0.0.1:'+fixture.address().port;
   }
   const a=await start('A');
+  const aProcess=children.at(-1);
   let b=await start('B');
   const original=await snap(a),second=await snap(b);
   if(lostReplies)await lose(a,'create',{server:url,name:'书房电脑',code:setup});
@@ -558,6 +565,34 @@ try{
   console.log('PASS: active disconnect prunes remote rows, keeps local IDs and numbers, returns to personal space and unregisters');
 
   console.log('PASS: removal blocks future sync, local data retained');
+
+  const beforeCompact=await snap(a);
+  const targetRow=beforeCompact.accounts.find(row=>beforeCompact.devices.accounts[row.id]?.canManage);
+  assert(targetRow,'a manageable team account is required');
+  await command(a,'renumber',{account:targetRow.id,number:'GPT-909'});
+  const marked=await snap(a);
+  await invoke(a,'set_account_archived',{id:targetRow.id,archived:true,vaultGeneration:marked.vaultGeneration});
+  await invoke(a,'trust_device',{trusted:true});
+  const aData=join(dir,'A');
+  const runCli=apply=>promisify(execFile)(desktop,['--renumber-team','--data-dir',aData,...(apply?['--apply']:[])],{
+    windowsHide:true,encoding:'utf8',timeout:30000,env:{...process.env,NO_PROXY:'127.0.0.1,localhost'},
+  });
+  await assert.rejects(()=>runCli(true),error=>/账号簿已打开/.test(error.stderr));
+  await stop(aProcess);
+  const encryptedBefore=await readFile(join(aData,'accounts.vault'));
+  const preview=await runCli(false);
+  assert.match(preview.stdout,/GPT-909 → GPT-\d+/);
+  assert.deepEqual(await readFile(join(aData,'accounts.vault')),encryptedBefore);
+  const applied=await runCli(true);
+  assert.match(applied.stdout,/已同步 \d+ 个团队编号/);
+  const compacted=await start('A',true);
+  const afterCompact=await snap(compacted);
+  const compactedRows=afterCompact.accounts.filter(row=>afterCompact.devices.accounts[row.id]);
+  const numbers=compactedRows.map(row=>row.number).sort((a,b)=>a.localeCompare(b,'zh-CN',{numeric:true}));
+  assert.deepEqual(numbers,compactedRows.map((_,index)=>'GPT-'+String(index+1).padStart(3,'0')));
+  assert(afterCompact.accounts.find(row=>row.id===targetRow.id).archivedAt);
+  assert.equal(afterCompact.devices.version,marked.devices.version+1);
+  console.log('PASS: CLI preview is read-only and one team revision commits consecutive numbers while preserving local archive state');
 }finally{
   fixture.close();
   for (const browser of browsers)await browser.close();

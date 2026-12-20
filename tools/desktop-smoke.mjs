@@ -516,6 +516,40 @@ if (mode === 'safety') {
   finally { await browser.close(); }
   process.exit(0);
 }
+if (mode === 'archive') {
+  const snapshot = () => page.evaluate(() => window.__TAURI_INTERNALS__.invoke('snapshot'));
+  const original = (await snapshot()).accounts.find(account => account.number === 'GPT-001');
+  const originalRow = page.locator('tr').filter({hasText:original.email});
+  await button('账号枢纽').click();
+  await button('查看 GPT-001 详情').click();
+  await page.getByRole('dialog').getByRole('button',{name:'归档账号',exact:true}).click();
+  await page.getByText('已移到归档账号。',{exact:true}).waitFor();
+  assert.equal(await originalRow.count(),0);
+  const archived = (await snapshot()).accounts.find(account => account.id === original.id);
+  assert(archived.archivedAt);
+  for (const key of ['number','email','availability','linkProfile','hasPassword','hasTotp','tags']) {
+    assert.deepEqual(archived[key],original[key],key+' survives archiving');
+  }
+  await button('锁定账号库').click();
+  await page.getByLabel('主密码',{exact:true}).fill(master);
+  await button('解锁').click();
+  await button('归档账号').click();
+  await button('查看归档 GPT-001 详情').waitFor();
+  const search = page.getByLabel('搜索归档账号');
+  await search.fill('no-match-fixture');
+  await heading('没有匹配的归档账号').waitFor();
+  await search.fill('GPT-001');
+  await button('查看归档 GPT-001 详情').click();
+  await button('恢复到账号列表').click();
+  await search.fill('');
+  await heading('暂无归档账号').waitFor();
+  assert.equal((await snapshot()).accounts.find(account => account.id === original.id).archivedAt,null);
+  await button('账号枢纽').click();
+  await originalRow.waitFor();
+  console.log('PASS: archive is separate, survives unlock, supports search and restores the original account');
+  await browser.close();
+  process.exit(0);
+}
 if (mode === 'fingerprint') {
   await page.evaluate(() => {
     const fetch = window.fetch.bind(window);

@@ -2,6 +2,7 @@
 
 mod autostart;
 mod browser;
+mod cli;
 mod clipboard;
 mod codex;
 mod codex_proxy;
@@ -122,6 +123,10 @@ struct Clipboard {
 
 impl AppState {
     fn new(directory: &Path) -> Result<Self, String> {
+        Self::open(directory, true)
+    }
+
+    fn open(directory: &Path, recover: bool) -> Result<Self, String> {
         fs::create_dir_all(directory).map_err(|_| "无法创建本地数据目录。")?;
         let file = OpenOptions::new()
             .read(true)
@@ -145,7 +150,7 @@ impl AppState {
         } else {
             None
         };
-        if let Some(vault) = current.as_mut() {
+        if let Some(vault) = current.as_mut().filter(|_| recover) {
             // A read-only book still exposes the pending marker for review.
             let _ = disconnect::recover(vault, &path, &directory.join("codex"));
         }
@@ -732,6 +737,29 @@ fn save_account(
         state.cancel_fingerprint(Some(&[id]));
     }
     Ok(json!({ "id": id, "snapshot": state.view(&inner) }))
+}
+
+#[tauri::command]
+fn set_account_archived(
+    state: State<'_, AppState>,
+    id: Uuid,
+    archived: bool,
+    vault_generation: u64,
+) -> Result<Value, String> {
+    let mut inner = state.guard()?;
+    inner.expire();
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let mut book = vault.book.clone();
+    let row = get_account_mut(&mut book.accounts, id)?;
+    if row.archived_at.is_some() != archived {
+        row.archived_at = archived.then(now);
+        vault.commit(&state.path, book)?;
+    }
+    vault.activity();
+    Ok(state.view(&inner))
 }
 
 #[tauri::command]
@@ -1361,6 +1389,7 @@ async fn refresh_accounts(
         .codex_jobs
         .try_write()
         .map_err(|_| "已有 Codex 操作，请稍候。")?;
+    let include_archived = !automatic && ids.is_some();
     let (exe, connections, generation, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
@@ -1376,6 +1405,7 @@ async fn refresh_accounts(
             .book
             .accounts
             .iter()
+            .filter(|row| include_archived || row.archived_at.is_none())
             .filter(|row| !automatic || vault.book.settings.refresh_selected(row.info.id))
             .filter(|row| !row.is_manually_unavailable())
             .filter_map(|row| {
@@ -1446,6 +1476,7 @@ async fn refresh_accounts(
                 }
                 if !book.accounts.iter().any(|row| {
                     row.info.id == id
+                        && (include_archived || row.archived_at.is_none())
                         && !row.is_manually_unavailable()
                         && row.info.email.eq_ignore_ascii_case(&email)
                         && row.pending_disconnect().is_none()
@@ -1589,6 +1620,9 @@ fn commit_refresh_results(
 }
 
 fn main() {
+    if let Some(code) = cli::run() {
+        std::process::exit(code);
+    }
     let app = tauri::Builder::default()
         .manage(updater::Updater::default())
         .manage(rebind::PageJob::default())
@@ -1682,6 +1716,7 @@ fn main() {
             fingerprint::run_fingerprint_test,
             fingerprint::cancel_fingerprint_test,
             mark_accounts,
+            set_account_archived,
             remove_account,
             save_settings,
             save_account_filters,
