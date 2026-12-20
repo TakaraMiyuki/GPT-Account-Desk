@@ -738,6 +738,9 @@ if (mode === 'fingerprint') {
   await page.locator('.detailed-filters summary').click();
   await button('恢复默认').click();
   await page.keyboard.press('Escape');
+  // Atlas starts with a manual Free plan. Batch defaults use its detected
+  // Pro plan only after the asynchronous fixture refresh has completed.
+  await page.locator('tr[data-row]').filter({hasText:'atlas@example.com'}).locator('.pill.plan-pro200').waitFor();
   for (const number of ['GPT-001','GPT-002']) {
     await page.getByRole('checkbox',{name:'选择 '+number,exact:true}).check();
   }
