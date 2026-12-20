@@ -219,6 +219,8 @@ Public, checks SQLite with `SELECT 1`. Returns `200` with the same shape, or `50
 
 `POST /v1/device-books` returns `protocol: 2` alongside the existing versioned encrypted payload, registry and claim directory. This is separate from the legacy team API. Deploy the server first and upgrade paired clients together. Schema 0011 stores the extended claims as JSON. Back up before rollout. Older readers may reject the new encrypted activity field.
 
+From 0.3.0-dev.11, `clearClaims: true` tells clients that permanent devices may clear pending applications and approvals using `clearClaims`. The schema remains 0016.
+
 From 0.3.0-dev.10, `idleManager: true` advertises the special `idle` manager sentinel. A `resolve.manager` value of `idle` unassigns the account from every device while preserving the original source device and team number. The current manager or a primary may set an account to `idle`; a primary may assign an idle account to any active device. Idle stewards are preserved by device cleanup. Older clients fall back to the source or primary device when reading an idle claim.
 
 From 0.3.0-dev.10, `deviceColor: true` indicates schema 0016. Device list entries include `color` as a lowercase `#rrggbb` string or `null`. Any active caller may send `{"op":"color","color":"#rrggbb"}` to set its own device color, or `{"op":"color","color":null}` to clear it. Invalid colors return `400`. The change is visible to every paired device in the next response; it does not change the encrypted account payload or advance the book version. Suspended and expired devices follow the usual 423/410 rules.
