@@ -168,7 +168,7 @@ pub async fn handle(
         .ok_or_else(ApiError::unauthorized)?;
     let digest = hash_token(&state.pepper, &format!("personal-v1:{key}"));
     let now = now_seconds();
-    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_immediate(&state.pool).await?;
     let current: Option<(String, String, bool)> =
         sqlx::query_as("SELECT id,book,principal FROM book_devices WHERE auth=?")
             .bind(&digest)

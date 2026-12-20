@@ -237,7 +237,7 @@ pub async fn act(
     State(s): State<AppState>,
     Json(a): Json<Action>,
 ) -> Result<StatusCode, ApiError> {
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_immediate(&s.pool).await?;
     let c = &mut *tx;
     let now = now_seconds();
     let team = &u.team_id;

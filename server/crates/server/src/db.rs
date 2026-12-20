@@ -6,7 +6,7 @@ use account_desk_protocol::{
 use serde_json::{json, Value};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
-    Row, Sqlite, SqlitePool, Transaction,
+    Connection, Row, Sqlite, SqlitePool, Transaction,
 };
 use std::time::Duration;
 
@@ -30,11 +30,42 @@ pub async fn connect(config: &Config) -> Result<SqlitePool, String> {
         .journal_mode(SqliteJournalMode::Wal)
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
-    SqlitePoolOptions::new()
+    pool_options()
         .max_connections(4)
         .connect_with(options)
         .await
         .map_err(|error| format!("无法打开数据库: {error}"))
+}
+
+fn pool_options() -> SqlitePoolOptions {
+    SqlitePoolOptions::new().after_release(|conn, _| {
+        Box::pin(async move {
+            if conn.is_in_transaction() {
+                // SQLx runs this hook before its normal ping. Let queued rollback
+                // commands finish before deciding whether the connection is dirty.
+                conn.ping().await?;
+                if conn.is_in_transaction() {
+                    tracing::warn!("discarding SQLite connection with an open transaction");
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    })
+}
+
+pub(crate) async fn begin_immediate(
+    pool: &SqlitePool,
+) -> sqlx::Result<Transaction<'static, Sqlite>> {
+    // Keep waiting for a pool slot cancellable. Once acquired, only the BEGIN
+    // handshake is detached: SQLx 0.8.6 awaits lock_handle after acknowledging
+    // a custom BEGIN, before Transaction exists to roll back on drop.
+    let conn = pool.acquire().await?;
+    // Same constructor as Pool::begin_with, taking ownership of the acquired
+    // connection. If the caller leaves, Tokio drops the resulting transaction.
+    tokio::spawn(Transaction::begin(conn, Some("BEGIN IMMEDIATE".into())))
+        .await
+        .map_err(|err| sqlx::Error::Protocol(format!("SQLite BEGIN task failed: {err}")))?
 }
 
 const MIGRATIONS: &[&str] = &[
@@ -65,10 +96,7 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
     if version == current {
         return Ok(());
     }
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut tx = begin_immediate(pool).await.map_err(|e| e.to_string())?;
     let mut version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *tx)
         .await
@@ -166,10 +194,7 @@ pub async fn create_user_with_role(
     token_prefix: &str,
     role: &str,
 ) -> Result<String, String> {
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut tx = begin_immediate(pool).await.map_err(|e| e.to_string())?;
     let id = insert_member(&mut tx, team_id, name, token_hash, token_prefix, role)
         .await
         .map_err(|e| e.to_string())?;
@@ -341,7 +366,7 @@ pub async fn mark_usage(
     member: &crate::auth::AuthUser,
     account: Option<&str>,
 ) -> Result<(), ApiError> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_immediate(pool).await?;
     let valid: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM users u JOIN devices d ON d.user_id=u.id
         WHERE u.id=?1 AND u.team_id=?2 AND d.id=?3 AND d.revoked_at IS NULL AND u.disabled=0 AND u.role!='viewer')",
@@ -529,7 +554,7 @@ pub async fn create_account(
     request: &CreateAccountRequest,
     now: i64,
 ) -> Result<(AccountView, EventView), ApiError> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_immediate(pool).await?;
     check_writer(&mut tx, user).await?;
     let (team_id, owner_id, owner_name) =
         (user.team_id.as_str(), user.id.as_str(), user.name.as_str());
@@ -618,7 +643,7 @@ pub async fn update_account(
     request: &UpdateAccountRequest,
     now: i64,
 ) -> Result<(AccountView, EventView), ApiError> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_immediate(pool).await?;
     check_writer(&mut tx, user).await?;
     let (team_id, requester_id) = (user.team_id.as_str(), user.id.as_str());
     let row = sqlx::query(
@@ -802,7 +827,7 @@ pub async fn delete_account(
     remote_id: &str,
     now: i64,
 ) -> Result<EventView, ApiError> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_immediate(pool).await?;
     sqlx::query(
         "SELECT owner_user_id FROM accounts
          WHERE remote_id = ?1 AND team_id = ?2 AND deleted_at IS NULL",
@@ -919,7 +944,7 @@ pub async fn insert_observations(
     uploads: &[ObservationUpload],
     now: i64,
 ) -> Result<Vec<EventView>, ApiError> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_immediate(pool).await?;
     check_writer(&mut tx, user).await?;
     let (team_id, user_id, user_name) =
         (user.team_id.as_str(), user.id.as_str(), user.name.as_str());
@@ -1132,7 +1157,7 @@ pub async fn retention(pool: &SqlitePool, retention_days: u32) -> Result<(), sql
     .bind(observation_cutoff)
     .execute(pool)
     .await?;
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin_immediate(pool).await?;
     sqlx::query(
         "UPDATE teams SET event_floor=MAX(event_floor,COALESCE(
         (SELECT MAX(id) FROM events WHERE events.team_id=teams.id AND created_at < ?1),0))",
@@ -1170,6 +1195,9 @@ pub async fn schema_version(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
         .fetch_one(pool)
         .await
 }
+
+#[cfg(test)]
+mod transaction_tests;
 
 #[cfg(test)]
 mod upgrade_tests {

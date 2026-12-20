@@ -191,7 +191,7 @@ pub async fn act(
     let team = &user.team_id;
     let uid = &user.id;
     let now = now_seconds();
-    let mut tx = s.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_immediate(&s.pool).await?;
     let c = &mut *tx;
     if member(c, team, uid).await? != user.role
         || !sqlx::query_scalar::<_, bool>(
