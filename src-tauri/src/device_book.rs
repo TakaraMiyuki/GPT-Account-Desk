@@ -25,6 +25,8 @@ use zeroize::Zeroizing;
 
 const BAD: &str = "设备同步数据校验失败，已保留本地记录。";
 const CHANGED: &str = "账号簿有新改动，将在下一轮重新合并。";
+const REVISION_CONFLICT: &str = "另一台设备刚完成同步，团队数据版本已更新。请重新同步。";
+const SYNC_RETRY_LIMIT: usize = 3;
 type Result<T> = std::result::Result<T, String>;
 type Secret = Zeroizing<String>;
 type Key = Zeroizing<[u8; 32]>;
@@ -809,9 +811,7 @@ fn conflict_message(reply: Option<&Value>) -> &'static str {
         .filter(|v| v["error"]["code"] == "conflict")
         .and_then(|v| v["error"]["message"].as_str());
     match message {
-        Some("另一台设备刚完成同步，请重试。") => {
-            "另一台设备刚完成同步，团队数据版本已更新。请重新同步。"
-        }
+        Some("另一台设备刚完成同步，请重试。") => REVISION_CONFLICT,
         Some("账号编号重复或索引无效。") => {
             "团队账号编号重复或账号索引无效，请检查团队编号后重新同步。"
         }
@@ -1635,7 +1635,32 @@ fn expire_on_error<T>(state: &AppState, g: u64, s: &mut Local, result: Result<T>
     result
 }
 async fn sync(state: &AppState, g: u64, s: &mut Local) -> Result<()> {
-    sync_selection(state, g, s, &BTreeMap::new(), None).await
+    let mut retries = 0;
+    loop {
+        let result = sync_selection(state, g, s, &BTreeMap::new(), None).await;
+        if !matches!(&result, Err(reason) if reason == REVISION_CONFLICT) {
+            return result;
+        }
+        if retries == SYNC_RETRY_LIMIT {
+            return Err(
+                "其他设备仍在更新团队数据，自动重试 3 次后仍有冲突。请稍后重新同步。".into(),
+            );
+        }
+
+        // Recalculate from the committed local baseline. A failed proposal may
+        // already have changed the in-memory wire mapping, claims or held rows.
+        // Never replay its encrypted payload against a newer revision.
+        let delay = 150 * (1u64 << retries) + rand::random::<u64>() % 150;
+        retries += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        *s = unlocked(state, g, |v| {
+            let current = load(v, &state.path)?.ok_or(CHANGED)?;
+            if current.book != s.book || current.device != s.device {
+                return Err(CHANGED.into());
+            }
+            Ok(current)
+        })?;
+    }
 }
 enum IndexEdit {
     Withdraw(Uuid),
@@ -2888,6 +2913,191 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run the normal sync path against bounded HTTP replies, including the pull
+    // and encrypted push after a concurrent write.
+    fn retry_fixture(
+        responses: Vec<(u16, Value)>,
+    ) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, reply) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut size = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            size = Some(value.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                }
+                let mut body = vec![0; size.unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                requests.push(serde_json::from_slice(&body).unwrap());
+                let reply = reply.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        (url, worker)
+    }
+
+    #[tokio::test]
+    async fn ordinary_sync_rebases_conflicts_and_limits_retries() {
+        for conflict_count in [1, 4, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = AppState::new(dir.path()).unwrap();
+            let mut local = test_local();
+            local.protocol = 2;
+            let device = local.device;
+            let book = local.book;
+            local.devices.push(
+                serde_json::from_value(
+                    json!({"id":device,"name":"QA","primary":true,"seen":now()}),
+                )
+                .unwrap(),
+            );
+            let (mut accounts, _) = crate::import::plan(
+                "a@example.com----fixture----\nb@example.com----fixture----",
+                &[],
+                &Default::default(),
+            )
+            .unwrap();
+            for account in &accounts {
+                local
+                    .base
+                    .insert(account.info.id, Portable::local(account, device, None));
+            }
+            let a = accounts[0].info.id;
+            let b = accounts[1].info.id;
+            accounts[0].info.notes = "local edit".into();
+            let mut remote = local.base.clone();
+            remote.get_mut(&b).unwrap().info.notes = "peer edit".into();
+            let response = |version: i64, payload: Option<String>| {
+                json!({
+                    "protocol":2, "book":book, "device":device, "primary":true,
+                    "devices":local.devices,"claims":{},"version":version,
+                    "registry":local.registry(&remote),"payload":payload
+                })
+            };
+            let peer_payload = seal(
+                &local.key,
+                &format!("book/1/{book}/2"),
+                &serde_json::to_vec(&remote).unwrap(),
+            )
+            .unwrap();
+            let stale =
+                json!({"error":{"code":"conflict","message":"另一台设备刚完成同步，请重试。"}});
+            let duplicate =
+                json!({"error":{"code":"conflict","message":"账号编号重复或索引无效。"}});
+            let mut responses = Vec::new();
+            if conflict_count == 0 {
+                responses.extend([(200, response(1, None)), (409, duplicate)]);
+            } else {
+                for attempt in 0..conflict_count {
+                    let first = attempt == 0;
+                    responses.push((
+                        200,
+                        if first {
+                            response(1, None)
+                        } else {
+                            response(2, Some(peer_payload.clone()))
+                        },
+                    ));
+                    responses.push((409, stale.clone()));
+                }
+                if conflict_count == 1 {
+                    responses.push((200, response(2, Some(peer_payload.clone()))));
+                    responses.push((200, response(3, None)));
+                }
+            }
+            let (url, worker) = retry_fixture(responses);
+            local.server = url;
+            let mut vault = Vault::new("qa-sync-retry-password").unwrap();
+            vault
+                .commit(
+                    &state.path,
+                    crate::model::Book {
+                        accounts,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store(&vault, &state.path, &local).unwrap();
+            let generation = {
+                let mut inner = state.guard().unwrap();
+                inner.current = Some(vault);
+                inner.generation
+            };
+            let result = sync(&state, generation, &mut local).await;
+            match conflict_count {
+                1 => {
+                    result.unwrap();
+                    assert_eq!(local.version, 3);
+                    assert_eq!(local.base[&a].info.notes, "local edit");
+                    assert_eq!(local.base[&b].info.notes, "peer edit");
+                }
+                4 => assert!(result.unwrap_err().contains("自动重试 3 次")),
+                _ => assert!(result.unwrap_err().contains("团队账号编号重复")),
+            }
+            let persisted = unlocked(&state, generation, |v| load(v, &state.path))
+                .unwrap()
+                .unwrap();
+            assert_eq!(persisted.version, if conflict_count == 1 { 3 } else { 1 });
+            // The failed proposals must leave the original local edit intact.
+            unlocked(&state, generation, |v| {
+                assert_eq!(
+                    crate::get_account(&v.book.accounts, a)?.info.notes,
+                    "local edit"
+                );
+                Ok(())
+            })
+            .unwrap();
+            let requests = worker.join().unwrap();
+            assert_eq!(
+                requests.len(),
+                match conflict_count {
+                    0 => 2,
+                    1 => 4,
+                    _ => 8,
+                }
+            );
+            assert_eq!(requests[1]["version"], 1);
+            if conflict_count == 1 {
+                assert_eq!(requests[2]["version"], 1);
+                assert_eq!(requests[3]["version"], 2);
+                let bytes = open(
+                    &local.key,
+                    &format!("book/1/{book}/3"),
+                    requests[3]["payload"].as_str().unwrap(),
+                )
+                .unwrap();
+                let rows: Rows = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(rows[&a].info.notes, "local edit");
+                assert_eq!(rows[&b].info.notes, "peer edit");
+            }
+        }
+    }
 
     #[test]
     fn sync_conflicts_preserve_the_server_reason() {
