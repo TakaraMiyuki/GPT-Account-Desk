@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account_activity;
+use account_activity::Kind;
 mod autostart;
 mod browser;
 mod cli;
@@ -61,6 +63,7 @@ fn cli_block_reason(status: Availability) -> &'static str {
 }
 
 struct Inner {
+    verified_desktop: Option<desktop_monitor::VerifiedDesktop>,
     current: Option<Vault>,
     generation: u64,
     notify_lock: bool,
@@ -76,6 +79,7 @@ impl Inner {
     }
 
     fn lock(&mut self) {
+        self.verified_desktop = None;
         self.current = None;
         self.generation += 1;
         self.notify_lock = false;
@@ -160,6 +164,7 @@ impl AppState {
             executable_config,
             device_token,
             inner: Mutex::new(Inner {
+                verified_desktop: None,
                 current,
                 generation: 0,
                 notify_lock: false,
@@ -208,7 +213,7 @@ impl AppState {
                     .collect();
                 json!({
                     "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": accounts,
-                    "settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
+                    "tagPresets": vault.book.tag_presets,"settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
                     "proxyReport": vault.book.settings.codex_proxy.report(),
                     "usageSources": usage_commands::selected_sources(&vault.book), "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
                     "team": self.team.view(), "devices":devices
@@ -263,9 +268,16 @@ impl AppState {
     // This guard outlives a vault lock/unlock or a remounted title bar. Managed
     // profiles have their own directories and do not use the desktop login.
     fn reserve_desktop(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, &'static str> {
-        self.desktop_job
+        let guard = self
+            .desktop_job
             .try_lock()
-            .map_err(|_| "本机 Codex 正在检测登录或切换账号，请稍后再试。")
+            .map_err(|_| "本机 Codex 正在检测登录或切换账号，请稍后再试。")?;
+        // A switch or an unsuccessful verification must retire the prior report.
+        self.inner
+            .lock()
+            .map_err(|_| "无法读取账号库。")?
+            .verified_desktop = None;
+        Ok(guard)
     }
 
     fn profile(&self, id: Uuid) -> PathBuf {
@@ -463,8 +475,13 @@ async fn local_codex_identity(
                             ownership::pin(row, &observation);
                         }
                         row.record_desktop(observation);
+                        if identified {
+                            book.desktop_seen(vault, &state.path, id);
+                        }
                         vault.commit(&state.path, book)?;
                         if identified {
+                            inner.verified_desktop =
+                                Some(desktop_monitor::VerifiedDesktop::new(generation, id));
                             verified = Some(id);
                         } else {
                             error = Some(ownership::NO_ID);
@@ -704,8 +721,27 @@ fn save_account(
     state: State<AppState>,
     account: AccountInput,
     edit_version: Option<String>,
+    editor: Option<account_activity::EditorOptions>,
 ) -> Result<Value, String> {
+    let personal = editor.as_ref().filter(|e| e.personal_number.is_some());
+    let _devices = if personal.is_some() {
+        Some(
+            state
+                .devices
+                .try_lock()
+                .map_err(|_| "团队正在同步，请稍后保存个人编号。")?,
+        )
+    } else {
+        None
+    };
     let mut inner = state.guard()?;
+    inner.expire();
+    if editor
+        .as_ref()
+        .is_some_and(|e| e.vault_generation != inner.generation)
+    {
+        return Err(LOCKED.into());
+    }
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let existing = account
@@ -715,7 +751,7 @@ fn save_account(
     if let Some(current) = existing {
         vault.check_edit_version(current, edit_version.as_deref())?;
     }
-    let updated = account.into_account(existing)?;
+    let mut updated = account.into_account(existing)?;
     device_book::guard_email(vault, &state.path, &updated)?;
     device_book::guard_number(
         vault,
@@ -724,13 +760,39 @@ fn save_account(
         Some(&updated.info.number),
     )?;
     let id = updated.info.id;
+    let mut changes = account_activity::diff(existing, &updated);
+    if let Some(old) = existing.filter(|old| {
+        editor.is_some() && changes.is_empty() && old.info.number == updated.info.number
+    }) {
+        // Local-only presets and personal numbering must
+        // not bump the team's edit version or rewrite credentials.
+        updated = old.clone();
+    }
+    if personal.is_some() || existing.is_some_and(|a| a.info.number != updated.info.number) {
+        changes.push(Kind::PersonalNumber);
+    }
+    if let Some(options) = &editor {
+        options.apply(&mut book)?;
+    }
+    book.log_change(vault, &state.path, id, &changes, now());
     let unavailable = updated.is_manually_unavailable();
     if let Some(row) = book.accounts.iter_mut().find(|e| e.info.id == id) {
         *row = updated;
     } else {
         book.accounts.push(updated);
     }
-    vault.commit(&state.path, book)?;
+    if let Some(options) = personal {
+        device_book::save_personal(
+            vault,
+            &state.path,
+            id,
+            options.previous_number.as_deref(),
+            options.personal_number.as_deref().unwrap_or_default(),
+            book,
+        )?;
+    } else {
+        vault.commit(&state.path, book)?;
+    }
     vault.activity();
     if unavailable {
         state.cancel_active_login(Some(&[id]));
@@ -744,6 +806,7 @@ fn set_account_archived(
     state: State<'_, AppState>,
     id: Uuid,
     archived: bool,
+    reason: Option<String>,
     vault_generation: u64,
 ) -> Result<Value, String> {
     let mut inner = state.guard()?;
@@ -754,8 +817,18 @@ fn set_account_archived(
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let row = get_account_mut(&mut book.accounts, id)?;
-    if row.archived_at.is_some() != archived {
-        row.archived_at = archived.then(now);
+    if row.set_archived(archived, reason)? {
+        book.log_change(
+            vault,
+            &state.path,
+            id,
+            &[if archived {
+                Kind::Archived
+            } else {
+                Kind::Restored
+            }],
+            now(),
+        );
         vault.commit(&state.path, book)?;
     }
     vault.activity();
@@ -776,6 +849,7 @@ fn mark_accounts(
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let time = now();
+    let actor = device_book::event_actors(vault, &state.path);
     for id in &ids {
         let row = get_account_mut(&mut book.accounts, *id)?;
         row.info.unavailable_since = availability.unavailable_since(Some(&row.info), time);
@@ -788,6 +862,12 @@ fn mark_accounts(
             Some(time)
         };
         row.info.updated_at = time;
+        book.append_events(
+            *id,
+            actor(*id),
+            &[account_activity::status(availability)],
+            time,
+        );
     }
     vault.commit(&state.path, book)?;
     vault.activity();
@@ -844,6 +924,10 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
             return Err("请先恢复 Codex CLI 路径，以便移除此账号的本地授权。".into());
         }
         book.accounts.retain(|row| row.info.id != id);
+        book.history.remove(&id);
+        if book.last_desktop == Some(id) {
+            book.last_desktop = None;
+        }
         if let Some(ids) = &mut book.settings.auto_refresh_accounts {
             ids.remove(&id);
         }
@@ -1331,6 +1415,7 @@ async fn connect_codex(
             usage: None,
         });
         row.info.tracked_quota = row.tracked_quota();
+        book.log_change(vault, &state.path, id, &[Kind::Login], now());
         vault.commit(&state.path, book)?;
         vault.activity();
         Ok(())
@@ -1706,6 +1791,7 @@ fn main() {
             lock,
             keep_active,
             save_account,
+            account_activity::account_history,
             rebind::choose_rebind_file,
             rebind::open_chatgpt_page,
             rebind::cancel_chatgpt_page,

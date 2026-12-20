@@ -1,7 +1,7 @@
 import { useCardGesture } from './card-gesture';
 import { ProductMark } from './product-mark';
-import { LocalLoginBadge } from './local-login';
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { LocalAccount } from './local-login';
+import { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, ChevronLeft, ChevronRight, Fingerprint, PictureInPicture2, Nfc, Star } from 'lucide-react';
 import { accountValue } from './account-value';
 import { QuotaMeter } from './quota-ui';
@@ -104,6 +104,7 @@ export function AccountDeck({accounts = [], now = 0, onOpen, onSwitch, switchBus
   const mount = useRef<HTMLDivElement>(null);
   const incoming = useRef<HTMLDivElement>(null);
   const outgoing = useRef<HTMLDivElement>(null);
+  const local=useContext(LocalAccount);
   const {ordered, index, value, account, awaitingScore} = usePassDeck(accounts, now, selectedId, refreshing);
   const canTurn = !!account && ordered.length > 1;
   const gesture = useCardGesture(mount,account?.id);
@@ -207,8 +208,7 @@ export function AccountDeck({accounts = [], now = 0, onOpen, onSwitch, switchBus
         </div>}
         <div className="deck-draw" ref={incoming}>
           <div className="card-surface">
-            <div className="pass-rotor" data-flipped={flipped}>
-              {account && <LocalLoginBadge account={account}/>}
+            <div className="pass-rotor" data-local-login={local&&local===account?.id||undefined} data-flipped={flipped}>
               <button type="button" className="physical-pass" draggable={false} aria-pressed={flipped} aria-label="翻转账号卡"
                 {...gesture.events} onDragStart={event=>event.preventDefault()}
                 onClick={event=>{

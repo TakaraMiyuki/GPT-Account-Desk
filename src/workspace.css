@@ -20,19 +20,11 @@
 .table-scroller[data-cards="true"] .drag-grip { width: 15px; flex-basis: 15px; }
 .table-scroller[data-cards="true"] td[data-caption] { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
 .table-scroller[data-cards="true"] td[data-caption]::before { content: attr(data-caption); color: var(--muted); font-size: 10px; }
-.table-scroller[data-cards="true"] td:nth-child(7) { grid-column: 1/-1; padding-top: 6px; padding-right: 29px; border-top: 1px solid var(--edge); }
+.table-scroller[data-cards="true"] td.quota-column { grid-column: 1/-1; padding-top: 6px; padding-right: 29px; border-top: 1px solid var(--edge); }
 .table-scroller[data-cards="true"] td.detail-col { position: absolute; bottom: 7px; right: 7px; }
 .table-scroller[data-cards="true"] td.detail-col button { background: var(--subtle); border: 1px solid var(--edge); color: var(--ink); min-width: 0; width: 25px; height: 25px; }
-[data-page="accounts"] .table-scroller[data-cards="true"] table { display: flex; flex-wrap: wrap; gap: 11px; align-items: start; }
-[data-page="accounts"] .table-scroller[data-cards="true"] thead { flex-basis: 100%; }
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody {
-  flex: 1 1 292px; min-width: 0; margin: 0; padding: 9px; border-radius: 6px; background: var(--subtle); border: 1px solid var(--edge);
-  grid-template-columns: repeat(auto-fit,minmax(min(100%,265px),1fr)); }
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody[data-slots="2"] { flex-basis: 574px; }
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody[data-slots="3"] { flex-basis: 852px; }
-[data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-heading th { border: 0; }
 .table-scroller[data-cards="true"] tr[data-row] td.identity-col { padding-bottom: 8px; }
-.table-scroller[data-cards="true"] tr[data-row] td:nth-child(7) { padding-right: 32px; padding-top: 6px; }
+.table-scroller[data-cards="true"] tr[data-row] td.quota-column { padding-right: 32px; padding-top: 6px; }
 .table-scroller[data-cards="true"] .table-id strong { font-size: 14px; }
 /* The app frame stays quiet while the active workspace changes scenes. */
 :root,:root[data-theme="fluent"] {

@@ -29,7 +29,7 @@ pub enum Availability {
     Frozen,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Rebind {
     #[serde(alias = "unknown", alias = "pending")]
@@ -38,7 +38,7 @@ pub enum Rebind {
     Native,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TwoFactor {
     Unknown,
@@ -137,6 +137,9 @@ pub struct Account {
     pub link: Option<Link>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<u64>,
+    // Local only, like archived_at. Never include in shared AccountInfo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<Observation>,
     // Local-only anchor for historical usage. Never inferred from team marks.
@@ -298,6 +301,12 @@ mod vault_settings {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Book {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_presets: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub history: std::collections::BTreeMap<Uuid, Vec<crate::account_activity::Event>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_desktop: Option<Uuid>,
     // Only a local commit can select a restored ledger file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger_revision: Option<Uuid>,
@@ -327,6 +336,7 @@ pub struct AccountView<'a> {
     pub has_password: bool,
     pub has_totp: bool,
     pub archived_at: Option<u64>,
+    pub archive_reason: Option<&'a str>,
     pub observed: Option<&'a Observation>,
     pub observed_on_desktop: bool,
     pub linked_email: Option<&'a str>,
@@ -382,6 +392,24 @@ impl AccountInfo {
 }
 
 impl Account {
+    pub fn set_archived(&mut self, archived: bool, reason: Option<String>) -> Result<bool, String> {
+        if self.archived_at.is_some() == archived {
+            return Ok(false);
+        }
+        let reason = if archived {
+            let text = reason.as_deref().unwrap_or_default().trim();
+            if text.chars().count() > 160 || text.chars().any(char::is_control) {
+                return Err("归档原因限 160 字，请勿使用换行符。".into());
+            }
+            (!text.is_empty()).then(|| text.to_owned())
+        } else {
+            None
+        };
+        self.archive_reason = reason;
+        self.archived_at = archived.then(crate::now);
+        Ok(true)
+    }
+
     pub fn pending_disconnect(&self) -> Option<Uuid> {
         self.link.as_ref()?.pending_disconnect
     }
@@ -487,6 +515,7 @@ impl Account {
             has_password: !self.password.is_empty(),
             has_totp: !self.totp.is_empty(),
             archived_at: self.archived_at,
+            archive_reason: self.archive_reason.as_deref(),
             observed: self.observation(),
             observed_on_desktop: self
                 .observation()
@@ -627,6 +656,16 @@ fn valid_time(text: &str) -> bool {
         && bytes[3..] < b"60"[..]
 }
 
+pub const TAG_BYTES: usize = 18;
+
+// Keep existing long labels readable and removable without allowing a new
+// oversized tag to enter the book via an editor or an older frontend.
+pub fn valid_tag(tag: &str, previous: &[String]) -> bool {
+    !tag.trim().is_empty()
+        && !tag.chars().any(char::is_control)
+        && (tag.len() <= TAG_BYTES || previous.iter().any(|old| old == tag))
+}
+
 impl AccountInput {
     pub fn into_account(self, existing: Option<&Account>) -> Result<Account, String> {
         let number = self.number.trim().to_string();
@@ -663,12 +702,9 @@ impl AccountInput {
                 tags.push(tag.into());
             }
         }
-        if tags.len() > 10
-            || tags
-                .iter()
-                .any(|tag| tag.chars().count() > 20 || tag.chars().any(char::is_control))
-        {
-            return Err("最多添加 10 个标签，每个标签最多 20 字。".into());
+        let previous = existing.map_or(&[][..], |row| row.info.tags.as_slice());
+        if tags.len() > 10 || tags.iter().any(|tag| !valid_tag(tag, previous)) {
+            return Err("最多添加 10 个标签，每个标签限 18 个 UTF-8 字节（约 6 个汉字）。".into());
         }
         let password = self
             .password
@@ -703,6 +739,7 @@ impl AccountInput {
             .and_then(Account::tracked_quota);
         Ok(Account {
             archived_at: existing.and_then(|row| row.archived_at),
+            archive_reason: existing.and_then(|row| row.archive_reason.clone()),
             owner: existing.and_then(|e| e.owner.clone()),
             desktop_windows: existing
                 .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
@@ -784,6 +821,41 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_reason_is_local_and_optional_for_legacy_rows() {
+        let (mut rows, _) =
+            crate::import::plan("qa@example.com----example----", &[], &Default::default()).unwrap();
+        let mut row = rows.pop().unwrap();
+        let mut legacy = serde_json::to_value(&row).unwrap();
+        legacy["archivedAt"] = serde_json::json!(100);
+        let old: Account = serde_json::from_value(legacy).unwrap();
+        assert!(old.archive_reason.is_none());
+        assert!(row.set_archived(true, Some("a".repeat(161))).is_err());
+        assert!(row.archived_at.is_none());
+        assert!(row.set_archived(true, Some(" 邮箱二验 ".into())).unwrap());
+        let mut loaded: Account =
+            serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
+        assert_eq!(loaded.view().archive_reason, Some("邮箱二验"));
+        assert!(serde_json::to_value(&loaded.info)
+            .unwrap()
+            .get("archiveReason")
+            .is_none());
+        assert!(loaded.set_archived(false, None).unwrap());
+        assert!(loaded.view().archive_reason.is_none());
+    }
+
+    #[test]
+    fn tag_limit_counts_utf8_bytes_and_preserves_existing_labels() {
+        assert!(valid_tag("一二三四五六", &[]));
+        assert!(valid_tag("123456789012345678", &[]));
+        assert!(valid_tag("一二三四😀ab", &[]));
+        assert!(!valid_tag("一二三四😀abc", &[]));
+        let old = vec!["这是一条旧长标签".to_string()];
+        assert!(valid_tag(&old[0], &old));
+        assert!(!valid_tag("这是一条新长标签", &old));
+        assert!(!valid_tag("1234567890123456789", &[]));
+    }
 
     #[test]
     fn freeze_deadlines_only_remind_and_are_optional_on_legacy_rows() {

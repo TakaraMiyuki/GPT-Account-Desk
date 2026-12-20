@@ -2,10 +2,10 @@ import {invoke} from '@tauri-apps/api/core';
 import {useEffect,useRef,useState} from 'react';
 import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox} from 'lucide-react';
 import {plans,formatDate,type SpaceEvent,type Account,type Machine,type DeviceState,type Unlocked} from './domain';
-import {Button,Modal,FingerprintPill} from './ui';
+import {Button,Modal} from './ui';
 import {MemberPass} from './member-pass';
 import {badgeNo} from './grades';
-import {OWNER_COLOR_PALETTE,IDLE_OWNER,defaultOwnerColor,hexToRgb,normalizeOwnerColor,rgbToHex,readOwnerColors} from './owner-colors';
+import {teamNumberStyle,OWNER_COLOR_PALETTE,IDLE_OWNER,defaultOwnerColor,hexToRgb,normalizeOwnerColor,rgbToHex,readOwnerColors} from './owner-colors';
 import './team-desk.css';
 import './device-desk.css';
 
@@ -35,7 +35,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       const reply=await invoke<Reply>('device_action',{generation,action});
       if(epoch.current!==generation)return;
       setError('');
-      refresh();
+      await refresh();
       const previous=book?.devices;
       const linked=action.op==='resolve' && previous?.accounts[action.decision.account]?.candidate &&
         action.decision.manager!==previous.device;
@@ -78,7 +78,7 @@ function Scope(){
   </aside>
 }
 
-type Sync=ReturnType<typeof useDeviceSync>;
+export type Sync=ReturnType<typeof useDeviceSync>;
 const grade=(d:Machine)=>d.primary?8:d.end?6:7;
 const rank=(d:Machine)=>d.primary?'K8 主设备':d.end?'K6 临时设备':'K7 辅助设备';
 const localDate=(seconds:number)=>{
@@ -146,7 +146,14 @@ type Group={email:string;rows:Account[]};
 type Relation='all'|'origin'|'manager'|'used';
 const teamOrder=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
 const keyOf=(a:Account)=>a.email.trim().toLowerCase();
-const labels:Record<string,string>={publish:'首次带入',request:'发起认领',approve:'通过申请',reject:'驳回申请',cancel:'撤回申请',claim:'完成认领',link:'合并同步，保留原管理设备',merge:'合并旧版重复账号',transfer:'移交管理',return:'离开团队，管理权交回',email:'更新了登录邮箱',number:'修改了团队编号',use:'最近一次已归属请求',quota:'核验了本机额度',join:'加入团队'};
+export const labels:Record<string,string>={publish:'首次带入',request:'发起认领',approve:'通过申请',reject:'驳回申请',cancel:'撤回申请',claim:'完成认领',link:'合并同步，保留原管理设备',merge:'合并旧版重复账号',transfer:'移交管理',return:'离开团队，管理权交回',email:'更新了登录邮箱',number:'修改了团队编号',use:'最近一次已归属请求',quota:'核验了本机额度',join:'加入团队'};
+export function spaceEvents(space:DeviceState,a:Account){
+  const r=space.accounts[a.id];
+  const items:SpaceEvent[]=[...r.claim?.history??[]];
+  for(const [actor,at] of Object.entries(r.activity??{}))items.push({actor,at,kind:'use'});
+  if(r.reading)items.push({actor:r.reading.device,at:r.reading.at,kind:'quota'});
+  return items;
+}
 function shortDate(at:number){
   const date=formatDate(at,true);
   return date.startsWith(formatDate(Date.now()/1000))?'今天 '+date.slice(-5):date;
@@ -354,18 +361,12 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     choose('accounts');
     setReview(email);
   }
-  const events=(a:Account)=>{
-    const r=space.accounts[a.id];
-    const items:SpaceEvent[]=[...r.claim?.history??[]];
-    for(const [actor,at] of Object.entries(r.activity??{}))items.push({actor,at,kind:'use'});
-    if(r.reading)items.push({actor:r.reading.device,at:r.reading.at,kind:'quota'});
-    return items;
-  };
+  const events=(a:Account)=>spaceEvents(space,a);
   function row(a:Account){
     const r=space.accounts[a.id];
     const status=groups.get(keyOf(a))!.rows.length>1?'旧版重复':r.localClaim?'本机待处理':r.claim?.pending.length?'待认领':'';
     const last=events(a).reduce<SpaceEvent|undefined>((prev,e)=>!prev||e.at>=prev.at?e:prev,undefined);
-    const identity=<span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>{a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span>{a.tags.length>0&&<span className="wb-note wb-tags" title={a.tags.join('、')}>标签：{a.tags.join('、')}</span>}{a.notes.trim()&&<span className="wb-note" title={a.notes}>备注：{a.notes}</span>}</span>;
+    const identity=<span className="wb-copy"><b>{a.email}</b><small>{a.number}</small></span>;
     const active=accountId===a.id;
     return <div key={a.id} ref={active?opened:undefined} className="wb-record">
       <div className="wb-item"><button type="button" className="wb-target wb-columns" aria-expanded={active} onClick={()=>focus(active?'':a.id)}>
@@ -452,7 +453,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
           </button>
           <button type="button" className="wb-machine" aria-pressed={idleView} onClick={()=>inspect(IDLE_OWNER)}>
             <span className="wb-symbol"><Inbox size={18}/></span>
-            <span className="wb-copy"><b>空闲归属</b><small>{idleGroups} 个账号 · 不属于任何设备</small></span>
+            <span className="wb-copy"><b>空闲归属</b><small>{idleGroups} 个账号</small></span>
           </button>
           {machines.map(d=><button className="wb-machine" key={d.id} type="button" aria-pressed={d.id===device?.id} title={d.name} onClick={()=>inspect(d.id)}>
             {deviceIcon(d)}
@@ -505,7 +506,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
               disabled={!!candidate||sync.busy||!a.editVersion||!!conflict} checked={!!selection[a.id]} onChange={e=>{
                 const next={...selection};if(e.target.checked)next[a.id]=a.editVersion!;else delete next[a.id];select(next);
               }}/>
-            <span className="wb-copy"><b>{a.email}</b><span className="wb-id-line"><small>个人编号 {a.number}</small>{a.fingerprint&&<FingerprintPill fingerprint={a.fingerprint}/>}</span>{a.tags.length>0&&<span className="wb-note wb-tags" title={a.tags.join('、')}>标签：{a.tags.join('、')}</span>}{a.notes.trim()&&<span className="wb-note" title={a.notes}>备注：{a.notes}</span>}</span>
+            <span className="wb-copy"><b>{a.email}</b><small>个人编号 {a.number}</small></span>
             <div className="wb-sync-actions">
               {conflict?<>
                 <span className="wb-status attention">编号 {a.number} 已被团队 {conflict.email} 占用</span>
@@ -583,29 +584,27 @@ function RgbInputs({color,onChange,disabled}:{color:string;onChange:(color:strin
   </span>;
 }
 
-function DeviceColorField({color,overridden,disabled,onChange,onReset}:{color:string;overridden:boolean;disabled?:boolean;onChange:(color:string)=>void;onReset:()=>void}){
-  const rgb=hexToRgb(color)??{r:0,g:0,b:0};
+function DeviceColorField({name,color,overridden,disabled,onChange,onReset}:{name:string;color:string;overridden:boolean;disabled?:boolean;onChange:(color:string)=>void;onReset:()=>void}){
   const current=color.toLowerCase();
   return <fieldset className="wb-color-field" disabled={disabled}>
-    <legend>团队颜色</legend>
-    <p className="wb-color-hint">{disabled?'当前同步服务不支持团队颜色同步，请先升级服务端。':'用于在账号列表中区分本机当前管理/认领的账号；颜色会同步到团队设备。'}</p>
+    <legend>团队编号颜色</legend>
     <div className="wb-color-preview">
-      <span className="wb-color-preview-dot" style={{background:current}} aria-hidden="true"/>
-      <b>{current.toUpperCase()}</b>
-      <small>RGB({rgb.r}, {rgb.g}, {rgb.b})</small>
+      <span className="account-number team-number" style={teamNumberStyle(current)}>{name.trim()||'本机'} 001</span>
+      <span>{overridden?'自定义':'自动配色'} · {current.toUpperCase()}</span>
     </div>
+    <p className="wb-color-hint">{disabled?'当前同步服务不支持团队颜色同步。':'用于本机管理的团队账号。保存资料后，其他设备也会看到这个颜色。'}</p>
     <div className="wb-color-swatches" role="group" aria-label="预设颜色">
       {OWNER_COLOR_PALETTE.map(option=><button key={option} type="button" className="wb-color-swatch" disabled={disabled}
         style={{background:option}} aria-label={`预设颜色 ${option}`} aria-pressed={current===option}
-        title={option} onClick={()=>onChange(option)}/>)}
+        title={option} onClick={()=>onChange(option)}>{current===option&&<Check size={16} strokeWidth={3}/>}</button>)}
     </div>
     <div className="wb-color-controls">
-      <label className="wb-color-picker-label">调色盘
+      <label className="wb-color-picker-label">自定义
         <input type="color" aria-label="调色盘" value={current} disabled={disabled} onChange={event=>onChange(event.target.value)}/>
       </label>
       <RgbInputs color={current} onChange={onChange} disabled={disabled}/>
+      <button type="button" className="wb-color-reset" disabled={disabled||!overridden} onClick={onReset}>恢复自动颜色</button>
     </div>
-    {overridden&&!disabled&&<button type="button" className="wb-color-reset" onClick={onReset}>恢复自动颜色</button>}
   </fieldset>;
 }
 
@@ -746,7 +745,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
         }}>
           <div className="k-line"><b>{rank(local)}</b><span>№ {badgeNo(local.badge)}</span></div>
           {nameField}
-          <DeviceColorField color={localColor} overridden={normalizeOwnerColor(profileColor)!==null} disabled={!space.deviceColor}
+          <DeviceColorField name={name} color={localColor} overridden={normalizeOwnerColor(profileColor)!==null} disabled={!space.deviceColor}
             onChange={color=>setProfileColor(color)} onReset={()=>setProfileColor(null)}/>
           <p>{local.primary?'可直接修改所有团队账号的编号或从团队移除，无需先接管。可审批认领、配对和移除设备、管理权限与合同。':local.end?'合同至 '+formatDate(local.end,true)+'，可使用团队账号、查看工牌及申请认领。':'可使用团队账号、查看工牌、审批认领。仅可改号或移除本机管理的团队账号。'}</p>
           <div className="wb-actions"><Button onClick={close}>取消</Button>

@@ -1,380 +1,44 @@
-/* Owner-grouped accounts: first by claiming/managing device, then by plan kind.
-   The owner color is a local visual cue; borders and headers share it. */
-
-.account-owner-heading th {
-  height: auto;
-  padding: 0;
-  background: color-mix(in srgb, var(--owner-color, var(--accent)) 8%, var(--paper));
-  border-top: 1px solid color-mix(in srgb, var(--owner-color, var(--accent)) 38%, var(--line));
-  border-bottom: 1px solid color-mix(in srgb, var(--owner-color, var(--accent)) 28%, var(--line));
+/* The preview and account number use exactly the same swatch. */
+:is(.table-id,.label-popover,.wb-color-preview,.report-row) .account-number.team-number {
+  --number-ink:color-mix(in srgb,var(--number-color) var(--number-light),#091324);
+  color:var(--number-ink);
+  background:color-mix(in srgb,var(--number-color) 15%,var(--paper));
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--number-color) 31%,transparent);
 }
-.account-owner-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 4px 12px 4px 10px;
+:root[data-theme=night] :is(.table-id,.label-popover,.wb-color-preview,.report-row) .account-number.team-number {
+  --number-ink:color-mix(in srgb,var(--number-color) var(--number-dark),#f4f8ff);
+  color:var(--number-ink);
+  background:color-mix(in srgb,var(--number-color) 24%,var(--paper));
 }
-.account-owner-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 32px;
-  padding: 3px 4px;
-  border: 0;
-  border-radius: 7px;
-  background: none;
-  color: var(--ink);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.account-owner-toggle:hover {
-  background: color-mix(in srgb, var(--owner-color, var(--accent)) 10%, transparent);
-}
-.account-owner-toggle:focus-visible {
-  outline: 2px solid var(--owner-color, var(--accent));
-  outline-offset: -2px;
-}
-.account-owner-toggle strong {
-  font-size: 13px;
-  font-weight: 680;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.account-owner-toggle small {
-  color: var(--muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-.account-owner-toggle .account-plan-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 11px;
-}
-.account-owner-toggle[aria-expanded="false"] .account-plan-action svg {
-  transform: rotate(-90deg);
-}
-.owner-color-dot {
-  flex: 0 0 auto;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, #000 16%, transparent),
-    0 0 0 2px color-mix(in srgb, var(--owner-color, var(--accent)) 22%, transparent);
-}
-
-/* Table view: colored owner headers and a matching left marker on every row. */
-[data-page="accounts"] .table-scroller:not([data-cards="true"]) tbody.account-owner-body tr[data-row] > td:first-child {
-  box-shadow: inset 4px 0 0 var(--owner-color);
-}
-.account-subplan-heading th {
-  padding: 0;
-  background: color-mix(in srgb, var(--owner-color, var(--line)) 4%, var(--panel, #f7f8fa));
-}
-.account-subplan-heading .account-plan-toggle {
-  min-height: 30px;
-  padding: 3px 15px 3px 24px;
-}
-.account-subplan-heading .pill {
-  padding: 3px 6px;
-  font-size: 10px;
-}
-[data-page="accounts"] .table-scroller:not([data-cards="true"]) tbody.account-owner-body + tbody.account-owner-body .account-owner-heading th {
-  border-top: 6px solid var(--paper);
-}
-
-/* Card view: each owner becomes a full-width section containing plan subgroups. */
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body {
-  flex: 1 1 100%;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 275px), 1fr));
-  gap: 9px 12px;
-  align-items: start;
-  margin: 0;
-  padding: 9px 11px 12px;
-  border: 1px solid color-mix(in srgb, var(--owner-color) 42%, var(--line));
-  border-left: 4px solid var(--owner-color);
-  border-radius: 13px;
-  background: color-mix(in srgb, var(--owner-color) 4%, var(--paper));
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body > tr.account-owner-heading,
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body > tr.account-subplan-heading {
-  grid-column: 1 / -1;
-  grid-row: auto;
-  display: block;
-  width: 100%;
-  margin: 0;
-  border: 0;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body > tr.account-owner-heading > th,
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body > tr.account-subplan-heading > th {
-  display: block;
-  width: 100%;
-  height: auto;
-  background: transparent;
-  border: 0;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body > tr.account-subplan-heading > th {
-  border-bottom: 1px solid var(--edge);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body .account-owner-bar {
-  padding: 2px 2px 0;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body .account-subplan-heading .account-plan-toggle {
-  display: flex;
-  min-height: 30px;
-  padding: 4px 2px;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body .account-plan-action {
-  margin-left: auto;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] {
-  grid-column: auto;
-  grid-row: auto;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-template-rows: auto;
-  align-items: stretch;
-  align-content: start;
-  gap: 7px 10px;
-  padding: 12px;
-  border: 1px solid color-mix(in srgb, var(--owner-color) 42%, var(--line));
-  border-left: 4px solid var(--owner-color);
-  border-radius: 11px;
-  background: linear-gradient(115deg, var(--paper), color-mix(in srgb, var(--owner-color) 5%, var(--panel, #f7f8fa)));
-  box-shadow: 0 5px 16px -11px color-mix(in srgb, var(--owner-color) 55%, transparent);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row]:hover {
-  border-color: color-mix(in srgb, var(--owner-color) 72%, var(--line));
-  box-shadow: 0 8px 18px -10px color-mix(in srgb, var(--owner-color) 55%, transparent);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row].drop-before {
-  box-shadow: inset 0 4px 0 var(--accent);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row].drop-after {
-  box-shadow: inset 0 -4px 0 var(--accent);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row].dragging-row {
-  opacity: 0.58;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row].selected-row {
-  background: color-mix(in srgb, var(--owner-color) 12%, var(--paper));
-  outline-color: var(--owner-color);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row]:has(.local-login-badge) {
-  border-color: color-mix(in srgb, var(--login-edge, #79c8af) 60%, var(--line));
-  border-left-color: var(--owner-color);
-  background: linear-gradient(105deg, var(--login-fill, #e0f6ee), color-mix(in srgb, var(--owner-color) 5%, var(--paper)));
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .identity-col {
-  grid-column: 1 / -1;
-  grid-row: 1;
-  max-width: none;
-  padding: 0 18px 8px 0;
-  border-bottom: 1px dashed var(--edge);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .check-col {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  left: auto;
-  transform: none;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] td:nth-child(3),
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] td:nth-child(4),
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] td:nth-child(5),
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] td:nth-child(6) {
-  grid-area: auto;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .quota-column {
-  grid-column: 1 / -1;
-  grid-row: auto;
-  padding: 6px 29px 0 0;
-  border: 0;
-  border-top: 1px solid var(--edge);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .detail-col {
-  position: absolute;
-  right: 7px;
-  bottom: 7px;
-  grid-area: auto;
-}
-
-/* Local device profile color editor (同步管理 → 本机资料). */
 .wb-color-field {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-  margin: 0;
-  padding: 10px 12px 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--panel, var(--paper));
+  display:grid;gap:12px;min-width:0;margin:0;padding:12px 15px 15px;
+  border:1px solid var(--edge);border-radius:13px;background:var(--paper);
 }
-.wb-color-field legend {
-  padding: 0 4px;
-  color: var(--ink);
-  font-size: 12px;
-  font-weight: 650;
-}
-.wb-form .wb-color-field p.wb-color-hint {
-  margin: 0;
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.55;
-}
+.wb-color-field legend {padding:0 5px;color:var(--ink);font-size:13px;font-weight:650;}
 .wb-color-preview {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 12px;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  padding:13px;border-radius:9px;background:var(--subtle);color:var(--muted);font-size:11px;
 }
-.wb-color-preview-dot {
-  flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, #000 16%, transparent);
-}
-.wb-color-preview b {
-  font-family: var(--mono, monospace);
-  font-size: 11px;
-  letter-spacing: 0.03em;
-}
-.wb-color-preview small {
-  color: var(--muted);
-  font-size: 11px;
-}
-.wb-color-swatches {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
+.wb-color-preview .team-number {padding:5px 9px;border-radius:6px;font-size:13px;font-weight:650;overflow-wrap:anywhere;}
+.wb-form .wb-color-field p.wb-color-hint {margin:0;color:var(--muted);font-size:12px;line-height:1.5;}
+.wb-color-swatches {display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:7px;}
 .wb-color-swatch {
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: 1px solid color-mix(in srgb, #000 18%, transparent);
-  border-radius: 50%;
-  cursor: pointer;
+  display:grid;place-items:center;min-height:30px;width:100%;padding:0;border:0;border-radius:8px;
+  box-shadow:inset 0 0 0 1px #00193417;color:white;cursor:pointer;transition:transform .15s;
 }
-.wb-color-swatch[aria-pressed="true"] {
-  box-shadow: 0 0 0 2px var(--paper), 0 0 0 4px var(--accent);
+.wb-color-swatch:enabled:hover {transform:translateY(-2px);}
+.wb-color-swatch[aria-pressed=true] {box-shadow:0 0 0 2px var(--paper),0 0 0 4px var(--ink);}
+.wb-color-swatch:focus-visible,.wb-color-reset:focus-visible {outline:2px solid var(--accent);outline-offset:3px;}
+.wb-color-controls,.wb-rgb-fields,.wb-form .wb-color-picker-label,.wb-form .wb-rgb-fields label {
+  display:flex;align-items:center;flex-wrap:wrap;gap:6px;color:var(--muted);font-size:11px;
 }
-.wb-color-swatch:focus-visible,
-.wb-color-reset:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+.wb-color-controls {gap:12px;padding-top:12px;border-top:1px solid var(--edge);}
+.wb-form .wb-color-picker-label {cursor:pointer;}
+.wb-form .wb-color-picker-label input[type=color],.wb-form .wb-rgb-fields input {
+  width:48px;min-width:0;height:30px;padding:3px;border:1px solid var(--line);border-radius:6px;
+  background:var(--paper);color:var(--ink);font:12px var(--mono,monospace);
 }
-.wb-color-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-.wb-form .wb-color-picker-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--muted);
-  font-size: 12px;
-  cursor: pointer;
-}
-.wb-form .wb-color-picker-label input[type="color"] {
-  width: 32px;
-  height: 26px;
-  padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: none;
-  cursor: pointer;
-}
-.wb-rgb-fields {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.wb-form .wb-rgb-fields label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--muted);
-  font-size: 11px;
-}
-.wb-form .wb-rgb-fields input {
-  width: 56px;
-  min-height: 28px;
-  padding: 2px 5px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--paper);
-  color: var(--ink);
-  font-size: 12px;
-}
-.wb-color-reset {
-  justify-self: start;
-  padding: 4px 10px;
-  border: 1px solid var(--line);
-  border-radius: 99px;
-  background: var(--paper);
-  color: var(--muted);
-  font-size: 11px;
-  cursor: pointer;
-}
-.wb-color-reset:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-/* Owner group drag handles and drop markers. */
-.owner-drag-grip {
-  display: inline-grid;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 24px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: none;
-  color: var(--muted);
-  cursor: grab;
-  touch-action: none;
-}
-.owner-drag-grip:hover {
-  border-color: var(--line);
-  background: var(--subtle);
-  color: var(--ink);
-}
-.owner-drag-grip:active {
-  cursor: grabbing;
-}
-.owner-drag-grip:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.account-owner-body.owner-dragging {
-  opacity: 0.55;
-}
-.account-owner-body.owner-drop-before .account-owner-heading th {
-  box-shadow: inset 0 4px 0 var(--accent);
-}
-.account-owner-body.owner-drop-after .account-owner-heading th {
-  box-shadow: inset 0 -4px 0 var(--accent);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body.owner-drop-before {
-  box-shadow: inset 0 4px 0 var(--accent);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body.owner-drop-after {
-  box-shadow: inset 0 -4px 0 var(--accent);
-}
+.wb-form .wb-color-picker-label input[type=color] {width:33px;cursor:pointer;}
+.wb-color-reset {padding:3px 0;margin-left:auto;border:0;background:transparent;color:var(--accent);font-size:12px;}
+.wb-color-reset:disabled {color:var(--muted);opacity:.65;}
+@media(max-width:600px){.wb-color-swatches {grid-template-columns:repeat(5,1fr);}}

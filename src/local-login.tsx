@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { CircleAlert, LoaderCircle, Monitor } from 'lucide-react';
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { isManuallyUnavailable, type Account, type Unlocked } from './domain';
+import { createContext, useEffect, useRef, useState } from 'react';
+import { isManuallyUnavailable, type Account, type Unlocked, type DeviceState } from './domain';
 
 type Identity = {teamNumber?:number|null; teamChecked?: boolean; teamError?: string | null; email: string; userId: string | null; quotaError?: string | null; verifiedAccount: string | null; };
 const issues = {reauth:'需重新授权', signedOut:'未登录 ChatGPT', temporary:'刷新暂不可用', quotaDenied:'额度被拒绝',
@@ -9,6 +9,31 @@ const issues = {reauth:'需重新授权', signedOut:'未登录 ChatGPT', tempora
 type Issue = {status: keyof typeof issues; message: string};
 type Login = Identity | Issue | 'idle' | 'signed-out' | 'unavailable' | 'changed';
 export const LocalAccount = createContext<string | undefined>(undefined);
+
+export type LoginMark = {label:string; title:string; color?:string};
+export function loginMarks(space:DeviceState|null|undefined, localId:string|undefined, now:number, color:(id:string)=>string) {
+  const marks=new Map<string,LoginMark>();
+  if(localId)marks.set(localId,{label:'本机登录',title:'本机登录'});
+  if(!space?.enabled||space.suspended)return marks;
+  const users=new Map<string,{name:string;title:string;color:string}[]>();
+  // Stable order on every client, even when a single account is open on several devices.
+  for(const device of [...space.devices].sort((a,b)=>a.badge-b.badge||a.id.localeCompare(b.id))){
+    const local=device.id===space.device;
+    const login=device.login;
+    const id=local?localId:login?.account;
+    if(!id||device.suspended||(device.end&&device.end<=now))continue;
+    if(!local&&(!login||!space.accounts[id]||now-login.at>=120||now-device.seen>=120))continue;
+    const list=users.get(id)??[];
+    list.push({name:local?'本机':device.name,title:device.name+(local?'（本机）':''),color:color(device.id)});
+    users.set(id,list);
+  }
+  for(const [id,list] of users){
+    const first=list[0];
+    marks.set(id,{color:first.color,label:first.name+'登录'+(list.length>1?' +'+(list.length-1):''),
+      title:'正在使用 · '+list.map(u=>u.title).join('、')});
+  }
+  return marks;
+}
 
 function matchAccount(accounts: Account[], identity: Identity) {
   const email = identity.email.toLowerCase();
@@ -110,10 +135,4 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
     本机 Codex <span>{label}</span>
   </button>;
   return {accountId: localVerified && account ? account.id : undefined, status, checking, refresh: (id:string) => refresh.current(id), markSwitched: () => setSwitched(true)};
-}
-
-export function LocalLoginBadge({account}: {account: Account}) {
-  return useContext(LocalAccount) === account.id
-    ? <span className="local-login-badge" title="上次核验时额度可读。旧会话是否能恢复仍需在 Codex 中确认。">本机登录</span>
-    : null;
 }

@@ -1,5 +1,19 @@
-// Local owner colors distinguish accounts claimed/managed by different devices.
-// They are a presentation preference stored on this machine, not team data.
+import type { CSSProperties } from 'react';
+
+// A device supplies its synced color. Older servers may still use the local map.
+export function teamNumberStyle(value?:string): CSSProperties | undefined {
+  const color=normalizeOwnerColor(value);
+  if(!color)return;
+  const {r,g,b}=hexToRgb(color)!;
+  // Keep contrast for very light swatches in daylight and dark ones at night.
+  const brightness=(r*0.2126+g*0.7152+b*0.0722)/255;
+  return {
+    '--number-color':color,
+    '--number-light':Math.round(88-brightness*52)+'%',
+    '--number-dark':Math.round(46+brightness*36)+'%',
+  } as CSSProperties;
+}
+
 export const OWNER_COLOR_PALETTE = [
   '#2563eb',
   '#7c3aed',

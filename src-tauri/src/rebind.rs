@@ -670,6 +670,13 @@ pub fn record_rebind(
     validate_change(vault, &state.path, id, &edit_version, &email)?;
     let mut book = vault.book.clone();
     update_book(&mut book, id, email)?;
+    book.log_change(
+        vault,
+        &state.path,
+        id,
+        &[crate::account_activity::Kind::Email],
+        crate::model::now(),
+    );
     vault.commit(&state.path, book)?;
     vault.activity();
     state.cancel_active_login(Some(&[id]));

@@ -214,6 +214,13 @@ pub async fn disconnect_codex(
     let mut book = vault.book.clone();
     let row = get_account_mut(&mut book.accounts, id)?;
     if finish(row, intent) {
+        book.log_change(
+            vault,
+            &state.path,
+            id,
+            &[crate::account_activity::Kind::Disconnect],
+            crate::model::now(),
+        );
         vault.commit(&state.path, book)?;
         let _ = app.emit("personal-changed", ());
     } else if row.link.is_some() {

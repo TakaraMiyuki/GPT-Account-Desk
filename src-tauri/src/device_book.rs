@@ -1,5 +1,6 @@
 //! A personal book is enrolled explicitly. Neither this file nor its pairing
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
+use crate::account_activity::{combine, Event};
 use crate::{
     model::{now, Account, AccountInfo},
     quota::Quota,
@@ -53,6 +54,8 @@ impl Reading {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Portable {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<Event>,
     info: AccountInfo,
     password: Secret,
     totp: Secret,
@@ -99,6 +102,7 @@ impl Portable {
             totp: a.totp.clone(),
             origin: old.map_or(device, |r| r.origin),
             reading,
+            events: old.map(|r| r.events.clone()).unwrap_or_default(),
             activity: old.map(|r| r.activity.clone()).unwrap_or_default(),
         }
     }
@@ -111,6 +115,7 @@ impl Portable {
             totp: self.totp.clone(),
             link: None,
             archived_at: None,
+            archive_reason: None,
             owner: None,
             desktop: None,
             desktop_windows: vec![],
@@ -133,6 +138,22 @@ impl Portable {
             && serde_json::to_value(&mine).ok() == serde_json::to_value(&theirs).ok()
     }
 }
+// Ephemeral login travels inside the existing per-device encrypted envelope.
+// Keep usage fields at the top level so old readers still see the same badge.
+#[derive(Serialize, Deserialize, PartialEq, Default)]
+struct DeviceReport {
+    #[serde(flatten)]
+    usage: Option<crate::usage::BadgeUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    login: Option<DesktopLogin>,
+}
+#[derive(Serialize, Deserialize, PartialEq)]
+struct DesktopLogin {
+    wire: Uuid,
+    group: String,
+    at: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Machine {
     id: Uuid,
@@ -320,7 +341,7 @@ impl Local {
     fn on_wire(&self, items: &Rows) -> Result<Rows> {
         remap(items.clone(), &self.wire)
     }
-    fn performance(&self, d: &Machine) -> Option<crate::usage::BadgeUsage> {
+    fn performance(&self, d: &Machine) -> Option<DeviceReport> {
         let data = open(
             &self.key,
             &format!("pass/1/{}/{}", self.book, d.id),
@@ -328,6 +349,58 @@ impl Local {
         )
         .ok()?;
         serde_json::from_slice(&data).ok()
+    }
+    fn publish_login(&self, account: &Account) -> Option<DesktopLogin> {
+        let id = account.info.id;
+        let row = self.base.get(&id)?;
+        let desktop = account.desktop.as_ref()?;
+        if !self.shared(&id)
+            || self.held.contains(&id)
+            || self.leave_requested
+            || account.is_manually_unavailable()
+            || account.pending_disconnect().is_some()
+            || !row.info.email.eq_ignore_ascii_case(&account.info.email)
+            || desktop.identity_unverified
+            || desktop.user_id.is_none()
+            || desktop.online_verified_at.is_none()
+            || !desktop
+                .email
+                .as_ref()?
+                .eq_ignore_ascii_case(&account.info.email)
+            || !matches!(desktop.state, crate::model::ConnectionState::Connected)
+        {
+            return None;
+        }
+        Some(DesktopLogin {
+            wire: *self.wire.get(&id).unwrap_or(&id),
+            group: self.group(row),
+            at: now(),
+        })
+    }
+    fn login_view(&self, device: &Machine, login: &DesktopLogin) -> Option<Value> {
+        let time = now();
+        if device.id == self.device
+            || device.suspended
+            || device.end.is_some_and(|end| end <= time)
+            || login.at > time + 30
+            || time.saturating_sub(login.at) >= 120
+            || time.saturating_sub(device.seen) >= 120
+        {
+            return None;
+        }
+        let id = self
+            .wire
+            .iter()
+            .find_map(|(id, wire)| (*wire == login.wire).then_some(*id))
+            .unwrap_or(login.wire);
+        if !self.shared(&id)
+            || self.held.contains(&id)
+            || self.wire.get(&id).unwrap_or(&id) != &login.wire
+            || self.group(self.base.get(&id)?) != login.group
+        {
+            return None;
+        }
+        Some(json!({"account":id,"at":login.at}))
     }
     fn view(&self) -> Value {
         if self.parked.is_some() {
@@ -339,7 +412,12 @@ impl Local {
             .iter()
             .map(|d| {
                 let mut view = json!(d);
-                view["performance"] = json!(self.performance(d));
+                let report = self.performance(d).unwrap_or_default();
+                view["login"] = json!(report
+                    .login
+                    .as_ref()
+                    .and_then(|login| self.login_view(d, login)));
+                view["performance"] = json!(report.usage);
                 view
             })
             .collect();
@@ -453,7 +531,10 @@ fn load(vault: &Vault, path: &Path) -> Result<Option<Local>> {
     }
     let mut state: Local = key.read(&file).ok_or(BAD)?;
     if let Some((hash, next)) = state.journal.take() {
-        if hash == digest(&vault.book.accounts)? {
+        // Personal renumbers can change history without changing any shared account.
+        if hash == digest(&vault.book.accounts)?
+            || hash == digest(&(&vault.book.accounts, &vault.book.history))?
+        {
             state = *next;
         }
     }
@@ -463,6 +544,62 @@ fn load(vault: &Vault, path: &Path) -> Result<Option<Local>> {
 fn store(vault: &Vault, path: &Path, local: &Local) -> Result<()> {
     let (key, file) = vault.device_store(path)?;
     key.write(&file, local)
+}
+pub fn event_actors(v: &Vault, path: &Path) -> impl Fn(Uuid) -> Option<Uuid> {
+    let local = load(v, path).ok().flatten();
+    move |id| {
+        local
+            .as_ref()
+            .filter(|s| s.shared(&id) && !s.held.contains(&id) && s.parked.is_none())
+            .map(|s| s.device)
+    }
+}
+pub fn team_events(v: &Vault, path: &Path, id: Uuid) -> Result<Vec<Event>> {
+    Ok(load(v, path)?
+        .filter(|s| s.shared(&id) && s.parked.is_none() && !s.held.contains(&id))
+        .and_then(|mut s| s.base.remove(&id))
+        .map(|r| r.events)
+        .unwrap_or_default())
+}
+pub fn save_personal(
+    v: &mut Vault,
+    path: &Path,
+    id: Uuid,
+    previous: Option<&str>,
+    number: &str,
+    book: crate::model::Book,
+) -> Result<()> {
+    let mut s = load(v, path)?.ok_or(CHANGED)?;
+    if !s.shared(&id) || s.held.contains(&id) || s.parked.is_some() {
+        return Err(CHANGED.into());
+    }
+    let number = number.trim();
+    if number.is_empty() || number.chars().count() > 32 || number.chars().any(char::is_control) {
+        return Err("个人编号需为 1 到 32 个字符。".into());
+    }
+    remember_local(&mut s, &book.accounts);
+    let owned = s.owned.as_mut().ok_or(CHANGED)?;
+    if previous.is_none() || owned.get(&id).map(String::as_str) != previous {
+        return Err("个人编号已变化，请重新打开编辑页。".into());
+    }
+    if owned
+        .iter()
+        .any(|(key, n)| *key != id && n.trim().to_lowercase() == number.to_lowercase())
+    {
+        return Err("个人编号已被占用。".into());
+    }
+    owned.insert(id, number.into());
+    if let Some(saved) = s.saved.get_mut(&id) {
+        saved.info.number = number.into();
+    }
+    let mut prev = load(v, path)?.ok_or(CHANGED)?;
+    prev.journal = Some((
+        digest(&(&book.accounts, &book.history))?,
+        Box::new(s.clone()),
+    ));
+    store(v, path, &prev)?;
+    v.commit(path, book)?;
+    store(v, path, &s)
 }
 pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
     let entry = &devices["accounts"][account.info.id.to_string()];
@@ -829,6 +966,8 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
         }
         row.origin = other.origin;
         row.activity = other.activity.clone();
+        row.events = other.events.clone();
+        combine(&mut row.events, mine.events.iter().cloned(), 64);
         row.reading = [mine, other]
             .iter()
             .filter(|r| r.info.email.eq_ignore_ascii_case(&row.info.email))
@@ -989,6 +1128,7 @@ fn resolve_rows(
         if r.reading.as_ref().map(|r| r.at) > selected.reading.as_ref().map(|r| r.at) {
             selected.reading = r.reading;
         }
+        combine(&mut selected.events, r.events, 64);
         for (dev, t) in r.activity {
             let v = selected.activity.entry(dev).or_default();
             *v = (*v).max(t);
@@ -1626,21 +1766,33 @@ async fn sync_inner(
             .lock()
             .ok()
             .and_then(|c| c.as_ref()?.ledger(g));
-        if let Some(ledger) = ledger {
-            let stats = ledger.badge_usage(chrono::Local::now());
-            let last = s
-                .devices
-                .iter()
-                .find(|d| d.id == s.device)
-                .and_then(|d| s.performance(d));
-            if last.as_ref() != Some(&stats) {
-                let aad = format!("pass/1/{}/{}", s.book, s.device);
-                pull["performance"] = json!(seal(
-                    &s.key,
-                    &aad,
-                    &serde_json::to_vec(&stats).map_err(|_| BAD)?
-                )?);
+        let last = s
+            .devices
+            .iter()
+            .find(|d| d.id == s.device)
+            .and_then(|d| s.performance(d))
+            .unwrap_or_default();
+        let login = {
+            let mut inner = state.guard()?;
+            if inner.generation != g {
+                return Err(LOCKED.into());
             }
+            let id = inner.verified_desktop.as_ref().and_then(|v| v.account(g));
+            let vault = inner.vault()?;
+            id.and_then(|id| crate::get_account(&vault.book.accounts, id).ok())
+                .and_then(|row| s.publish_login(row))
+        };
+        let usage = ledger
+            .map(|l| l.badge_usage(chrono::Local::now()))
+            .or_else(|| last.usage.clone());
+        let report = DeviceReport { usage, login };
+        if report != last {
+            let aad = format!("pass/1/{}/{}", s.book, s.device);
+            pull["performance"] = json!(seal(
+                &s.key,
+                &aad,
+                &serde_json::to_vec(&report).map_err(|_| BAD)?
+            )?);
         }
     }
     let mut res = request(&s.server, &s.token, pull).await?;
@@ -1778,7 +1930,21 @@ async fn sync_inner(
             }
         }
         Ok((
-            rows(s, &v.book.accounts, selected),
+            {
+                let mut local = rows(s, &v.book.accounts, selected);
+                for (id, row) in &mut local {
+                    if s.shared(id) && !s.held.contains(id) {
+                        if let Some(events) = v.book.history.get(id) {
+                            combine(
+                                &mut row.events,
+                                events.iter().filter(|e| e.actor == Some(s.device)).cloned(),
+                                64,
+                            );
+                        }
+                    }
+                }
+                local
+            },
             v.book
                 .accounts
                 .iter()
@@ -2718,6 +2884,60 @@ mod tests {
     }
 
     #[test]
+    fn desktop_presence_is_short_lived_and_follows_shared_wire_ids() {
+        let mut space = test_local();
+        let dev = Uuid::new_v4();
+        let mut machine: Machine =
+            serde_json::from_value(json!({"id":dev,"name":"mobile","primary":false,"seen":now()}))
+                .unwrap();
+        let a = crate::import::plan("a@example.com----example----", &[], &Default::default())
+            .unwrap()
+            .0
+            .remove(0);
+        let id = a.info.id;
+        let wire = Uuid::new_v4();
+        let row = Portable::local(&a, dev, None);
+        let mut login = DesktopLogin {
+            wire,
+            group: space.group(&row),
+            at: now(),
+        };
+        space.base.insert(id, row);
+        space.wire.insert(id, wire);
+        assert!(space.publish_login(&a).is_none());
+        assert_eq!(
+            space.login_view(&machine, &login).unwrap()["account"],
+            json!(id)
+        );
+        machine.suspended = true;
+        assert!(space.login_view(&machine, &login).is_none());
+        machine.suspended = false;
+        login.at = now() - 121;
+        assert!(space.login_view(&machine, &login).is_none());
+        login.at = now();
+        space.private_collisions.insert(id);
+        assert!(space.login_view(&machine, &login).is_none());
+        space.private_collisions.clear();
+        space.base.get_mut(&id).unwrap().info.email = "other@example.com".into();
+        assert!(space.login_view(&machine, &login).is_none());
+        let usage = crate::usage::BadgeUsage::default();
+        let legacy = serde_json::to_value(&usage).unwrap();
+        let report: DeviceReport = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(report.login.is_none() && report.usage.as_ref() == Some(&usage));
+        let data = serde_json::to_value(DeviceReport {
+            login: Some(login),
+            ..report
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_value::<crate::usage::BadgeUsage>(data.clone()).unwrap(),
+            usage
+        );
+        let decoded: DeviceReport = serde_json::from_value(data).unwrap();
+        assert!(decoded.login.is_some() && decoded.usage.as_ref() == Some(&usage));
+    }
+
+    #[test]
     fn fingerprint_round_trips_in_team_wire_and_keeps_newest_copy() {
         let mut accounts = crate::import::plan(
             "sample@example.com----example----",
@@ -2837,6 +3057,65 @@ mod tests {
             devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
             ["主机", "设备03", "设备01", "设备02"]
         );
+    }
+
+    #[test]
+    fn personal_number_and_editor_history_are_independent_of_team_rows() {
+        use crate::account_activity::Kind;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("book");
+        let mut vault = Vault::new("synthetic-editor-check").unwrap();
+        let mut s = test_local();
+        vault.book.accounts = crate::import::plan(
+            "a@example.com----sample----\nb@example.com----demo----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap()
+        .0;
+        remember_local(&mut s, &vault.book.accounts);
+        let id = vault.book.accounts[0].info.id;
+        let old = vault.book.accounts[0].info.number.clone();
+        let taken = vault.book.accounts[1].info.number.clone();
+        vault.book.accounts[0].info.number = "TEAM-09".into();
+        let row = &vault.book.accounts[0];
+        s.base.insert(id, Portable::local(row, s.device, None));
+        s.saved.insert(id, row.clone());
+        store(&vault, &path, &s).unwrap();
+        let mut book = vault.book.clone();
+        book.tag_presets.push("preset".into());
+        book.log_change(
+            &vault,
+            &path,
+            id,
+            &[Kind::PersonalNumber, Kind::Password, Kind::Fingerprint],
+            12,
+        );
+        assert!(save_personal(&mut vault, &path, id, Some(&old), &taken, book.clone()).is_err());
+        assert!(save_personal(&mut vault, &path, id, Some("stale"), "NEW", book.clone()).is_err());
+        save_personal(&mut vault, &path, id, Some(&old), "NEW", book).unwrap();
+        let reopened = Vault::from_file(&path, "synthetic-editor-check").unwrap();
+        assert_eq!(reopened.book.accounts[0].info.number, "TEAM-09");
+        let local = load(&reopened, &path).unwrap().unwrap();
+        assert_eq!(
+            personal_book(&local, &reopened.book).accounts[0]
+                .info
+                .number,
+            "NEW"
+        );
+        assert_eq!(reopened.book.tag_presets, ["preset"]);
+        let events = &reopened.book.history[&id];
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|event| event.actor
+            == if event.kind == Kind::PersonalNumber {
+                None
+            } else {
+                Some(s.device)
+            }));
+        assert!(!serde_json::to_string(events).unwrap().contains("sample"));
+        let mut copy = events.clone();
+        combine(&mut copy, events.iter().cloned(), 64);
+        assert_eq!(&copy, events);
     }
 
     #[test]

@@ -100,7 +100,7 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
 
   function hold(event: ReactPointerEvent, id: string) {
     if (!enabled || event.button !== 0 || !event.isPrimary || pending.current
-      || (event.target as Element).closest('input, .detail-col')
+      || (event.target as Element).closest('input, .detail-col, .quick-fp')
       || !(event.currentTarget as Element).querySelector('.drag-grip[aria-disabled="false"]')) return;
     const entry: Move = {pointerId: event.pointerId, from: id, x: event.clientX, y: event.clientY, active: false,
       target: null, timer: 0};
