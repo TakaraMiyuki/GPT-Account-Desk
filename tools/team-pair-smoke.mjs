@@ -257,6 +257,8 @@ try{
   await b.locator('.wb-target').filter({hasText:email}).click();
   await click(b,'只看认领与移交');
   await b.getByText(/完成认领/).first().waitFor();
+  assert.equal(await b.locator('.wb-target .fingerprint-indicator,.wb-target .wb-tags,.wb-target .wb-note').count(),0);
+  assert.match(await machine(b,'空闲归属').locator('small').innerText(),/^\d+ 个账号$/);
   await b.screenshot({path:join(dir,'account-history.png')});
   console.log('PASS: duplicate blocked before upload, K7 claims once, first source retained, timeline and per-device IDs');
   const personal=original.accounts.find(r=>r.email==='lumen@example.com');
@@ -301,9 +303,17 @@ try{
   await rename.fill('出差电脑');
   assert(await b.getByRole('button',{name:'保存资料'}).isEnabled());
   console.log('PASS: desktop enforces 12 UTF-8 bytes when creating, pairing and renaming');
-  const swatch=b.locator('.wb-color-swatch[aria-pressed="false"]').first();
+  const swatch=b.locator('.wb-color-swatch[aria-pressed="false"]').nth(2);
+  const colorOf=locator=>locator.evaluate(node=>getComputedStyle(node).getPropertyValue('--number-color').trim());
   const chosen=(await swatch.getAttribute('aria-label')).split(' ').at(-1).toLowerCase();
   await swatch.click();
+  const colorPreview=b.locator('.wb-color-preview .team-number');
+  assert.equal(await colorOf(colorPreview),chosen);
+  assert.equal(await colorPreview.textContent(),'出差电脑 001');
+  await click(b,'恢复自动颜色');
+  assert.notEqual(await colorOf(colorPreview),chosen);
+  await swatch.click();
+  await b.screenshot({path:join(dir,'device-color.png'),animations:'disabled'});
   await click(b,'保存资料');
   await b.locator('.wb-dialog').waitFor({state:'hidden'});
   await b.locator('.wb-fleet').filter({hasText:'出差电脑'}).waitFor();
@@ -322,6 +332,9 @@ try{
   const frozenAccount=(await snap(a)).accounts.find(r=>r.id===imported.id);
   assert.equal(frozenAccount.availability,'frozen');
   assert.equal(frozenAccount.freezeUntil,freezeUntil);
+  const timeline=await invoke(a,'account_history',{id:imported.id,vaultGeneration:av.vaultGeneration});
+  assert(timeline.some(e=>e.kind==='frozen'&&e.actor===bv.devices.device));
+  assert.equal(timeline.filter(e=>e.kind==='unavailable'&&e.actor===bv.devices.device).length,1);
   await invoke(a,'mark_accounts',{ids:[imported.id],availability:'available'});
   await command(a,'sync');
   await command(b,'sync');
@@ -337,6 +350,9 @@ try{
   assert.equal(verified?.verifiedAccount,imported.id);
   assert(verified.teamChecked);
   await command(b,'sync');
+  const activePeer=(await snap(b)).devices.devices.find(d=>d.id===av.devices.device);
+  assert.equal(activePeer.login?.account,imported.id,'verified login is separately reported');
+  await pull(b);
   const updated=(await snap(b)).accounts.find(r=>r.id===imported.id);
   assert.equal(updated.deviceReading?.quota.windows[0].usedPercent,32);
   assert.equal(updated.plan,'team');
@@ -346,7 +362,33 @@ try{
   await nav(b,'账号枢纽');
   await b.getByLabel('账号来源',{exact:true}).selectOption(av.devices.device);
   await b.getByText('atlas@example.com',{exact:true}).first().waitFor();
+  const activeRow=b.locator('tr[data-row="'+imported.id+'"]');
+  await activeRow.locator('.login-chip').waitFor();
+  assert.equal(await activeRow.locator('.account-number + .login-chip').textContent(),activePeer.name+'登录');
+  assert.equal(await activeRow.getAttribute('data-local-login'),null);
+  assert.equal(await activeRow.getAttribute('data-login-color'),await colorOf(activeRow.locator('.login-chip')));
   await b.screenshot({path:join(dir,'hub.png')});
+  await b.setViewportSize({width:840,height:600});
+  for(const mode of ['卡片视图','表格视图']){
+    await click(b,mode);
+    await activeRow.scrollIntoViewIfNeeded();
+    await b.screenshot({path:join(dir,'active-'+mode+'.png'),animations:'disabled'});
+    assert(await activeRow.locator('.login-chip').evaluate(el=>el.scrollWidth<=el.clientWidth),mode+' login label clipped at 840px');
+    assert(await activeRow.locator('.account-labels').evaluate(el=>el.scrollWidth<=el.clientWidth+1),mode+' label overflow');
+  }
+  await click(b,'卡片视图');
+  await b.setViewportSize({width:1320,height:900});
+  await writeFile(localFile,'null');
+  assert.equal(await invoke(a,'local_codex_identity',{force:true}),null);
+  await command(a,'sync');
+  await pull(b);
+  assert(!(await snap(b)).devices.devices.find(d=>d.id===av.devices.device).login);
+  await nav(b,'账号枢纽');
+  await activeRow.waitFor();
+  assert.equal(await activeRow.locator('.login-chip').count(),0);
+  assert((await snap(b)).accounts.find(r=>r.id===imported.id).deviceReading);
+  await writeFile(localFile,JSON.stringify(desktopFixture));
+  console.log('PASS: verified device login after number, sign-out clears it without removing quota');
   await click(b,'同步本地账号');
   await b.locator('.wb-lead').filter({hasText:'同步本地账号'}).waitFor();
   await b.getByRole('heading',{name:'同步管理',exact:true}).waitFor();
@@ -376,9 +418,32 @@ try{
   assert.equal(managed.accounts.find(r=>r.id===first).deleteLocked,true);
   await a.locator('.wb-target').filter({hasText:email}).click();
   await a.screenshot({path:join(dir,'primary-controls.png')});
-  await click(a,'改编号');
-  await a.getByLabel('团队编号').fill('GPT-913');
-  await click(a,'保存编号');
+  await nav(a,'账号枢纽');
+  await a.locator('.detailed-filters summary').click();
+  await click(a,'恢复默认');
+  await a.keyboard.press('Escape');
+  const managedRow=a.locator('tr[data-row="'+first+'"]');
+  assert.equal(await managedRow.locator('.account-number').textContent(),'出差电脑 912');
+  assert.equal(await colorOf(managedRow.locator('.team-number')),chosen);
+  assert(await managedRow.evaluate(el=>{
+    const probe=document.createElement('span');
+    probe.style.color='var(--accent)';
+    el.firstElementChild.append(probe);
+    const match=getComputedStyle(probe).color===getComputedStyle(el).borderLeftColor;
+    probe.remove();
+    return match;
+  }),'device color applies only to number');
+  await managedRow.scrollIntoViewIfNeeded();
+  await a.screenshot({path:join(dir,'team-device-number.png')});
+  await managedRow.locator('.detail-col button').click();
+  await click(a,'编辑账号');
+  const editor=a.getByRole('dialog',{name:'编辑账号'});
+  assert.equal(await editor.locator('.order-strip span').first().textContent(),'出差电脑 912');
+  const field=editor.locator('input').first();
+  assert.equal(await field.inputValue(),managed.devices.accounts[first].personalNumber);
+  await editor.getByLabel('团队编号').fill('GPT-913');
+  await click(editor,'改号');
+  await click(editor,'确认改号');
   await until(async()=> (await snap(a)).accounts.find(r=>r.id===first).number==='GPT-913','K8 directly renumbers K7 account');
   await pull(b);
   const edited=await snap(b);
@@ -389,6 +454,16 @@ try{
   assert.equal(teamRow.claim.history.at(-1).kind,'number');
   assert.equal(teamRow.claim.history.at(-1).actor,av.devices.device);
   assert(!teamRow.claim.history.some(e=>e.kind==='transfer'));
+  await editor.locator('.team-controls input:enabled').waitFor();
+  await a.screenshot({path:join(dir,'team-editor.png')});
+  await field.fill('GPT-915');
+  await click(editor,'保存账号');
+  await editor.waitFor({state:'hidden'});
+  assert.equal((await snap(a)).devices.accounts[first].personalNumber,'GPT-915');
+  assert.equal((await snap(a)).accounts.find(r=>r.id===first).number,'GPT-913');
+  await click(a,'关闭');
+  await desk(a);
+  await a.locator('.wb-target').filter({hasText:email}).click();
   await click(a,'从团队移除');
   await click(a,'确认从团队移除');
   await until(async()=>!(await snap(a)).devices.accounts[first],'K8 directly withdraws K7 account');
@@ -398,7 +473,7 @@ try{
   // The test command does not refresh React. Pull via the UI before selecting a restored row.
   await pull(a);
   assert.equal((await snap(b)).accounts.find(r=>r.id===mine).number,second.accounts.find(r=>r.id===mine).number);
-  assert.equal((await snap(a)).accounts.find(r=>r.id===first).number,original.accounts.find(r=>r.id===first).number);
+  assert.equal((await snap(a)).accounts.find(r=>r.id===first).number,'GPT-915');
   assert(!(await snap(a)).accounts.find(r=>r.id===first).hasPassword);
   await publish(a,[email]);
   await desk(a);
@@ -503,11 +578,21 @@ try{
     for(const peer of state.devices.devices)assert.equal(peer.performance?.days.length,7);
   }
   console.log('PASS: K7 links without taking over, K8 stays manager, encrypted device reports reach both clients');
+  await pull(a);
+  await nav(a,'账号枢纽');
+  await a.locator('tr[data-row="'+first+'"] .detail-col button').click();
+  await click(a,'编辑账号');
   for(const manager of ['idle',leader]){
-    await command(a,'resolve',{decision:{account:first,source:first,manager,version:(await snap(a)).devices.version}});
+    await editor.getByLabel('管理设备').selectOption(manager);
+    await click(editor,'移交');
+    await click(editor,'确认移交');
+    await until(async()=> (await snap(a)).devices.accounts[first].manager===manager,'transfer through account editor');
+    await editor.locator('.team-controls input:enabled').waitFor();
     await pull(b);
     assert.equal((await snap(b)).devices.accounts[mine].manager,manager);
   }
+  await click(editor,'取消');
+  await click(a,'关闭');
   console.log('PASS: team color, idle ownership and reassignment reach the other device');
   await pull(a);
   await machine(a,'出差电脑').click();
@@ -528,7 +613,19 @@ try{
   await writeFile(join(dir,'B','default-codex','login.json'),JSON.stringify(desktopFixture));
   const beforeRebind=await invoke(b,'local_codex_identity',{force:true});
   assert.equal(beforeRebind?.verifiedAccount,imported.id,beforeRebind?.quotaError);
-  await command(a,'sync');
+  await b.locator('.local-login-status').click();
+  await nav(b,'账号枢纽');
+  const ownRow=b.locator('tr[data-row="'+imported.id+'"]');
+  await ownRow.locator('.login-chip').filter({hasText:'本机登录'}).waitFor({timeout:9000});
+  await pull(a);
+  await nav(a,'账号枢纽');
+  const consuming=a.locator('tr[data-row="'+imported.id+'"]');
+  await consuming.locator('.login-chip').filter({hasText:'出差电脑登录'}).waitFor({timeout:9000});
+  assert.notEqual(await colorOf(consuming.locator('.account-number')),await colorOf(consuming.locator('.login-chip')));
+  assert.equal(await ownRow.getAttribute('data-login-color'),await consuming.getAttribute('data-login-color'));
+  await consuming.scrollIntoViewIfNeeded();
+  await a.screenshot({path:join(dir,'remote-login.png')});
+  console.log('PASS: login matches on both screens and differs from manager color');
   const old=await snap(a);
   const newEmail='updated-atlas@example.com';
   await invoke(a,'record_rebind',{id:imported.id,editVersion:old.accounts.find(r=>r.id===imported.id).editVersion,
@@ -571,7 +668,7 @@ try{
   assert(targetRow,'a manageable team account is required');
   await command(a,'renumber',{account:targetRow.id,number:'GPT-909'});
   const marked=await snap(a);
-  await invoke(a,'set_account_archived',{id:targetRow.id,archived:true,vaultGeneration:marked.vaultGeneration});
+  await invoke(a,'set_account_archived',{id:targetRow.id,archived:true,reason:'模拟归档原因',vaultGeneration:marked.vaultGeneration});
   await invoke(a,'trust_device',{trusted:true});
   const aData=join(dir,'A');
   const runCli=apply=>promisify(execFile)(desktop,['--renumber-team','--data-dir',aData,...(apply?['--apply']:[])],{
@@ -588,6 +685,7 @@ try{
   const compacted=await start('A',true);
   const afterCompact=await snap(compacted);
   const compactedRows=afterCompact.accounts.filter(row=>afterCompact.devices.accounts[row.id]);
+  assert.equal(compactedRows.find(row=>row.id===targetRow.id).archiveReason,'模拟归档原因');
   const numbers=compactedRows.map(row=>row.number).sort((a,b)=>a.localeCompare(b,'zh-CN',{numeric:true}));
   assert.deepEqual(numbers,compactedRows.map((_,index)=>'GPT-'+String(index+1).padStart(3,'0')));
   assert(afterCompact.accounts.find(row=>row.id===targetRow.id).archivedAt);

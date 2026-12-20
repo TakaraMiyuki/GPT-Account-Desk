@@ -402,6 +402,13 @@ fn save_record(
     }
     row.fingerprint_history = history.clone();
     row.fingerprint = Some(record.clone());
+    book.log_change(
+        vault,
+        &state.path,
+        id,
+        &[crate::account_activity::Kind::Fingerprint],
+        record.detected_at,
+    );
     vault.commit(&state.path, book)?;
     vault.activity();
     Ok(history)

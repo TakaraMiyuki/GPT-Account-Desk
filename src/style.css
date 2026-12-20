@@ -170,9 +170,6 @@ tbody tr:last-child td { border-bottom: none; }
 .table-id strong { font-weight: 680; color: #26372e; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; }
 .table-id small { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; color: #687970; font-size: 10.5px; letter-spacing: .025em; line-height: 1.45; white-space: normal; overflow: visible; }
 .table-id small > * { flex: 0 0 auto; max-width: 100%; }
-.account-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.table-fingerprint { display: inline-flex; align-items: center; vertical-align: middle; max-width: 100%; margin-left: 4px; }
-.table-fingerprint .pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; display: inline-flex; padding: 2px 5px; font-size: 9.5px; vertical-align: middle; }
 .pill { display: inline-flex; align-items: center; gap: 5px; border-radius: 6px; font-size: 10.5px; line-height: 1.2;
   font-weight: 700; padding: 4px 7px; white-space: nowrap; color: var(--plan-ink, inherit); background-color: var(--plan-fill, transparent); }
 .pill i, .plain-indicator i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
@@ -203,7 +200,7 @@ tbody tr:last-child td { border-bottom: none; }
 .account-plan-count, .account-plan-action { color: var(--muted); font-weight: 500; }
 .account-plan-action { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; }
 .account-plan-toggle[aria-expanded="false"] .account-plan-action svg { transform: rotate(-90deg); }
-.table-scroller tbody + tbody .account-plan-heading th { border-top: 4px solid var(--paper); }
+.table-scroller tbody + tbody .account-plan-heading th { border-top: 1px solid var(--edge); }
 .plain-indicator { display: inline-flex; align-items: center; gap: 7px; color: #697b70; white-space: nowrap; font-weight: 600; }
 .text-good { color: #26674b; }.text-bad { color: #9d4843; }.text-warm { color: #855b24; }
 .review-action { display: flex; gap: 6px; }
@@ -358,7 +355,7 @@ dd { color: #2b473a; text-align: right; overflow-wrap: anywhere; }
   background: transparent; color: inherit; opacity: .72; cursor: pointer; }
 .fp-toast-close:hover { opacity: 1; background: #00000012; }
 .fp-toast-progress { position: absolute; left: 0; bottom: 0; height: 3px; width: 100%; transform-origin: left center;
-  background: currentColor; opacity: .45; animation: fp-toast-timer 12s linear forwards; }
+  background: currentColor; opacity: .45; animation: fp-toast-timer linear forwards; }
 .fp-toast-astra { background: #f0e8fc; border-color: #b99ae8; color: #4b2d8c; }
 .fp-toast-astra .fp-toast-icon { background: #7a4fd4; color: #fff; }
 .fp-toast-luna { background: #fde7e6; border-color: #e9a19e; color: #8f2028; }
@@ -371,7 +368,7 @@ dd { color: #2b473a; text-align: right; overflow-wrap: anywhere; }
 .fp-toast-failed .fp-toast-icon { background: #5e6d7e; color: #fff; }
 @keyframes fp-toast-in { from { opacity: 0; transform: translateY(-8px) scale(.98); } to { opacity: 1; transform: none; } }
 @keyframes fp-toast-timer { from { transform: scaleX(1); } to { transform: scaleX(0); } }
-html:has(dialog.modal[open]) .fp-toast-stack:not(dialog .fp-toast-stack) { display: none; }
+html:has(dialog.modal[open]) .fp-toast-stack:not(dialog .fp-toast-stack) { visibility: hidden; }
 .loading { padding: 30px; color: #4c6e5b; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -733,9 +730,6 @@ button.radar-day:hover, button.radar-day[aria-pressed="true"] { outline: 1px sol
 .value-score summary { cursor: pointer; color: var(--green); }
 .value-score summary strong { font-size: 19px; font-variant-numeric: tabular-nums; margin-inline-start: 2px; }
 .value-first { margin-inline-start: 7px; padding: 2px 6px; border-radius: 5px; background: #dcebe0; font-size: 11px; font-weight: 650; }
-.quota-use { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 5px; margin-inline-start: 6px; }
-.quota-use small { color: var(--muted); font-size: 10.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.quota-use-badge { display: inline-block; padding: 1px 5px; border-radius: 5px; background: #e0edf0; color: #285664; font-size: 10.5px; font-weight: 650; white-space: nowrap; }
 .value-score dl { margin: 7px 0 2px; font-size: 11px; color: var(--muted); }
 .value-score dl div { display: flex; justify-content: space-between; gap: 13px; }
 .value-score dd { margin: 0; font-variant-numeric: tabular-nums; }

@@ -11,6 +11,38 @@ use std::io::Read;
 use tauri::{AppHandle, Emitter, State};
 use zeroize::Zeroizing;
 
+// In-memory only. A quota sample or the last desktop history event is not
+// evidence of a current desktop login. Never start Codex to renew presence.
+pub(crate) struct VerifiedDesktop {
+    generation: u64,
+    account: uuid::Uuid,
+    verified_at: u64,
+    modified: Option<std::time::SystemTime>,
+}
+impl VerifiedDesktop {
+    fn stamp() -> Option<std::time::SystemTime> {
+        std::fs::metadata(codex::local_home()?.join("auth.json"))
+            .ok()?
+            .modified()
+            .ok()
+    }
+    pub fn new(generation: u64, account: uuid::Uuid) -> Self {
+        Self {
+            generation,
+            account,
+            verified_at: now(),
+            modified: Self::stamp(),
+        }
+    }
+    pub fn account(&self, generation: u64) -> Option<uuid::Uuid> {
+        // Without a file-backed session we can only attest to a recent check.
+        (generation == self.generation
+            && self.modified == Self::stamp()
+            && (self.modified.is_some() || now().saturating_sub(self.verified_at) < 120))
+            .then_some(self.account)
+    }
+}
+
 const FAILED: &str = "本机额度暂时无法核验，稍后自动重试。";
 const CHANGED: &str = "登录身份或工作区变化，已忽略此次额度。";
 
@@ -230,7 +262,9 @@ pub async fn monitor_desktop(
     obs.quota = Some(quota);
     crate::ownership::pin(row, &obs);
     row.record_desktop(obs);
+    book.desktop_seen(vault, &state.path, target);
     vault.commit(&state.path, book)?;
+    inner.verified_desktop = Some(VerifiedDesktop::new(generation, target));
     drop(inner);
     let _ = app.emit("personal-changed", ());
     Ok(Some(

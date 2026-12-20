@@ -358,6 +358,7 @@ impl Vault {
                 info.verified_at,
                 info.updated_at,
                 row.archived_at,
+                row.archive_reason.clone(),
             )
         };
         if decoded

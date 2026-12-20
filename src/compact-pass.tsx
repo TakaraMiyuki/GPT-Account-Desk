@@ -1,6 +1,6 @@
 import { ProductMark } from './product-mark';
 import { useContext } from 'react';
-import { LocalAccount, LocalLoginBadge } from './local-login';
+import { LocalAccount } from './local-login';
 import { ArrowUpRight, ChevronLeft, ChevronRight, GripHorizontal, LockKeyhole, RefreshCw } from 'lucide-react';
 import { PassLight, usePassDeck } from './access-pass';
 import { displayObservation, isManuallyUnavailable, planGroup, plans, quotaStale, type Account } from './domain';
@@ -26,7 +26,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
   function turn(step: number) {
     if (canTurn) select(ordered[(index + step + ordered.length) % ordered.length].row.id);
   }
-  return <main className="compact-pass" aria-label="置顶账号卡" onKeyDown={event => {
+  return <main className="compact-pass" data-local-login={local&&local===account?.id||undefined} aria-label="置顶账号卡" onKeyDown={event => {
     if (event.key === 'Escape') expand();
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       event.preventDefault();
@@ -36,7 +36,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
     <header className="compact-grip" data-tauri-drag-region title="拖动置顶账号卡">
       <span><ProductMark size={15}/> ACCOUNT DESK</span>
       <GripHorizontal size={18}/>
-      <span className="compact-plan">{account && <LocalLoginBadge account={account}/>}{account ? plans[planGroup(account)] : 'Codex'}</span>
+      <span className="compact-plan">{account ? plans[planGroup(account)] : 'Codex'}</span>
     </header>
     <button className="compact-identity" type="button" onClick={expand} aria-label="返回完整工作台" title="返回完整工作台">
       <PassLight seed={account?.id ?? 'workspace'}/>

@@ -32,40 +32,57 @@
 .folio-controls {display:flex;gap:12px;align-items:center;font-size:11px;color:#c5d3e2;margin-top:10px;}
 .folio-controls button {color:white;display:grid;place-items:center;background:#ffffff12;border:1px solid #ffffff38;border-radius:50%;width:26px;height:26px;}
 .folio-controls button:disabled {opacity:.35;}
+/* Keep each account on the same grid, regardless of the number of rows
+   in a plan. A collapsed plan consists only of its horizontal header. */
 [data-page="accounts"] .table-scroller[data-cards="true"] table {display:block;}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,245px),1fr));gap:9px 14px;margin:0 0 17px;}
-[data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-heading {border-bottom:1px solid var(--edge);}
-[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] {border-radius:4px 15px 15px 4px;border-left:3px solid #607a96;background:linear-gradient(110deg,#fff 62%,#eef3f8);padding:14px;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tbody {
+  display:grid;grid-template-columns:minmax(0,1fr);gap:6px;margin:0 0 6px;
+}
+[data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-heading {
+  display:block;margin:0;border-bottom:1px solid var(--edge);
+}
+[data-page="accounts"] .table-scroller[data-cards="true"] tbody .account-plan-heading th {border:0;}
+[data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-toggle {
+  min-height:34px;padding:5px 8px;border-radius:7px;gap:10px;
+}
+[data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-toggle[aria-expanded=false] {background:var(--subtle);}
+[data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-toggle:hover {background:var(--accent-soft);}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] {
+  grid-template-columns:minmax(194px,1.72fr) minmax(83px,.78fr) minmax(80px,.78fr) minmax(74px,.6fr) minmax(120px,1fr) 26px;
+  grid-template-rows:repeat(2,minmax(21px,auto));align-items:center;align-content:center;
+  gap:4px clamp(6px,1vw,18px);padding:10px 12px 10px 32px;min-height:72px;
+  border-radius:5px 12px 12px 5px;border-left:3px solid var(--accent);
+}
 [data-page="accounts"] .table-scroller[data-cards="true"] tr.selected-row {background:var(--accent-soft);}
-@media(max-width:939px) {
-  [data-page="accounts"] .table-scroller[data-cards="true"] tbody {
-    grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr));
-  }
-  /* The heading is the first child, so an unpaired card has an even index. */
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row]:last-child:nth-child(even) {
-    grid-column:1/-1;
-  }
-}
-/* A plan occupies one drawer. Wide records keep identity, state and both quota windows on the same sightline. */
-@media(min-width:940px) {
-  [data-page="accounts"] .table-scroller[data-cards="true"] {padding-inline:0;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tbody {grid-template-columns:clamp(82px,6.6vw,115px) minmax(0,1fr);gap:7px 10px;border-top:1px solid var(--edge);padding-top:11px;margin:9px 0;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-heading {grid-column:1;grid-row:1;align-self:start;border:0;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-toggle {display:grid;grid-template-columns:1fr;justify-items:start;gap:4px;padding:4px 6px;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-action {margin-left:0;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] {grid-column:2;grid-template-columns:minmax(165px,1.45fr) minmax(98px,.8fr) minmax(103px,.8fr) minmax(98px,1fr) 29px;grid-template-rows:auto auto;align-items:center;align-content:center;gap:4px 8px;padding:9px 10px 9px 29px;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] .identity-col {grid-column:1;grid-row:1/3;border:0;padding:0;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] .check-col {top:50%;left:7px;right:auto;transform:translateY(-50%);}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td:nth-child(3) {grid-area:1/2;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td:nth-child(4) {grid-area:2/2;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td:nth-child(5) {grid-area:1/3;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td:nth-child(6) {grid-area:2/3;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] .quota-column {grid-area:1/4/3/5;border:0;padding:0;}
-  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] .detail-col {position:static;grid-area:1/5/3/6;}
-}
-@media(min-width:940px) and (max-width:1150px) {
-  [data-page="accounts"] .table-scroller[data-cards="true"] tbody {gap:6px 8px;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] .identity-col {grid-area:1/1/3/2;border:0;padding:0;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] .check-col {top:50%;left:8px;right:auto;transform:translateY(-50%);}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td[data-caption] {flex-wrap:nowrap;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td[data-caption]::before {white-space:nowrap;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td:nth-child(3) {grid-area:1/2;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td:nth-child(4) {grid-area:2/2;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td:nth-child(5) {grid-area:1/3;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td:nth-child(6) {grid-area:2/3;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] .fingerprint-column {grid-area:1/4/3/5;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] .quota-column {grid-area:1/5/3/6;border:0;padding:0;}
+[data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] .detail-col {position:static;grid-area:1/6/3/7;}
+@media(max-width:1340px){
   [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] td[data-caption]::before {display:none;}
+}
+@media(max-width:1050px){
+  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] {
+    gap:3px 6px;padding:9px 7px 9px 28px;min-height:66px;
+  }
+  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] :is(.pill,.plain-indicator) {font-size:10px;gap:3px;}
+  [data-page="accounts"] .table-scroller[data-cards="true"] .table-id strong {font-size:12.5px;}
+  [data-page="accounts"] .table-scroller[data-cards="true"] .identity-button {gap:6px;}
+}
+@media(max-width:890px){
+  [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] {
+    grid-template-columns:minmax(0,1fr) 81px 76px 72px 119px 26px;
+  }
+}
+@media(max-width:800px){
+  [data-page="accounts"] .table-scroller[data-cards="true"] .avatar {display:none;}
 }
 .review-desk {display:grid;grid-template-columns:minmax(0,1fr) minmax(250px,.85fr);align-items:center;gap:var(--spread-gap);padding:30px var(--spread-gap);margin-top:20px;background:linear-gradient(115deg,#f0e9dc,#faf7ef);border-bottom:1px solid #b9a780;color:#493c29;}
 .review-desk p {font-size:13px;}

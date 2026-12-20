@@ -189,7 +189,7 @@ export interface DevicePerformance {
   micros:number;priced:number;unpriced:number;
   days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
 }
-export interface Machine {suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
+export interface Machine {login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
   suspended?: boolean;
@@ -246,6 +246,7 @@ export type FingerprintJob = {
 
 export interface Account {
   archivedAt?: number | null;
+  archiveReason?: string | null;
   pendingEmail?:string;
   numberLocked?:boolean;
   deleteLocked?:boolean;
@@ -284,7 +285,7 @@ export interface Account {
   fingerprintHistory?: FingerprintRecord[] | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint' | 'fingerprintHistory' | 'archivedAt'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint' | 'fingerprintHistory' | 'archivedAt' | 'archiveReason'> & {
   id: string | null;
   password?: string;
   totp?: string;
@@ -332,7 +333,9 @@ export function fingerprintFilterKey(fingerprint: FingerprintRecord | null | und
 
 export type SavedDetailedFilters = DetailedFilters & {plans: Plan[] | null; availabilities: Availability[] | null};
 
+export interface EditorOptions {presets:string[]; personalNumber?:string; previousNumber?:string|null; vaultGeneration:number}
 export interface Unlocked {
+  tagPresets?:string[];
   phase: 'unlocked';
   vaultGeneration: number;
   accounts: Account[];

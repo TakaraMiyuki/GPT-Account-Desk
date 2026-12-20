@@ -1,4 +1,4 @@
-import { activeObservation, displayObservation, cardsStale, connectionState, connectionLabels, quotaStale, subscriptionExpiryDate, subscriptionObservationProgress, type Account } from './domain';
+import { displayObservation, cardsStale, connectionState, connectionLabels, quotaStale, subscriptionExpiryDate, subscriptionObservationProgress, type Account } from './domain';
 
 const daySeconds = 86_400;
 const hourSeconds = 3600;
@@ -8,24 +8,6 @@ const weeklyToShort = 4;
 const shortBurnPerHour = 100;
 const weeklyBurnPerDay = 35;
 const cardUrgencyDays = 3;
-export const recentUseSeconds = 30 * 60;
-
-export function quotaWasConsumed(previous: Account, current: Account) {
-  if (previous.linkProfile !== current.linkProfile || previous.email.toLowerCase() !== current.email.toLowerCase()) return false;
-  const before = activeObservation(previous);
-  const after = activeObservation(current);
-  const checkedAt = after?.onlineVerifiedAt;
-  if (!before?.onlineVerifiedAt || !checkedAt || after.state !== 'connected' ||
-      checkedAt <= before.onlineVerifiedAt || before.quota?.resetCards !== after.quota?.resetCards) return false;
-  return after.quota?.windows.some(window => {
-    if (window.durationMinutes !== 300 && window.durationMinutes !== 10_080) return false;
-    return before.quota?.windows.some(old => old.durationMinutes === window.durationMinutes &&
-      (old.resetsAt === null || old.resetsAt === window.resetsAt) &&
-      (old.resetsAt === null || old.resetsAt > checkedAt) &&
-      window.usedPercent > old.usedPercent);
-  }) ?? false;
-}
-
 function daysUntil(date: string, now: number) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
   const target = Date.parse(date);

@@ -52,6 +52,7 @@ cd F:\GPT-Account-Desk-example
 ./tools/desktop-smoke.ps1 -Scenario Update
 ./tools/desktop-smoke.ps1 -Scenario UpdateLive
 ./tools/desktop-smoke.ps1 -Scenario Team
+./tools/desktop-smoke.ps1 -Scenario Editor -SkipClipboard
 ./tools/desktop-smoke.ps1 -Scenario Fingerprint
 ./tools/desktop-smoke.ps1 -Scenario Rebind
 ./tools/update-smoke.ps1
@@ -68,7 +69,11 @@ node tools/edge-email-smoke.mjs
 
 `Team` 用 `tools/team-mock.mjs` 启动本地 HTTP 模拟团队服务器（端口为 `-Port + 1`），用模拟账号验证旧配置隔离、工牌翻面、个人绑定和配对确认。检查本机资料未被覆盖、后台未请求密文、个人操作未上报标记或额度。
 
-`Fingerprint` 和 `Rebind` 使用模拟指纹结果和换绑页面响应。指纹工具的版本、传递依赖及完整性校验值记录在 `src-tauri/src/fingerprint_runtime/package-lock.json`。实际使用时需要 Node.js 22+ 和随附的 npm，每次启动账号簿后首次运行指纹测试会通过 npm 公共仓库安装锁定依赖。
+`Editor` 验证旧库打开、跨账号标签预设及删除、账号标签移除、UTF-8 字节上限、旧长标签移入备注、键盘和拖动优先级、独立指纹列、窗口缩放、悬浮层、备注位置、改密与换邮历史。双客户端脚本另测管理设备名、团队编号颜色预览、跨设备登录标记与退出后清除、个人编号恢复、团队改号、管理移交和操作设备归属。
+
+`Archive` 验证取消归档、原因多选、组合筛选与搜索、重新解锁和恢复账号。
+
+`Fingerprint` 和 `Rebind` 使用模拟指纹结果和换绑页面响应。前者还会检查快捷设置、长按单账号测试、短按取消、整块填色动效、批量测试默认跳过 Free、全选、清空及按勾选清单执行，同时验证打开和关闭账号详情时指纹提示的倒计时保持连续。指纹工具的版本、传递依赖及完整性校验值记录在 `src-tauri/src/fingerprint_runtime/package-lock.json`。实际使用时需要 Node.js 22+ 和随附的 npm，每次启动账号簿后首次运行指纹测试会通过 npm 公共仓库安装锁定依赖。
 
 ### Codex 联动回归
 
