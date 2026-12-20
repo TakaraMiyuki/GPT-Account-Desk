@@ -196,7 +196,7 @@ function ClaimTask({group,space,book,sync,name,finished,expanded}:{expanded:bool
   return <details className="wb-group" open={expanded||!!local||undefined}>
     <summary><ChevronRight size={16}/><b>{email}</b><small className="wb-status attention">{legacy?'旧版重复 · '+rows.length+' 条':entry.localClaim?'仅本机可见':approved?'已通过，待确认':local?'同步暂缓':'待审批或确认'}</small></summary>
     <div className="wb-claims">
-      {!space.end&&(other.length>0||applied||(claim?.approved?.length??0)>0)&&<div className="wb-actions">
+      {space.clearClaims&&!space.end&&(other.length>0||applied||(claim?.approved?.length??0)>0)&&<div className="wb-actions">
         <b>认领申请</b>
         <Button disabled={sync.busy||entry.stale} onClick={()=>void sync.run({op:'clearClaims',account:keep})}>清空本组申请</Button>
       </div>}
@@ -433,7 +433,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     {(space.protocol??0)<2&&<div className="device-alert">设备同步服务需要升级，暂时无法提交新账号或认领。</div>}
     {pane==='accounts'&&taskCount>0&&<div className="wb-inbox" ref={taskList}>
       <div className="wb-actions"><GitMerge size={16}/><b>{taskCount} 个同名账号待处理</b>
-        {!space.end&&pendingClaimCount>0&&<Button kind="ghost" disabled={sync.busy} onClick={()=>void sync.run({op:'clearClaims',account:null})}>清空全部申请 ({pendingClaimCount})</Button>}
+        {space.clearClaims&&!space.end&&pendingClaimCount>0&&<Button kind="ghost" disabled={sync.busy} onClick={()=>void sync.run({op:'clearClaims',account:null})}>清空全部申请 ({pendingClaimCount})</Button>}
         {reviewing&&taskCount>1&&<Button kind="ghost" onClick={()=>setReview('*')}>查看全部</Button>}
         <Button kind="ghost" aria-expanded={!!review} onClick={()=>setReview(review?'':'*')}>{review?'收起处理清单':'处理同名账号'}</Button>
       </div>

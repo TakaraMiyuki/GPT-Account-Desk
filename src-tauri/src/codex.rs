@@ -1236,6 +1236,7 @@ mod tests {
             quota: Some(quota::Quota {
                 windows: vec![],
                 reset_cards: Some(7),
+                cards_checked_at: None,
                 next_card_expiry: None,
                 card_expiries: Vec::new(),
                 status: quota::QuotaStatus::Unknown,

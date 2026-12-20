@@ -128,6 +128,7 @@ fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static st
         windows,
         status,
         reset_cards: None,
+        cards_checked_at: None,
         next_card_expiry: None,
         card_expiries: Vec::new(),
     })
@@ -216,11 +217,8 @@ pub async fn monitor_desktop(
     }
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, target)?;
-    if let Some(old) = row.observation() {
-        if old.checked_at > time {
-            return Ok(None);
-        }
-        // The read-only endpoint does not verify reset cards. Do not re-date old inventory.
+    if row.observation().is_some_and(|old| old.checked_at > time) {
+        return Ok(None);
     }
     if let Some(plan) = v["plan_type"].as_str() {
         id.plan = Some(plan.into());

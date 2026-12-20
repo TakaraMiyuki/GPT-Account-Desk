@@ -52,6 +52,8 @@ cd F:\GPT-Account-Desk-example
 ./tools/desktop-smoke.ps1 -Scenario Update
 ./tools/desktop-smoke.ps1 -Scenario UpdateLive
 ./tools/desktop-smoke.ps1 -Scenario Team
+./tools/desktop-smoke.ps1 -Scenario Fingerprint
+./tools/desktop-smoke.ps1 -Scenario Rebind
 ./tools/update-smoke.ps1
 ./tools/update-smoke.ps1 -SimulateFailure
 ./tools/codex-login-smoke.ps1 -Executable src-tauri/target/release/account-desk.exe -Output .qa/login
@@ -65,6 +67,8 @@ node tools/edge-email-smoke.mjs
 `DefaultLogs` 验证从模拟的默认 Codex 目录导入。 `LivePrice` 访问 PriceAI 官方数据源，需要联网。登录取消脚本使用模拟 Codex App Server。旧版升级回归脚本 `windows-smoke.ps1` 和 `quota-smoke.ps1` 需额外提供相应的历史可执行文件。
 
 `Team` 用 `tools/team-mock.mjs` 启动本地 HTTP 模拟团队服务器（端口为 `-Port + 1`），用模拟账号验证旧配置隔离、工牌翻面、个人绑定和配对确认。检查本机资料未被覆盖、后台未请求密文、个人操作未上报标记或额度。
+
+`Fingerprint` 和 `Rebind` 使用模拟指纹结果和换绑页面响应。指纹工具的版本、传递依赖及完整性校验值记录在 `src-tauri/src/fingerprint_runtime/package-lock.json`。实际使用时需要 Node.js 22+ 和随附的 npm，每次启动账号簿后首次运行指纹测试会通过 npm 公共仓库安装锁定依赖。
 
 ### Codex 联动回归
 

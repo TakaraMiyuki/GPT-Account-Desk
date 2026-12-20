@@ -254,7 +254,8 @@ function App() {
   const filterWrites = useRef(Promise.resolve());
   const pendingFilters = useRef<typeof defaultSavedFilters | null>(null);
   const currentPhase = useRef<Snapshot['phase'] | null>(null);
-  currentPhase.current = book?.phase ?? null;
+  const vaultGeneration = useRef<number | null>(null);
+  const vaultLocking = useRef(false);
 
   function changeDetailedFilters(next: DetailedFilters) {
     const saved = {...savedFilters, [filterPage]: next};
@@ -320,6 +321,7 @@ function App() {
     setSavedFilters(defaultSavedFilters); pendingFilters.current = null;
     setEditing(null); setImportOpen(false); setConfirmation(null); setBackupPassword(''); setNotice(null); setGateError('');
     clearFingerprintToasts();
+    setFingerprintErrors({});
   }
 
   function applySnapshot(snapshot: Snapshot) {
@@ -330,6 +332,7 @@ function App() {
       setSavedFilters(restoredFilters(snapshot.accountFilters));
     }
     currentPhase.current = snapshot.phase;
+    vaultGeneration.current = snapshot.phase === 'unlocked' ? snapshot.vaultGeneration : null;
     setBook(snapshot);
   }
 
@@ -347,7 +350,12 @@ function App() {
     invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); })
       .catch(reason => { if (alive) setGateError(errText(reason)); });
     const subscription = listen('vault-locked', () => {
-      invoke<Snapshot>('snapshot').then(snapshot => { if (alive) applySnapshot(snapshot); }).catch(() => {});
+      if (!alive) return;
+      const started = ++epoch.current;
+      vaultGeneration.current = null;
+      invoke<Snapshot>('snapshot').then(snapshot => {
+        if (alive && started === epoch.current) applySnapshot(snapshot);
+      }).catch(() => {});
     });
     const disconnected = listen<string>('device-disconnected',event=>{
       if(!alive)return;
@@ -481,8 +489,16 @@ function App() {
   }
 
   async function lock() {
-    await filterWrites.current;
-    try { applySnapshot(await invoke<Snapshot>('lock')); } catch (reason) { setNotice({text: errText(reason), error: true}); }
+    if (vaultLocking.current) return;
+    vaultLocking.current = true;
+    try {
+      await filterWrites.current;
+      applySnapshot(await invoke<Snapshot>('lock'));
+    } catch (reason) {
+      setNotice({text: errText(reason), error: true});
+    } finally {
+      vaultLocking.current = false;
+    }
   }
 
   const current = book?.phase === 'unlocked' ? book : null;
@@ -949,9 +965,13 @@ function App() {
     } catch (reason) { setNotice({text: errText(reason), error: true}); }
   }
 
-  async function runFingerprintAccount(account: Account, model: string, effort: string): Promise<{result: {fingerprint: FingerprintRecord; snapshot: Snapshot} | null; error: string | null}> {
+  function fingerprintSessionActive(session: {epoch: number; generation: number}) {
+    return !vaultLocking.current && session.epoch === epoch.current && session.generation === vaultGeneration.current;
+  }
+
+  async function runFingerprintAccount(account: Account, model: string, effort: string, session: {epoch: number; generation: number}) {
     if (fingerprintJobsRef.current.has(account.id)) {
-      return {result: null, error: '此账号正在运行指纹测试，请稍候。'};
+      return 'failed';
     }
     fingerprintJobsRef.current.add(account.id);
     setFingerprintJobs(jobs => ({...jobs, [account.id]: {account: account.id, model, effort, cancelling: false}}));
@@ -962,13 +982,25 @@ function App() {
       return next;
     });
     try {
-      const result = await invoke<{fingerprint: FingerprintRecord; snapshot: Snapshot} | null>('run_fingerprint_test', {id: account.id, model, effort});
-      if (result) pushFingerprintToast(account, result.fingerprint);
-      return {result, error: null};
+      const result = await invoke<{fingerprint: FingerprintRecord; fingerprintHistory: FingerprintRecord[]} | null>(
+        'run_fingerprint_test', {id: account.id, model, effort, generation: session.generation},
+      );
+      if (!fingerprintSessionActive(session)) return 'stale';
+      if (!result) return 'cancelled';
+      const {fingerprint, fingerprintHistory} = result;
+      setBook(latest => {
+        if (!fingerprintSessionActive(session) || latest?.phase !== 'unlocked' || latest.vaultGeneration !== session.generation) return latest;
+        return {...latest, accounts: latest.accounts.map(row =>
+          row.id === account.id && row.email === account.email && row.linkProfile === account.linkProfile &&
+          (row.fingerprint?.detectedAt ?? 0) <= fingerprint.detectedAt ? {...row, fingerprint, fingerprintHistory} : row,
+        )};
+      });
+      pushFingerprintToast(account, fingerprint);
+      return fingerprint.status === 'ok' ? 'ok' : 'recordedFailure';
     } catch (reason) {
-      const message = errText(reason);
-      if (fingerprintJobsRef.current.has(account.id)) setFingerprintErrors(errors => ({...errors, [account.id]: message}));
-      return {result: null, error: message};
+      if (!fingerprintSessionActive(session)) return 'stale';
+      setFingerprintErrors(errors => ({...errors, [account.id]: errText(reason)}));
+      return 'failed';
     } finally {
       fingerprintJobsRef.current.delete(account.id);
       setFingerprintJobs(jobs => {
@@ -981,18 +1013,22 @@ function App() {
   }
 
   async function startFingerprint(account: Account, model: string, effort: string) {
-    if (fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
-    const {result, error} = await runFingerprintAccount(account, model, effort);
-    if (result) {
-      applySnapshot(result.snapshot);
-      setNotice({text: result.fingerprint.status === 'ok' ? '指纹测试完成，结果已保存。' : '指纹测试已结束，结果已保存。'});
-    } else if (!error) {
+    if (!current || fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
+    const session = {epoch: epoch.current, generation: current.vaultGeneration};
+    if (!fingerprintSessionActive(session)) return;
+    const outcome = await runFingerprintAccount(account, model, effort, session);
+    if (!fingerprintSessionActive(session)) return;
+    if (outcome === 'ok' || outcome === 'recordedFailure') {
+      setNotice({text: outcome === 'ok' ? '指纹测试完成，结果已保存。' : '指纹测试未成功，结果已保存。', error: outcome !== 'ok'});
+    } else if (outcome === 'cancelled') {
       setNotice({text: '已取消指纹测试。'});
     }
   }
 
   async function startFingerprintBatch(selectedIds?: string[]) {
-    if (fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
+    if (!current || fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
+    const session = {epoch: epoch.current, generation: current.vaultGeneration};
+    if (!fingerprintSessionActive(session)) return;
     const manual = !!selectedIds?.length;
     const chosen = manual ? new Set(selectedIds) : null;
     const pool = chosen ? accounts.filter(row => chosen.has(row.id)) : accounts;
@@ -1010,26 +1046,25 @@ function App() {
     let done = 0;
     let next = 0;
     const running = new Set<string>();
-    const updateBatch = () => setFingerprintBatch(batch => batch ? {
+    const updateBatch = () => setFingerprintBatch(batch => fingerprintSessionActive(session) && batch ? {
       ...batch, done, succeeded, failed, running: [...running],
     } : batch);
     setFingerprintBatch({total: eligible.length, done: 0, succeeded: 0, failed: 0, skipped, running: [], workers: concurrency, cancelling: false});
     try {
       const workers = Array.from({length: concurrency}, async () => {
-        while (!fingerprintBatchRef.current?.stop) {
+        while (fingerprintSessionActive(session) && !fingerprintBatchRef.current?.stop) {
           const account = eligible[next++];
           if (!account) return;
           running.add(account.number);
           updateBatch();
           try {
-            const {result, error} = await runFingerprintAccount(account, 'gpt-6.3-astra', 'low');
-            if (result) {
+            const outcome = await runFingerprintAccount(account, 'gpt-6.3-astra', 'low', session);
+            if (outcome === 'ok') {
               succeeded += 1;
-              applySnapshot(result.snapshot);
-            } else if (error) {
-              failed += 1;
-            } else {
+            } else if (outcome === 'cancelled') {
               cancelled += 1;
+            } else if (outcome !== 'stale') {
+              failed += 1;
             }
           } finally {
             running.delete(account.number);
@@ -1043,8 +1078,7 @@ function App() {
       const stopped = fingerprintBatchRef.current?.stop ?? false;
       fingerprintBatchRef.current = null;
       setFingerprintBatch(null);
-      refreshSnapshot();
-      setNotice({
+      if (fingerprintSessionActive(session)) setNotice({
         text: `${stopped ? '已取消批量指纹测试' : '批量指纹测试完成'}（并发 ${concurrency}）：成功 ${succeeded} 个，失败 ${failed} 个，取消 ${cancelled} 个${skipped ? `，跳过 ${skipped} 个${manual ? '未连接/待断开' : '未连接/停用/不可用'}账号` : ''}。`,
         error: failed > 0,
       });

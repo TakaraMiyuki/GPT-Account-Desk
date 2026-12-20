@@ -516,6 +516,53 @@ if (mode === 'safety') {
   finally { await browser.close(); }
   process.exit(0);
 }
+if (mode === 'fingerprint') {
+  await page.evaluate(() => {
+    const fetch = window.fetch.bind(window);
+    window.fingerprintRequests = [];
+    window.fetch = async (url, options) => {
+      if (!String(url).endsWith('/run_fingerprint_test')) return fetch(url, options);
+      const number = window.fingerprintRequests.push(JSON.parse(options.body));
+      const delayed = window.holdFingerprint;
+      if (delayed) await new Promise(resolve => {window.releaseFingerprint = resolve;});
+      const record = {
+        status: number === 1 ? 'overloaded' : 'ok', model:'fixture', effort:'low',
+        prediction:'fixture', predictionName:delayed ? '迟到的模拟结果' : '模拟指纹',
+        probability:0.9, usedOutputs:3, results:[], detectedAt:Math.floor(Date.now()/1000),
+      };
+      return new Response(JSON.stringify({fingerprint:record,fingerprintHistory:[record]}), {
+        headers:{'Content-Type':'application/json','Tauri-Response':'ok'},
+      });
+    };
+  });
+  await button('账号枢纽').click();
+  await page.locator('.detailed-filters summary').click();
+  await button('恢复默认').click();
+  await page.keyboard.press('Escape');
+  for (const number of ['GPT-001','GPT-002']) {
+    await page.getByRole('checkbox',{name:'选择 '+number,exact:true}).check();
+  }
+  await button('批量测试指纹').click();
+  await page.getByText(/成功 1 个，失败 1 个/).waitFor();
+  assert.equal(await page.evaluate(() => window.fingerprintRequests.length),2);
+  await page.evaluate(() => {window.holdFingerprint = true;});
+  await button('查看 GPT-001 详情').click();
+  await button('发送指纹测试').click();
+  await page.waitForFunction(() => Boolean(window.releaseFingerprint));
+  await page.keyboard.press('Escape');
+  await button('锁定账号库').click();
+  await heading('解锁账号库').waitFor();
+  await page.evaluate(() => window.releaseFingerprint());
+  await page.waitForFunction(() => !document.body.textContent.includes('迟到的模拟结果'));
+  await page.getByLabel('主密码',{exact:true}).fill(master);
+  await button('解锁').click();
+  await heading('ChatGPT 账号簿').waitFor();
+  assert.equal(await page.getByText('迟到的模拟结果',{exact:true}).count(),0);
+  assert.equal(await page.evaluate(() => window.fingerprintRequests.length),3);
+  console.log('PASS: fingerprint batch reports a saved failure and lock discards the delayed result');
+  await browser.close();
+  process.exit(0);
+}
 if (mode === 'rebind') {
   const library = join(data,'模拟邮箱.txt');
   await writeFile(library,'first@hotmail.com----ignore----ignore----ignore\nsecond@icloud.com\nFIRST@hotmail.com');
@@ -544,7 +591,7 @@ if (mode === 'rebind') {
     window.fetch = async (url, options) => {
       if (String(url).endsWith('/open_chatgpt_page')) {
         window.testPages.push(JSON.parse(options.body));
-        return new Response('null', {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+        return new Response(JSON.stringify('clicked'), {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
       }
       return fetch(url,options);
     };
@@ -554,11 +601,17 @@ if (mode === 'rebind') {
   assert(await privacy.isChecked());
   await button('随机').waitFor();
   assert.equal(await page.getByLabel('可用邮箱顺位').locator('option').count(),2);
+  await email.fill('');
   await button('打开邮箱设置').click();
-  await page.getByText(/已打开官网设置/).waitFor();
+  await page.getByText(/已打开「编辑电子邮箱」/).waitFor();
+  assert.equal(await page.evaluate(() => window.testPages[0].targetEmail),null);
+  assert(await button('更新账号簿').isDisabled());
+  await email.fill('second@icloud.com');
+  await button('打开邮箱设置').click();
+  await page.getByText(/已打开「编辑电子邮箱」/).waitFor();
   const pages = await page.evaluate(() => window.testPages);
-  assert.equal(pages.length,1);
-  assert(pages[0].privateWindow && pages[0].targetEmail==='second@icloud.com');
+  assert.equal(pages.length,2);
+  assert(pages[1].privateWindow && pages[1].targetEmail==='second@icloud.com');
   assert.equal(await email.inputValue(),'second@icloud.com');
   await privacy.uncheck();
   await page.evaluate(() => {Math.random = () => 0.1;});
@@ -583,7 +636,7 @@ if (mode === 'rebind') {
   await screenshot('rebind.png');
   await button('随机').click();
   assert.equal(await email.inputValue(),'second@icloud.com');
-  await button('iCloud 收件箱').waitFor();
+  await page.getByText(/请确保能手动查收验证码/).waitFor();
   await check.check();
   await email.fill('third@example.com');
   assert(await save.isDisabled());

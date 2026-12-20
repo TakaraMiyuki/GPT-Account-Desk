@@ -37,6 +37,7 @@ export interface QuotaWindow {
 export interface Quota {
   windows: QuotaWindow[];
   resetCards: number | null;
+  cardsCheckedAt?: number;
   nextCardExpiry: number | null;
   cardExpiries?: number[];
   status: QuotaStatus;
@@ -194,6 +195,7 @@ export interface DeviceState {
   suspended?: boolean;
   deviceAccess?: boolean;
   deviceColor?: boolean;
+  clearClaims?: boolean;
   idleManager?: boolean;
   protocol?:number;
   primaryAccountControl?:boolean;
@@ -460,11 +462,22 @@ function recovered(account:Account,time:number) {
 
 export function displayObservation(account:Account,time=Math.floor(Date.now()/1000)):Observation|null {
   const local=activeObservation(account), other=account.deviceReading;
-  if(!other || isManuallyUnavailable(account) || account.pendingDisconnect || connectionState(account)==='identityMismatch' || (local?.onlineVerifiedAt??0)>=other.at)return local;
+  if(!other || isManuallyUnavailable(account) || account.pendingDisconnect || connectionState(account)==='identityMismatch')return local;
   if(local?.identityUnverified)return local;
+  if(local && (local.onlineVerifiedAt??0)>=other.at)return withCardInventory(local, other.quota, other.at);
   if(local && local.state!=='connected' && !recovered(account,time))return local;
-  return {state:'connected',checkedAt:other.at,onlineVerifiedAt:other.at,lastSuccessAt:null,email:null,plan:account.plan,
+  const remote:Observation = {state:'connected',checkedAt:other.at,onlineVerifiedAt:other.at,lastSuccessAt:null,email:null,plan:account.plan,
     detail:other.name+' 核验',quota:other.quota};
+  return local ? withCardInventory(remote, local.quota, local.onlineVerifiedAt) : remote;
+}
+
+function withCardInventory(reading: Observation, inventory: Quota | null, verifiedAt: number | null) {
+  const balance = reading.quota;
+  const cardsCheckedAt = inventory?.cardsCheckedAt ?? verifiedAt;
+  if (!balance || !inventory || inventory.resetCards == null || !cardsCheckedAt ||
+      (balance.resetCards != null && (balance.cardsCheckedAt ?? reading.onlineVerifiedAt ?? 0) >= cardsCheckedAt)) return reading;
+  return {...reading, quota: {...balance, cardsCheckedAt, resetCards: inventory.resetCards,
+    nextCardExpiry: inventory.nextCardExpiry, cardExpiries: inventory.cardExpiries}};
 }
 
 export function detectedPlan(account: Account) {

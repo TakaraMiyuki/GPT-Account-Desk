@@ -602,7 +602,7 @@ export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, 
           {fingerprint && !fingerprintBusy && <Button disabled={busyAny || fingerprintOtherBusy || !account.linkProfile || unavailable} onClick={() => startFingerprint(fingerprintModel, fingerprintEffort)}><RefreshCw size={15}/>重新测试</Button>}
         </div>
         {!account.linkProfile && <small>请先连接 Codex CLI 后再运行指纹测试。</small>}
-        {fingerprintBusy && <p className="login-progress" role="status">{fingerprintCancelling ? '正在取消指纹测试…' : '正在通过 Dubias CLI 发送 3 个指纹挑战，最多约 4 分钟；超时或满载会返回疑似满载结果并保存。'}</p>}
+        {fingerprintBusy && <p className="login-progress" role="status">{fingerprintCancelling ? '正在取消指纹测试…' : '正在通过 Dubias CLI 发送 3 个指纹挑战。首次运行需先校验并准备工具，测试超时会保存结果。'}</p>}
         {fingerprintOtherBusy && <small>其他账号正在运行指纹测试，仅对应账号可取消。</small>}
         {fingerprintError && <p className="form-error" role="alert">{fingerprintError}</p>}
         {fingerprint && <div className="fingerprint-result">

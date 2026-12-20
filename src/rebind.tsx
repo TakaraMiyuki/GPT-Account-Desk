@@ -216,7 +216,8 @@ export function RebindEmail({account, close, save}: {
   const disabled = busy || stale || !email || unchanged;
   const emailLooksValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   const checkReady = mailCheck?.status === 'ok' || mailCheck?.status === 'manual';
-  const startDisabled = disabled || loading || checking || !checkReady;
+  const startDisabled = busy || stale || loading ||
+    (!!email && (unchanged || !emailLooksValid || checking || !checkReady));
 
   useEffect(() => {
     setMailCheck(null);

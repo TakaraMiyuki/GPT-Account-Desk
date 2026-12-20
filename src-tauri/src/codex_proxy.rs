@@ -222,6 +222,15 @@ impl Mode {
         configure(command, self, &process, user.as_ref(), system.as_ref())
     }
 
+    pub fn apply_isolated(self, command: &mut Command) -> Result<(), &'static str> {
+        for name in KEYS {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        self.apply(command)
+    }
+
     pub fn report(self) -> Value {
         let process = KEYS.map(std::env::var_os);
         let user = user_group();
