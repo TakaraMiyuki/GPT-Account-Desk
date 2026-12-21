@@ -4,6 +4,8 @@ Run build and installation commands from `server/`. The systemd example uses `/e
 
 ## Upgrade and local administration
 
+Version 0.3.0-dev.13 uses protocol 2 and schema 16. Back up the instance, upgrade the server and verify `/readyz` reports dev.13. Update all paired clients before demoting a primary. Older clients reject a demotion during sync. Verify two-way role changes with test devices, account management by K7, and the ownership boundary for K6. To roll back to dev.12, stop the service and restore the previous executable with the current healthy schema 16 database. Existing role and account changes persist.
+
 For 0.3.0-dev.11 instances, deploy 0.3.0-dev.12 to prevent cancelled requests from leaving an open SQLite write transaction in the pool. This is a server-only update with no change to protocol 2 or schema 16. Pause writes, back up the matching database, configuration and executable, then replace the executable and restart the service. Verify version 0.3.0-dev.12 on /readyz and run paired-device syncs. Check the journal for recurring transaction depth errors or discarded connections. A healthy /readyz response alone does not test the write path. To roll back to dev.11 with a healthy schema 16 database, stop the service and restore the old executable while retaining the current data and configuration. The old binary remains vulnerable to request cancellation.
 
 For earlier schemas, back up the database before deployment. Verify that `/readyz` reports database version 16. Rolling back to an earlier schema requires restoring the pre-upgrade snapshot before starting the old binary. Existing devices have no performance data until their updated client syncs.

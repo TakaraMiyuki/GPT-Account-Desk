@@ -22,7 +22,7 @@ devices[2].performance={micros:345670000,priced:64,unpriced:1,
 const local=devices[8-window.grade];
 devices[1].seen=now-600;
 const accounts=Array.from({length:grade===8?25:10},(_,i)=>({id:'a'+i,tags:[],notes:'',number:'GPT-'+String(i).padStart(3,'0'),email:(i<2?'atlas':'sample'+i)+'@example.com'}));
-const space={protocol:2,deviceAccess:true,devicePass:true,retainManager:true,enabled:true,primaryAccountControl:local.primary,primary:local.primary,devices,device:local.id,end:local.end,version:42,server:'https://sync.example.com',last:now,accounts:Object.fromEntries(accounts.map(({id},i)=>[id,{origin:'d'+i%3,manager:'d'+i%3,canManage:i>1&&(grade===8||grade===7&&i%3===1),claim:i<2?{steward:null,pending:window.grade===6?[]:['d2']}:null}]))};
+const space={protocol:2,deviceRolesV2:true,deviceAccess:true,devicePass:true,retainManager:true,enabled:true,primaryAccountControl:local.primary,primary:local.primary,devices,device:local.id,end:local.end,version:42,server:'https://sync.example.com',last:now,accounts:Object.fromEntries(accounts.map(({id},i)=>[id,{origin:'d'+i%3,manager:'d'+i%3,canManage:i>1&&(grade>=7||i%3===2),claim:i<2?{steward:null,pending:window.grade===6?[]:['d2']}:null}]))};
 delete space.accounts.a3;
 space.accounts.a2.claim={introduced:now-4200,steward:'d1',pending:[],history:[
   {kind:'publish',actor:'d2',at:now-4200},
@@ -47,6 +47,12 @@ window.mockClaims=()=>{
     Object.assign(space.accounts[id],{candidate,localClaim:true,manager:'d0',claim:{steward:'d0',pending:[]}});
   }
   space.accounts.a4.origin='removed';
+  render();
+};
+window.setPeer=(primary,v2)=>{
+  devices[1].primary=primary;
+  space.deviceRolesV2=v2;
+  space.devices=[devices[2],devices[1],devices[0]];
   render();
 };
 window.calls=[];
@@ -123,6 +129,7 @@ for(const grade of [8,7,6]){
    await page.getByLabel('工作台搜索').fill('GPT-004');
    await btn('管理权限').click();
    await page.getByRole('dialog').filter({hasText:'办公本'}).waitFor();
+   assert.deepEqual(await page.locator('.wb-options b').allTextContents(),['K8 主设备','K7 辅助设备','K6 临时设备']);
    await btn('取消').click();
    assert.equal(await page.getByLabel('工作台搜索').inputValue(),'GPT-004');
    assert.equal(await page.locator('.wb-item').count(),1);
@@ -141,6 +148,10 @@ for(const grade of [8,7,6]){
  await btn('取消').click();
  await all();
  assert.equal(await page.locator('.wb-target small').first().innerText(),'GPT-000');
+ await page.locator('.wb-target').filter({hasText:'GPT-005'}).click();
+ assert.equal(await btn('改编号').count(),1);
+ assert.equal(await btn('从团队移除').count(),1);
+ assert.equal(await page.getByLabel('移交管理设备').count(),1);
  await page.locator('.wb-target').filter({hasText:'GPT-002'}).click();
  assert.equal(await page.locator('.wb-events li').count(),4);
  assert.equal(await btn('改编号').count(),grade===6?0:1);
@@ -214,6 +225,19 @@ for(const grade of [8,7,6]){
    await btn('配对新设备').click();await page.getByRole('dialog').getByRole('button',{name:/K6 临时设备/}).click();await btn('生成配对码').click();
    assert.equal(await page.getByLabel('配对码',{exact:true}).inputValue(),'qa-only');
    await btn('取消配对码').click();assert.equal((await call()).op,'cancel');
+   await page.evaluate(()=>window.setPeer(true,false));
+   await machine('办公本').click();
+   assert.equal(await btn('管理权限').count(),0);
+   await page.evaluate(()=>window.setPeer(true,true));
+   await btn('管理权限').click();
+   assert.equal(await btn('移除设备').count(),0);
+   await page.locator('.wb-options button').filter({hasText:'K7'}).click();
+   await shot('peer-grade');
+   await btn('保存权限').click();
+   assert.deepEqual(await call(),{op:'access',id:'d1',end:null});
+   await page.evaluate(()=>window.setPeer(false,true));
+   await machine('办公本').filter({hasText:'K7'}).waitFor();
+   assert.deepEqual(await page.locator('.wb-machine').filter({hasText:/K[678]/}).evaluateAll(rows=>rows.map(r=>r.textContent.match(/K[678]/)[0])),['K8','K7','K6']);
  }
  await btn('服务器连接').click();
  assert.equal(await btn('配对新设备').count(),0);

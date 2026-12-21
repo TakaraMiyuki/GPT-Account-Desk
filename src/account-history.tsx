@@ -113,8 +113,8 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
   const [version,setVersion]=useState(space.version);
   const conflict=entry.candidate||entry.claim?.pending?.length||account.pendingEmail||book.accounts.some(a=>
     a.id!==account.id&&space.accounts[a.id]&&a.email.trim().toLowerCase()===account.email.trim().toLowerCase());
-  const allowed=!space.end&&!conflict;
-  const transfer=allowed&&(space.primary||entry.manager===space.device);
+  const allowed=!conflict;
+  const transfer=allowed&&(entry.canManage||space.primary);
   const changed=confirm==='number'?number.trim()!==account.number:target!==entry.manager;
   const blocked=dirty||sync.busy;
   const editingNumber=number!==account.number;

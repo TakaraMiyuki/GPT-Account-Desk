@@ -104,7 +104,10 @@ async function publish(p,emails,claim=false){
   for(const email of emails)await p.getByRole('checkbox',{name:new RegExp('选择同步 '+email+' ')}).check();
   await click(p,'核对清单');
   await click(p,claim?'发起认领':'确认同步');
-  await p.locator('.wb-dialog').waitFor({state:'hidden'});
+  await p.locator('.wb-dialog').waitFor({state:'hidden'}).catch(async error=>{
+    console.error('Publish failed',await p.locator('.wb-dialog [role=alert]').allTextContents());
+    throw error;
+  });
 }
 async function issue(p){
   await desk(p);
@@ -208,8 +211,15 @@ try{
   assert.equal(await b.locator('.wb-group').count(),0);
   const email='haven@example.com',mine=second.accounts.find(r=>r.email===email).id,first=original.accounts.find(r=>r.email===email).id;
   await assert.rejects(()=>command(b,'publish',{versions:{[mine]:before.accounts.find(r=>r.id===mine).editVersion}}),/同名/);
-  await assert.rejects(()=>command(b,'renumber',{account:first,number:'GPT-912'}),/管理设备/);
-  await assert.rejects(()=>command(b,'withdraw',{account:first}),/管理设备/);
+  assert.equal(before.devices.deviceRolesV2,true);
+  assert.equal(before.devices.accounts[first].canManage,true);
+  const originalNumber=before.accounts.find(r=>r.id===first).number;
+  await command(b,'renumber',{account:first,number:'GPT-918'});
+  await pull(a);
+  const editedByK7=await snap(a);
+  assert.equal(editedByK7.accounts.find(r=>r.id===first).number,'GPT-918');
+  assert.equal(editedByK7.devices.accounts[first].manager,editedByK7.devices.device);
+  await command(b,'renumber',{account:first,number:originalNumber});
   await publish(b,[email],true);
   await b.locator('.wb-group').filter({hasText:'haven@example.com'}).waitFor();
   assert.deepEqual(await b.locator('.wb-modes button').allTextContents(),['设备工作台','服务器连接']);
@@ -513,9 +523,40 @@ try{
   await click(b,'确认合并');
   await until(async()=> (await snap(b)).devices.accounts[mine]?.manager===bv.devices.device,'K6 confirmed');
   assert(!(await snap(b)).accounts.find(r=>r.id===mine).hasPassword);
+  assert.equal((await snap(b)).devices.accounts[mine].canManage,true);
+  await command(b,'renumber',{account:mine,number:'GPT-981'});
+  await pull(a);
+  assert.equal((await snap(a)).accounts.find(r=>r.id===first).number,'GPT-981');
+  const owned=await snap(b);
+  await command(b,'resolve',{decision:{account:mine,source:mine,manager:av.devices.device,version:(await snap(b)).devices.version}});
   assert.equal((await snap(b)).devices.accounts[mine].canManage,false);
   await assert.rejects(()=>command(b,'withdraw',{account:mine}));
-  await assert.rejects(()=>command(b,'renumber',{account:mine,number:'GPT-981'}));
+  await assert.rejects(()=>command(b,'renumber',{account:mine,number:'GPT-982'}));
+  await pull(a);
+  await command(a,'resolve',{decision:{account:first,source:first,manager:owned.devices.device,version:(await snap(a)).devices.version}});
+  await pull(b);
+  await command(b,'withdraw',{account:mine});
+  await pull(a);
+  assert(!(await snap(a)).devices.accounts[first]);
+  await publish(a,[email,personal.email]);
+  await command(a,'resolve',{decision:{account:personal.id,source:personal.id,manager:owned.devices.device,version:(await snap(a)).devices.version}});
+  await pull(b);
+  const current=await snap(b);
+  const k6Email='k6-test@example.com';
+  await invoke(b,'record_rebind',{id:personal.id,editVersion:current.accounts.find(r=>r.id===personal.id).editVersion,
+    email:k6Email,vaultGeneration:current.vaultGeneration});
+  await command(b,'sync');
+  assert.equal((await snap(b)).accounts.find(r=>r.id===personal.id).email,k6Email);
+  await command(a,'sync');
+  const receiving=await snap(a);
+  const rebound=receiving.accounts.find(r=>r.id===personal.id);
+  // The source still has a CLI binding, so the team's new email stays pending there.
+  assert.equal(rebound.pendingEmail,k6Email);
+  assert.equal(rebound.email,personal.email);
+  await assert.rejects(()=>command(a,'acceptEmail',{account:personal.id,email:k6Email,edit:rebound.editVersion,version:receiving.devices.version}),/独立 CLI/);
+  await command(b,'withdraw',{account:personal.id});
+  await pull(b);
+  console.log('PASS: K6 manages its own number, email, transfer and withdrawal, loses rights after transfer');
   await pull(a);
   assert.equal((await snap(a)).devices.accounts[first].canManage,true);
   await command(a,'suspend',{id:bv.devices.device,suspended:true});
@@ -523,15 +564,15 @@ try{
   const frozen=await snap(b);
   assert(frozen.devices.suspended);
   assert.deepEqual(frozen.devices.accounts,{});
-  assert(!frozen.accounts.some(row=>row.deviceName||row.id===mine));
+  assert(!frozen.accounts.some(row=>row.deviceName||row.id===first));
   assert(frozen.accounts.length>0);
   await b.getByRole('heading',{name:'团队库访问已冻结'}).waitFor();
   await command(a,'suspend',{id:bv.devices.device,suspended:false});
   await click(b,'立即同步');
   await machine(b,'全部设备').waitFor();
-  assert((await snap(b)).devices.accounts[mine]);
+  assert((await snap(b)).devices.accounts[first]);
   console.log('PASS: K6 suspension hides shared rows, keeps pairing and resumes without a new code');
-  await command(a,'access',{id:bv.devices.device,end:Math.floor(Date.now()/1000)+5});
+  await command(a,'access',{id:bv.devices.device,end:Math.floor(Date.now()/1000)+15});
   await pull(b);
   await command(a,'suspend',{id:bv.devices.device,suspended:true});
   await click(b,'立即同步');
@@ -553,7 +594,7 @@ try{
   await localOnly();
   await pull(a);
   await until(async()=> (await snap(a)).devices.devices.length===1,'expired device removed');
-  console.log('PASS: K7 numbering, K6 denied writes, claim approval, automatic expiry retaining only the local book');
+  console.log('PASS: K7 global numbering, K6 ownership checks, claim approval, automatic expiry retaining only the local book');
   const nextCode=await issue(a);
   await nav(b,'设备');await enroll(b,'出差电脑',nextCode,true);
   await pull(a);await pull(b);
@@ -570,7 +611,7 @@ try{
     const state=await snap(client);
     const entry=state.devices.accounts[id];
     assert.equal(entry.manager,leader);
-    assert.equal(entry.canManage,client===a);
+    assert.equal(entry.canManage,true);
     assert.equal(entry.claim.history.at(-1).kind,'link');
     assert.deepEqual(entry.claim.pending,[]);
     assert.equal(state.accounts.filter(r=>r.email===email).length,1);
@@ -610,6 +651,18 @@ try{
   await pull(b);
   assert((await snap(b)).devices.primary);
   await assert.rejects(()=>command(b,'remove',{id:leader}));
+  await machine(b,'书房电脑').click();
+  await click(b,'管理权限');
+  assert.deepEqual(await b.locator('.wb-options b').allTextContents(),['K8 主设备','K7 辅助设备','K6 临时设备']);
+  await b.locator('.wb-options button').filter({hasText:'K7'}).click();
+  await click(b,'保存权限');
+  await b.locator('.wb-dialog').waitFor({state:'hidden'});
+  await pull(a);
+  assert.equal((await snap(a)).devices.primary,false);
+  await command(b,'access',{id:leader,primary:true,end:null});
+  await pull(a);
+  assert.equal((await snap(a)).devices.primary,true);
+  console.log('PASS: K8 peer demotion and restoration reach the other client');
   await writeFile(join(dir,'B','default-codex','login.json'),JSON.stringify(desktopFixture));
   const beforeRebind=await invoke(b,'local_codex_identity',{force:true});
   assert.equal(beforeRebind?.verifiedAccount,imported.id,beforeRebind?.quotaError);
