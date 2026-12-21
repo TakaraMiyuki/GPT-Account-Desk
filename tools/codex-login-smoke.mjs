@@ -122,8 +122,9 @@ assert(await details.getByLabel('用无痕窗口打开授权').isChecked());
 await details.getByRole('button',{name:'刷新',exact:true}).click();
 await card.waitFor();
 assert(await card.evaluate(el => {
-  const section = el.previousElementSibling;
-  return Boolean(section?.querySelector('h4')?.textContent.includes('Codex 连接'));
+  // The model fingerprint section sits between the connection panel and reset card.
+  const connection = el.parentElement.querySelector('.connection-panel');
+  return Boolean(connection && (connection.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
 }));
 await card.scrollIntoViewIfNeeded();
 await page.screenshot({path:join(output,'codex-reset-card.png'),animations:'disabled'});

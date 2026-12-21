@@ -65,6 +65,8 @@ node tools/edge-email-smoke.mjs
 
 用 PowerShell 7 运行换号脚本测试。`edge-email-smoke.mjs` 在 `.qa` 使用独立 Edge 配置和本地模拟表单，先后打开两个 InPrivate 窗口，验证只有新窗口提交模拟邮箱，并覆盖首次输入后页面重建输入框的情况。可在命令末尾指定 Edge 可执行文件路径。
 
+脚本按毫秒输出耗时。`handoff` 从启动 PowerShell 到请求打开新窗口，`form` 从该请求到本地表单收到邮箱，`total` 覆盖两段。性能对比建议在同一台机器连续运行三次，取 `total` 的中位数。这些耗时不包含真实网络授权、验证码和额度查询。
+
 `DefaultLogs` 验证从模拟的默认 Codex 目录导入。 `LivePrice` 访问 PriceAI 官方数据源，需要联网。登录取消脚本使用模拟 Codex App Server。旧版升级回归脚本 `windows-smoke.ps1` 和 `quota-smoke.ps1` 需额外提供相应的历史可执行文件。
 
 `Team` 用 `tools/team-mock.mjs` 启动本地 HTTP 模拟团队服务器（端口为 `-Port + 1`），用模拟账号验证旧配置隔离、工牌翻面、个人绑定和配对确认。检查本机资料未被覆盖、后台未请求密文、个人操作未上报标记或额度。

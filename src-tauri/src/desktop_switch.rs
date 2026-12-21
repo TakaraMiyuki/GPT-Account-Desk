@@ -308,6 +308,9 @@ pub async fn fill_browser_login(
                         .await
                         .map_err(|_| "登录程序已结束。")?;
                 }
+                // Stop the helper after its last input. The CLI callback and identity
+                // check in codex::authorize remain the only way to finish linking.
+                Some("await-callback") if authorization_url.is_some() && otp_sent => return Ok(()),
                 Some("ok") => return Ok(()),
                 Some("active-task") => {
                     return Err("检测到 Codex 正在运行任务，已停止换号。请等待任务结束。".into())

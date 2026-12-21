@@ -10,6 +10,9 @@ use zeroize::Zeroizing;
 const TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const GRAPH_SCOPE: &str = "https://graph.microsoft.com/.default";
+const ADDRESS_MISMATCH: &str = "邮箱授权与所选地址不匹配，请检查邮箱库。";
+const MAIL_DENIED: &str = "没有读取邮件的权限，请检查 Mail.Read 授权或选择手动换绑。";
+const AUTH_INVALID: &str = "邮箱授权已失效，请重新获取邮箱库凭证。";
 const MAX_BODY_CHARS: usize = 20_000;
 const MAX_PREVIEW_CHARS: usize = 300;
 pub(crate) const PREFLIGHT_TIMEOUT: &str =
@@ -66,7 +69,7 @@ pub struct MailboxCheck {
 
 pub(crate) fn preflight_error_message(error: &MailError) -> String {
     if error.fatal {
-        format!("新邮箱无法收件：{}", error.message)
+        format!("无法自动收件：{}", error.message)
     } else {
         format!("暂时无法确认新邮箱能否收件：{}请稍后重试。", error.message)
     }
@@ -89,6 +92,8 @@ pub(crate) struct GraphMailbox {
     client_id: String,
     refresh_token: Zeroizing<String>,
     http: reqwest::Client,
+    token_url: String,
+    graph_base: String,
     token: Option<(Zeroizing<String>, Instant)>,
 }
 
@@ -131,6 +136,8 @@ impl GraphMailbox {
             client_id: client_id.to_owned(),
             refresh_token: Zeroizing::new(refresh_token.to_owned()),
             http,
+            token_url: TOKEN_URL.to_owned(),
+            graph_base: GRAPH_BASE.to_owned(),
             token: None,
         })
     }
@@ -151,7 +158,7 @@ impl GraphMailbox {
             .finish();
         let response = self
             .http
-            .post(TOKEN_URL)
+            .post(&self.token_url)
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -168,7 +175,7 @@ impl GraphMailbox {
             .map_err(|_| MailError::transient("无法读取 Microsoft 登录响应。"))?;
         if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED
         {
-            return Err(MailError::fatal("邮箱授权已失效，请重新获取邮箱库凭证。"));
+            return Err(MailError::fatal(AUTH_INVALID));
         }
         if !status.is_success() {
             return Err(MailError::transient("Microsoft 登录服务暂时不可用。"));
@@ -196,7 +203,10 @@ impl GraphMailbox {
     async fn verify_address(&self, token: &str) -> Result<(), MailError> {
         let response = self
             .http
-            .get(format!("{GRAPH_BASE}/me?$select=mail,proxyAddresses"))
+            .get(format!(
+                "{}/me?$select=mail,proxyAddresses",
+                self.graph_base
+            ))
             .bearer_auth(token)
             .send()
             .await
@@ -205,9 +215,15 @@ impl GraphMailbox {
             response.status(),
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
         ) {
-            return Err(MailError::fatal(
-                "邮箱授权无法核对地址，请更新含 User.Read 权限的凭证，或手动收件。",
-            ));
+            // Mail.Read does not grant access to the user's profile. Require the
+            // same inbox for both routes, since a shared folder can also be readable.
+            let own = self.inbox_id(token, None).await?;
+            let selected = self.inbox_id(token, Some(&self.email)).await?;
+            return if own == selected {
+                Ok(())
+            } else {
+                Err(MailError::fatal(ADDRESS_MISMATCH))
+            };
         }
         if !response.status().is_success() {
             return Err(MailError::transient(
@@ -222,11 +238,60 @@ impl GraphMailbox {
         )
         .map_err(|_| MailError::transient("Microsoft 邮箱资料格式无效。"))?;
         if !mailbox_address_matches(&value, &self.email) {
-            return Err(MailError::fatal(
-                "邮箱授权与所选地址不匹配，请检查邮箱库或手动收件。",
-            ));
+            return Err(MailError::fatal(ADDRESS_MISMATCH));
         }
         Ok(())
+    }
+
+    async fn inbox_id(&self, token: &str, address: Option<&str>) -> Result<String, MailError> {
+        let mut url = url::Url::parse(&self.graph_base).expect("valid Graph endpoint");
+        {
+            let mut path = url.path_segments_mut().expect("hierarchical Graph URL");
+            if let Some(email) = address {
+                path.push("users").push(email);
+            } else {
+                path.push("me");
+            }
+            path.extend(["mailFolders", "inbox"]);
+        }
+        url.set_query(Some("$select=id"));
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| MailError::transient("无法连接 Microsoft Graph。"))?;
+        match response.status() {
+            reqwest::StatusCode::UNAUTHORIZED => return Err(MailError::fatal(AUTH_INVALID)),
+            reqwest::StatusCode::FORBIDDEN if address.is_none() => {
+                return Err(MailError::fatal(MAIL_DENIED))
+            }
+            reqwest::StatusCode::BAD_REQUEST
+            | reqwest::StatusCode::FORBIDDEN
+            | reqwest::StatusCode::NOT_FOUND => {
+                return Err(MailError::fatal(
+                    "无法通过收件箱核对所选地址，请使用邮箱主地址或选择手动换绑。",
+                ));
+            }
+            status if !status.is_success() => {
+                return Err(MailError::transient("暂时无法核对收件箱。"))
+            }
+            _ => {}
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| MailError::transient("无法读取收件箱信息。"))?;
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value["id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| MailError::transient("未能获取有效的收件箱标识。"))
     }
 
     async fn folder_messages(
@@ -236,7 +301,7 @@ impl GraphMailbox {
     ) -> Result<Vec<serde_json::Value>, MailError> {
         let top = top.clamp(1, 50);
         let url = format!(
-            "{GRAPH_BASE}/me/mailFolders/{folder}/messages?$top={top}&$orderby=receivedDateTime%20desc&$select=id,subject,from,receivedDateTime,bodyPreview,body"
+            "{}/me/mailFolders/{folder}/messages?$top={top}&$orderby=receivedDateTime%20desc&$select=id,subject,from,receivedDateTime,bodyPreview,body", self.graph_base
         );
         for attempt in 0..2 {
             let token = self.ensure_token(attempt > 0).await?;
@@ -249,8 +314,11 @@ impl GraphMailbox {
                 .await
                 .map_err(|_| MailError::transient("无法连接 Microsoft Graph。"))?;
             let status = response.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                continue;
+            match status {
+                reqwest::StatusCode::UNAUTHORIZED if attempt == 0 => continue,
+                reqwest::StatusCode::UNAUTHORIZED => return Err(MailError::fatal(AUTH_INVALID)),
+                reqwest::StatusCode::FORBIDDEN => return Err(MailError::fatal(MAIL_DENIED)),
+                _ => {}
             }
             let text = response
                 .text()
@@ -261,11 +329,11 @@ impl GraphMailbox {
             }
             let value: serde_json::Value = serde_json::from_str(&text)
                 .map_err(|_| MailError::transient("Microsoft Graph 返回了无法识别的数据。"))?;
-            return Ok(value
+            return value
                 .get("value")
                 .and_then(|items| items.as_array())
                 .cloned()
-                .unwrap_or_default());
+                .ok_or_else(|| MailError::transient("Microsoft Graph 未返回邮件列表。"));
         }
         Err(MailError::transient("Microsoft Graph 暂时无法读取邮箱。"))
     }
@@ -554,6 +622,150 @@ pub async fn check_rebind_mailbox(
 mod tests {
     use super::*;
 
+    const TOKEN: (&str, u16, &str) = (
+        "/token",
+        200,
+        r#"{"access_token":"mock","scope":"Mail.Read"}"#,
+    );
+    const PROFILE: &str = "/me?$select=mail,proxyAddresses";
+    const OWN: &str = "/me/mailFolders/inbox?$select=id";
+    const SELECTED: &str = "/users/user@hotmail.com/mailFolders/inbox?$select=id";
+    const INBOX: &str = "/me/mailFolders/inbox/messages?";
+    const JUNK: &str = "/me/mailFolders/junkemail/messages?";
+    const ID: &str = r#"{"id":"folder-A"}"#;
+    const EMPTY: &str = r#"{"value":[]}"#;
+
+    fn mock_mailbox(responses: &[(&'static str, u16, &str)]) -> GraphMailbox {
+        let (addr, _) = crate::test_http::mock_server(
+            responses
+                .iter()
+                .map(|&(path, status, body)| (path, status, body.to_owned()))
+                .collect(),
+        );
+        let mut client =
+            GraphMailbox::from_line("user@hotmail.com----pw----client-id----mock").unwrap();
+        client.http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        client.graph_base = format!("http://{addr}");
+        client.token_url = format!("http://{addr}/token");
+        client
+    }
+
+    #[tokio::test]
+    async fn mail_only_access_checks_both_folders_and_reads_a_new_code() {
+        let mut client = mock_mailbox(&[
+            TOKEN,
+            (PROFILE, 403, "{}"),
+            (OWN, 200, ID),
+            (SELECTED, 200, ID),
+            (INBOX, 200, EMPTY),
+            (JUNK, 200, EMPTY),
+            (INBOX, 200, EMPTY),
+            (
+                JUNK,
+                200,
+                r#"{"value":[{
+                "id":"m1","from":{"emailAddress":{"address":"noreply@tm.openai.com"}},
+                "subject":"Your ChatGPT verification code is 123456","receivedDateTime":"2026-12-17T14:46:00Z"
+            }]}"#,
+            ),
+        ]);
+        client.verify_receivable().await.unwrap();
+        assert_eq!(
+            client
+                .latest_verification_code(8)
+                .await
+                .unwrap()
+                .unwrap()
+                .code,
+            "123456"
+        );
+    }
+
+    #[tokio::test]
+    async fn mail_only_access_requires_the_same_nonempty_inbox_id() {
+        for (status, body, reason) in [
+            (200, r#"{"id":"folder-B"}"#, ADDRESS_MISMATCH),
+            (200, r#"{"id":""}"#, "收件箱标识"),
+            (404, "{}", "无法通过收件箱核对"),
+            (403, "{}", "无法通过收件箱核对"),
+        ] {
+            let mut client = mock_mailbox(&[
+                TOKEN,
+                (PROFILE, 403, "{}"),
+                (OWN, 200, ID),
+                (SELECTED, status, body),
+            ]);
+            assert!(client
+                .fetch_messages(1)
+                .await
+                .unwrap_err()
+                .message
+                .contains(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_profile_mismatch_and_transient_errors_do_not_fall_back() {
+        for (status, reason) in [(200, ADDRESS_MISMATCH), (503, "暂时无法核对邮箱归属")] {
+            let mut client =
+                mock_mailbox(&[TOKEN, (PROFILE, status, r#"{"mail":"other@hotmail.com"}"#)]);
+            assert!(client
+                .verify_receivable()
+                .await
+                .unwrap_err()
+                .message
+                .contains(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn mail_authorization_and_message_list_are_still_required() {
+        for (status, reason) in [(401, AUTH_INVALID), (403, MAIL_DENIED)] {
+            let mut client = mock_mailbox(&[TOKEN, (PROFILE, 401, "{}"), (OWN, status, "{}")]);
+            assert_eq!(
+                client.verify_receivable().await.unwrap_err().message,
+                reason
+            );
+        }
+        for (status, reason) in [(403, MAIL_DENIED), (200, "未返回邮件列表")] {
+            let mut client = mock_mailbox(&[
+                TOKEN,
+                (PROFILE, 200, r#"{"mail":"user@hotmail.com"}"#),
+                (INBOX, 200, EMPTY),
+                (JUNK, status, "{}"),
+            ]);
+            assert!(client
+                .verify_receivable()
+                .await
+                .unwrap_err()
+                .message
+                .contains(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn refreshed_tokens_must_match_the_address_again() {
+        let mut client = mock_mailbox(&[
+            TOKEN,
+            (PROFILE, 401, "{}"),
+            (OWN, 200, ID),
+            (SELECTED, 200, ID),
+            (INBOX, 401, "{}"),
+            TOKEN,
+            (PROFILE, 403, "{}"),
+            (OWN, 200, ID),
+            (SELECTED, 200, r#"{"id":"different"}"#),
+        ]);
+        assert_eq!(
+            client.verify_receivable().await.unwrap_err().message,
+            ADDRESS_MISMATCH
+        );
+    }
+
     #[test]
     fn mailbox_owner_requires_a_primary_or_smtp_alias_match() {
         let profile = serde_json::json!({
@@ -592,8 +804,8 @@ mod tests {
 
     #[test]
     fn describes_preflight_auth_and_transient_errors() {
-        let fatal = MailError::fatal("邮箱授权已失效，请重新获取邮箱库凭证。");
-        assert!(preflight_error_message(&fatal).contains("新邮箱无法收件"));
+        let fatal = MailError::fatal(AUTH_INVALID);
+        assert!(preflight_error_message(&fatal).contains("无法自动收件"));
         let transient = MailError::transient("无法连接 Microsoft 登录服务。");
         let message = preflight_error_message(&transient);
         assert!(message.contains("暂时无法确认新邮箱能否收件"));

@@ -216,8 +216,8 @@ export function RebindEmail({account, close, save}: {
   const disabled = busy || stale || !email || unchanged;
   const emailLooksValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   const checkReady = mailCheck?.status === 'ok' || mailCheck?.status === 'manual';
-  const startDisabled = busy || stale || loading ||
-    (!!email && (unchanged || !emailLooksValid || checking || !checkReady));
+  const manualDisabled = busy || stale || loading || (!!email && (unchanged || !emailLooksValid));
+  const startDisabled = manualDisabled || (!!email && (checking || !checkReady));
 
   useEffect(() => {
     setMailCheck(null);
@@ -269,14 +269,16 @@ export function RebindEmail({account, close, save}: {
     }
   }
 
-  function navigate() {
+  function navigate(manual: boolean) {
     void run(async () => {
       const requestId = crypto.randomUUID();
       setRequestId(requestId);
-      setNavigation(email ? '正在自动换绑：登录、填写新邮箱、发送验证邮件、读取验证码并点击「验证」。请保持浏览器在前台。' : '请把新打开的账号页留在前台，正在等待登录并查找邮箱入口…');
+      setNavigation(manual || !email
+        ? '正在打开邮箱编辑框，请保持浏览器在前台。请自行填写新邮箱并完成验证。'
+        : '正在登录并填写新邮箱，请保持浏览器在前台。');
       try {
         const result = await invoke<'cancelled' | 'clicked' | 'continued' | 'focus_lost' | 'redirect_stopped' | 'option_timeout' | 'option_failed' | 'otp_timeout' | 'otp_field' | 'otp_existing' | 'otp_write' | 'otp_missing' | 'verify_clicked' | 'verify_timeout' | 'verify_failed' | 'inbox_code_timeout' | 'verify_existing' | 'target_sent' | 'target_send_failed' | 'target_filled' | 'target_existing' | 'target_failed' | 'editor_timeout' | 'pencil_stopped' | 'account_timeout' | 'otp_filled' | 'password_submitted' | 'password_filled' | 'password_selected' | 'prefilled' | 'manual'>('open_chatgpt_page', {
-          id: source.id, editVersion: source.editVersion, privateWindow, requestId, targetEmail: email || null,
+          id: source.id, editVersion: source.editVersion, privateWindow, requestId, targetEmail: email || null, manual,
         });
         setNavigation(result === 'cancelled' ? '已取消自动操作。浏览器页面仍保留。'
           : result === 'verify_clicked' ? '已自动获取验证码、填写并点击「验证」。请核对网页结果后回账号簿确认并更新。'
@@ -289,7 +291,7 @@ export function RebindEmail({account, close, save}: {
           : result === 'target_filled' ? '已填写新邮箱，但未自动点击「发送验证电子邮件」，请在网页核对后手动点击。'
           : result === 'target_existing' ? '网页上的邮箱框已有内容，未覆盖。请手动核对地址。'
           : result === 'target_failed' ? '未能确认新邮箱填写成功，请在网页上核对。'
-          : result === 'clicked' ? '已打开「编辑电子邮箱」。请在网页上核对并填写新邮箱。'
+          : result === 'clicked' ? '已打开「编辑电子邮箱」。请在网页填写新邮箱，发送验证邮件并手动输入验证码。'
           : result === 'focus_lost' ? '登录窗口已离开前台，自动操作已停止。请在原窗口继续。'
           : result === 'redirect_stopped' ? '页面跳转后无法确认登录地址，已停止自动操作。'
           : result === 'option_timeout' ? '验证页未出现可用的密码入口，请手动选择「使用密码继续」。'
@@ -323,11 +325,16 @@ export function RebindEmail({account, close, save}: {
     <div className="modal-body small-modal-body mail-body">
       <div className="mail-source"><span>{source.number} · 当前登录邮箱</span><strong>{source.email}</strong></div>
       <div className="mail-choices">
-        <Button kind={requestId ? 'danger' : 'primary'} className={requestId ? 'mail-stop' : ''}
-          disabled={requestId ? cancelling : startDisabled}
-          onClick={requestId ? cancelNavigation : navigate}>
-          {requestId ? (cancelling ? '正在取消…' : '取消') : <>打开邮箱设置<ExternalLink size={14}/></>}
-        </Button>
+        {requestId
+          ? <Button kind="danger" className="mail-stop" disabled={cancelling} onClick={cancelNavigation}>
+              {cancelling ? '正在取消…' : '取消'}
+            </Button>
+          : <div className="mail-actions">
+              <Button kind="primary" disabled={startDisabled} onClick={() => navigate(false)}>
+                打开邮箱设置<ExternalLink size={14}/>
+              </Button>
+              <Button disabled={manualDisabled} onClick={() => navigate(true)}>手动换绑</Button>
+            </div>}
         <label><input type="checkbox" disabled={busy} checked={privateWindow} onChange={e=>{setPrivateWindow(e.target.checked);setNavigation('');}}/> 使用无痕窗口</label>
         <small role="status">{navigation || (privateWindow ? '无痕窗口需要单独登录，将自动填写邮箱和已保存的密码，并点击「继续」。' : '使用浏览器已有登录。请核对当前账号，若出现登录页，将自动填写邮箱和已保存的密码，并点击「继续」。')}</small>
       </div>
@@ -362,9 +369,9 @@ export function RebindEmail({account, close, save}: {
       </div>
       <div className="mail-choices">
         {status && <p role="status">{status}</p>}
-        <p>打开邮箱设置前会先检查新邮箱能否正常收件；随后自动填写选定的新邮箱，点击「发送验证电子邮件」，再从收件箱读取验证码并点击「验证」。请核对结果后完成后续确认。</p>
+        <p>「打开邮箱设置」会自动填写新邮箱并发送验证邮件。有可用授权时会自动填写验证码并点击「验证」。<br/>「手动换绑」只打开编辑框，请自行填写新邮箱并验证。</p>
         <LocalInbox email={email}/>
-        <small>Hotmail 在本机通过 Microsoft Graph 读取收件箱和垃圾箱验证码，不经过第三方站点；邮箱库缺少完整整行凭证时，请手动到邮箱查看验证码。换绑成功后，OpenAI 会退出所有设备。</small>
+        <small>通过 Microsoft Graph 在本机读取收件箱和垃圾箱。换绑成功后，OpenAI 会退出所有设备。</small>
       </div>
       <label className="mail-confirm"><input type="checkbox" checked={confirmed} disabled={disabled}
         onChange={e => setConfirmed(e.target.checked)}/>我已在 ChatGPT 完成换绑，确认新邮箱正确</label>
