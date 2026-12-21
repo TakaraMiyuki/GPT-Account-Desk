@@ -80,6 +80,7 @@ function Scope(){
 
 export type Sync=ReturnType<typeof useDeviceSync>;
 const grade=(d:Machine)=>d.primary?8:d.end?6:7;
+const byGrade=(a:Machine,b:Machine)=>grade(b)-grade(a)||a.badge-b.badge;
 const rank=(d:Machine)=>d.primary?'K8 主设备':d.end?'K6 临时设备':'K7 辅助设备';
 const localDate=(seconds:number)=>{
   const d=new Date(seconds*1000);
@@ -91,7 +92,7 @@ function Duration({value,onChange}:{value:string;onChange:(v:string)=>void}){
 }
 type DeskActions={publishLocal?:boolean};
 type Ticket={code:string;expires:number};
-function Access({d,sync,close,issue,replace,advanced}:{advanced?:boolean;d?:Machine;sync:Sync;close:()=>void;issue?:(ticket:Ticket)=>void;replace?:boolean}){
+function Access({d,sync,close,issue,replace,advanced,rolesV2}:{rolesV2?:boolean;advanced?:boolean;d?:Machine;sync:Sync;close:()=>void;issue?:(ticket:Ticket)=>void;replace?:boolean}){
   const [role,setRole]=useState(d?grade(d):7);
   const temporary=role===6;
   const [end,setEnd]=useState(()=>localDate(d?.end||Date.now()/1000+86400));
@@ -109,17 +110,18 @@ function Access({d,sync,close,issue,replace,advanced}:{advanced?:boolean;d?:Mach
     if(r?.code&&r.expires)issue?.({code:r.code,expires:r.expires});
     else if(r)close();
   }}>
-    <div className="wb-options">{(advanced?[7,6,8]:[7,6]).map(t=><button key={t} type="button" aria-pressed={role===t} onClick={()=>setRole(t)}>
+    <div className="wb-options">{(advanced?[8,7,6]:[7,6]).map(t=><button key={t} type="button" aria-pressed={role===t} onClick={()=>setRole(t)}>
       {t===6?<Clock3/>:<ShieldCheck/>}<b>{t===6?'K6 临时设备':t===8?'K8 主设备':'K7 辅助设备'}</b>
-      <small>{t===6?'限时访问，可申请认领':t===8?'管理全部账号和下级设备':'长期访问，可审批认领'}</small>
+      <small>{t===8?'管理账号与设备':t===6?(rolesV2?'管理名下账号':'限时访问'):(rolesV2?'管理全部账号':'管理名下账号')}</small>
     </button>)}</div>
-    {role===8&&<p>其他主设备无法降级或移除这台设备。团队至少保留一台主设备。</p>}
+    {role===8&&<p>{rolesV2?'其他 K8 可调整这台设备的权限。':'当前服务不支持调整其他 K8 的权限。'}团队至少保留一台主设备。</p>}
+    {d?.primary&&role!==8&&<p>降级后，这台设备将无法配对新设备或调整设备等级，未使用的配对码立即失效。</p>}
     {d?.suspended&&<p>请先恢复团队库访问，再调整权限或续约。</p>}
     {temporary&&<><Duration value={end} onChange={setEnd}/>
       <div className="wb-actions">{[1,7,30].map(days=><Button key={days} onClick={()=>setEnd(localDate(Math.max(Date.now()/1000,d?.end||0)+days*86400))}>
         {d?.end?'续期 ':''}{days} 天</Button>)}</div></>}
-    <p>{!d&&'仅配对本人设备。'}加入后可查看和使用团队账号。{temporary&&'到期后自动断开，仅保留本机账号。'}{replace&&'生成新码后，原配对码立即失效。'}</p>
-    <div className="wb-actions">{d&&<Button kind="ghost" className="wb-remove" onClick={()=>ask(true)}>移除设备</Button>}
+    <p>{!d&&'仅配对本人设备。'}可查看和使用全部团队账号。{temporary?'认领需审批，到期后自动断开，仅保留本机账号。':advanced?'可审批认领、冻结或恢复 K6。':'可审批认领。'}{replace&&'生成新码后，原配对码立即失效。'}</p>
+    <div className="wb-actions">{d&&!d.primary&&<Button kind="ghost" className="wb-remove" onClick={()=>ask(true)}>移除设备</Button>}
       <Button onClick={close}>取消</Button><Button type="submit" kind="primary" disabled={d?.suspended||!changed||sync.busy}>{d?'保存权限':'生成配对码'}</Button></div>
   </form>
 }
@@ -277,7 +279,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     const bounds=el?.getBoundingClientRect();
     if(bounds&&(bounds.top<44||opened.current&&bounds.bottom>window.innerHeight))el?.scrollIntoView({block:'start'});
   },[pane,accountId,page,deviceId]);
-  const devices=space.devices;
+  const devices=[...space.devices].sort(byGrade);
   const me=space.device;
   const name=(id:string)=>id===IDLE_OWNER?'空闲':devices.find(d=>d.id===id)?.name??'—';
   // The same team number can have different local UUIDs and positions on each device.
@@ -479,7 +481,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
       </section>}
       {pane==='accounts'&&idleView&&<section className="wb-context" key={IDLE_OWNER}>
         <div className="wb-title"><div className="wb-copy"><h2>空闲归属</h2><small>不属于任何设备的团队账号</small></div></div>
-        <p>空闲账号保留原团队编号和首次带入记录，不归属任何设备；由主设备统一管理，当前管理设备也可将账号释放为空闲。</p>
+        <p>空闲账号保留原团队编号和首次带入记录，不归属任何设备；由{space.deviceRolesV2?' K8 和 K7 ':'主设备'}统一管理，当前管理设备也可将账号释放为空闲。</p>
       </section>}
 
       {pane==='sync'&&<div className="wb-actions wb-lead"><b>同步本地账号</b><Button kind="ghost" onClick={()=>choose('accounts')}>返回团队账号</Button></div>}
@@ -540,7 +542,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         {!!pending.length&&<><p>以下同名账号仅在本机生成待办，不生成新编号。{space.end?'另点「提交审批」后，管理设备才能看到申请。':'确认合并后才会同步。'}{space.retainManager?'确认合并时可保留原管理设备。':''}</p><div className="wb-review">{pending.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
         {stale&&<p role="alert">选择后账号已变化，请重新选择。</p>}
         <Button kind="primary" disabled={sync.busy||stale||!selected.length||selectedConflicts.length>0} onClick={()=>void submit()}>{pending.length?ready.length?'同步并发起认领':'发起认领':'确认同步'}</Button>
-      </>:account&&<><p>{account.email}　{confirm==='withdraw'?'将从所有设备的团队库中移除该账号。同步后，各设备恢复原有的本地账号和编号。已保存的副本和登录不会被撤销。':target===IDLE_OWNER?'将取消当前管理设备，设为「空闲」归属，沿用原团队编号和资料。空闲账号不属于任何设备，由主设备统一管理。':'将交由 '+name(target)+' 管理，沿用原团队编号和资料。'}</p>
+      </>:account&&<><p>{account.email}　{confirm==='withdraw'?'将从所有设备的团队库中移除该账号。同步后，各设备恢复原有的本地账号和编号。已保存的副本和登录不会被撤销。':target===IDLE_OWNER?'将取消当前管理设备，设为「空闲」归属，沿用原团队编号和资料。空闲账号由'+(space.deviceRolesV2?' K8 和 K7 ':'主设备')+'统一管理。':'将交由 '+name(target)+' 管理，沿用原团队编号和资料。'}</p>
         <Button kind="danger" disabled={sync.busy} onClick={async()=>{
           if(await sync.run(confirm==='withdraw'?{op:'withdraw',account:account.id}:{op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}})){setPane('accounts');select({});ask(undefined);}
         }}>{confirm==='withdraw'?'确认从团队移除':target===IDLE_OWNER?'确认设为空闲':'确认移交'}</Button></>}
@@ -656,8 +658,9 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
     if(issued&&space?.expires!==issued.expires)setIssued(undefined);
   },[space?.expires]);
   useEffect(()=>{
-    if(!target&&modal==='access')setModal(undefined);
-  },[target,modal]);
+    if((modal==='access'&&(!target||(target.primary&&!space?.deviceRolesV2)))||
+       (modal&&modal!=='profile'&&!space?.primary))setModal(undefined);
+  },[target,modal,space?.primary,space?.deviceRolesV2]);
   const close=()=>setModal(undefined);
   function show(mode:Mode,device:Machine){
     if(mode==='profile'){
@@ -676,7 +679,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
       {space?.deviceAccess && local && !local.end && !!item.end &&
         <Button disabled={busy} title="保留配对，合同按原期限到期" onClick={()=>void run({op:'suspend',id:item.id,suspended:!item.suspended})}>
           {item.suspended?'恢复团队库访问':'冻结团队库访问'}</Button>}
-      {space?.primary&&!item.primary&&<Button onClick={()=>show('access',item)}><ShieldCheck size={15}/>{item.end?'权限与续约':'管理权限'}</Button>}
+      {space?.primary&&(!item.primary||space.deviceRolesV2)&&<Button onClick={()=>show('access',item)}><ShieldCheck size={15}/>{item.end?'权限与续约':'管理权限'}</Button>}
     </div>;
   const badges=!settings&&<div className="k-members">
       <MemberPass key={d?.id||'none'} member={member} name={d?.name||'本机设备'} team="团队空间"/>
@@ -684,7 +687,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
         {ready&&local?<><section className="k-panel member-status">
           <h3><Monitor size={18}/>设备工牌 <span className="k-indicator">{space.devices.length} 台</span></h3>
           {space.devices.length>5&&<input type="search" aria-label="搜索工牌" placeholder="设备名称、编号或身份" value={rosterQuery} onChange={e=>setRosterQuery(e.target.value)}/>}
-          <div className="device-roster">{space.devices.filter(item=>[item.name,rank(item),badgeNo(item.badge)].join(' ').toLowerCase().includes(rosterQuery.trim().toLowerCase())).map(item=><button key={item.id} type="button" aria-pressed={item.id===d?.id} onClick={()=>choose(item.id)}>
+          <div className="device-roster">{[...space.devices].sort(byGrade).filter(item=>[item.name,rank(item),badgeNo(item.badge)].join(' ').toLowerCase().includes(rosterQuery.trim().toLowerCase())).map(item=><button key={item.id} type="button" aria-pressed={item.id===d?.id} onClick={()=>choose(item.id)}>
             <span>{item.name}{item.id===local.id?' · 本机':''}</span><b>{item.suspended?'访问已冻结':rank(item)}</b>
           </button>)}</div>
           {!space.devicePass&&<p>升级同步服务后可查看设备绩效。</p>}
@@ -694,8 +697,8 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           <h3><ShieldCheck size={18}/>设备权限</h3>
           <div className="k-line"><span>账号管理</span><b>提供和使用团队账号</b></div>
           <div className="k-line"><span>同名认领</span><b>{d.end?'申请认领':'认领与审批'}</b></div>
-          <div className="k-line"><span>改号与移除团队账号</span><b>{d.primary?'全部团队账号':d.end?'无权限':'仅限本机管理的账号'}</b></div>
-          <div className="k-line"><span>设备与合同管理</span><b>{d.primary?'管理下级设备':space.deviceAccess&&!d.end?'冻结或恢复 K6 访问':'无权限'}</b></div>
+          <div className="k-line"><span>{space.deviceRolesV2?'改号、换绑、移交与移除':'改号与移除团队账号'}</span><b>{space.deviceRolesV2?(d.end?'仅名下账号':'全部团队账号'):d.primary?'全部团队账号':d.end?'无权限':'仅限本机管理的账号'}</b></div>
+          <div className="k-line"><span>设备与合同管理</span><b>{d.primary?(space.deviceRolesV2?'可调整其他设备权限':'管理下级设备'):space.deviceAccess&&!d.end?'冻结或恢复 K6 访问':'无权限'}</b></div>
         </section>}
         <div className="k-row member-links">
           <Button onClick={()=>open('accounts')}>账号枢纽 <ArrowRight size={15}/></Button>
@@ -720,8 +723,8 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
     {ready&&modal&&<Modal title={titles[modal]+(target&&modal==='access'?' · '+target.name:'')} close={close} variant="wb-dialog">
       <div className="modal-body">
         {error&&<div className="device-alert" role="alert">{error}</div>}
-        {modal==='access'&&space.primary&&target&&!target.primary&&<Access advanced={space.deviceAccess} key={target.id+target.end} d={target} sync={sync} close={close}/>}
-        {modal==='pair'&&space.primary&&<Access advanced={space.deviceAccess} sync={sync} replace={active} close={close} issue={ticket=>{
+        {modal==='access'&&space.primary&&target&&(!target.primary||space.deviceRolesV2)&&<Access advanced={space.deviceAccess} rolesV2={space.deviceRolesV2} key={target.id+grade(target)+target.end} d={target} sync={sync} close={close}/>}
+        {modal==='pair'&&space.primary&&<Access advanced={space.deviceAccess} rolesV2={space.deviceRolesV2} sync={sync} replace={active} close={close} issue={ticket=>{
           setNow(Date.now()/1000);setIssued(ticket);setModal('ticket');
         }}/>}
         {modal==='ticket'&&space.primary&&<div className="wb-form device-ticket">
@@ -747,7 +750,8 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           {nameField}
           <DeviceColorField name={name} color={localColor} overridden={normalizeOwnerColor(profileColor)!==null} disabled={!space.deviceColor}
             onChange={color=>setProfileColor(color)} onReset={()=>setProfileColor(null)}/>
-          <p>{local.primary?'可直接修改所有团队账号的编号或从团队移除，无需先接管。可审批认领、配对和移除设备、管理权限与合同。':local.end?'合同至 '+formatDate(local.end,true)+'，可使用团队账号、查看工牌及申请认领。':'可使用团队账号、查看工牌、审批认领。仅可改号或移除本机管理的团队账号。'}</p>
+          {space.deviceRolesV2?<p>{local.end?'合同至 '+formatDate(local.end,true)+'。可为本机管理的账号改号、换绑、移交或从团队移除。认领需审批。':'可直接管理全部团队账号，包括改号、换绑、移交和从团队移除。可审批认领、冻结或恢复 K6。'}{local.primary&&'可配对新设备、调整其他 K8 及下级权限、续约和移除下级设备。'}</p>:
+            <p>当前服务使用旧版权限。{local.primary?'可管理下级设备，不能调整其他 K8。':local.end?'合同至 '+formatDate(local.end,true)+'，可使用团队账号及申请认领。':'仅可管理本机名下的账号。'}请升级同步服务以启用新权限。</p>}
           <div className="wb-actions"><Button onClick={close}>取消</Button>
             <Button type="submit" kind="primary" disabled={busy||invalidName||(name.trim()===local.name&&!(space.deviceColor&&normalizeOwnerColor(profileColor)!==normalizeOwnerColor(local.color)))}><Check size={15}/>保存资料</Button></div>
         </form>}

@@ -199,6 +199,7 @@ export interface DeviceState {
   idleManager?: boolean;
   protocol?:number;
   primaryAccountControl?:boolean;
+  deviceRolesV2?:boolean;
   retainManager?:boolean;
   devicePass?:boolean;
   end?:number|null;

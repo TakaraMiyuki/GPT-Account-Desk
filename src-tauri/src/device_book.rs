@@ -198,6 +198,8 @@ struct Local {
     protocol: u8,
     #[serde(default)]
     primary_account_control: bool,
+    #[serde(default, rename = "deviceRolesV2")]
+    device_roles_v2: bool,
     #[serde(default, rename = "devicePass")]
     device_pass: bool,
     #[serde(default, rename = "retainManager")]
@@ -316,13 +318,40 @@ impl Local {
             .unwrap_or(r.origin)
             .to_string()
     }
-    // The primary can administer the team index without changing the steward.
-    // Email rebinding and local credential deletion still require the steward.
-    fn index_allowed(&self, r: &Portable, unique: bool) -> bool {
-        unique
-            && self.end().is_none()
+    // Old encrypted books displayed a manager before the server recorded one.
+    // Only permanent clients may persist that fallback, using wire IDs.
+    fn legacy_managers(&self, rows: &Rows, index: &Registry) -> BTreeMap<Uuid, String> {
+        let mut assignments = BTreeMap::new();
+        if self.end().is_some() {
+            return assignments;
+        }
+        let mut counts = BTreeMap::new();
+        for [_, group] in index.values() {
+            *counts.entry(group).or_insert(0usize) += 1;
+        }
+        for (id, [_, group]) in index {
+            let claim = &self.claims[group];
+            if counts[group] == 1
+                && claim["steward"].is_null()
+                && claim["pending"].as_array().is_none_or(Vec::is_empty)
+            {
+                assignments.insert(*id, self.manager(&rows[id]));
+            }
+        }
+        assignments
+    }
+    fn role_allows_account(&self, r: &Portable) -> bool {
+        if self.device_roles_v2 {
+            return self.end().is_none()
+                || self.claims[&self.group(r)]["steward"] == json!(self.device);
+        }
+        self.end().is_none()
             && ((self.primary && self.primary_account_control)
                 || self.manager(r) == self.device.to_string())
+    }
+    fn index_allowed(&self, r: &Portable, unique: bool) -> bool {
+        unique
+            && self.role_allows_account(r)
             && self.claims[&self.group(r)]["pending"]
                 .as_array()
                 .is_none_or(Vec::is_empty)
@@ -439,13 +468,13 @@ impl Local {
                 "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
-        json!({"protocol":self.protocol,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"clearClaims":self.clear_claims,
+        json!({"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"clearClaims":self.clear_claims,
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
     fn update(&mut self, res: &Response) -> Result<()> {
         if res.book != self.book
             || res.device != self.device
-            || (self.primary && !res.primary)
+            || (self.primary && !res.primary && !res.device_roles_v2)
             || res.version < self.version
             || !res
                 .devices
@@ -455,6 +484,7 @@ impl Local {
             return Err(BAD.into());
         }
         self.primary = res.primary;
+        self.device_roles_v2 = res.device_roles_v2;
         self.device_access = res.device_access;
         self.device_color = res.device_color;
         self.clear_claims = res.clear_claims;
@@ -764,12 +794,16 @@ fn open(key: &Key, aad: &str, cipher: &str) -> Result<Zeroizing<Vec<u8>>> {
 }
 #[derive(Deserialize)]
 struct Response {
+    #[serde(default, rename = "legacyManagers")]
+    legacy_managers: bool,
     #[serde(default, rename = "directClaim")]
     direct_claim: bool,
     #[serde(default)]
     protocol: u8,
     #[serde(default, rename = "primaryAccountControl")]
     primary_account_control: bool,
+    #[serde(default, rename = "deviceRolesV2")]
+    device_roles_v2: bool,
     #[serde(default, rename = "devicePass")]
     device_pass: bool,
     #[serde(default, rename = "retainManager")]
@@ -857,7 +891,7 @@ async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
             }
             return Err("服务端身份校验失败，未更改本机数据。".into());
         }
-        403 => return Err("请检查开通码、配对码有效期或主设备权限。".into()),
+        403 => return Err("请检查开通码、配对码有效期或设备权限。".into()),
         409 => return Err(conflict_message(control_reply(res).await.as_ref()).into()),
         413 => return Err("账号簿超过同步容量。".into()),
         429 => return Err("同步操作太频繁，请稍后重试。".into()),
@@ -1122,15 +1156,15 @@ fn resolve_rows(
         return Err(CHANGED.into());
     }
     if s.end().is_some()
-        && (!applying || !pending("pending") || !pending("approved") || ids.len() != 1)
+        && (ids.len() != 1 || (applying && (!pending("pending") || !pending("approved"))))
     {
         return Err("请等待审批或由管理设备先处理旧版重复记录。".into());
     }
     if !applying
         && ids.len() == 1
-        && (!s.primary && s.manager(current) != s.device.to_string() || action.source != keep)
+        && (!(s.can_manage(keep) || (s.primary && !s.device_roles_v2)) || action.source != keep)
     {
-        return Err("仅管理设备或主设备可移交。".into());
+        return Err("当前设备无权移交该账号，或有认领待处理。".into());
     }
     let mut selected = if let Some(a) = candidate.filter(|a| a.info.id == action.source) {
         Portable::local(a, s.device, None)
@@ -1157,7 +1191,7 @@ fn resolve_rows(
         }
     }
     merged.insert(keep, selected);
-    let receipt = s.intents.get(&group).and_then(|i| i.receipt);
+    let receipt = candidate.and_then(|_| s.intents.get(&group)?.receipt);
     Ok(
         json!({"group":group,"keep":s.wire.get(&keep).unwrap_or(&keep),"manager":action.manager,"receipt":receipt}),
     )
@@ -1416,7 +1450,7 @@ pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
     let idle_primary = s.primary && s.primary_account_control && manager == IDLE_MANAGER;
     if !previous.info.email.eq_ignore_ascii_case(&a.info.email)
         && (!s.can_manage(a.info.id)
-            || (manager != s.device.to_string() && !idle_primary)
+            || (!s.device_roles_v2 && manager != s.device.to_string() && !idle_primary)
             || s.base
                 .values()
                 .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email)))
@@ -1440,7 +1474,7 @@ pub fn guard_number(v: &Vault, path: &Path, id: Uuid, number: Option<&str>) -> R
                 .get(&id)
                 .is_some_and(|a| Some(a.info.number.as_str()) != number)
         {
-            return Err("认领完成后，仅主设备或有权限的当前管理设备可改号或从团队移除。".into());
+            return Err("请先处理认领或核对管理设备权限。K6 只能管理本机名下的账号。".into());
         }
     }
     if let Some(number) = number {
@@ -1623,7 +1657,7 @@ fn expire_on_error<T>(state: &AppState, g: u64, s: &mut Local, result: Result<T>
             let mut current = unlocked(state, g, |v| load(v, &state.path))?.ok_or(BAD)?;
             park(state, g, &mut current, true)?;
         }
-        if !s.primary
+        if (s.device_roles_v2 || !s.primary)
             && (reason == REMOVED
                 || reason == EXPIRED
                 || (reason == OFFLINE && s.end().is_some_and(|end| end <= now())))
@@ -1670,7 +1704,7 @@ enum IndexEdit {
 
 fn checked_index_row(s: &Local, remote: &Rows, id: Uuid) -> Result<()> {
     if !s.can_manage(id) {
-        return Err("认领完成后，仅主设备或有权限的当前管理设备可改号或从团队移除。".into());
+        return Err("请先处理认领或核对管理设备权限。K6 只能管理本机名下的账号。".into());
     }
     if !remote.get(&id).is_some_and(|r| r.same(&s.base[&id])) {
         return Err(CHANGED.into());
@@ -1760,7 +1794,7 @@ pub(crate) async fn compact_team_numbers(
         || local.parked.is_some()
         || local.leaving
         || local.leave_requested
-        || local.end().is_some()
+        || (!local.device_roles_v2 && local.end().is_some())
     {
         return Err("当前设备或配对状态不允许整理团队编号。".into());
     }
@@ -1888,6 +1922,28 @@ async fn sync_inner(
     {
         return Err(BAD.into());
     }
+    if let Some(index) = res
+        .registry
+        .as_ref()
+        .filter(|_| res.legacy_managers && !compact)
+    {
+        let assignments = s.legacy_managers(&wire_remote, index);
+        if !assignments.is_empty() {
+            let ack = request(
+                &s.server,
+                &s.token,
+                json!({
+                    "op":"sync","version":res.version,"legacyManagers":assignments
+                }),
+            )
+            .await?;
+            if ack.version != res.version || ack.registry != res.registry {
+                return Err(CHANGED.into());
+            }
+            s.update(&ack)?;
+            res = ack;
+        }
+    }
     let inverse = s.wire.iter().map(|(id, wire)| (*wire, *id)).collect();
     let mut remote = remap(wire_remote, &inverse)?;
     if resolve.is_some() && s.version != res.version {
@@ -2006,6 +2062,9 @@ async fn sync_inner(
     if s.end().is_some() {
         // A change of access may have happened during an offline edit.
         for (id, r) in &remote {
+            if s.role_allows_account(r) {
+                continue;
+            }
             if let Some(a) = local.get_mut(id) {
                 if let Some(old) = s.base.get(id) {
                     a.info.number = old.info.number.clone();
@@ -2096,6 +2155,9 @@ async fn sync_inner(
     }
     if s.end().is_some() {
         for (id, r) in &remote {
+            if s.role_allows_account(r) {
+                continue;
+            }
             merged.entry(*id).or_insert_with(|| r.clone()).info.number = r.info.number.clone();
         }
         number(&mut merged, &remote);
@@ -2491,6 +2553,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 intents: BTreeMap::new(),
                 protocol: 0,
                 primary_account_control: false,
+                device_roles_v2: false,
                 device_pass: res.device_pass,
                 retain_manager: res.retain_manager,
                 journal: None,
@@ -2851,7 +2914,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 } if s.end().is_none() && s.shared(&account) => Some(
                     json!({"op":"review","group":s.tag("email/",&s.base.get(&account).ok_or(BAD)?.info.email),"id":id,"approve":approve}),
                 ),
-                Action::Renumber { account, number } if s.end().is_none() => {
+                Action::Renumber { account, number } => {
                     let number = number.trim();
                     if number.is_empty()
                         || number.chars().count() > 32
@@ -3495,6 +3558,7 @@ mod tests {
             intents: BTreeMap::new(),
             protocol: 0,
             primary_account_control: false,
+            device_roles_v2: false,
             device_pass: false,
             retain_manager: false,
             journal: None,
@@ -3538,6 +3602,45 @@ mod tests {
         apply_numbers(&s, &remote, &mut merged, changes).unwrap();
         assert_eq!(merged[&accounts[1].info.id].info.number, "GPT-002");
         assert_eq!(merged[&blocked_id].info.number, "GPT-003");
+    }
+
+    #[test]
+    fn legacy_manager_backfill_preserves_claim_locks_and_uses_wire_ids() {
+        let mut s = test_local();
+        let (accounts, _) = crate::import::plan(
+            "legacy@example.com----example----",
+            &[],
+            &crate::import::BatchOptions::default(),
+        )
+        .unwrap();
+        let row = Portable::local(&accounts[0], s.device, None);
+        let id = Uuid::new_v4();
+        let mut rows = Rows::from([(id, row.clone())]);
+        let group = s.group(&row);
+        let index = s.registry(&rows);
+        s.primary = false;
+        assert_eq!(
+            s.legacy_managers(&rows, &index).get(&id),
+            Some(&s.device.to_string())
+        );
+        for claim in [
+            json!({"steward":"idle"}),
+            json!({"pending":[s.device]}),
+            json!({"steward":Uuid::new_v4()}),
+        ] {
+            s.claims = json!({(group.clone()):claim});
+            assert!(s.legacy_managers(&rows, &index).is_empty());
+        }
+        s.claims = Value::Null;
+        rows.insert(Uuid::new_v4(), row);
+        assert!(s.legacy_managers(&rows, &s.registry(&rows)).is_empty());
+        s.devices.push(
+            serde_json::from_value(
+                json!({"id":s.device,"primary":false,"name":"QA","seen":now(),"end":now()+3600}),
+            )
+            .unwrap(),
+        );
+        assert!(s.legacy_managers(&rows, &index).is_empty());
     }
 
     #[test]

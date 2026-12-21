@@ -1517,7 +1517,7 @@ async fn independent_primaries_and_reversible_guest_suspension() {
     .await
     .unwrap();
     assert_eq!(created["device"], a["device"]);
-    for op in ["remove", "access", "suspend"] {
+    for op in ["remove", "suspend"] {
         let mut action = json!({"op":op,"id":a["device"]});
         if op == "suspend" {
             action["suspended"] = json!(true);
@@ -1574,7 +1574,28 @@ async fn independent_primaries_and_reversible_guest_suspension() {
         req("1", pause(&c["device"], false)).await.unwrap().status(),
         200
     );
-    let restored: Value = req("3", sync).await.unwrap().json().await.unwrap();
+    let restored: Value = req("3", sync.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(restored["deviceRolesV2"], true);
+    assert_eq!(restored["devices"][2]["id"], d["device"]);
+    let lower = json!({"op":"access","id":a["device"],"end":end});
+    assert_eq!(req("1", lower.clone()).await.unwrap().status(), 403);
+    assert_eq!(req("1", pair("5", true, None)).await.unwrap().status(), 200);
+    assert_eq!(req("2", lower).await.unwrap().status(), 200);
+    assert!(!req("5", join("5")).await.unwrap().status().is_success());
+    let changed: Value = req("1", sync).await.unwrap().json().await.unwrap();
+    assert_eq!(changed["primary"], false);
+    assert_eq!(
+        req("1", pair("6", false, None)).await.unwrap().status(),
+        403
+    );
+    assert_eq!(req("2", json!({"op":"leave"})).await.unwrap().status(), 403);
+    assert_eq!(
+        req("2", json!({"op":"access","id":a["device"],"primary":true}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
     assert_eq!(restored["device"], c["device"]);
     assert_eq!(restored["devices"].as_array().unwrap().len(), 4);
     for _ in 0..2 {
@@ -1827,16 +1848,23 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
     assert_eq!(result["registry"].as_object().unwrap().len(), 1);
     assert_eq!(result["primaryAccountControl"], false);
     assert_eq!(a["primaryAccountControl"], true);
-    // A temporary steward cannot change the index, even for its own account.
+    // A temporary steward can renumber its own account.
     let mut change = json!({"op":"sync","version":result["version"],"payload":"A".repeat(160),"registry":result["registry"]});
     change["registry"][&id1][0] = json!("f".repeat(64));
     let mut remove_row = change.clone();
     remove_row["registry"] = json!({});
-    assert_eq!(request("2", change.clone()).await.unwrap().status(), 403);
-    assert_eq!(
-        request("2", remove_row.clone()).await.unwrap().status(),
-        403
-    );
+    let edited: Value = request("2", change.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edited["claims"][&group]["steward"], b["device"]);
+    change["version"] = edited["version"].clone();
+    change["registry"][&id1][0] = json!("c".repeat(64));
+    remove_row["version"] = edited["version"].clone();
     // Open claims block even the primary until the decision is final.
     assert_eq!(
         request("2", json!({"op":"claim","group":group}))
@@ -1891,10 +1919,7 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
     let join = json!({"op":"join","name":"Notebook","ticket":"9".repeat(64)});
     assert_eq!(request("3", join).await.unwrap().status(), 200);
     remove_row["version"] = result["version"].clone();
-    assert_eq!(
-        request("3", remove_row.clone()).await.unwrap().status(),
-        403
-    );
+    // K7 can withdraw a different manager's account, exercised after linking below.
     // Link this device to the current record without transferring stewardship.
     let cipher = "D".repeat(96);
     let metrics = json!({"op":"sync","version":result["version"],"performance":cipher});
@@ -1942,6 +1967,15 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
         "link"
     );
     remove_row["version"] = result["version"].clone();
+    let removed: Value = request("3", remove_row)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed["registry"], json!({}));
     let left: Value = request("3", json!({"op":"leave"}))
         .await
         .unwrap()
@@ -1952,17 +1986,8 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
     assert_eq!(request("3", pull.clone()).await.unwrap().status(), 401);
     let fresh: Value = request("1", pull).await.unwrap().json().await.unwrap();
     assert_eq!(fresh["devices"].as_array().unwrap().len(), 1);
-    assert_eq!(fresh["version"], result["version"]);
-    assert_eq!(fresh["claims"][&group]["steward"], a["device"]);
-    let changed: Value = request("1", remove_row)
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(changed["registry"], json!({}));
+    assert_eq!(fresh["version"], removed["version"]);
+    assert_eq!(fresh["registry"], json!({}));
 }
 
 #[tokio::test]
@@ -2288,12 +2313,44 @@ async fn device_accounts_can_be_transferred_to_and_from_idle_manager() {
         json!({"op":"sync","version":version,"payload":"A".repeat(160),"registry":registry.clone(),
             "resolve":{"group":group,"keep":id,"manager":manager}})
     };
-    // A non-primary device that does not manage the account cannot release it.
+    // Simulate an older encrypted book before steward tracking.
+    sqlx::query("UPDATE device_books SET claims='{}' WHERE id=?")
+        .bind(created["book"].as_str().unwrap())
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let backfill = |version: i64, manager: &Value| json!({"op":"sync","version":version,"legacyManagers":{(id.clone()):manager}});
+    let owner = &created["device"];
+    let peer = &joined["device"];
+    let temporary = json!({"op":"access","id":peer,"end":account_desk_protocol::now_seconds()+900});
+    assert_eq!(request("1", temporary).await.unwrap().status(), 200);
+    assert_eq!(request("2", backfill(1, peer)).await.unwrap().status(), 403);
     assert_eq!(
-        request("2", resolve(1, "idle")).await.unwrap().status(),
-        403
+        request("1", backfill(0, owner)).await.unwrap().status(),
+        409
     );
-    let idle: Value = request("1", resolve(1, "idle"))
+    assert_eq!(
+        request("1", json!({"op":"access","id":peer}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for (actor, proposed) in [("2", owner), ("1", peer)] {
+        let healed: Value = request(actor, backfill(1, proposed))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(healed["legacyManagers"], true);
+        assert_eq!(&healed["claims"][&group]["steward"], owner);
+        assert_eq!(healed["version"], 1);
+    }
+    // An auxiliary can release another device's account and assign idle accounts.
+    let idle: Value = request("2", resolve(1, "idle"))
         .await
         .unwrap()
         .error_for_status()
@@ -2304,7 +2361,7 @@ async fn device_accounts_can_be_transferred_to_and_from_idle_manager() {
     assert_eq!(idle["claims"][&group]["steward"], "idle");
     assert_eq!(idle["version"], 2);
     // Device cleanup must keep the idle sentinel instead of falling back to the primary.
-    let pulled: Value = request("2", json!({"op":"sync","version":1}))
+    let pulled: Value = request("2", backfill(2, peer))
         .await
         .unwrap()
         .error_for_status()
@@ -2314,7 +2371,7 @@ async fn device_accounts_can_be_transferred_to_and_from_idle_manager() {
         .unwrap();
     assert_eq!(pulled["claims"][&group]["steward"], "idle");
     let second = joined["device"].as_str().unwrap();
-    let reassigned: Value = request("1", resolve(2, second))
+    let reassigned: Value = request("2", resolve(2, second))
         .await
         .unwrap()
         .error_for_status()
@@ -2334,6 +2391,81 @@ async fn device_accounts_can_be_transferred_to_and_from_idle_manager() {
         .unwrap();
     assert_eq!(released["claims"][&group]["steward"], "idle");
     assert_eq!(released["version"], 4);
+    let end = account_desk_protocol::now_seconds() + 900;
+    let set_role = |end: Option<i64>| json!({"op":"access","id":second,"end":end});
+    assert_eq!(
+        request("1", set_role(Some(end))).await.unwrap().status(),
+        200
+    );
+    let edit = |version: i64, registry: Value| json!({"op":"sync","version":version,"payload":"A".repeat(160),"registry":registry});
+    let renamed = json!({(id.clone()):["b".repeat(64),"d".repeat(64)]});
+    // K6 cannot take idle accounts, modify their identifiers or withdraw them.
+    for action in [
+        resolve(4, second),
+        edit(4, renamed.clone()),
+        edit(4, json!({})),
+    ] {
+        assert_eq!(request("2", action).await.unwrap().status(), 403);
+    }
+    assert_eq!(
+        request("1", resolve(4, second)).await.unwrap().status(),
+        200
+    );
+    assert_eq!(
+        request("2", resolve(5, created["device"].as_str().unwrap()))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for action in [
+        resolve(6, second),
+        edit(6, renamed.clone()),
+        edit(6, json!({})),
+    ] {
+        assert_eq!(request("2", action).await.unwrap().status(), 403);
+    }
+    assert_eq!(
+        request("1", resolve(6, second)).await.unwrap().status(),
+        200
+    );
+    let changed: Value = request("2", edit(7, renamed))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(changed["claims"]["d".repeat(64)]["steward"], second);
+    assert_eq!(
+        request("2", edit(8, json!({}))).await.unwrap().status(),
+        200
+    );
+    // K7 can change another device's email and number without taking over.
+    assert_eq!(
+        request("1", edit(9, registry.clone()))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(request("1", set_role(None)).await.unwrap().status(), 200);
+    let updated: Value = request(
+        "2",
+        edit(10, json!({(id.clone()):["f".repeat(64),"c".repeat(64)]})),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        updated["claims"]["c".repeat(64)]["steward"],
+        created["device"]
+    );
 }
 
 #[tokio::test]

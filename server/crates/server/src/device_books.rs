@@ -115,6 +115,8 @@ pub enum Request {
         version: i64,
         payload: Option<String>,
         registry: Option<Registry>,
+        #[serde(default, rename = "legacyManagers")]
+        legacy_managers: Option<BTreeMap<String, String>>,
         resolve: Option<Resolution>,
         performance: Option<String>,
     },
@@ -199,6 +201,7 @@ pub async fn handle(
     }
     let mut wrapped = None::<String>;
     let mut known = -1;
+    let mut backfill = None;
     let (device, book, principal) = if let Some(device) = current {
         if let Request::Join { ticket, .. } = &action {
             wrapped = sqlx::query_scalar(
@@ -386,12 +389,21 @@ pub async fn handle(
                 return Err(ApiError::forbidden());
             }
         }
-        Request::Access { id, end, primary } if principal && !(primary && end.is_some()) => {
+        Request::Access { id, end, primary }
+            if principal && id != device && !(primary && end.is_some()) =>
+        {
             check_end(end, now)?;
-            let changed=sqlx::query("UPDATE book_devices SET deadline=?,principal=? WHERE book=? AND id=? AND principal=0 AND suspended=0 AND (deadline IS NULL OR deadline>?)")
-            .bind(end).bind(primary).bind(&book).bind(id).bind(now).execute(&mut *tx).await?;
+            let changed=sqlx::query("UPDATE book_devices SET deadline=?,principal=? WHERE book=? AND id=? AND suspended=0 AND (deadline IS NULL OR deadline>?)")
+            .bind(end).bind(primary).bind(&book).bind(&id).bind(now).execute(&mut *tx).await?;
             if changed.rows_affected() != 1 {
                 return Err(ApiError::forbidden());
+            }
+            // A demoted issuer must not retain an outstanding pairing ticket.
+            if !primary {
+                sqlx::query("DELETE FROM book_invitations WHERE issuer=?")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
             }
         }
         Request::Claim { group } if registry.as_ref().is_some_and(|r| contains(r, &group)) => {
@@ -443,10 +455,21 @@ pub async fn handle(
             version,
             payload,
             registry: proposed,
+            legacy_managers,
             resolve,
             performance,
         } => {
             known = version;
+            if legacy_managers.is_some() {
+                if deadline.is_some()
+                    || payload.is_some()
+                    || proposed.is_some()
+                    || resolve.is_some()
+                {
+                    return Err(ApiError::forbidden());
+                }
+                backfill = legacy_managers;
+            }
             if let Some(cipher) = performance {
                 envelope(&cipher, 2048)?;
                 sqlx::query("UPDATE book_devices SET performance=? WHERE book=? AND id=?")
@@ -468,14 +491,12 @@ pub async fn handle(
                 }) {
                     return Err(ApiError::conflict("账号编号重复或索引无效。"));
                 }
-                if deadline.is_some()
-                    && registry.as_ref().is_none_or(|old| {
-                        old.iter()
-                            .any(|(id, old_pair)| next.get(id) != Some(old_pair))
-                    })
-                {
+                if deadline.is_some() && registry.is_none() {
                     return Err(ApiError::forbidden());
                 }
+                let can_manage = |claim: Option<&Claim>| {
+                    deadline.is_none() || claim.and_then(|c| c.steward.as_ref()) == Some(&device)
+                };
                 let empty = Registry::new();
                 let old = registry.as_ref().unwrap_or(&empty);
                 // Keep the history and the steward when the manager changes an email.
@@ -483,12 +504,8 @@ pub async fn handle(
                     if let Some([_, prev]) = old.get(id).filter(|p| p[1] != *g) {
                         if contains(old, g)
                             || duplicate(old, prev)
-                            || claims.get(prev).is_some_and(|c| {
-                                !c.pending.is_empty()
-                                    || c.steward.as_ref().is_some_and(|m| {
-                                        m != &device && !(principal && m == IDLE_MANAGER)
-                                    })
-                            })
+                            || !can_manage(claims.get(prev))
+                            || claims.get(prev).is_some_and(|c| !c.pending.is_empty())
                         {
                             return Err(ApiError::forbidden());
                         }
@@ -518,27 +535,23 @@ pub async fn handle(
                     }
                     if old.get(id).is_some_and(|p| p[0] != *n) {
                         let c = claims.entry(g.clone()).or_default();
-                        if duplicate(old, g)
-                            || !c.pending.is_empty()
-                            || (!principal && c.steward.as_ref().is_some_and(|m| m != &device))
-                        {
+                        if duplicate(old, g) || !c.pending.is_empty() || !can_manage(Some(c)) {
                             return Err(ApiError::forbidden());
                         }
                         c.log(now, "number", &device, None);
                     }
                 }
                 for (id, [_, g]) in old {
-                    if next.get(id).is_some_and(|p| p[1] == *g) {
+                    // Rebinding was authorized above and moved the claim to the new tag.
+                    if next.contains_key(id) {
                         continue;
                     }
                     if resolve.as_ref().is_some_and(|r| r.group == *g) {
                         continue;
                     }
                     if duplicate(old, g)
-                        || claims.get(g).is_some_and(|c| {
-                            !c.pending.is_empty()
-                                || (!principal && c.steward.as_ref().is_some_and(|m| m != &device))
-                        })
+                        || !can_manage(claims.get(g))
+                        || claims.get(g).is_some_and(|c| !c.pending.is_empty())
                     {
                         return Err(ApiError::forbidden());
                     }
@@ -583,22 +596,15 @@ pub async fn handle(
                         && receipt.is_some()
                         && claiming
                         && c.steward.as_ref() == Some(&manager);
-                    if !active
-                        || (direct && manager != device && !retaining)
-                        || (!legacy
-                            && !claiming
-                            && c.steward.as_ref() != Some(&device)
-                            && !principal)
-                        || (deadline.is_some()
-                            && ((manager != device && !retaining)
-                                || !c.approved.contains(&device)
-                                || legacy))
-                        || (manager != device
-                            && !retaining
-                            && !principal
-                            && c.steward.as_ref() != Some(&device)
-                            && !legacy)
-                    {
+                    let permitted = if legacy {
+                        deadline.is_none() && !direct && receipt.is_none()
+                    } else if claiming {
+                        (deadline.is_none() || c.approved.contains(&device))
+                            && (manager == device || retaining)
+                    } else {
+                        receipt.is_none() && c.pending.is_empty() && can_manage(Some(c))
+                    };
+                    if !active || !permitted {
                         return Err(ApiError::forbidden());
                     }
                     c.merged.extend(
@@ -660,13 +666,39 @@ pub async fn handle(
         .await?;
     let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN version!=? AND version>0 THEN payload END,changed,(SELECT expires FROM book_invitations WHERE issuer=?) FROM device_books WHERE id=?")
         .bind(known).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
-    let devices=sqlx::query("SELECT id,label,principal,seen,deadline,joined,badge,performance,suspended,color FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,badge")
+    let devices=sqlx::query("SELECT id,label,principal,seen,deadline,joined,badge,performance,suspended,color FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,deadline IS NOT NULL,badge")
         .bind(&book).bind(now).fetch_all(&mut *tx).await?.iter().map(|r|json!({"suspended":r.get::<bool,_>("suspended"),"performance":r.get::<Option<String>,_>("performance"),"end":r.get::<Option<i64>,_>("deadline"),"badge":r.get::<i64,_>("badge"),"joined":r.get::<i64,_>("joined"),"id":r.get::<String,_>("id"),"name":r.get::<String,_>("label"),"primary":r.get::<bool,_>("principal"),"seen":r.get::<i64,_>("seen"),"color":r.get::<Option<String>,_>("color")})).collect::<Vec<_>>();
     let active = |id: &str| devices.iter().any(|d| d["id"] == id);
     let primary_id = devices
         .iter()
         .find(|d| d["primary"] == true)
         .and_then(|d| d["id"].as_str());
+    // Pre-registry books have no server-side steward. Only a permanent client
+    // can recover the displayed manager from a verified, decrypted snapshot.
+    if let (Some(assignments), Some(index)) = (backfill, &registry) {
+        if known != version {
+            return Err(ApiError::conflict("另一台设备刚完成同步，请重试。"));
+        }
+        let mut unique = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for [_, tag] in index.values() {
+            if !unique.insert(tag) {
+                duplicates.insert(tag);
+            }
+        }
+        for (id, manager) in assignments {
+            let Some([_, tag]) = index.get(&id) else {
+                continue;
+            };
+            if duplicates.contains(tag) || !active(&manager) {
+                continue;
+            }
+            let claim = claims.entry(tag.clone()).or_default();
+            if claim.steward.is_none() && claim.pending.is_empty() {
+                claim.steward = Some(manager);
+            }
+        }
+    }
     claims.retain(|tag, c| {
         c.pending.retain(|id| active(id));
         c.approved.retain(|id| c.pending.contains(id));
@@ -694,7 +726,7 @@ pub async fn handle(
     }
     tx.commit().await?;
     Ok(Json(
-        json!({"protocol":2,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        json!({"protocol":2,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }
