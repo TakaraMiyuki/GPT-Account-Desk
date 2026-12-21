@@ -29,6 +29,8 @@ mod radar;
 mod rebind;
 #[allow(dead_code)]
 mod team;
+#[cfg(test)]
+mod test_http;
 mod updater;
 mod usage;
 mod usage_commands;

@@ -870,6 +870,10 @@ if (mode === 'rebind') {
     const fetch = window.fetch.bind(window);
     window.testPages = [];
     window.fetch = async (url, options) => {
+      if (String(url).endsWith('/check_rebind_mailbox') && JSON.parse(options.body).email === 'unverified@hotmail.com') {
+        return new Response(JSON.stringify({status:'invalid',message:'无法通过收件箱核对所选地址，请使用邮箱主地址或选择手动换绑。'}),
+          {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+      }
       if (String(url).endsWith('/open_chatgpt_page')) {
         window.testPages.push(JSON.parse(options.body));
         return new Response(JSON.stringify('clicked'), {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
@@ -894,6 +898,20 @@ if (mode === 'rebind') {
   assert.equal(pages.length,2);
   assert(pages[1].privateWindow && pages[1].targetEmail==='second@icloud.com');
   assert.equal(await email.inputValue(),'second@icloud.com');
+  assert.equal(pages[1].manual,false);
+  await email.fill('unverified@hotmail.com');
+  await page.getByText(/无法通过收件箱核对所选地址/).waitFor();
+  assert(await button('打开邮箱设置').isDisabled());
+  assert(await button('手动换绑').isEnabled());
+  await screenshot('rebind-manual.png');
+  await button('手动换绑').click();
+  await page.getByText(/已打开「编辑电子邮箱」/).waitFor();
+  const manual = await page.evaluate(() => window.testPages[2]);
+  assert(manual.manual && manual.privateWindow && manual.targetEmail === 'unverified@hotmail.com');
+  assert.equal(await email.inputValue(),'unverified@hotmail.com');
+  assert(await button('更新账号簿').isDisabled());
+  await email.fill('second@icloud.com');
+  await page.getByText(/请确保能手动查收验证码/).waitFor();
   await privacy.uncheck();
   await page.evaluate(() => {Math.random = () => 0.1;});
   await screenshot('chatgpt-settings.png');

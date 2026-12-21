@@ -345,6 +345,7 @@ pub async fn open_chatgpt_page(
     edit_version: String,
     private_window: bool,
     target_email: Option<String>,
+    manual: bool,
 ) -> Result<&'static str, String> {
     if window.label() != "main" {
         return Err("请从账号详情打开。".into());
@@ -361,7 +362,7 @@ pub async fn open_chatgpt_page(
     let result = tokio::select! {
         biased;
         _ = cancelled => Ok("cancelled"),
-        result = run_settings_page(&window, state, id, edit_version, private_window, target_email) => result,
+        result = run_settings_page(&window, state, id, edit_version, private_window, target_email, manual) => result,
     };
     let mut current = job.0.lock().map_err(|_| "无法清理自动操作。")?;
     if current.as_ref().is_some_and(|(id, _)| *id == request_id) {
@@ -377,6 +378,7 @@ async fn run_settings_page(
     edit_version: String,
     private_window: bool,
     target_email: Option<String>,
+    manual: bool,
 ) -> Result<&'static str, String> {
     let (browser, email, generation) = {
         let mut inner = state.guard()?;
@@ -390,6 +392,9 @@ async fn run_settings_page(
         vault.activity();
         (vault.book.settings.browser.clone(), email, inner.generation)
     };
+    // Validate the selected address in either mode. In manual mode the browser
+    // helper only opens the editor and never receives the new address.
+    let target_email = target_email.filter(|_| !manual);
     let mut mailbox = match target_email.as_deref() {
         Some(address) => match library_line(&state.path, address) {
             Some(row) => Some(
