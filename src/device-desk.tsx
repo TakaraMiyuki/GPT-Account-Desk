@@ -12,12 +12,13 @@ import './device-desk.css';
 type Change={op:'acceptEmail';account:string;email:string;version:number;edit:string}|{op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync'|'cancel'|'detach'}|{op:'pair';primary?:boolean;end:number|null}|{op:'access';primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
   {op:'claim';account:string;local:string;version:string}|{op:'submitApproval';account:string;local:string}|{op:'retract';account:string}|
   {op:'resolve';decision:{account:string;candidate?:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'localNumber';account:string;number:string}|{op:'adoptTeam';account:string;team:string;version:string}|{op:'clearClaims';account?:string|null}|{op:'remove';id:string}|{op:'rename';name:string}|{op:'color';color:string|null}|
-  {op:'create'|'join';name:string;server:string;code:string};
+  {op:'create'|'join';name:string;server:string;code:string}|{op:'changeServer';server:string};
 type Reply=(DeviceState & {code?:string})|null;
 
 const completed:Partial<Record<Change['op'],string>>={
   acceptEmail:'已确认团队换绑，请重新核验本机登录',suspend:'团队库访问权限已更新',publish:'已同步所选账号',withdraw:'已从团队移除，各设备同步后保留原有本地账号',cancel:'已取消配对码',rename:'设备名称已更新',access:'权限与合同已更新',remove:'设备已移除',
   resolve:'团队账号已统一，归属已更新',retract:'已撤回，保留本地记录',claim:'认领待办已保存在本机',submitApproval:'已提交审批，未上传本地资料',review:'认领状态已更新',renumber:'团队编号已保存',localNumber:'个人编号已保存',adoptTeam:'已按团队版本处理本地副本',clearClaims:'已清空认领申请',color:'团队颜色已同步',
+  changeServer:'同步地址已更换，配对已保留',
 };
 export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,notify:(message:string)=>void){
   const generation=book?.vaultGeneration,enabled=book?.devices?.enabled;
@@ -26,7 +27,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const active=useRef(false);
   const epoch=useRef(generation);
   epoch.current=generation;
-  async function run(action:Change){
+  async function run(action:Change,onError?:(message:string)=>void){
     if(active.current||generation===undefined)return;
     if(action.op!=='sync')setError('');
     active.current=true;
@@ -43,7 +44,10 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       if(message)notify(message);
       return reply;
     }catch(e){
-      if(epoch.current===generation){setError(String(e));refresh();}
+      if(epoch.current===generation){
+        if(onError)onError(String(e));
+        else {setError(String(e));refresh();}
+      }
     }finally{
       active.current=false;
       setBusy(false);
@@ -629,6 +633,9 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
     </small>
   </label>;
   const [server,setServer]=useState('');
+  const [newServer,setNewServer]=useState('');
+  const [addressError,setAddressError]=useState('');
+  const [checkingAddress,setCheckingAddress]=useState(false);
   const [code,setCode]=useState('');
   const [consent,setConsent]=useState(false);
   const [issued,setIssued]=useState<Ticket>();
@@ -636,7 +643,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
   const [other,choose]=useState('');
   const [rosterQuery,setRosterQuery]=useState('');
   const [confirm,ask]=useState(false);
-  const [modal,setModal]=useState<Mode|'pair'|'ticket'>();
+  const [modal,setModal]=useState<Mode|'pair'|'ticket'|'server'>();
   const target=space?.devices?.find(item=>item.id===other);
   const d=target??local;
   const expiry=issued?.expires??space?.expires;
@@ -659,9 +666,9 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
   },[space?.expires]);
   useEffect(()=>{
     if((modal==='access'&&(!target||(target.primary&&!space?.deviceRolesV2)))||
-       (modal&&modal!=='profile'&&!space?.primary))setModal(undefined);
+       ((modal==='access'||modal==='pair'||modal==='ticket')&&!space?.primary))setModal(undefined);
   },[target,modal,space?.primary,space?.deviceRolesV2]);
-  const close=()=>setModal(undefined);
+  const close=()=>{if(modal!=='server'||!checkingAddress)setModal(undefined);};
   function show(mode:Mode,device:Machine){
     if(mode==='profile'){
       setName(device.name);
@@ -670,7 +677,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
     ask(false);choose(device.id);setModal(mode);
   }
   const localColor=local?(normalizeOwnerColor(profileColor)??defaultOwnerColor(local.id,ownerIds)):'#64748b';
-  const titles={profile:'本机资料',pair:'配对新设备',ticket:'一次性配对码',access:'设备权限与合同'};
+  const titles={profile:'本机资料',pair:'配对新设备',ticket:'一次性配对码',access:'设备权限与合同',server:'更换同步服务地址'};
   const count=d&&space?Object.values(space.accounts).filter(a=>a.origin===d.id).length:0;
   const member=d?{...d,number:d.badge,grade:grade(d),joined:d.joined,cap:null,reported:d.seen,micros:d.performance?.micros??null,held:count,lifetime:Object.keys(space!.accounts).length}:undefined;
   const deviceAction=(item:Machine)=>item.id===local?.id?
@@ -722,7 +729,28 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
     {(error||space?.error)&&!modal&&<div className="device-alert" role="alert">{error||space?.error}</div>}
     {ready&&modal&&<Modal title={titles[modal]+(target&&modal==='access'?' · '+target.name:'')} close={close} variant="wb-dialog">
       <div className="modal-body">
-        {error&&<div className="device-alert" role="alert">{error}</div>}
+        {modal!=='server'&&error&&<div className="device-alert" role="alert">{error}</div>}
+        {modal==='server'&&<form className="wb-form" autoComplete="off" onSubmit={async e=>{
+          e.preventDefault();
+          if(busy||checkingAddress||!newServer.trim())return;
+          setAddressError('');
+          setCheckingAddress(true);
+          try {
+            if(await run({op:'changeServer',server:newServer.trim()},setAddressError))setModal(undefined);
+          } finally {
+            setCheckingAddress(false);
+          }
+        }}>
+          <div className="k-line"><span>当前地址</span><b>{space.server}</b></div>
+          <label>新同步地址<input type="url" required autoFocus placeholder="https://sync.example.com"
+            disabled={checkingAddress} value={newServer} onChange={e=>{setNewServer(e.target.value);setAddressError('');}}/></label>
+          <p>仅输入维护者提供的可信 HTTPS 地址。客户端会用本机配对凭据验证原团队空间，通过后才保存地址。此操作只更改本机连接。</p>
+          {addressError&&<div className="device-alert" role="alert">{addressError}</div>}
+          <div className="wb-actions">
+            <Button type="button" disabled={checkingAddress} onClick={close}>取消</Button>
+            <Button type="submit" kind="primary" disabled={busy||checkingAddress||!newServer.trim()}>{checkingAddress?'正在验证…':'验证并更换'}</Button>
+          </div>
+        </form>}
         {modal==='access'&&space.primary&&target&&(!target.primary||space.deviceRolesV2)&&<Access advanced={space.deviceAccess} rolesV2={space.deviceRolesV2} key={target.id+grade(target)+target.end} d={target} sync={sync} close={close}/>}
         {modal==='pair'&&space.primary&&<Access advanced={space.deviceAccess} rolesV2={space.deviceRolesV2} sync={sync} replace={active} close={close} issue={ticket=>{
           setNow(Date.now()/1000);setIssued(ticket);setModal('ticket');
@@ -788,6 +816,11 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           <h3><Cloud size={18}/>本机连接 <span className="k-indicator">{error?'同步异常':busy?'同步中':'已配对'}</span></h3>
           <div className="k-line"><span>本机</span><b>{local?.name} · K{local&&grade(local)}</b></div>
           <div className="k-line"><span>服务地址</span><b>{space.server}</b></div>
+          <div className="wb-actions wb-server-actions">
+            <Button disabled={busy} onClick={()=>{setNewServer('');setAddressError('');ask(false);setModal('server');}}>
+              <ArrowRightLeft size={15}/>更换同步服务地址
+            </Button>
+          </div>
           <div className="k-line"><span>最近同步</span><b>{formatDate(space.last,true)} · v{space.version}</b></div>
           <p>解锁后每 30 秒同步一次。并发编辑时，冲突副本保存在本机。</p>
           {(!space.primary||space.devices.filter(item=>item.primary).length>1)&&<>{confirm?<><p>断开后返回个人空间，仅保留本机账号。团队设备库仍保留原记录。{space.primary?'主设备需要联网确认。':'离线断开后，主设备仍需移除旧设备。'}</p>

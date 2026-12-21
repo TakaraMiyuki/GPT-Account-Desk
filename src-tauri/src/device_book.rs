@@ -471,7 +471,7 @@ impl Local {
         json!({"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"clearClaims":self.clear_claims,
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
-    fn update(&mut self, res: &Response) -> Result<()> {
+    fn validate_identity(&self, res: &Response) -> Result<()> {
         if res.book != self.book
             || res.device != self.device
             || (self.primary && !res.primary && !res.device_roles_v2)
@@ -483,6 +483,10 @@ impl Local {
         {
             return Err(BAD.into());
         }
+        Ok(())
+    }
+    fn update(&mut self, res: &Response) -> Result<()> {
+        self.validate_identity(res)?;
         self.primary = res.primary;
         self.device_roles_v2 = res.device_roles_v2;
         self.device_access = res.device_access;
@@ -576,6 +580,26 @@ fn load(vault: &Vault, path: &Path) -> Result<Option<Local>> {
 fn store(vault: &Vault, path: &Path, local: &Local) -> Result<()> {
     let (key, file) = vault.device_store(path)?;
     key.write(&file, local)
+}
+fn wire_rows(local: &Local, reply: &Response) -> Result<Rows> {
+    let rows = if reply.version == local.version {
+        local.on_wire(&local.base)?
+    } else {
+        let data = open(
+            &local.key,
+            &format!("book/1/{}/{}", local.book, reply.version),
+            reply.payload.as_deref().ok_or(BAD)?,
+        )?;
+        serde_json::from_slice(&data).map_err(|_| BAD)?
+    };
+    if reply
+        .registry
+        .as_ref()
+        .is_some_and(|registry| *registry != local.registry(&rows))
+    {
+        return Err(BAD.into());
+    }
+    Ok(rows)
 }
 pub fn event_actors(v: &Vault, path: &Path) -> impl Fn(Uuid) -> Option<Uuid> {
     let local = load(v, path).ok().flatten();
@@ -858,6 +882,53 @@ fn conflict_message(reply: Option<&Value>) -> &'static str {
         Some("记录已存在。") => "团队记录已存在，请刷新同步管理后重试。",
         _ => "服务端返回数据冲突（HTTP 409），未提供可识别的具体原因。请刷新后重试。",
     }
+}
+
+fn replacement_server(input: &str) -> Result<String> {
+    let server = crate::team::normalize_server_url(input)?;
+    if !server.starts_with("https://") {
+        return Err("请输入以 https:// 开头的新同步地址。".into());
+    }
+    Ok(server)
+}
+
+async fn verify_replacement_server(local: &Local, server: &str) -> Result<i64> {
+    // Check the service before presenting the existing device credential.
+    // The shared client validates certificates and refuses redirects.
+    let ready = crate::team::http_client()?
+        .get(format!("{server}/readyz"))
+        .send()
+        .await
+        .map_err(|_| "无法连接新地址，请检查地址和网络。仍使用原同步地址。")?;
+    if !ready.status().is_success()
+        || !control_reply(ready)
+            .await
+            .is_some_and(|value| value["status"] == "ok" && value["protocolVersion"] == 2)
+    {
+        return Err("新地址未返回设备同步服务的就绪状态，仍使用原同步地址。".into());
+    }
+    // A pull carries no account edits. Handle all errors here so a 401/423
+    // from the candidate cannot disconnect or suspend the current pairing.
+    let reply = request(
+        server,
+        &local.token,
+        json!({"op":"sync","version":local.version}),
+    )
+    .await
+    .map_err(|reason| match reason.as_str() {
+        REMOVED => "新地址无法验证本机配对，请确认它指向原团队空间。仍使用原地址。".into(),
+        SUSPENDED => "新地址上的本机访问已冻结，仍使用原同步地址。".into(),
+        EXPIRED => "本机设备合同已到期，仍使用原同步地址。".into(),
+        _ => format!("验证新地址失败。{reason} 仍使用原同步地址。"),
+    })?;
+    if reply.protocol != 2 {
+        return Err("新地址的设备同步协议不兼容，仍使用原同步地址。".into());
+    }
+    local
+        .validate_identity(&reply)
+        .map_err(|_| "新地址的团队、设备或数据版本与本机配对不匹配，仍使用原同步地址。")?;
+    wire_rows(local, &reply).map_err(|_| "新地址的团队数据校验失败，仍使用原同步地址。")?;
+    Ok(reply.version)
 }
 
 async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
@@ -1905,23 +1976,7 @@ async fn sync_inner(
     if s.protocol < 2 && (resolve.is_some() || !selected.is_empty()) {
         return Err("请先升级设备同步服务，再同步本地账号或认领。".into());
     }
-    let wire_remote: Rows = if res.version == s.version {
-        s.on_wire(&s.base)?
-    } else {
-        let data = open(
-            &s.key,
-            &format!("book/1/{}/{}", s.book, res.version),
-            res.payload.as_deref().ok_or(BAD)?,
-        )?;
-        serde_json::from_slice(&data).map_err(|_| BAD)?
-    };
-    if res
-        .registry
-        .as_ref()
-        .is_some_and(|reg| *reg != s.registry(&wire_remote))
-    {
-        return Err(BAD.into());
-    }
+    let wire_remote = wire_rows(s, &res)?;
     if let Some(index) = res
         .registry
         .as_ref()
@@ -2339,6 +2394,9 @@ pub enum Action {
         name: String,
         code: Secret,
     },
+    ChangeServer {
+        server: String,
+    },
     Sync,
     Publish {
         versions: BTreeMap<Uuid, String>,
@@ -2475,6 +2533,32 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
     let create = matches!(action, Action::Create { .. });
     let mut issued = None;
     let mut s = match action {
+        Action::ChangeServer { server } => {
+            let paired = current.ok_or("请先创建或加入设备空间。")?;
+            if paired.leaving || paired.leave_requested {
+                return Err("当前设备正在断开连接，无法更换同步地址。".into());
+            }
+            let server = replacement_server(&server)?;
+            if server == paired.server {
+                return Ok(paired.view());
+            }
+            let verified_version = verify_replacement_server(&paired, &server).await?;
+            return unlocked(state, generation, |vault| {
+                let mut latest = load(vault, &state.path)?.ok_or(CHANGED)?;
+                if latest.book != paired.book
+                    || latest.device != paired.device
+                    || latest.server != paired.server
+                    || latest.version > verified_version
+                    || latest.leaving
+                    || latest.leave_requested
+                {
+                    return Err(CHANGED.into());
+                }
+                latest.server = server;
+                store(vault, &state.path, &latest)?;
+                Ok(latest.view())
+            });
+        }
         Action::Create { server, name, code } | Action::Join { server, name, code } => {
             if current.is_some() {
                 return Err("当前账号库已经配对。".into());
@@ -2976,6 +3060,87 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_address_requires_https_without_embedded_credentials() {
+        assert_eq!(
+            replacement_server(" https://dev.example.com:8443/ ").unwrap(),
+            "https://dev.example.com:8443"
+        );
+        for invalid in [
+            "",
+            "http://127.0.0.1:8788",
+            "https://user:password@dev.example.com",
+            "https://dev.example.com/?key=test",
+            "https://dev.example.com/#fragment",
+        ] {
+            assert!(replacement_server(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn address_verification_accepts_only_the_current_pairing_and_revision() {
+        let mut local = test_local();
+        local.token = Secret::new("synthetic-device-credential".into());
+        let identity = json!({
+            "protocol": 2, "version": local.version, "book": local.book, "device": local.device,
+            "primary": true, "devices":[{"id":local.device,"name":"QA","primary":true,"seen":now()}],
+            "registry": {}, "claims": {}
+        });
+        let ready = json!({"status":"ok","protocolVersion":2}).to_string();
+        let (addr, rejected) = crate::test_http::mock_server(vec![(
+            "/readyz",
+            200,
+            "not a device sync service".into(),
+        )]);
+        assert!(verify_replacement_server(&local, &format!("http://{addr}"))
+            .await
+            .unwrap_err()
+            .contains("就绪状态"));
+        let rejected = rejected.lock().unwrap();
+        assert_eq!(rejected.len(), 1);
+        assert!(!rejected[0].contains("synthetic-device-credential"));
+        drop(rejected);
+
+        let mut wrong_book = identity.clone();
+        wrong_book["book"] = json!(Uuid::new_v4());
+        let mut stale = identity.clone();
+        stale["version"] = json!(local.version - 1);
+        let mut bad_payload = identity.clone();
+        bad_payload["version"] = json!(local.version + 1);
+        bad_payload["payload"] = json!("invalid");
+        for (status, reply, expected) in [
+            (200, wrong_book, "不匹配"),
+            (200, stale, "不匹配"),
+            (200, bad_payload, "数据校验失败"),
+            (
+                401,
+                json!({"error":{"code":"unauthorized"}}),
+                "无法验证本机配对",
+            ),
+            (200, identity, ""),
+        ] {
+            let (addr, requests) = crate::test_http::mock_server(vec![
+                ("/readyz", 200, ready.clone()),
+                ("/v1/device-books", status, reply.to_string()),
+            ]);
+            let result = verify_replacement_server(&local, &format!("http://{addr}")).await;
+            if expected.is_empty() {
+                assert_eq!(result.unwrap(), local.version);
+            } else {
+                assert!(result.unwrap_err().contains(expected));
+            }
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(!requests[0].contains("synthetic-device-credential"));
+            assert!(requests[1].contains("synthetic-device-credential"));
+            let body = requests[1].split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap(),
+                json!({"op":"sync","version":local.version})
+            );
+        }
+    }
 
     // Run the normal sync path against bounded HTTP replies, including the pull
     // and encrypted push after a concurrent write.
