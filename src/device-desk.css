@@ -193,6 +193,7 @@
 .wb-connect .k-panel h3{font-size:17px}
 .wb-connect .k-line{margin:0}
 .wb-connect .k-line b{max-width:70%;overflow-wrap:anywhere}
+.wb-connect .wb-server-actions{justify-content:flex-end;margin-top:-6px}
 .wb-connect .wb-form>p{border-top:1px solid var(--line);padding-top:12px}
 .wb-connect .wb-form>.button{justify-self:start}
 .wb-history{padding-top:17px;min-width:0}
