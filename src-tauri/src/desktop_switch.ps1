@@ -3,7 +3,8 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-Add-Type @'
+function Initialize-SwitchClipboard {
+    Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class SwitchClipboard {
@@ -12,6 +13,7 @@ public static class SwitchClipboard {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
 }
 '@
+}
 
 function Send-Step([string]$step) { [Console]::WriteLine($step) }
 # An enabled stop button is positive evidence. A missing one never proves all
@@ -37,9 +39,15 @@ function New-Condition($property, $value) {
 }
 function Find-Controls($root, $type) {
     if ($null -eq $root) { return }
-    $condition = New-Condition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty) $type
-    $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) |
-        Where-Object { !$_.Current.IsOffscreen -and $_.Current.IsEnabled }
+    # Filter in UIA instead of making two cross-process calls per element.
+    if (!$controlFilters.ContainsKey($type)) {
+        $element = [System.Windows.Automation.AutomationElement]
+        $controlFilters[$type] = [System.Windows.Automation.AndCondition]::new(
+            (New-Condition $element::ControlTypeProperty $type),
+            (New-Condition $element::IsOffscreenProperty $false),
+            (New-Condition $element::IsEnabledProperty $true))
+    }
+    $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $controlFilters[$type])
 }
 function Find-Control($root, [string]$name, $types) {
     $matchesFound = @(foreach ($type in $types) {
@@ -88,25 +96,30 @@ function Get-Root($process) {
 }
 function Wait-For([int]$seconds, [scriptblock]$find) {
     $deadline = (Get-Date).AddSeconds($seconds)
+    $pause = 80
     do {
         try {
             $result = & $find
             if ($result) { return $result }
         } catch [System.Windows.Automation.ElementNotAvailableException] {}
-        Start-Sleep -Milliseconds 300
+        Start-Sleep -Milliseconds $pause
+        $pause = [Math]::Min(400, $pause * 2)
     } while ((Get-Date) -lt $deadline)
 }
 function Get-CodexPage {
     Get-Root $desktop
 }
 function Get-SignInButton($root) {
+    $buttons = @(foreach ($control in @(Find-Controls $root $button)) {
+        @{ Label = ([string]$control.Current.Name).Trim(); Control = $control }
+    })
     foreach ($names in @(
         '^(Continue with ChatGPT|Sign in with ChatGPT|继续使用 ChatGPT|使用 ChatGPT (登录|登入))$',
         '^(继续登录|Continue to sign in)$',
         '^(Use another account|Use a different account|使用其他方式登录|使用其他账号|使用其他账户|使用其他帐户)$'
     )) {
-        $control = Find-Control $root $names $button
-        if ($control) { return $control }
+        $found = @($buttons | Where-Object { $_.Label -match $names })
+        if ($found.Count -eq 1) { return $found[0].Control }
     }
 }
 function Read-AuthUrl($control) {
@@ -135,16 +148,17 @@ function Test-PrivateWindow($root) {
     if (([string]$root.Current.Name) -match '(?i)Mozilla Firefox\s*\(?\s*(?:Private Browsing|隐私浏览|隱私瀏覽)\s*\)?\s*$') { return $true }
     $handle = $root.Current.NativeWindowHandle
     if (!$handle) { return $false }
-    $controls = @(Find-Controls $root $button) + @(Find-Controls $root $textType)
-    if (!$controls.Count) { return $false }
-    # The raw tree keeps the document boundary between page controls and browser chrome.
-    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
-    foreach ($control in $controls) {
-        if (!(Test-PrivateMarker $control.Current.Name)) { continue }
-        $parent = $walker.GetParent($control)
-        while ($parent -and $parent.Current.ControlType -ne $document) {
-            if ($parent.Current.NativeWindowHandle -eq $handle) { return $true }
-            $parent = $walker.GetParent($parent)
+    # Avoid scanning all page text if the browser has a private-mode button.
+    foreach ($type in @($button, $textType)) {
+        foreach ($control in @(Find-Controls $root $type)) {
+            if (!(Test-PrivateMarker $control.Current.Name)) { continue }
+            # The raw tree keeps the document boundary between page controls and browser chrome.
+            $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+            $parent = $walker.GetParent($control)
+            while ($parent -and $parent.Current.ControlType -ne $document) {
+                if ($parent.Current.NativeWindowHandle -eq $handle) { return $true }
+                $parent = $walker.GetParent($parent)
+            }
         }
     }
     $false
@@ -162,16 +176,19 @@ function Get-AuthWindows([switch]$PrivateOnly) {
 function Get-WindowKey($root) {
     "$($root.Current.ProcessId):$($root.Current.NativeWindowHandle)"
 }
-function Get-AuthDocuments([switch]$PrivateOnly, [switch]$AuthorizationLinks) {
+function Get-AuthDocuments([switch]$PrivateOnly, [switch]$AuthorizationLinks, [switch]$IncludeAuthorizationLinks) {
     foreach ($root in @(Get-AuthWindows -PrivateOnly:$PrivateOnly)) {
         if ($root.Current.IsOffscreen) { continue }
         $windowKey = Get-WindowKey $root
+        # Only the chosen window can pass Test-NewLoginView after the first action.
+        # Recheck its private marker and document origin on every lookup.
+        if ($PrivateOnly -and $loginWindow -and $windowKey -ne $loginWindow) { continue }
         if ($PrivateOnly -and !(Test-PrivateWindow $root)) { continue }
         foreach ($doc in @(Find-Controls $root $document)) {
             $url = Read-AuthUrl $doc
             if ($AuthorizationLinks) {
                 if (!(Test-AuthorizationLink $url)) { continue }
-            } elseif (!(Test-AuthUrl $url)) { continue }
+            } elseif (!(Test-AuthUrl $url) -and !($IncludeAuthorizationLinks -and (Test-AuthorizationLink $url))) { continue }
             [pscustomobject]@{
                 Root = $doc
                 Window = $windowKey
@@ -183,8 +200,10 @@ function Get-AuthDocuments([switch]$PrivateOnly, [switch]$AuthorizationLinks) {
     }
 }
 function Read-CodexSignInLink {
-    $copy = Find-Control (Get-CodexPage) '^(Copy (sign-in|login) link|复制(登录|登入)(链接|連結))$' $button
-    if ($copy -and !$script:copyAttempted) {
+    $copy = if (!$script:copyAttempted) {
+        Find-Control (Get-CodexPage) '^(Copy (sign-in|login) link|复制(登录|登入)(链接|連結))$' $button
+    }
+    if ($copy) {
         $script:copyAttempted = $true
         $sequence = [SwitchClipboard]::GetClipboardSequenceNumber()
         if (Invoke-Control $copy) {
@@ -228,7 +247,8 @@ function Get-LoginAction {
         if ($step -eq 'otp' -and $view.Path -match '(?:[/_-])(?:email|sms|passkey|recovery|backup)(?:[/_-]|$)') { continue }
         $mfaPage = $step -eq 'otp' -and ($view.Path -match '/(?:mfa|totp|authenticator)(?:[/_-]|$)' -or
             (Find-Control $view.Root '^(查看你的身份验证器应用|Check your authenticator app)[\s。.!]*$' @($textType, $heading)))
-        $fields = @(Find-Controls $view.Root $edit | Where-Object {
+        $edits = @(Find-Controls $view.Root $edit)
+        $fields = @($edits | Where-Object {
             $props = $_.Current
             switch ($step) {
                 'email' { Test-EmailEdit $props }
@@ -242,7 +262,7 @@ function Get-LoginAction {
             }
         })
         if (!$fields.Count -and $step -eq 'otp' -and $mfaPage) {
-            $fields = @(Find-Controls $view.Root $edit)
+            $fields = $edits
         }
         if ($step -eq 'password' -and $fields.Count -gt 1) {
             $fields = @($fields | Where-Object {
@@ -296,8 +316,10 @@ function Submit-LoginEmail($action) {
     $writes = 0
     $stable = $false
     $failure = 'email-field'
+    $pause = 0
     do {
-        Start-Sleep -Milliseconds 350
+        if ($pause) { Start-Sleep -Milliseconds $pause }
+        $pause = [Math]::Min(350, $pause + 80)
         try {
             $current = Get-CurrentLoginAction $action $key
             if (!$current) { $stable = $false; continue }
@@ -358,6 +380,7 @@ function Get-DesktopLoginResult {
     }
 }
 
+$controlFilters = @{}
 $button = [System.Windows.Automation.ControlType]::Button
 $edit = [System.Windows.Automation.ControlType]::Edit
 $menuItem = [System.Windows.Automation.ControlType]::MenuItem
@@ -379,6 +402,7 @@ try {
     if ($target.authorization_url) {
         $handoff = @{ Url = $target.authorization_url }
     } else {
+        Initialize-SwitchClipboard
         $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
         if (!$package) { Send-Step 'window'; exit }
         $image = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
@@ -389,8 +413,7 @@ try {
         if ($windows.Count -ne 1) { Send-Step 'window'; exit }
         $desktop = $windows[0]
         $existing = [Collections.Generic.HashSet[string]]::new()
-        foreach ($view in @(Get-AuthDocuments -AuthorizationLinks)) { [void]$existing.Add($view.Key) }
-        foreach ($view in @(Get-AuthDocuments)) { [void]$existing.Add($view.Key) }
+        foreach ($view in @(Get-AuthDocuments -IncludeAuthorizationLinks)) { [void]$existing.Add($view.Key) }
 
         $root = Get-CodexPage
         if (!(Get-SignInButton $root)) {
@@ -430,13 +453,18 @@ try {
     $selectedOther = $false
     $lastStep = ''
     $deadline = (Get-Date).AddSeconds($target.browser_wait_seconds)
+    $pause = 100
     while ((Get-Date) -lt $deadline) {
         try {
-            $action = Get-LoginAction
+            # No browser interaction remains after the authenticator step.
+            $action = if (!$submitted.Contains('otp')) { Get-LoginAction }
             if ($action) {
                 if (!$loginWindow) { $loginWindow = $action.View.Window }
                 if ($action.Step -eq 'other') {
-                    if (!$selectedOther) { $selectedOther = Invoke-Control $action.Next }
+                    if (!$selectedOther) {
+                        $selectedOther = Invoke-Control $action.Next
+                        if ($selectedOther) { $pause = 100 }
+                    }
                 } else {
                     $lastStep = $action.Step
                     if ($action.Step -eq 'email') {
@@ -445,6 +473,7 @@ try {
                         [void]$submitted.Add('email')
                         $emailDocument = $action.View.Key
                         $emailSubmittedAt = Get-Date
+                        $pause = 100
                         continue
                     }
                     Send-Step $action.Step
@@ -474,6 +503,8 @@ try {
                         exit
                     }
                     [void]$submitted.Add($action.Step)
+                    if (!$desktop -and $action.Step -eq 'otp') { Send-Step 'await-callback'; exit }
+                    $pause = 100
                 }
             } elseif ($lastStep -eq 'email' -and $submitted.Contains('email') -and
                 ((Get-Date) - $emailSubmittedAt).TotalSeconds -ge 15) {
@@ -490,7 +521,8 @@ try {
         } catch [System.Windows.Automation.ElementNotAvailableException] {
             if ($lastStep -eq 'password' -and !$submitted.Contains('password')) { Send-Step 'password-field'; exit }
         }
-        Start-Sleep -Milliseconds 350
+        Start-Sleep -Milliseconds $pause
+        $pause = [Math]::Min(450, $pause * 2)
     }
     if (!$submitted.Count) { Send-Step 'page' }
     elseif ($submitted.Contains('otp') -or ($desktop -and $submitted.Contains('password') -and !@(Get-LoginViews).Count)) {

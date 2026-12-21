@@ -9,7 +9,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$t
 if ($parseErrors.Count) { throw ($parseErrors.Message -join "`n") }
 
 # Load the actual selection logic without running the script or opening any apps.
-$functions = @('Find-Control', 'Get-SignInButton', 'Get-LoginAction', 'Get-CurrentLoginAction',
+$functions = @('Get-AuthDocuments', 'Get-WindowKey', 'Test-AuthUrl', 'Test-AuthorizationLink', 'Find-Control', 'Get-SignInButton', 'Get-LoginAction', 'Get-CurrentLoginAction',
     'Find-LoginSubmit', 'Get-LoginSubmission', 'Confirm-Target', 'Get-DesktopLoginResult',
     'Test-PrivateWindow', 'Test-PrivateMarker', 'Test-EmailEdit', 'Test-NewLoginView', 'Submit-LoginEmail')
 foreach ($definition in $ast.FindAll({
@@ -52,7 +52,9 @@ function New-Control($type, $name, [string]$id, [switch]$Disabled, [switch]$Hidd
         }
     }
 }
+$scanCount = 0
 function Find-Controls($root, $type) {
+    $script:scanCount++
     if ($root -is [pscustomobject] -and $root.Type -eq 'menu') { $root = $root.Controls }
     $root | Where-Object { $_.Type -eq $type -and $_.Current.IsEnabled -and !$_.Current.IsOffscreen }
 }
@@ -81,8 +83,11 @@ Assert-Equal $emailAction.Step 'email' 'Recognize localized email edit'
 Assert-Equal (Submit-LoginEmail $emailAction) 'email-conflict' 'Never overwrite a different address'
 $views[0].Root += New-Control $edit 'Email address'
 Assert-Equal (Get-LoginAction) $null 'Ambiguous email controls must be ignored'
+$scanCount = 0
 $modern = @(New-Control $button '继续登录'; New-Control $button '使用其他方式登录')
 Assert-Equal (Get-SignInButton $modern).Current.Name '继续登录' 'Prefer the modern primary login button'
+Assert-Equal $scanCount 1 'Match all sign-in labels with one scan'
+Assert-Equal (Get-SignInButton @((New-Control $button '继续登录'),(New-Control $button '继续登录'))) $null 'Ignore ambiguous sign-in controls'
 Assert-Equal (Get-SignInButton @(New-Control $button '继续使用 ChatGPT')).Current.Name '继续使用 ChatGPT' 'Keep the older Chinese login button'
 
 $disabledLogin = New-Control $button '登录' -Disabled
@@ -156,5 +161,37 @@ Assert-Equal (Test-NewLoginView @{ Key = 'old-key'; Window = 'window-a' }) $fals
 $loginWindow = 'window-a'
 Assert-Equal (Test-NewLoginView @{ Key = 'new-key'; Window = 'window-a' }) $true 'Keep using the first authorized window'
 Assert-Equal (Test-NewLoginView @{ Key = 'new-key'; Window = 'window-b' }) $false 'Do not switch to another browser window'
+
+# Only synthetic roots are returned. Measure how many window trees are visited.
+function Get-AuthWindows([switch]$PrivateOnly) { $script:roots }
+function Read-AuthUrl($control) { $control.Current.Name }
+function New-WindowFixture($handle, $url) {
+    $doc = New-Control $document $url
+    $doc.Current | Add-Member NoteProperty ProcessId 123
+    $doc.Current | Add-Member NoteProperty NativeWindowHandle $handle
+    $doc | Add-Member ScriptMethod GetRuntimeId { @(1,2) }
+    $doc
+}
+$roots = @(
+    New-WindowFixture 1 'https://auth.openai.com/log-in'
+    New-WindowFixture 2 'https://chatgpt.com/codex/desktop-auth'
+    New-WindowFixture 3 'https://example.test/log-in'
+)
+$loginWindow = $null
+$scanCount = 0
+Assert-Equal @(Get-AuthDocuments -IncludeAuthorizationLinks).Count 2 'Snapshot both existing login and handoff pages'
+Assert-Equal $scanCount 3 'Scan each window only once for the initial snapshot'
+Assert-Equal @(Get-AuthDocuments -AuthorizationLinks).Count 1 'Only handoff links qualify when opening a browser'
+$privateChecks = 0
+function Test-PrivateWindow($root) { $script:privateChecks++; $script:isPrivate }
+$loginWindow = '123:1'
+$isPrivate = $true
+Assert-Equal @(Get-AuthDocuments -PrivateOnly).Count 1 'Choose the pinned window'
+Assert-Equal $privateChecks 1 'Avoid inspecting unrelated windows after selection'
+$isPrivate = $false
+Assert-Equal @(Get-AuthDocuments -PrivateOnly).Count 0 'Recheck the private marker on every lookup'
+$isPrivate = $true
+$roots[0].Current.Name = 'https://example.test/log-in'
+Assert-Equal @(Get-AuthDocuments -PrivateOnly).Count 0 'Recheck origin after navigation'
 
 Write-Output 'PASS: desktop login buttons, password submission, authenticator detection, Firefox private windows and reused-window filtering'

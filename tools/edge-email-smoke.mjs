@@ -59,6 +59,8 @@ try {
     '  $windows | Where-Object { $_.Current.ProcessId -eq '+edge.pid+' -and $_.Current.Name -like "'+title+'*" }\n}\n'+
     'function Test-AuthUrl([string]$value) { $value -in @("'+url('old')+'","'+url('new')+'") }\n'+script.slice(entry);
   const bootstrap='$source=$env:ACCOUNT_DESK_SWITCH_SOURCE; Remove-Item Env:ACCOUNT_DESK_SWITCH_SOURCE; & ([scriptblock]::Create($source))';
+  const started = performance.now();
+  let ready;
   helper=spawn('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(bootstrap,'utf16le').toString('base64')],
     {env:{...process.env,ACCOUNT_DESK_SWITCH_SOURCE:fixture},windowsHide:true,stdio:['pipe','pipe','ignore']});
   const failed=new Promise((_,reject)=>{
@@ -67,6 +69,7 @@ try {
     helper.once('exit',code=>reject(new Error('Helper stopped before submission: '+code)));
     createInterface({input:helper.stdout}).on('line',line=>{
       if(line!=='authorize '+url('new')) return reject(new Error('Unexpected login stage: '+line));
+      ready = performance.now();
       const second=launch('new');
       second.once('error',reject);
       second.once('spawn',()=>helper.stdin.write('true\n'));
@@ -74,6 +77,7 @@ try {
   });
   helper.stdin.write(JSON.stringify({email,authorization_url:url('new'),browser_wait_seconds:20})+'\n');
   assert.deepEqual(await Promise.race([result,failed]),{which:'new',email});
+  console.log('Timing (ms):', JSON.stringify({handoff: Math.round(ready-started), form: Math.round(performance.now()-ready), total: Math.round(performance.now()-started)}));
   console.log('PASS: second Edge InPrivate window, replaced email edit, exact submission to the new fixture');
 } finally {
   clearTimeout(timer);
