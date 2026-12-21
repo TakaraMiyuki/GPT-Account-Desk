@@ -73,7 +73,7 @@
 
 /* Table view: colored owner headers and a matching left marker on every row. */
 [data-page="accounts"] .table-scroller:not([data-cards="true"]) tbody.account-owner-body tr[data-row] > td:first-child {
-  box-shadow: inset 4px 0 0 var(--owner-color);
+  box-shadow: inset 4px 0 0 var(--status-edge);
 }
 .account-subplan-heading th {
   padding: 0;
@@ -155,6 +155,10 @@
 [data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row]:hover {
   border-color: color-mix(in srgb, var(--owner-color) 72%, var(--line));
   box-shadow: 0 8px 18px -10px color-mix(in srgb, var(--owner-color) 55%, transparent);
+}
+[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row][data-availability],
+[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row][data-availability]:hover {
+  border-left-color: var(--status-edge);
 }
 [data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row].drop-before {
   box-shadow: inset 0 4px 0 var(--accent);
