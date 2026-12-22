@@ -4,7 +4,7 @@ param(
     [switch]$CheckStoreDiscovery,
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive','CodexSafety','Health','Rebind','Fingerprint','Archive','Editor')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive','CodexSafety','Health','Rebind','Fingerprint','Archive','Editor','Cluster')]
     [string]$Scenario = 'Offline',
     [switch]$SkipClipboard
 )
@@ -67,6 +67,7 @@ try {
         'TeamLive' { 'team-live-fixture' }
         'Ranking' { 'ranking-fixture' }
         'Pool' { 'pool-fixture' }
+        'Cluster' { 'pool-fixture' }
         'Market' { 'market-fixture' }
         default { 'empty-fixture' }
     }
@@ -150,6 +151,7 @@ try {
         'LiveRadar' { 'live-radar' }
         'Ranking' { 'ranking' }
         'Pool' { 'pool' }
+        'Cluster' { 'cluster' }
         'Market' { 'market' }
         'Update' { 'update' }
         'UpdateLive' { 'update-live' }
@@ -157,6 +159,21 @@ try {
     if ($CheckStoreDiscovery) { $mode = 'store' }
     $clipboardMode = if ($SkipClipboard) { 'skip-clipboard' } else { 'check-clipboard' }
     Invoke-SmokeNode 'verify' @((Join-Path $PSScriptRoot 'desktop-smoke.mjs'), $mode, $data, $endpoint, $run, $app.Id, $clipboardMode)
+    if ($Scenario -eq 'Cluster') {
+        Start-Sleep -Milliseconds 550
+        $app.Refresh()
+        if ($app.HasExited -or $app.MainWindowTitle -eq '账号簿') { throw "Client was not hidden in the tray (exited=$($app.HasExited), title=$($app.MainWindowTitle))." }
+        $again = Start-Process -FilePath $program -ArgumentList '--data-dir', ('"' + $data + '"') -WindowStyle Hidden -PassThru
+        try {
+            if (!$again.WaitForExit(8000) -or $again.ExitCode -ne 0) { throw 'Second launch failed.' }
+            Start-Sleep -Milliseconds 500
+            $app.Refresh()
+            if ($app.MainWindowTitle -ne '账号簿' -or !$app.Responding) { throw "First instance remained hidden ($($app.MainWindowTitle))." }
+            Write-Output 'PASS: launching the same isolated vault restores its tray window.'
+        } finally {
+            if (!$again.HasExited) { [void]$again.CloseMainWindow() }
+        }
+    }
     Write-Output $run
 } finally {
     $env:NODE_OPTIONS = $previousNodeOptions

@@ -34,6 +34,15 @@
   box-shadow:0 2px 4px #223c5c0d,0 1px 2px #223c5c08;
 }
 .window-controls .local-badge {margin:0 2px;padding:0 8px;font-weight:500;}
+.window-frame:has(.cluster-toggle) {--cluster-width:100px;--cluster-gap:10px}
+.window-frame .cluster-toggle {margin:0 0 0 var(--cluster-gap);flex:0 0 var(--cluster-width);justify-content:center}
+.window-frame .cluster-toggle .button {flex:1;padding:0 5px}
+.window-frame .cluster-toggle .button[aria-pressed=true] {background:var(--accent-soft);color:var(--accent)}
+.window-frame:has(~ .shell.cluster-mode) {--frame-offset:0px;margin-left:0}
+.window-frame:has(.cluster-toggle) .window-drag {--grip-x:calc(50vw - var(--frame-offset,0px) - var(--cluster-width) - var(--cluster-gap))}
+.shell.cluster-mode {display:block;grid-template-columns:1fr}
+.shell.cluster-mode .studio-bar {display:none}
+.shell.cluster-mode .workspace {width:100%;margin:0;max-width:none}
 .window-divider {height:16px;width:1px;flex:none;background:var(--edge);margin:0 4px;}
 .window-frame .window-controls button {
   display:inline-flex;align-items:center;justify-content:center;gap:6px;flex:none;

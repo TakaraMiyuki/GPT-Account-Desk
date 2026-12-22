@@ -192,6 +192,11 @@ export interface DevicePerformance {
 export interface Machine {login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
+  clusterLayouts?: boolean;
+  layouts?: Record<string, {
+    groups: {name:string; rule:string; parent:number|null; xy:[number, number]}[];
+    accounts: Record<string, {folder:number|null; group:number|null; xy:[number, number]}>;
+  }>;
   suspended?: boolean;
   deviceAccess?: boolean;
   deviceColor?: boolean;

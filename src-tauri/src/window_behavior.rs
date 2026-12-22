@@ -16,6 +16,87 @@ const TRAY_ID: &str = "account-desk";
 const OPEN: &str = "tray-open";
 const EXIT: &str = "tray-exit";
 
+// A window property disappears with its HWND. It contains no account data
+// and cannot grant access to the vault. Only the file lock grants ownership.
+#[cfg(windows)]
+fn marker(directory: &Path) -> Option<Vec<u16>> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::ffi::OsStrExt;
+    let path = fs::canonicalize(directory).ok()?;
+    let bytes: Vec<u8> = path
+        .as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let name = format!("AccountDesk.Main.{:x}", Sha256::digest(bytes));
+    Some(name.encode_utf16().chain([0]).collect())
+}
+
+pub fn register_main(app: &AppHandle, directory: &Path) {
+    #[cfg(windows)]
+    if let (Some(key), Some(main)) = (marker(directory), app.get_webview_window("main")) {
+        if let Ok(hwnd) = main.hwnd() {
+            // SAFETY: the key is nul-terminated and the property is a non-owning HWND.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(hwnd.0, key.as_ptr(), hwnd.0);
+            }
+        }
+    }
+}
+
+pub fn activate_existing(directory: &Path) -> bool {
+    #[cfg(windows)]
+    if let Some(key) = marker(directory) {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetPropW, IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+            SW_SHOW,
+        };
+        let mut hwnd = null_mut();
+        // SAFETY: these calls only use top-level window handles returned by
+        // Windows. Match the vault-specific marker before showing any window.
+        unsafe {
+            loop {
+                hwnd = FindWindowExW(null_mut(), hwnd, null(), windows_sys::w!("账号簿"));
+                if hwnd.is_null() {
+                    break;
+                }
+                if GetPropW(hwnd, key.as_ptr()) == hwnd {
+                    let cmd = if IsIconic(hwnd) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    };
+                    if ShowWindowAsync(hwnd, cmd) != 0 {
+                        SetForegroundWindow(hwnd);
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn on_event(window: &Window, event: &tauri::WindowEvent) {
+    if window.label() != "main" {
+        return;
+    }
+    match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => close_requested(window, api),
+        tauri::WindowEvent::Focused(true) => {
+            if let Some(tray) = window.app_handle().tray_by_id(TRAY_ID) {
+                let _ = tray.set_visible(false);
+            }
+        }
+        // Closing to the tray hides the main window. Once it is actually
+        // destroyed, auxiliary windows must not keep the vault locked.
+        tauri::WindowEvent::Destroyed => window.app_handle().exit(0),
+        _ => {}
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CloseAction {
@@ -71,10 +152,7 @@ pub fn set_close_action(
     Ok(action)
 }
 
-pub fn close_requested(window: &Window, api: &CloseRequestApi) {
-    if window.label() != "main" {
-        return;
-    }
+fn close_requested(window: &Window, api: &CloseRequestApi) {
     let app = window.app_handle();
     if matches!(
         get_close_action(app.state::<ClosePreference>()),

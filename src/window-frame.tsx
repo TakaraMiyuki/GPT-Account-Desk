@@ -2,7 +2,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Copy, GripHorizontal, Minus, Square, X } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 
-export function WindowFrame({unlocked, children, action}: {unlocked: boolean; children?: ReactNode; action?: ReactNode}) {
+export function WindowFrame({unlocked, children, action, leading}: {unlocked: boolean; children?: ReactNode; action?: ReactNode; leading?: ReactNode}) {
   const [maximized, setMaximized] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -29,6 +29,7 @@ export function WindowFrame({unlocked, children, action}: {unlocked: boolean; ch
 
   return <>
     <header className="window-frame" aria-label="账号簿窗口">
+      {leading && <div className="window-controls cluster-toggle">{leading}</div>}
       <div className="window-drag" data-tauri-drag-region role="group"
         aria-label={maximized ? '拖动窗口，双击还原' : '拖动窗口，双击最大化'}>
         <span className="drag-indicator" aria-hidden="true"><GripHorizontal size={17}/></span>

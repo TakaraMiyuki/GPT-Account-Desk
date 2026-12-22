@@ -1,4 +1,6 @@
 import { SwitchPrompt } from './desktop-access';
+import { Network } from 'lucide-react';
+import { clusterModel, type Dispatch as ClusterDispatch } from './cluster/model';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -90,12 +92,14 @@ function restoredFilters(filters: AccountFilters) {
 }
 const HistoryView = lazy(() => import('./health-view'));
 
-type Page = 'accounts' | 'archive' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
+const ClusterPage = lazy(()=>import('./cluster/ClusterPage'));
+type Page = 'accounts' | 'cluster' | 'archive' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
 type Notice = {text: string; error?: boolean};
 type PendingLogin = {attempt: string; account: string; automatic: boolean; stage: LoginStage | null};
 type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
 const FINGERPRINT_WORKERS = 8;
 const strings: Record<Page, {title: string; subtitle: string}> = {
+  cluster: {title: '账号集群', subtitle: ''},
   accounts: {title: '账号枢纽', subtitle: '集中整理 ChatGPT 账号、登录凭据与核验记录。'},
   archive: {title: '归档账号', subtitle: ''},
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
@@ -160,6 +164,15 @@ function App() {
     }
   }
   const [page, setPage] = useState<Page>('pool');
+  const beforeCluster = useRef<Page>('pool');
+  function toggleCluster() {
+    if (page === 'cluster') setPage(beforeCluster.current);
+    else {
+      beforeCluster.current = page;
+      setPage('cluster');
+    }
+    window.scrollTo(0, 0);
+  }
   const [quickFilters, setQuickFilters] = useState(defaultQuickFilters);
   const {query, plan, availability} = quickFilters;
   const [savedFilters, setSavedFilters] = useState(defaultSavedFilters);
@@ -201,13 +214,14 @@ function App() {
   const [directDesktop,setDirectDesktop]=useState<'authorize'|'switch'|false>(false);
   const [desktopIssues,setDesktopIssues]=useState<Record<string,string>>({});
   const [quickSwitchId, setQuickSwitchId] = useState<string | null>(null);
+  const pendingAuthorizations = useRef<string[]>([]);
   const passOrigin = useRef<DOMRect | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [receiptId, setReceiptId] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [showReminders,setShowReminders] = useState(false);
   const [freezeIds,setFreezeIds] = useState<string[]>([]);
-  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | {ids:Set<string>; checked:Set<string>; manual:boolean; total:number} | null>(null);
+  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | {ids:Set<string>; checked:Set<string>; manual:Set<string>; total:number} | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [refreshing, setRefreshing] = useState(false);
@@ -292,6 +306,7 @@ function App() {
   }
 
   function resetView() {
+    pendingAuthorizations.current=[];
     setShowReminders(false); setFreezeIds([]); setReport(null); setShowReport(false);
     setPassId('');
     setQuickSwitchId(null); setLane('all'); setPage('pool'); setAccountPreset(false); setQuickFilters(defaultQuickFilters); setSelected(new Set()); setActiveId(null);
@@ -1028,7 +1043,7 @@ function App() {
     const pool=accounts.filter(row=>canBatchTest(row,manual && selected.has(row.id)));
     const ids=new Set(pool.map(row=>row.id));
     const checked=new Set(pool.filter(row=>planGroup(row)!=='free' && (!manual||selected.has(row.id))).map(row=>row.id));
-    if(ids.size)setConfirmation({ids,checked,manual,total:accounts.length});
+    if(ids.size)setConfirmation({ids,checked,manual:selected,total:accounts.length});
   }
 
   async function startFingerprintBatch(eligible:Account[],skipped:number) {
@@ -1137,7 +1152,7 @@ function App() {
   }
 
   const switchTarget = quickSwitchId ? accounts.find(row=>row.id===quickSwitchId) : active;
-  function dismissSwitch() {setQuickSwitchId(null);setConfirmation(null);}
+  function dismissSwitch() {pendingAuthorizations.current=[];setQuickSwitchId(null);setConfirmation(null);}
   function confirmAction(tasksConfirmed = false) {
     const action = confirmation;
     const account = action === 'switch-desktop' ? switchTarget : active;
@@ -1188,7 +1203,9 @@ function App() {
 
   const updateAction = current && update.info?.available && page !== 'settings' &&
     <Button onClick={() => go('settings')}><ArrowDown size={14}/> 新版本 v{update.info.available.version}</Button>;
-  const frame = desktop ? <WindowFrame unlocked={!!current} action={updateAction}>{localLogin.status}</WindowFrame> : null;
+  const clusterToggle = current && <button type="button" className="button" aria-pressed={page === 'cluster'}
+    onClick={toggleCluster}><Network size={15}/>{page === 'cluster' ? '退出集群' : '账号集群'}</button>;
+  const frame = desktop ? <WindowFrame unlocked={!!current} leading={clusterToggle} action={updateAction}>{localLogin.status}</WindowFrame> : clusterToggle;
   if (!book) return <>{frame}<p className="loading" role="status">{gateError || '正在打开账号簿…'}</p></>;
   if (compact) return <LocalAccount.Provider value={localLogin.accountId}>
     <CompactPass accounts={accounts} now={quotaNow} selectedId={passId} select={setPassId}
@@ -1219,12 +1236,58 @@ function App() {
     (busy || fingerprintBatch || Object.keys(fingerprintJobs).length) ? '请等待当前操作完成' : '';
   const batchDisabled = !!fingerprintBlocked || !accounts.some(row=>canBatchTest(row,selected.has(row.id)));
   const batchPreview=confirmation && typeof confirmation==='object' ? confirmation : null;
-  const previewRows=batchPreview ? accounts.filter(row=>batchPreview.ids.has(row.id)&&canBatchTest(row,batchPreview.manual && selected.has(row.id))) : [];
+  const previewRows=batchPreview ? accounts.filter(row=>batchPreview.ids.has(row.id)&&canBatchTest(row,batchPreview.manual.has(row.id))) : [];
   const chosenRows=previewRows.filter(row=>batchPreview?.checked.has(row.id));
   const hasFreeCandidate=previewRows.some(row=>planGroup(row)==='free');
   const batchAllChecked=chosenRows.length>0 && chosenRows.length===previewRows.length;
+  const clusterBlocked=!!(busy||confirmation||editing||activeId||freezeIds.length||showReminders||deviceSync.announcement);
+  const clusterDispatch:ClusterDispatch=(command, ids, target)=>{
+    const reject=(text:string)=>setNotice({text,error:true});
+    if(clusterBlocked||!ids.length)return;
+    const source=clusterModel({accounts,space:current.devices,now:quotaNow,currentId:localLogin.accountId,jobs:fingerprintJobs});
+    const rows=new Map(source.rows.map(row=>[row.uid,row]));
+    const account=accounts.find(a=>a.id===ids[0]);
+    if(!account)return;
+    if(command==='detail'){setActiveId(account.id);return;}
+    if(ids.some(id=>!rows.get(id)?.manage))return reject('账号已变化或设备没有管理权限，请重新核对。');
+    const row=rows.get(account.id)!;
+    switch(command){
+      case 'freeze':mark(ids,'frozen');break;
+      case 'thaw':if(row.frozen)mark(ids,'available');break;
+      case 'edit':setEditing(account.id);break;
+      case 'transfer':{
+        const space=current.devices;
+        if(!space||!target||deviceSync.busy||!source.hosts.some(h=>h.key===target&&h.target))return reject('目标设备不可用或同步正在进行，请稍后再试。');
+        if(row.transferBlock)return reject(row.transferBlock);
+        void deviceSync.run({op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}},reject);
+        break;
+      }
+      case 'scan':
+        if(fingerprintBlocked||row.scanBlock)return reject(fingerprintBlocked||row.scanBlock);
+        void startFingerprint(account,quickDefaults.model,quickDefaults.effort);
+        break;
+      case 'batch':{
+        if(fingerprintBlocked)return reject(fingerprintBlocked);
+        const checked=new Set(ids.filter(id=>!rows.get(id)?.scanBlock));
+        if(!checked.size)return reject('集群内没有可测试的账号，请先授权或解除冻结。');
+        setConfirmation({ids:checked,checked,manual:checked,total:ids.length});
+        break;
+      }
+      case 'auth':{
+        const eligible=ids.filter(id=>!rows.get(id)?.auth&&!rows.get(id)?.accessBlock);
+        if(!eligible.length)return reject(row.accessBlock||'账号已有授权或暂时无法授权。');
+        pendingAuthorizations.current=eligible.slice(1);
+        setQuickSwitchId(eligible[0]);setDirectDesktop('authorize');setConfirmation('switch-desktop');
+        break;
+      }
+      case 'switch':
+        if(row.accessBlock)return reject(row.accessBlock);
+        setQuickSwitchId(account.id);setDirectDesktop('switch');setConfirmation('switch-desktop');
+        break;
+    }
+  };
 
-  return <LocalAccount.Provider value={localLogin.accountId}><NoticeContext.Provider value={notices}>{frame}<div className="shell">
+  return <LocalAccount.Provider value={localLogin.accountId}><NoticeContext.Provider value={notices}>{frame}<div className={page==='cluster'?'shell cluster-mode':'shell'}>
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
@@ -1270,7 +1333,11 @@ function App() {
         </header>}
         {page === 'review' && <ReviewDesk rows={displayRows} candidates={matchingRows} lane={lane}
           change={next => {setLane(next); setSelected(new Set());}} open={setActiveId}/>}
-        {page === 'archive' ? <ArchivedAccounts logins={logins} accounts={allAccounts} color={numberColor} label={labelOf} open={setActiveId}/>
+        {page === 'cluster' ? <Suspense fallback={<p>正在加载账号集群…</p>}><ClusterPage key={current.vaultGeneration}
+          generation={current.vaultGeneration} accounts={accounts} space={current.devices} now={quotaNow} currentId={localLogin.accountId}
+          jobs={fingerprintJobs} authorizing={directDesktop==='authorize'?quickSwitchId:null}
+          blocked={clusterBlocked} dispatch={clusterDispatch}/></Suspense>
+        : page === 'archive' ? <ArchivedAccounts logins={logins} accounts={allAccounts} color={numberColor} label={labelOf} open={setActiveId}/>
         : page === 'health' ? <Suspense fallback={<p>正在载入历史记录…</p>}><HistoryView key={current.vaultGeneration} accounts={allAccounts} generation={current.vaultGeneration}/></Suspense>
         : page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} refreshing={manualRefreshing}
           refreshDisabled={manualDisabled} onRefresh={refreshManual} onOpen={setActiveId}/>
@@ -1527,7 +1594,17 @@ function App() {
     </Modal>}
     {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id} direct={directDesktop} updated={()=>{subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
-      perform={perform} switched={(message,changed)=>{dismissSwitch();if(changed)localLogin.markSwitched();setNotice({text:message});}}/>}
+      perform={perform} switched={(message,changed)=>{
+        if(!changed&&directDesktop==='authorize'&&pendingAuthorizations.current.length){
+          const rows=clusterModel({accounts,space:current.devices,now:quotaNow,currentId:localLogin.accountId,jobs:fingerprintJobs}).rows;
+          while(pendingAuthorizations.current.length){
+            const id=pendingAuthorizations.current.shift()!;
+            const next=rows.find(r=>r.uid===id);
+            if(next?.manage&&!next.auth&&!next.accessBlock){setQuickSwitchId(id);return;}
+          }
+        }
+        dismissSwitch();if(changed)localLogin.markSwitched();setNotice({text:message});
+      }}/>}
     {restoreModal}{alert}{fingerprintToastNode}{update.installing && <UpdateInProgress/>}
     {current.devices && deviceSync.announcement && !update.installing &&
       <TeamAnnouncement key={deviceSync.announcement.id} sync={deviceSync} space={current.devices}/>}
@@ -1548,4 +1625,13 @@ function CredentialsWindow() {
   useTheme();
   return <PinnedCredential/>;
 }
+// Keep native editing actions, but suppress WebView navigation and printing
+// on application surfaces. This also covers the detached credential window.
+document.addEventListener('contextmenu', event => {
+  const target = event.composedPath()[0];
+  if (!(target instanceof HTMLElement && (target.isContentEditable ||
+    target.matches('textarea,input:not([type]),input:is([type=text],[type=password],[type=email],[type=search],[type=number],[type=url],[type=tel])')))) {
+    event.preventDefault();
+  }
+});
 createRoot(document.getElementById('root')!).render(credentialHash === '#pinned-credential' ? <CredentialsWindow/> : <App/>);

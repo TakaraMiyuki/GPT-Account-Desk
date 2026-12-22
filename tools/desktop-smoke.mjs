@@ -534,6 +534,11 @@ if (mode === 'fingerprint') {
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('ChatGPT 账号簿').waitFor();
+if (mode === 'cluster') {
+  try { await (await import('./cluster-smoke.mjs')).verify(page, screenshot, master); }
+  finally { await browser.close(); }
+  process.exit(0);
+}
 if (mode === 'health') {
   try { await (await import('./health-smoke.mjs')).verify(page, screenshot, data); }
   finally { await browser.close(); }
@@ -1405,10 +1410,11 @@ const localStatus = page.locator('.local-login-status');
 async function checkGripCenter() {
   const bounds = await page.locator('.drag-indicator').evaluate(node=>{
     const icon = node.querySelector('svg').getBoundingClientRect();
-    const controls = document.querySelector('.window-controls').getBoundingClientRect();
+    const controls = document.querySelector('.window-controls:not(.cluster-toggle)').getBoundingClientRect();
+    const left = document.querySelector('.cluster-toggle')?.getBoundingClientRect().right ?? 0;
     return {
       offset:icon.left + icon.width / 2 - innerWidth / 2,
-      clearance:controls.left - node.getBoundingClientRect().right,
+      clearance:Math.min(controls.left - node.getBoundingClientRect().right, node.getBoundingClientRect().left - left),
     };
   });
   assert(Math.abs(bounds.offset) < 1 && bounds.clearance > 0, JSON.stringify(bounds));

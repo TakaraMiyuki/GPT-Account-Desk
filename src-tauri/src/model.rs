@@ -351,6 +351,9 @@ pub struct Book {
     pub settings: Settings,
     #[serde(default)]
     pub account_filters: AccountFilters,
+    // Per-vault canvas layout. Team account records and credentials stay separate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_layout: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_sources: Vec<crate::usage::Source>,
     #[serde(default)]
