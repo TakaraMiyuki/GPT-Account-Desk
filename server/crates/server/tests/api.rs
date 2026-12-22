@@ -60,6 +60,42 @@ fn remote_id() -> String {
 }
 
 #[tokio::test]
+async fn deleted_team_number_is_reused_without_changing_history() {
+    let s = spawn().await;
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<59)
+         INSERT INTO accounts(remote_id,team_id,label,plan,owner_user_id,created_at,updated_at)
+         SELECT printf('old-%d',n),?,'test','free',?,0,0 FROM seq ORDER BY n",
+    )
+    .bind(&s.team_id)
+    .bind(&s.user_id)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE accounts SET deleted_at=1 WHERE team_number=58")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(remote_id,team_id,label,plan,owner_user_id,created_at,updated_at)
+         VALUES ('replacement',?,'test','free',?,1,1)",
+    )
+    .bind(&s.team_id)
+    .bind(&s.user_id)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let numbers: Vec<i64> = sqlx::query_scalar(
+        "SELECT team_number FROM accounts WHERE remote_id IN ('old-58','old-59','replacement')
+         ORDER BY remote_id",
+    )
+    .fetch_all(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(numbers, [58, 59, 58]);
+}
+
+#[tokio::test]
 async fn invite_is_atomic_scoped_and_retryable() {
     let s = spawn().await;
     let http = client();
@@ -2561,7 +2597,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 18);
+            assert_eq!(body["databaseVersion"], 19);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }

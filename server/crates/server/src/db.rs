@@ -87,6 +87,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0016_device_color.sql"),
     include_str!("../../../migrations/0017_monitor_leases.sql"),
     include_str!("../../../migrations/0018_announcement.sql"),
+    include_str!("../../../migrations/0019_reuse_team_numbers.sql"),
 ];
 
 pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
@@ -1297,7 +1298,7 @@ mod upgrade_tests {
             }
             migrate(&pool).await.unwrap();
             migrate(&pool).await.unwrap();
-            assert_eq!(schema_version(&pool).await.unwrap(), 18);
+            assert_eq!(schema_version(&pool).await.unwrap(), 19);
             let (name, color): (String, Option<String>) =
                 sqlx::query_as("SELECT label,color FROM book_devices")
                     .fetch_one(&pool)
@@ -1337,7 +1338,7 @@ mod upgrade_tests {
             .unwrap();
         migrate(&pool).await.unwrap();
         migrate(&pool).await.unwrap();
-        assert_eq!(schema_version(&pool).await.unwrap(), 18);
+        assert_eq!(schema_version(&pool).await.unwrap(), 19);
         let copies: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -1345,7 +1346,7 @@ mod upgrade_tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("pre-v8-to-v18-")
+                    .starts_with("pre-v8-to-v19-")
             })
             .collect();
         assert_eq!(copies.len(), 1);
@@ -1363,7 +1364,7 @@ mod upgrade_tests {
             team.id
         );
         migrate(&restored).await.unwrap();
-        assert_eq!(schema_version(&restored).await.unwrap(), 18);
+        assert_eq!(schema_version(&restored).await.unwrap(), 19);
         assert!(!crate::grades::enabled(&restored, &team.id).await.unwrap());
     }
 }

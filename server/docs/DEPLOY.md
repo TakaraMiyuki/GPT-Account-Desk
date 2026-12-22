@@ -4,7 +4,7 @@ Run build and installation commands from `server/`. The systemd example uses `/e
 
 ## Upgrade and local administration
 
-Version 0.3.0-dev.15 keeps protocol 2 and adds the latest encrypted announcement per device book in schema 18. Back up the database and binary before upgrading. Verify /readyz reports dev.15 and schema 18. Test with a separate fixture and two clients at v2.3.0 or later. Older clients ignore announcements. Rollback requires the matching pre-upgrade snapshot and binary. Preserve writes made after the upgrade before restoring.
+Version 0.3.0-dev.15 keeps protocol 2 and adds the latest encrypted announcement per device book in schema 18. Back up the database and binary before upgrading. With migration 0019 applied, verify /readyz reports schema 19. New team accounts reuse the lowest free positive number. Archived entries retain their historical numbers. Test with a separate fixture and two clients at v2.3.0 or later. Older clients ignore announcements. Rollback requires the matching pre-upgrade snapshot and binary. Preserve writes made after the upgrade before restoring.
 
 Version 0.3.0-dev.14 keeps protocol 2 and migrates the database to schema 17 for 90-second monitor leases. Stop writes and back up the database, configuration and executable first. Verify /readyz reports dev.14 and schema 17. Pair two test clients running 2.3.0 or later and verify exclusive assignment and release. Update all clients for coordinated polling. Earlier clients continue polling independently. Rollback requires the pre-upgrade database and matching binary. Preserve any newer changes before restoring.
 
