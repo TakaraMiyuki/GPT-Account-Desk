@@ -121,7 +121,7 @@ pub enum Request {
         registry: Option<Registry>,
         #[serde(default, rename = "legacyManagers")]
         legacy_managers: Option<BTreeMap<String, String>>,
-        resolve: Option<Resolution>,
+        resolve: Option<Box<Resolution>>,
         performance: Option<String>,
         monitor: Option<monitors::Offer>,
     },
@@ -588,7 +588,7 @@ pub async fn handle(
                     manager,
                     receipt,
                     direct,
-                }) = resolve
+                }) = resolve.map(|item| *item)
                 {
                     if old.get(&keep).is_none_or(|p| p[1] != group)
                         || old.get(&keep) != next.get(&keep)
