@@ -1,0 +1,1336 @@
+//! Local desktop authorizations never enter Book, exports, sync payloads or the webview.
+//! Codex owns the active file. Only an inactive, validated session is kept in DPAPI.
+use crate::{
+    browser,
+    codex::{self, Identity},
+    codex_proxy::Mode,
+    desktop_monitor::{file_identity, preflight},
+    desktop_switch::{self, LoginSource, LoginTarget},
+    device, device_book, get_account, login, ownership, vault, AppState, PendingLogin,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tauri::{Emitter, State, WebviewWindow};
+use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+type Bytes = Zeroizing<Vec<u8>>;
+const CHANGED: &str = "身份或工作区不匹配，已停止切换。请核对目标账号。";
+const STORE: &str = "快速切换需要 Codex 文件授权。当前存储方式不兼容，请使用浏览器登录。";
+const BUSY: &str = "检测到 Codex 正在处理任务。可等待任务结束，或取消换号。";
+const CANCEL: &str = "已取消，本次没有替换默认桌面授权。";
+
+fn read(path: &Path) -> Result<Bytes, String> {
+    let mut data = Zeroizing::new(Vec::new());
+    fs::File::open(path)
+        .and_then(|f| f.take(1_048_577).read_to_end(&mut data))
+        .map_err(|_| "无法读取本机桌面授权。")?;
+    if data.len() > 1_048_576 || data.is_empty() {
+        return Err(STORE.into());
+    }
+    Ok(data)
+}
+
+fn file_store(home: &Path) -> Result<(), String> {
+    let raw = match fs::read_to_string(home.join("config.toml")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => return Err(STORE.into()),
+    };
+    let config: toml::Table = toml::from_str(&raw).map_err(|_| STORE)?;
+    if config
+        .get("cli_auth_credentials_store")
+        .is_some_and(|v| v.as_str() != Some("file"))
+    {
+        return Err(STORE.into());
+    }
+    Ok(())
+}
+
+fn identify(data: &[u8]) -> Result<Identity, String> {
+    #[derive(Deserialize)]
+    struct Header {
+        auth_mode: Option<String>,
+        #[serde(rename = "OPENAI_API_KEY")]
+        key: Option<Zeroizing<String>>,
+    }
+    let header: Header = serde_json::from_slice(data).map_err(|_| STORE)?;
+    if header.key.is_some() || header.auth_mode.is_some_and(|m| m != "chatgpt") {
+        return Err(STORE.into());
+    }
+    file_identity(data).ok_or_else(|| STORE.into())
+}
+fn same(a: &Identity, b: &Identity) -> bool {
+    a.email.eq_ignore_ascii_case(&b.email)
+        && a.user_id.is_some()
+        && a.user_id == b.user_id
+        && a.workspace_id.is_some()
+        && a.workspace_id == b.workspace_id
+}
+
+fn save(path: &Path, id: Uuid, data: &[u8]) -> Result<(), String> {
+    identify(data)?;
+    let mut plain = Zeroizing::new(id.as_bytes().to_vec());
+    plain.extend_from_slice(data);
+    vault::write_atomic(path, &device::transform(&plain, true)?)
+}
+fn load(path: &Path, id: Uuid) -> Result<Bytes, String> {
+    let data = device::transform(&read(path)?, false)?;
+    let raw = data.strip_prefix(id.as_bytes().as_slice()).ok_or(CHANGED)?;
+    identify(raw)?;
+    Ok(Zeroizing::new(raw.to_vec()))
+}
+fn remove(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("未能清理授权文件，请关闭相关实例后重试。".into()),
+    }
+}
+
+#[derive(Deserialize, PartialEq, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+enum Action {
+    Authorize,
+    Switch,
+    Instance,
+    Forget,
+    ForgetInstance,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Request {
+    id: Uuid,
+    edit_version: String,
+    vault_generation: u64,
+    attempt: Uuid,
+    action: Action,
+
+    wait_for_idle: bool,
+    automatic: bool,
+}
+struct Target {
+    email: String,
+    browser: String,
+    exe: Option<PathBuf>,
+    proxy: Mode,
+    password: bool,
+}
+impl Request {
+    fn check(&self, state: &AppState, identity: Option<&Identity>) -> Result<Target, String> {
+        let mut inner = state.guard()?;
+        inner.expire();
+        if inner.generation != self.vault_generation {
+            return Err(crate::LOCKED.into());
+        }
+        let exe = inner.codex_exe.clone();
+        let vault = inner.vault()?;
+        let row = get_account(&vault.book.accounts, self.id)?;
+        vault.check_edit_version(row, Some(&self.edit_version))?;
+        if !matches!(self.action, Action::Forget | Action::ForgetInstance) {
+            row.require_stable_link()?;
+            if row.archived_at.is_some() || row.is_manually_unavailable() {
+                return Err("账号已归档、冻结或停用，不能启动。".into());
+            }
+            device_book::guard_desktop(vault, &state.path, self.id)?;
+        }
+        if let Some(id) = identity {
+            if !row.info.email.eq_ignore_ascii_case(&id.email)
+                || vault
+                    .book
+                    .accounts
+                    .iter()
+                    .filter(|a| a.info.email.eq_ignore_ascii_case(&id.email))
+                    .count()
+                    != 1
+            {
+                return Err(CHANGED.into());
+            }
+            ownership::validate(
+                &vault.book.accounts,
+                self.id,
+                id.user_id.as_deref(),
+                id.workspace_id.as_deref(),
+            )?;
+        }
+        Ok(Target {
+            email: row.info.email.clone(),
+            browser: vault.book.settings.browser.clone(),
+            exe,
+            proxy: vault.book.settings.codex_proxy,
+            password: !row.password.is_empty(),
+        })
+    }
+}
+
+pub(crate) fn discard_cache(state: &AppState, id: Uuid) -> Result<(), String> {
+    remove(&cache(state, id))
+}
+pub(crate) fn has_saved(state: &AppState, id: Uuid) -> bool {
+    cache(state, id).is_file()
+}
+pub(crate) fn has_instance(state: &AppState, id: Uuid) -> bool {
+    Runtime::isolated(state, id).auth().is_file()
+}
+fn root(state: &AppState) -> PathBuf {
+    state.path.with_file_name("desktop-local")
+}
+fn cache(state: &AppState, id: Uuid) -> PathBuf {
+    root(state).join(format!("{id}.dpapi"))
+}
+fn instance(state: &AppState, id: Uuid) -> PathBuf {
+    root(state).join("instances").join(id.to_string())
+}
+
+#[tauri::command]
+pub fn desktop_authorization(
+    window: WebviewWindow,
+    state: State<AppState>,
+    id: Uuid,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err(crate::LOCKED.into());
+    }
+    let mut inner = state.guard()?;
+    let vault = inner.vault()?;
+    let row = get_account(&vault.book.accounts, id)?;
+    let path = cache(&state, id);
+    let saved = load(&path, id)
+        .ok()
+        .and_then(|d| identify(&d).ok())
+        .filter(|a| a.email.eq_ignore_ascii_case(&row.info.email));
+    let home = codex::local_home().ok_or(STORE)?;
+    let supported = file_store(&home).is_ok();
+    let current = supported
+        .then(|| read(&home.join("auth.json")).ok())
+        .flatten()
+        .and_then(|d| identify(&d).ok())
+        .filter(|a| a.email.eq_ignore_ascii_case(&row.info.email));
+    let isolated = read(&Runtime::isolated(&state, id).auth())
+        .ok()
+        .and_then(|d| identify(&d).ok())
+        .filter(|a| a.email.eq_ignore_ascii_case(&row.info.email));
+    // A default client can still be open on the old workspace after a fresh login.
+    let compatible = |a: &Identity| {
+        ownership::validate(
+            &vault.book.accounts,
+            id,
+            a.user_id.as_deref(),
+            a.workspace_id.as_deref(),
+        )
+        .is_ok()
+    };
+    let active = current.as_ref().filter(|a| compatible(a));
+    let identity = active
+        .or_else(|| saved.as_ref().filter(|a| compatible(a)))
+        .or_else(|| isolated.as_ref().filter(|a| compatible(a)));
+    let modified = path
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    Ok(
+        json!({"supported":supported,"saved":path.is_file(),"valid":identity.is_some(),"current":active.is_some(),
+        "workspace":identity.and_then(|v|v.workspace_id.as_deref()),"savedAt":modified,
+        "instance":instance(&state,id).join("home/auth.json").is_file()}),
+    )
+}
+
+struct Runtime {
+    home: PathBuf,
+    data: Option<PathBuf>,
+}
+impl Runtime {
+    fn default() -> Result<Self, String> {
+        let home = codex::local_home().ok_or(STORE)?;
+        file_store(&home)?;
+        Ok(Self { home, data: None })
+    }
+    fn isolated(state: &AppState, id: Uuid) -> Self {
+        let base = instance(state, id);
+        Self {
+            home: base.join("home"),
+            data: Some(base.join("window")),
+        }
+    }
+    fn auth(&self) -> PathBuf {
+        self.home.join("auth.json")
+    }
+    async fn call(&self, operation: &str, pid: Option<u32>, email: &str) -> Result<String, String> {
+        let response = self.inspect(operation, pid, email).await?;
+        if operation != "launch" || !response.starts_with("start:") {
+            return Ok(response);
+        }
+        let executable = PathBuf::from(&response[6..]);
+        if !executable.is_absolute()
+            || executable.file_name().and_then(|s| s.to_str()) != Some("ChatGPT.exe")
+            || !executable.is_file()
+        {
+            return Err("找不到官方客户端。".into());
+        }
+        // Never let a long-lived desktop inherit the helper's stdout or its pipes.
+        let mut command = Command::new(&executable);
+        command
+            .current_dir(executable.parent().ok_or(STORE)?)
+            .env("CODEX_HOME", &self.home)
+            .env_remove("CODEX_ELECTRON_USER_DATA_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for name in [
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "OPENAI_BASE_URL",
+            "CODEX_HOME_OVERRIDE",
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "WEBVIEW2_USER_DATA_FOLDER",
+            "NODE_OPTIONS",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(dir) = &self.data {
+            command
+                .env("CODEX_ELECTRON_USER_DATA_PATH", dir)
+                .arg(format!("--user-data-dir={}", dir.display()));
+        }
+        let mut launched = command.spawn().map_err(|_| "无法启动官方客户端。")?;
+        tauri::async_runtime::spawn(async move {
+            let _ = launched.wait().await;
+        });
+        self.inspect("ready", None, email).await
+    }
+    async fn inspect(
+        &self,
+        operation: &str,
+        pid: Option<u32>,
+        email: &str,
+    ) -> Result<String, String> {
+        let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("缺少 Windows 目录。")?)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let mut child=Command::new(exe).args(["-NoProfile","-NoLogo","-NonInteractive","-Command",
+            "$s=$env:ACCOUNT_DESK_SWITCH_SOURCE; Remove-Item Env:ACCOUNT_DESK_SWITCH_SOURCE; & ([scriptblock]::Create($s))"])
+            .env("ACCOUNT_DESK_SWITCH_SOURCE",include_str!("desktop_switch.ps1"))
+            .env("ACCOUNT_DESK_RUNTIME",include_str!("desktop_runtime.ps1"))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x08000000).kill_on_drop(true)
+            .spawn().map_err(|_|"无法调用桌面客户端。")?;
+        let request = json!({"operation":operation,"home":self.home,"data":self.data,"pid":pid,"email":email});
+        child
+            .stdin
+            .take()
+            .ok_or(STORE)?
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .map_err(|_| "无法发送桌面操作。")?;
+        let out = timeout(
+            Duration::from_secs(if operation == "ready" { 26 } else { 16 }),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| "桌面响应超时，请核对当前窗口。")?
+        .map_err(|_| "无法确认窗口状态。")?;
+        let line = std::str::from_utf8(&out.stdout).unwrap_or("").trim();
+        match line {
+            "hidden" | "window" => Err("无法确认后台窗口状态。请从托盘打开 Codex 后重试。".into()),
+            "launch" => Err("尚未检测到目标窗口。授权已保留，可直接重试。".into()),
+            "closed" | "opened" | "running" | "active-task" => Ok(line.to_owned()),
+            _ if line.starts_with("open:") || line.starts_with("start:") => Ok(line.to_owned()),
+            "tray" => Err("Codex 仍在后台，本次未替换授权。请从托盘退出 Codex 后重试。".into()),
+            "identity" => Err("客户端已启动，尚未核对窗口邮箱。请打开侧栏并检查账号。".into()),
+            "missing" => Err("未找到 Microsoft Store 版 Codex。".into()),
+            "changed" => Err("窗口已发生变化，本次未替换授权。".into()),
+            _ => Err("无法唯一确认 Codex 窗口，请检查客户端和后台进程。".into()),
+        }
+    }
+}
+
+trait Desktop {
+    fn progress(&self, attempt: Uuid, stage: &str);
+    fn default_runtime(&self) -> Result<Runtime, String>;
+    async fn verify(
+        &self,
+        proxy: Mode,
+        data: &[u8],
+    ) -> Result<(Identity, crate::model::Observation), String>;
+    async fn window(
+        &self,
+        runtime: &Runtime,
+        op: &str,
+        pid: Option<u32>,
+        email: &str,
+    ) -> Result<String, String>;
+}
+impl Desktop for WebviewWindow {
+    fn progress(&self, attempt: Uuid, stage: &str) {
+        let _ = self.emit("desktop-step", json!({"attempt":attempt,"stage":stage}));
+    }
+    fn default_runtime(&self) -> Result<Runtime, String> {
+        Runtime::default()
+    }
+    async fn verify(
+        &self,
+        proxy: Mode,
+        data: &[u8],
+    ) -> Result<(Identity, crate::model::Observation), String> {
+        preflight(proxy, data).await
+    }
+    async fn window(
+        &self,
+        runtime: &Runtime,
+        op: &str,
+        pid: Option<u32>,
+        email: &str,
+    ) -> Result<String, String> {
+        runtime.call(op, pid, email).await
+    }
+}
+
+struct Job<'a, D> {
+    state: &'a AppState,
+    window: &'a D,
+    req: &'a Request,
+    target: Target,
+    sample: std::sync::Mutex<Option<crate::model::Observation>>,
+    attempt: Arc<login::Attempt>,
+}
+impl<D: Desktop> Job<'_, D> {
+    async fn verify(&self, raw: &[u8]) -> Result<Identity, String> {
+        let (id, obs) = self.window.verify(self.target.proxy, raw).await?;
+        if !same(&id, &identify(raw)?) {
+            return Err(CHANGED.into());
+        }
+        self.guard(Some(&id))?;
+        *self.sample.lock().map_err(|_| CHANGED)? = Some(obs);
+        Ok(id)
+    }
+    fn step(&self, stage: &str) {
+        self.window.progress(self.req.attempt, stage);
+    }
+    fn guard(&self, id: Option<&Identity>) -> Result<(), String> {
+        if self.attempt.stage() == login::Stage::Cancelling {
+            return Err(CANCEL.into());
+        }
+        let current = self.req.check(self.state, id)?;
+        if current.exe != self.target.exe
+            || current.proxy != self.target.proxy
+            || current.browser != self.target.browser
+        {
+            return Err("登录设置已变更，请重新确认。".into());
+        }
+        Ok(())
+    }
+    fn pin_verified(&self, id: &Identity) -> Result<(), String> {
+        self.guard(Some(id))?;
+        let mut inner = self.state.guard()?;
+        if inner.generation != self.req.vault_generation {
+            return Err(crate::LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        let row = get_account(&vault.book.accounts, self.req.id)?;
+        vault.check_edit_version(row, Some(&self.req.edit_version))?;
+        ownership::validate(
+            &vault.book.accounts,
+            self.req.id,
+            id.user_id.as_deref(),
+            id.workspace_id.as_deref(),
+        )?;
+        if row
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.workspace_id.is_some())
+        {
+            return Ok(());
+        }
+        let mut book = vault.book.clone();
+        let mut observation = codex::initial_observation(id);
+        observation.online_verified_at = Some(crate::model::now());
+        ownership::pin(
+            crate::get_account_mut(&mut book.accounts, self.req.id)?,
+            &observation,
+        );
+        vault.commit(&self.state.path, book)
+    }
+    fn commit(&self, id: &Identity) -> Result<(), String> {
+        self.guard(Some(id))?;
+        self.attempt
+            .begin_commit()
+            .then_some(())
+            .ok_or_else(|| CANCEL.into())
+    }
+
+    async fn stage(&self, existing: Option<&[u8]>) -> Result<Bytes, String> {
+        self.guard(None)?;
+        let exe = self
+            .target
+            .exe
+            .as_ref()
+            .filter(|p| p.is_file())
+            .ok_or("请先在设置中选择 Codex CLI。")?;
+        let temp = tempfile::Builder::new()
+            .prefix("login-")
+            .tempdir_in(root(self.state))
+            .map_err(|_| "无法创建临时登录目录。")?;
+        let path = temp.path().join("auth.json");
+        if let Some(data) = existing {
+            self.step("更新本机授权");
+            vault::write_atomic(&path, data)?;
+        } else {
+            self.step("等待浏览器授权")
+        }
+        let browser = &self.target.browser;
+        let result = codex::stage_desktop(
+            exe,
+            self.target.proxy,
+            temp.path(),
+            &self.attempt,
+            if existing.is_some() {
+                codex::DesktopStage::Renew
+            } else {
+                codex::DesktopStage::Login
+            },
+            |url| browser::open_authorization(browser, url, true),
+            (self.req.automatic && self.target.password).then_some(
+                |url: Zeroizing<String>| async move {
+                    let filled = desktop_switch::fill_browser_login(
+                        self.state,
+                        LoginSource::Local(self.req.id),
+                        &self.target.email,
+                        self.req.vault_generation,
+                        browser,
+                        LoginTarget::Staging(&url, &self.req.edit_version),
+                    )
+                    .await;
+                    if filled.is_err() {
+                        self.step("请在浏览器手动完成授权，未打开可复制授权链接");
+                    }
+                },
+            ),
+        )
+        .await;
+        if result.is_ok() && existing.is_none() {
+            self.step("临时登录进程已退出，正在保存授权");
+        }
+        let staged = read(&path);
+        // Explicitly clean the credential before the temporary directory (the CLI
+        // may still hold a log file). Never leave a plaintext cache in our store.
+        remove(&path)?;
+        match result {
+            Err(login::Error::Cancelled) => return Err(CANCEL.into()),
+            Err(login::Error::Failed(msg)) => return Err(msg),
+            Ok(()) => {}
+        }
+        let data = staged?;
+        let id = identify(&data)?;
+        if existing.is_none() && self.req.action == Action::Authorize {
+            self.guard(None)?;
+            if !id.email.eq_ignore_ascii_case(&self.target.email) {
+                return Err(CHANGED.into());
+            }
+        } else {
+            self.guard(Some(&id))?;
+        }
+        Ok(data)
+    }
+
+    async fn renew(&self, raw: &[u8]) -> Result<Bytes, String> {
+        match self.stage(Some(raw)).await {
+            Ok(data) if data.as_slice() == raw => Err(crate::desktop_monitor::REAUTH.into()),
+            Err(e)
+                if e == codex::Failure::Auth.message()
+                    || e == codex::Failure::SignedOut.message() =>
+            {
+                Err(crate::desktop_monitor::REAUTH.into())
+            }
+            other => other,
+        }
+    }
+    async fn recover_instance(&self, path: &Path) -> Result<(Bytes, Identity), String> {
+        let runtime = Runtime::isolated(self.state, self.req.id);
+        file_store(&runtime.home)?;
+        let auth = runtime.auth();
+        let mut raw = optional_read(&auth)?.ok_or("本机没有可用授权，请先授权 Codex。")?;
+        self.guard(Some(&identify(&raw)?))?;
+        self.step("核对已有独立实例的授权");
+        let id = self.verify(&raw).await?;
+        self.pin_verified(&id)?;
+        let status = self.window.window(&runtime, "inspect", None, "").await?;
+        if status == "active-task" {
+            return Err(BUSY.into());
+        }
+        if status != "closed" {
+            let pid = status
+                .strip_prefix("open:")
+                .and_then(|p| p.parse().ok())
+                .ok_or(CHANGED)?;
+            self.commit(&id)?;
+            self.step("退出原独立实例并回收授权");
+            let closed = self.window.window(&runtime, "stop", Some(pid), "").await?;
+            if closed != "closed" {
+                return Err("独立实例仍在运行，请退出后重试。".into());
+            }
+            let latest = read(&auth)?;
+            if latest != raw {
+                if !same(&id, &identify(&latest)?) || !same(&id, &self.verify(&latest).await?) {
+                    return Err(CHANGED.into());
+                }
+                raw = latest;
+            }
+        }
+        self.guard(Some(&id))?;
+        if read(&auth)? != raw || path.exists() {
+            return Err(CHANGED.into());
+        }
+        save(path, self.req.id, &raw)?;
+        remove(&auth)?;
+        Ok((raw, id))
+    }
+    fn finish_authorization(
+        &self,
+        path: &Path,
+        raw: &[u8],
+        obs: crate::model::Observation,
+    ) -> Result<String, String> {
+        self.guard(None)?;
+        let id = identify(raw)?;
+        if self.req.action != Action::Authorize
+            || id.workspace_id != obs.workspace_id
+            || id.user_id != obs.user_id
+            || !id.email.eq_ignore_ascii_case(&self.target.email)
+            || !obs
+                .email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&id.email))
+            || obs.online_verified_at.is_none()
+            || obs.identity_unverified
+            || !matches!(obs.state, crate::model::ConnectionState::Connected)
+        {
+            return Err(CHANGED.into());
+        }
+        let mut inner = self.state.guard()?;
+        inner.expire();
+        if inner.generation != self.req.vault_generation {
+            return Err(crate::LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        let row = get_account(&vault.book.accounts, self.req.id)?;
+        vault.check_edit_version(row, Some(&self.req.edit_version))?;
+        device_book::guard_desktop(vault, &self.state.path, self.req.id)?;
+        row.require_stable_link()?;
+        if row.is_manually_unavailable()
+            || row.archived_at.is_some()
+            || row
+                .desktop
+                .as_ref()
+                .is_some_and(|old| old.checked_at > obs.checked_at)
+            || vault
+                .book
+                .accounts
+                .iter()
+                .filter(|a| a.info.email.eq_ignore_ascii_case(&id.email))
+                .count()
+                != 1
+        {
+            return Err(CHANGED.into());
+        }
+        let mut book = vault.book.clone();
+        ownership::validate(
+            &book.accounts,
+            self.req.id,
+            obs.user_id.as_deref(),
+            obs.workspace_id.as_deref(),
+        )?;
+        let row = crate::get_account_mut(&mut book.accounts, self.req.id)?;
+        ownership::pin(row, &obs);
+        row.record_desktop(obs);
+        let prior = optional_read(path)?;
+        if !self.attempt.begin_commit() {
+            return Err(CANCEL.into());
+        }
+        save(path, self.req.id, raw)?;
+        if let Err(error) = vault.commit(&self.state.path, book) {
+            if let Some(before) = prior {
+                vault::write_atomic(path, &before)?;
+            } else {
+                remove(path)?;
+            }
+            return Err(error);
+        }
+        inner.monitor.resume(self.req.id);
+        Ok("已授权，临时登录进程已退出。下次点「一键切换」即可。".into())
+    }
+    async fn prepare(&self, path: &Path) -> Result<(Bytes, Identity), String> {
+        if !path.try_exists().map_err(|_| STORE)? {
+            return self.recover_instance(path).await;
+        }
+        let mut raw = load(path, self.req.id)?;
+        self.guard(Some(&identify(&raw)?))?;
+        self.step("在线核对邮箱、身份和工作区");
+        let id = match self.verify(&raw).await {
+            Ok(id) => id,
+            Err(e) if e == crate::desktop_monitor::REAUTH && path.is_file() => {
+                let prior = identify(&raw)?;
+                raw = self.renew(&raw).await?;
+                if !same(&prior, &identify(&raw)?) {
+                    return Err(CHANGED.into());
+                }
+                save(path, self.req.id, &raw)?;
+                self.step("复核更新后的授权");
+                self.verify(&raw).await?
+            }
+            Err(e) => return Err(e),
+        };
+        self.pin_verified(&id)?;
+        save(path, self.req.id, &raw)?;
+        Ok((raw, id))
+    }
+
+    async fn probe(&self, runtime: &Runtime, id: &Identity) -> Result<Option<u32>, String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            self.guard(Some(id))?;
+            let status = self.window.window(runtime, "probe", None, "").await?;
+            if status == "closed" {
+                return Ok(None);
+            }
+            if status == "active-task" {
+                if !self.req.wait_for_idle || std::time::Instant::now() >= deadline {
+                    return Err(BUSY.into());
+                }
+                self.step("检测到运行中任务，正在等待");
+                let mut signal = self.attempt.subscribe();
+                tokio::select! {
+                    _=login::cancelled(&mut signal)=>return Err(CANCEL.into()),
+                    _=tokio::time::sleep(Duration::from_secs(4))=>{}
+                }
+                continue;
+            }
+            return status
+                .strip_prefix("open:")
+                .and_then(|p| p.parse().ok())
+                .map(Some)
+                .ok_or_else(|| "无法确认桌面进程。".into());
+        }
+    }
+
+    async fn launch(&self, runtime: &Runtime, id: &Identity) -> Result<(), String> {
+        self.step("启动并核对客户端");
+        let status = self
+            .window
+            .window(runtime, "launch", None, &id.email)
+            .await?;
+        if status != "opened" || !same(id, &identify(&read(&runtime.auth())?)?) {
+            return Err("客户端登录结果待核对，请在窗口中检查邮箱与工作区。".into());
+        }
+        self.guard(Some(id))
+    }
+
+    async fn independent(&self) -> Result<String, String> {
+        let runtime = Runtime::isolated(self.state, self.req.id);
+        let path = runtime.auth();
+        let running = match self
+            .window
+            .window(&runtime, "probe", None, "")
+            .await?
+            .as_str()
+        {
+            "running" => true,
+            "closed" => false,
+            _ => return Err("无法确认独立窗口。".into()),
+        };
+        if self.req.action == Action::ForgetInstance {
+            if running {
+                return Err("请先退出该账号的独立窗口。".into());
+            }
+            self.guard(None)?;
+            remove(&path)?;
+            return Ok("已清除独立实例的文件授权，保留本机会话。".into());
+        }
+        fs::create_dir_all(&runtime.home).map_err(|_| "无法创建独立目录。")?;
+        file_store(&runtime.home)?;
+        let prior = optional_read(&path)?;
+        let mut raw = if let Some(existing) = &prior {
+            existing.clone()
+        } else {
+            if running {
+                return Err("正在运行的实例没有可用授权，请在该窗口登录。".into());
+            }
+            self.stage(None).await?
+        };
+        self.guard(Some(&identify(&raw)?))?;
+        self.step("核对独立实例的账号和工作区");
+        let id = match self.verify(&raw).await {
+            Err(e) if e == crate::desktop_monitor::REAUTH && !running && prior.is_some() => {
+                let expected = identify(&raw)?;
+                raw = self.renew(&raw).await?;
+                if !same(&expected, &identify(&raw)?) {
+                    return Err(CHANGED.into());
+                }
+                self.verify(&raw).await?
+            }
+            result => result?,
+        };
+        self.pin_verified(&id)?;
+        self.commit(&id)?;
+        if !running && prior.as_ref() != Some(&raw) {
+            if self.window.window(&runtime, "probe", None, "").await? != "closed" {
+                return Err(CHANGED.into());
+            }
+            persist_if_unchanged(&path, prior.as_ref().map(|b| b.as_slice()), &raw)?;
+        } else if !same(&id, &identify(&read(&path)?)?) {
+            return Err(CHANGED.into());
+        }
+        self.launch(&runtime, &id).await?;
+        Ok("独立实例已核验，默认窗口保持原账号。".into())
+    }
+
+    fn outgoing(&self, raw: &[u8]) -> Result<Uuid, String> {
+        let id = identify(raw)?;
+        let mut inner = self.state.guard()?;
+        let vault = inner.vault()?;
+        let mut accounts = vault
+            .book
+            .accounts
+            .iter()
+            .filter(|r| r.info.email.eq_ignore_ascii_case(&id.email));
+        let row = accounts
+            .next()
+            .ok_or("当前账号未收录，请先加入账号簿或手动退出。")?;
+        if accounts.next().is_some() || row.is_manually_unavailable() || row.archived_at.is_some() {
+            return Err("当前账号不可托管，请先在 Codex 手动退出。".into());
+        }
+        row.require_stable_link()?;
+        device_book::guard_desktop(vault, &self.state.path, row.info.id)?;
+        ownership::validate(
+            &vault.book.accounts,
+            row.info.id,
+            id.user_id.as_deref(),
+            id.workspace_id.as_deref(),
+        )?;
+        Ok(row.info.id)
+    }
+
+    async fn run(&self) -> Result<String, String> {
+        let path = cache(self.state, self.req.id);
+        if self.req.action == Action::Forget {
+            remove(&path)?;
+            return Ok("已清除快速换号缓存，当前桌面登录不变。".into());
+        }
+        if matches!(self.req.action, Action::Instance | Action::ForgetInstance) {
+            return self.independent().await;
+        }
+        if self.req.action == Action::Authorize {
+            let raw = self.stage(None).await?;
+            self.step("在线核对账号、工作区和套餐");
+            let (id, obs) = self.window.verify(self.target.proxy, &raw).await?;
+            if !same(&id, &identify(&raw)?) {
+                return Err(CHANGED.into());
+            }
+            return self.finish_authorization(&path, &raw, obs);
+        }
+        let runtime = self.window.default_runtime()?;
+        // A second Account Desk data directory may be using the same desktop.
+        fs::create_dir_all(&runtime.home).map_err(|_| STORE)?;
+        let _writer = exclusive(&runtime.home.join(".account-desk-switch.lock"))?;
+        let auth = runtime.auth();
+        let before = optional_read(&auth)?;
+        let previous = before.as_deref().map(|d| self.outgoing(d)).transpose()?;
+        if previous == Some(self.req.id) {
+            let current = before.as_deref().ok_or(CHANGED)?;
+            match self.verify(current).await {
+                Ok(id) => {
+                    self.pin_verified(&id)?;
+                    self.commit(&id)?;
+                    self.launch(&runtime, &id).await?;
+                    return Ok("目标账号已在默认桌面登录，已核对工作区。".into());
+                }
+                Err(e) if e == crate::desktop_monitor::REAUTH => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if previous == Some(self.req.id)
+            && !path.is_file()
+            && !has_instance(self.state, self.req.id)
+        {
+            return Err(crate::desktop_monitor::REAUTH.into());
+        }
+        let (raw, id) = self.prepare(&path).await?;
+        if previous == Some(self.req.id) && !same(&id, &identify(before.as_ref().ok_or(CHANGED)?)?)
+        {
+            return Err(CHANGED.into());
+        }
+        self.step("检查桌面运行中的任务");
+        let checked = std::time::Instant::now();
+        let pid = self.probe(&runtime, &id).await?;
+        if checked.elapsed() > Duration::from_secs(30) {
+            self.step("重新核对目标授权");
+            if !same(&id, &self.verify(&raw).await?) {
+                return Err(CHANGED.into());
+            }
+        }
+        self.guard(Some(&id))?;
+        if let Some(old) = before.as_ref() {
+            if self.outgoing(old)? != previous.unwrap_or_default() {
+                return Err(CHANGED.into());
+            }
+        }
+        if optional_read(&auth)? != before {
+            return Err("桌面授权已变化，请重新确认。".into());
+        }
+        // Cancellation is accepted up to the first window mutation.
+        self.commit(&id)?;
+        if let Some(pid) = pid {
+            self.step("正在正常退出旧窗口");
+            let status = self.window.window(&runtime, "stop", Some(pid), "").await?;
+            if status == "active-task" {
+                return Err(BUSY.into());
+            }
+            if status != "closed" {
+                return Err("客户端尚未退出，本次未替换授权。".into());
+            }
+        }
+        // A clean exit may persist a newer session. Preserve it only if the
+        // original account, user and workspace still match.
+        let latest = optional_read(&auth)?;
+        let before = if latest == before {
+            before
+        } else {
+            let old = before.as_ref().ok_or(CHANGED)?;
+            let new = latest.as_ref().ok_or(CHANGED)?;
+            if pid.is_none()
+                || previous == Some(self.req.id)
+                || !same(&identify(old)?, &identify(new)?)
+                || self.outgoing(new)? != previous.ok_or(CHANGED)?
+            {
+                return Err("退出期间桌面身份发生变化，已保留最新登录，未切换。".into());
+            }
+            latest
+        };
+        self.step("保存原账号并切换授权");
+        let result = (|| -> Result<(), String> {
+            file_store(&runtime.home)?;
+            self.guard(Some(&id))?;
+            if let Some(old) = before.as_ref() {
+                let old_id = self.outgoing(old)?;
+                if old_id != self.req.id {
+                    save(&cache(self.state, old_id), old_id, old)?;
+                }
+            }
+            persist_if_unchanged(&auth, before.as_deref().map(Vec::as_slice), &raw)
+        })();
+        if let Err(e) = result {
+            if let Some(data) = before
+                .as_ref()
+                .filter(|_| pid.is_some() && optional_read(&auth).ok().as_ref() == Some(&before))
+            {
+                let old = identify(data)?;
+                let _ = self
+                    .window
+                    .window(&runtime, "launch", None, &old.email)
+                    .await;
+            }
+            return Err(format!("未替换桌面授权。{e}"));
+        }
+        let cleanup = remove(&path);
+        if let Err(e) = self.launch(&runtime, &id).await {
+            // Never silently change auth under a live process, even for rollback.
+            if self
+                .window
+                .window(&runtime, "probe", None, "")
+                .await
+                .as_deref()
+                == Ok("closed")
+                && optional_read(&auth)?.as_ref() == Some(&raw)
+            {
+                save(&path, self.req.id, &raw)?;
+                if let Some(old) = before.as_ref() {
+                    let prior = identify(old)?;
+                    persist_if_unchanged(&auth, Some(&raw), old)?;
+                    let _ = self
+                        .window
+                        .window(&runtime, "launch", None, &prior.email)
+                        .await;
+                    return Err(format!("启动未完成，已恢复原授权。{e}"));
+                }
+            }
+            return Err(format!(
+                "已提交目标授权，窗口核验未完成。{e} 可从原账号选择快速切换恢复。"
+            ));
+        }
+        cleanup.map_err(|_| "已核验目标桌面，但未能清除重复缓存，请在本机授权中清除。")?;
+        Ok("已启动目标窗口，已核对本机授权和工作区。".into())
+    }
+}
+
+fn exclusive(path: &Path) -> Result<fs::File, String> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|_| "无法锁定桌面授权目录。")?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|_| "其他换号操作尚未结束。")?;
+    Ok(file)
+}
+fn optional_read(path: &Path) -> Result<Option<Bytes>, String> {
+    if path.try_exists().map_err(|_| STORE)? {
+        read(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+fn persist_if_unchanged(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Result<(), String> {
+    if optional_read(path)?.as_ref().map(|b| b.as_slice()) != before {
+        return Err("授权在切换期间发生变化，已保留较新的登录。".into());
+    }
+    vault::write_atomic(path, after)
+}
+
+fn store_sample(
+    state: &AppState,
+    request: &Request,
+    obs: crate::model::Observation,
+) -> Result<(), String> {
+    let mut inner = state.guard()?;
+    inner.expire();
+    if inner.generation != request.vault_generation {
+        return Err(crate::LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let row = get_account(&vault.book.accounts, request.id)?;
+    vault.check_edit_version(row, Some(&request.edit_version))?;
+    row.require_stable_link()?;
+    device_book::guard_desktop(vault, &state.path, request.id)?;
+    if row.is_manually_unavailable()
+        || row.archived_at.is_some()
+        || !obs
+            .email
+            .as_deref()
+            .is_some_and(|email| email.eq_ignore_ascii_case(&row.info.email))
+    {
+        return Err(CHANGED.into());
+    }
+    ownership::validate(
+        &vault.book.accounts,
+        request.id,
+        obs.user_id.as_deref(),
+        obs.workspace_id.as_deref(),
+    )?;
+    if row
+        .desktop
+        .as_ref()
+        .is_some_and(|old| old.checked_at > obs.checked_at)
+    {
+        return Ok(());
+    }
+    let mut book = vault.book.clone();
+    let row = crate::get_account_mut(&mut book.accounts, request.id)?;
+    ownership::pin(row, &obs);
+    row.record_desktop(obs);
+    vault.commit(&state.path, book)?;
+    inner.monitor.resume(request.id);
+    Ok(())
+}
+
+// Reuse a verified session without handing out its long-lived renewal secret.
+fn desktop_snapshot(state: &AppState, id: Uuid, generation: u64) -> Result<Bytes, String> {
+    let active = state
+        .guard()?
+        .verified_desktop
+        .as_ref()
+        .and_then(|v| v.account(generation));
+    if active == Some(id) {
+        return read(&Runtime::default()?.auth());
+    }
+    let path = cache(state, id);
+    if path.try_exists().map_err(|_| STORE)? {
+        return load(&path, id);
+    }
+    let instance = Runtime::isolated(state, id);
+    file_store(&instance.home)?;
+    optional_read(&instance.auth())?.ok_or_else(|| "请先授权 Codex，或核验本机当前登录。".into())
+}
+fn desktop_request(id: Uuid, vault_generation: u64, edit_version: String) -> Request {
+    Request {
+        id,
+        edit_version,
+        vault_generation,
+        attempt: Uuid::new_v4(),
+        action: Action::Switch,
+        wait_for_idle: false,
+        automatic: false,
+    }
+}
+
+#[tauri::command]
+pub async fn refresh_subscription(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: Uuid,
+    vault_generation: u64,
+    edit_version: String,
+    automatic: Option<bool>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err(crate::LOCKED.into());
+    }
+    if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
+        return Err("监控分配已变化，等待下一轮同步。".into());
+    }
+    let req = desktop_request(id, vault_generation, edit_version);
+    let target = req.check(&state, None)?;
+    let raw = desktop_snapshot(&state, id, vault_generation)?;
+    let identity = identify(&raw)?;
+    req.check(&state, Some(&identity))?;
+    let matches = |obs: &crate::model::Observation| {
+        obs.online_verified_at.is_some()
+            && !obs.identity_unverified
+            && obs.workspace_id == identity.workspace_id
+            && obs.user_id == identity.user_id
+            && obs
+                .email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&identity.email))
+    };
+    {
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(crate::LOCKED.into());
+        }
+        let row = get_account(&inner.vault()?.book.accounts, id)?;
+        if !row.desktop.as_ref().is_some_and(matches) {
+            return Err("请先刷新本机额度以核对账号。".into());
+        }
+    }
+    let check = crate::desktop_monitor::query_subscription(target.proxy, &raw)
+        .await
+        .inspect_err(|e| device_book::monitor::on_error(&state, vault_generation, id, e))?;
+    let _guard = state.desktop_job.try_lock().map_err(|_| CHANGED)?;
+    if desktop_snapshot(&state, id, vault_generation)? != raw {
+        return Err(CHANGED.into());
+    }
+    req.check(&state, Some(&identity))?;
+    let mut inner = state.guard()?;
+    if inner.generation != vault_generation {
+        return Err(crate::LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let mut book = vault.book.clone();
+    let row = crate::get_account_mut(&mut book.accounts, id)?;
+    vault.check_edit_version(row, Some(&req.edit_version))?;
+    let obs = row.desktop.as_mut().ok_or(CHANGED)?;
+    if !matches(obs) {
+        return Err(CHANGED.into());
+    }
+    obs.subscription_check = Some(check);
+    vault.commit(&state.path, book)
+}
+
+pub(crate) struct FingerprintHome {
+    // The file is removed by Windows when the last handle closes, even on a crash.
+    _auth: fs::File,
+    home: tempfile::TempDir,
+}
+impl FingerprintHome {
+    pub fn path(&self) -> &Path {
+        self.home.path()
+    }
+    pub(crate) fn create(raw: &[u8], base: &Path) -> Result<Self, String> {
+        use std::{io::Write, os::windows::fs::OpenOptionsExt};
+        // codex exec requires last_refresh even when login status recognizes the
+        // account. Never delegate renewal to the three concurrent sample workers.
+        #[derive(Deserialize, serde::Serialize)]
+        struct Access<'a> {
+            id_token: &'a str,
+            access_token: &'a str,
+            account_id: &'a str,
+            #[serde(skip_deserializing)]
+            refresh_token: &'a str,
+        }
+        #[derive(Deserialize, serde::Serialize)]
+        struct Snapshot<'a> {
+            #[serde(borrow)]
+            tokens: Access<'a>,
+            auth_mode: Option<&'a str>,
+            last_refresh: Option<String>,
+        }
+        let mut snapshot: Snapshot = serde_json::from_slice(raw).map_err(|_| STORE)?;
+        snapshot.auth_mode = Some("chatgpt");
+        // For legacy imports without a date, stamp only the temporary snapshot
+        // after online verification. Never change the source session's timestamp.
+        if snapshot
+            .last_refresh
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_none()
+        {
+            snapshot.last_refresh = Some(chrono::Utc::now().to_rfc3339());
+        }
+        let encoded = Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|_| STORE)?);
+        let err = "无法创建指纹测试的临时授权目录。";
+        fs::create_dir_all(base).map_err(|_| err)?;
+        let home = tempfile::Builder::new()
+            .prefix("account-desk-test-")
+            .tempdir_in(base)
+            .map_err(|_| err)?;
+        fs::write(
+            home.path().join("config.toml"),
+            b"cli_auth_credentials_store = \"file\"\n",
+        )
+        .map_err(|_| err)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE)
+            .open(home.path().join("auth.json"))
+            .map_err(|_| err)?;
+        file.write_all(&encoded).map_err(|_| err)?;
+        Ok(Self { _auth: file, home })
+    }
+}
+
+pub(crate) async fn fingerprint_home(
+    state: &AppState,
+    id: Uuid,
+    generation: u64,
+    version: String,
+) -> Result<FingerprintHome, String> {
+    let req = desktop_request(id, generation, version);
+    let target = req.check(state, None)?;
+    let raw = desktop_snapshot(state, id, generation)?;
+    let expected = identify(&raw)?;
+    req.check(state, Some(&expected))?;
+    let (verified, _) = preflight(target.proxy, &raw).await?;
+    if !same(&verified, &expected) || desktop_snapshot(state, id, generation)? != raw {
+        return Err(CHANGED.into());
+    }
+    req.check(state, Some(&verified))?;
+    FingerprintHome::create(&raw, &root(state).join("fingerprint-tests"))
+}
+
+// Read-only network sampling must never start login, renew a token, or block a switch.
+#[tauri::command]
+pub async fn refresh_saved_desktop(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: Uuid,
+    edit_version: String,
+    automatic: Option<bool>,
+    vault_generation: u64,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err(crate::LOCKED.into());
+    }
+    if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
+        return Err("监控分配已变化，等待下一轮同步。".into());
+    }
+    let req = Request {
+        id,
+        edit_version,
+        vault_generation,
+        attempt: Uuid::new_v4(),
+        action: Action::Switch,
+        wait_for_idle: false,
+        automatic: false,
+    };
+    let target = req.check(&state, None)?;
+    let path = cache(&state, id);
+    let local = Runtime::isolated(&state, id);
+    let snapshot = || {
+        if path.try_exists().map_err(|_| STORE)? {
+            load(&path, id)
+        } else {
+            read(&local.auth())
+        }
+    };
+    let data = snapshot()?;
+    req.check(&state, Some(&identify(&data)?))?;
+    let (verified, obs) = preflight(target.proxy, &data)
+        .await
+        .inspect_err(|e| device_book::monitor::on_error(&state, vault_generation, id, e))?;
+    let _guard = state
+        .desktop_job
+        .try_lock()
+        .map_err(|_| "桌面正在换号，请稍后刷新。")?;
+    req.check(&state, Some(&verified))?;
+    if snapshot()? != data {
+        return Err(CHANGED.into());
+    }
+    store_sample(&state, &req, obs)
+}
+
+#[tauri::command]
+pub async fn quick_desktop(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request: Request,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err(crate::LOCKED.into());
+    }
+    let _desktop = tokio::time::timeout(Duration::from_secs(3), state.desktop_job.lock())
+        .await
+        .map_err(|_| "另一个桌面操作仍在进行，请稍后再试。")?;
+    if request.action == Action::Switch {
+        state.guard()?.verified_desktop = None;
+    }
+    state.guard()?.vault()?.activity();
+    let _jobs = state
+        .codex_jobs
+        .try_write()
+        .map_err(|_| "已有 Codex 操作，请稍后再试。")?;
+    let target = request.check(&state, None)?;
+    let directory = root(&state);
+    fs::create_dir_all(&directory).map_err(|_| "无法打开本机授权目录。")?;
+    let _lock = exclusive(&directory.join("switch.lock"))?;
+    let attempt = Arc::new(login::Attempt::new());
+    *state.login_attempt.lock().map_err(|_| crate::LOCKED)? = Some(PendingLogin {
+        id: request.attempt,
+        account: request.id,
+        attempt: attempt.clone(),
+    });
+    let job = Job {
+        state: &state,
+        window: &window,
+        req: &request,
+        target,
+        sample: Default::default(),
+        attempt,
+    };
+    let record = (request.action == Action::Switch)
+        .then(|| {
+            crate::health::start_switch(&state, request.vault_generation, Some(request.id), None)
+        })
+        .flatten();
+    let result = job.run().await;
+    if result.is_ok() && request.action == Action::Authorize {
+        let _ = window.emit("personal-changed", ());
+    } else if result.is_ok() {
+        if let Some(obs) = job.sample.lock().ok().and_then(|mut s| s.take()) {
+            if store_sample(&state, &request, obs).is_ok() {
+                let _ = window.emit("personal-changed", ());
+            }
+        }
+    }
+    if let Ok(mut slot) = state.login_attempt.lock() {
+        *slot = None
+    }
+    if record.is_some() {
+        crate::health::finish_switch(&state, request.vault_generation, record, result.is_ok())
+    }
+    result
+}
+
+#[cfg(test)]
+#[path = "quick_switch_tests.rs"]
+mod tests;

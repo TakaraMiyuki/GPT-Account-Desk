@@ -1,0 +1,421 @@
+use super::*;
+use std::sync::Mutex;
+
+fn session(name: &str, space: &str) -> Vec<u8> {
+    let jwt = |v: Value| {
+        format!(
+            "fixture.{}.mock",
+            data_encoding::BASE64URL_NOPAD.encode(v.to_string().as_bytes())
+        )
+    };
+    json!({"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{
+        "id_token":jwt(json!({"email":format!("{name}@example.com")})),
+        "access_token":jwt(json!({"https://api.openai.com/auth":{"chatgpt_user_id":format!("user-{name}"),"chatgpt_account_id":space}})),
+        "account_id":space, "refresh_token":"fixture-only"
+    }}).to_string().into_bytes()
+}
+struct Mock {
+    home: PathBuf,
+    events: Mutex<Vec<String>>,
+    mode: &'static str,
+}
+impl Desktop for Mock {
+    fn progress(&self, _: Uuid, _: &str) {}
+    fn default_runtime(&self) -> Result<Runtime, String> {
+        file_store(&self.home)?;
+        Ok(Runtime {
+            home: self.home.clone(),
+            data: None,
+        })
+    }
+    async fn verify(
+        &self,
+        _: Mode,
+        data: &[u8],
+    ) -> Result<(Identity, crate::model::Observation), String> {
+        self.events.lock().unwrap().push("check".into());
+        if self.mode == "offline" {
+            return Err("offline".into());
+        }
+        let id = identify(data)?;
+        let mut obs = codex::initial_observation(&id);
+        obs.online_verified_at = Some(obs.checked_at);
+        obs.subscription_until = Some(1900000000);
+        Ok((id, obs))
+    }
+    async fn window(
+        &self,
+        runtime: &Runtime,
+        op: &str,
+        pid: Option<u32>,
+        email: &str,
+    ) -> Result<String, String> {
+        let mut events = self.events.lock().unwrap();
+        events.push(op.to_owned());
+        if runtime.data.is_some() {
+            assert_ne!(runtime.home, self.home);
+            assert_ne!(op, "stop");
+            if op == "probe" || op == "inspect" {
+                return Ok("closed".into());
+            }
+        }
+        match op {
+            "probe" if self.mode == "busy" => Ok("active-task".into()),
+            "probe" if self.mode == "rollback" && events.contains(&"stop".to_string()) => {
+                Ok("closed".into())
+            }
+            "probe" => Ok("open:31".into()),
+            "stop" => {
+                assert_eq!(pid, Some(31));
+                if self.mode == "renew-on-exit" {
+                    let mut changed = session("alice", "w1");
+                    changed.push(b' ');
+                    fs::write(runtime.auth(), changed).unwrap();
+                }
+                if self.mode == "rotate" {
+                    fs::write(runtime.auth(), session("alice", "newer")).unwrap()
+                }
+                Ok("closed".into())
+            }
+            "launch" => {
+                assert_eq!(identify(&read(&runtime.auth())?).unwrap().email, email);
+                if self.mode == "rollback" && email == "bob@example.com" {
+                    return Err("launch failed".into());
+                }
+                Ok("opened".into())
+            }
+            _ => panic!("unexpected call"),
+        }
+    }
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    state: AppState,
+    mock: Mock,
+    ids: [Uuid; 2],
+}
+impl Fixture {
+    fn new(mode: &'static str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let state = AppState::new(temp.path()).unwrap();
+        let mut vault = crate::Vault::new("only-for-fake-tests").unwrap();
+        let (accounts, _) = crate::import::plan(
+            "alice@example.com----sample----\nbob@example.com----sample----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let ids = [accounts[0].info.id, accounts[1].info.id];
+        vault.book.accounts = accounts;
+        state.guard().unwrap().current = Some(vault);
+        let home = temp.path().join("fake-desktop");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("auth.json"), session("alice", "w1")).unwrap();
+        save(&cache(&state, ids[1]), ids[1], &session("bob", "w2")).unwrap();
+        Self {
+            _temp: temp,
+            state,
+            ids,
+            mock: Mock {
+                home,
+                mode,
+                events: Mutex::new(vec![]),
+            },
+        }
+    }
+    fn request(&self, n: usize) -> Request {
+        let mut inner = self.state.guard().unwrap();
+        let vault = inner.vault().unwrap();
+        let row = &vault.book.accounts[n];
+        Request {
+            id: self.ids[n],
+            edit_version: vault.edit_version(row).unwrap(),
+            vault_generation: 0,
+            attempt: Uuid::new_v4(),
+            action: Action::Switch,
+
+            wait_for_idle: false,
+            automatic: false,
+        }
+    }
+    fn job<'a>(&'a self, r: &'a Request) -> Job<'a, Mock> {
+        Job {
+            sample: Default::default(),
+            state: &self.state,
+            window: &self.mock,
+            req: r,
+            target: r.check(&self.state, None).unwrap(),
+            attempt: Arc::new(login::Attempt::new()),
+        }
+    }
+    fn current(&self) -> Vec<u8> {
+        fs::read(self.mock.home.join("auth.json")).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn switches_back_using_protected_cache() {
+    let f = Fixture::new("ok");
+    f.job(&f.request(1)).run().await.unwrap();
+    assert_eq!(f.current(), session("bob", "w2"));
+    assert_eq!(
+        *f.mock.events.lock().unwrap(),
+        ["check", "probe", "stop", "launch"]
+    );
+    let path = cache(&f.state, f.ids[0]);
+    assert!(!cache(&f.state, f.ids[1]).exists());
+    assert!(!String::from_utf8_lossy(&read(&path).unwrap()).contains("fixture-only"));
+    assert!(load(&path, f.ids[1]).is_err());
+    f.job(&f.request(0)).run().await.unwrap();
+    assert_eq!(f.current(), session("alice", "w1"));
+    assert!(!path.exists());
+}
+#[tokio::test]
+async fn default_is_untouched_on_busy_failed_preflight_or_stale_confirmation() {
+    for mode in [
+        "busy", "offline", "cancel", "locked", "stale", "keyring", "mismatch",
+    ] {
+        let f = Fixture::new(mode);
+        let r = f.request(1);
+        let job = f.job(&r);
+        match mode {
+            "cancel" => {
+                job.attempt.cancel();
+            }
+            "locked" => f.state.guard().unwrap().lock(),
+            "stale" => {
+                f.state.guard().unwrap().vault().unwrap().book.accounts[1]
+                    .info
+                    .email = "other@example.com".into()
+            }
+            "keyring" => fs::write(
+                f.mock.home.join("config.toml"),
+                "cli_auth_credentials_store='keyring'",
+            )
+            .unwrap(),
+            "mismatch" => save(&cache(&f.state, r.id), r.id, &session("alice", "w1")).unwrap(),
+            _ => {}
+        }
+        assert!(job.run().await.is_err(), "{mode}");
+        assert!(!f
+            .mock
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|evt| evt == "stop" || evt == "launch"));
+        assert_eq!(f.current(), session("alice", "w1"))
+    }
+}
+#[tokio::test]
+async fn preserves_external_rotation_and_restores_after_failed_launch() {
+    for mode in ["rotate", "rollback"] {
+        let f = Fixture::new(mode);
+        assert!(f.job(&f.request(1)).run().await.is_err());
+        assert_eq!(
+            f.current(),
+            session("alice", if mode == "rotate" { "newer" } else { "w1" })
+        );
+        assert_eq!(
+            *load(&cache(&f.state, f.ids[1]), f.ids[1]).unwrap(),
+            session("bob", "w2")
+        );
+    }
+}
+#[tokio::test]
+async fn isolated_launch_and_unlink_leave_both_other_stores_untouched() {
+    let f = Fixture::new("ok");
+    let mut r = f.request(1);
+    r.action = Action::Instance;
+    let runtime = Runtime::isolated(&f.state, r.id);
+    vault::write_atomic(&runtime.auth(), &session("bob", "w2")).unwrap();
+    f.job(&r).run().await.unwrap();
+    r.action = Action::ForgetInstance;
+    f.job(&r).run().await.unwrap();
+    assert!(!runtime.auth().exists());
+    assert_eq!(f.current(), session("alice", "w1"));
+    assert!(cache(&f.state, r.id).is_file());
+}
+#[test]
+fn rejects_unsafe_or_ambiguous_files_and_stale_edits() {
+    let f = Fixture::new("ok");
+    let mut r = f.request(1);
+    r.vault_generation = 1;
+    assert!(r.check(&f.state, None).is_err());
+    r.vault_generation = 0;
+    r.edit_version.clear();
+    assert!(r.check(&f.state, None).is_err());
+    let mut doc: Value = serde_json::from_slice(&session("bob", "w2")).unwrap();
+    doc["OPENAI_API_KEY"] = json!("mock");
+    assert!(identify(doc.to_string().as_bytes()).is_err());
+    doc["OPENAI_API_KEY"] = Value::Null;
+    doc["tokens"]["account_id"] = json!("other");
+    assert!(identify(doc.to_string().as_bytes()).is_err());
+    for config in [
+        "cli_auth_credentials_store='auto'",
+        "cli_auth_credentials_store='ephemeral'",
+        "broken = [",
+    ] {
+        fs::write(f.mock.home.join("config.toml"), config).unwrap();
+        assert!(file_store(&f.mock.home).is_err())
+    }
+}
+
+#[tokio::test]
+async fn verified_workspace_is_pinned_and_replacement_is_rejected() {
+    let f = Fixture::new("ok");
+    f.job(&f.request(1)).run().await.unwrap();
+    let other = identify(&session("bob", "another")).unwrap();
+    assert!(f.request(1).check(&f.state, Some(&other)).is_err());
+    let saved = crate::Vault::from_file(&f.state.path, "only-for-fake-tests").unwrap();
+    assert_eq!(
+        saved.book.accounts[1]
+            .owner
+            .as_ref()
+            .unwrap()
+            .workspace_id
+            .as_deref(),
+        Some("w2")
+    );
+}
+
+#[tokio::test]
+async fn other_data_directory_cannot_replace_a_locked_desktop() {
+    let f = Fixture::new("ok");
+    let held = exclusive(&f.mock.home.join(".account-desk-switch.lock")).unwrap();
+    assert!(f
+        .job(&f.request(1))
+        .run()
+        .await
+        .unwrap_err()
+        .contains("其他换号操作"));
+    assert!(f.mock.events.lock().unwrap().is_empty());
+    drop(held);
+    f.job(&f.request(1)).run().await.unwrap();
+}
+
+#[tokio::test]
+async fn staged_login_and_renewal_use_only_the_provided_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("node.exe"))
+        .find(|p| p.is_file())
+        .unwrap();
+    fs::write(dir.path().join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
+    fs::write(dir.path().join("app-server"),r#"
+        const fs=require('node:fs'), assert=require('node:assert/strict');
+        assert.equal(process.env.CODEX_HOME,process.cwd());
+        assert(process.argv.includes('cli_auth_credentials_store="file"'));
+        require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+            const {method,id,params}=JSON.parse(line); if(!id)return;
+            if(method==='account/login/start'){
+              console.log(JSON.stringify({id,result:{loginId:'fixture',authUrl:'https://auth.openai.com/fixture'}}));
+              fs.writeFileSync('auth.json','synthetic-login');
+              console.log(JSON.stringify({method:'account/login/completed',params:{loginId:'fixture',success:true}}));
+            }else if(method==='account/read'){
+              assert.equal(params.refreshToken,true);
+              assert.equal(fs.readFileSync('auth.json','utf8'),'synthetic-login');
+              fs.writeFileSync('auth.json','synthetic-renewal');
+              console.log(JSON.stringify({id,result:{account:{type:'chatgpt'}}}));
+            }else console.log(JSON.stringify({id,result:{}}));
+        });
+    "#).unwrap();
+    for stage in [codex::DesktopStage::Login, codex::DesktopStage::Renew] {
+        codex::stage_desktop(
+            &node,
+            Mode::Process,
+            dir.path(),
+            &login::Attempt::new(),
+            stage,
+            |_| {
+                assert!(stage != codex::DesktopStage::Renew);
+                true
+            },
+            None::<fn(Zeroizing<String>) -> std::future::Ready<()>>,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(dir.path().join("auth.json")).unwrap(),
+        "synthetic-renewal"
+    );
+}
+
+#[tokio::test]
+async fn switch_reuses_closed_instance_and_records_verified_status_without_cli_link() {
+    let f = Fixture::new("ok");
+    let req = f.request(1);
+    remove(&cache(&f.state, req.id)).unwrap();
+    let runtime = Runtime::isolated(&f.state, req.id);
+    vault::write_atomic(&runtime.auth(), &session("bob", "w2")).unwrap();
+    let job = f.job(&req);
+    job.run().await.unwrap();
+    assert!(!runtime.auth().exists());
+    assert_eq!(f.current(), session("bob", "w2"));
+    let obs = job.sample.lock().unwrap().take().unwrap();
+    store_sample(&f.state, &req, obs).unwrap();
+    let saved = crate::Vault::from_file(&f.state.path, "only-for-fake-tests").unwrap();
+    let row = &saved.book.accounts[1];
+    assert!(row.link.is_none());
+    assert_eq!(
+        row.observation().unwrap().subscription_until,
+        Some(1900000000)
+    );
+}
+
+#[tokio::test]
+async fn missing_auth_does_not_launch_login_or_stop_desktop() {
+    let f = Fixture::new("ok");
+    let req = f.request(1);
+    remove(&cache(&f.state, req.id)).unwrap();
+    assert!(f.job(&req).run().await.unwrap_err().contains("先授权"));
+    assert!(f.mock.events.lock().unwrap().is_empty());
+    assert_eq!(f.current(), session("alice", "w1"));
+}
+
+#[tokio::test]
+async fn normal_exit_preserves_updated_session_for_same_identity() {
+    let f = Fixture::new("renew-on-exit");
+    f.job(&f.request(1)).run().await.unwrap();
+    let mut latest = session("alice", "w1");
+    latest.push(b' ');
+    assert_eq!(
+        load(&cache(&f.state, f.ids[0]), f.ids[0])
+            .unwrap()
+            .as_slice(),
+        latest
+    );
+}
+
+#[test]
+fn fingerprint_home_has_no_renewal_secret_and_disappears_after_use() {
+    let raw = session("bob", "w2");
+    let parent = tempfile::tempdir().unwrap();
+    let test = FingerprintHome::create(&raw, parent.path()).unwrap();
+    let path = test.path().join("auth.json");
+    let sample = read(&path).unwrap();
+    assert!(same(&identify(&raw).unwrap(), &identify(&sample).unwrap()));
+    assert!(!String::from_utf8_lossy(&sample).contains("fixture-only"));
+    let content: Value = serde_json::from_slice(&sample).unwrap();
+    assert_eq!(content["tokens"]["refresh_token"], "");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(content["last_refresh"].as_str().unwrap()).is_ok()
+    );
+    drop(test);
+    assert!(!path.exists());
+}
+
+#[test]
+fn fingerprint_preserves_source_date_without_copying_extra_fields() {
+    let parent = tempfile::tempdir().unwrap();
+    let mut doc: Value = serde_json::from_slice(&session("bob", "w2")).unwrap();
+    doc["last_refresh"] = json!("2026-11-01T00:00:00Z");
+    doc["other"] = json!("fixture-only");
+    let test = FingerprintHome::create(doc.to_string().as_bytes(), parent.path()).unwrap();
+    let sample = read(&test.path().join("auth.json")).unwrap();
+    let projected: Value = serde_json::from_slice(&sample).unwrap();
+    assert_eq!(projected["last_refresh"], doc["last_refresh"]);
+    assert!(!String::from_utf8_lossy(&sample).contains("fixture-only"));
+}

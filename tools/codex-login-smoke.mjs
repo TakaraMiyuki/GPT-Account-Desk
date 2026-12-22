@@ -51,7 +51,8 @@ const {existsSync,writeFileSync} = require('node:fs');
 const {resolve,basename,dirname} = require('node:path');
 const root = ${JSON.stringify(profileRoot)};
 const directory = resolve(process.cwd());
-if (dirname(directory) === root && basename(process.argv[1] || '') === 'app-server' && !existsSync('app-server')) {
+const desktopLogin = dirname(directory) === resolve(root,'../desktop-local') && basename(directory).startsWith('login-');
+if ((dirname(directory) === root || desktopLogin) && basename(process.argv[1] || '') === 'app-server' && !existsSync('app-server')) {
   writeFileSync('package.json', '{"type":"commonjs"}');
   writeFileSync('app-server', ${JSON.stringify(fixture)});
 }
@@ -88,6 +89,7 @@ async function waitForRequest() {
 }
 
 await button('查看 GPT-004 详情').click();
+await details.locator('.cli-options summary').click();
 await details.getByRole('button',{name:'连接 Codex',exact:true}).waitFor();
 const accounts = await readdir(profileRoot);
 assert.equal(accounts.length,originalProfiles.length-1);
@@ -117,6 +119,7 @@ await details.getByLabel('用无痕窗口打开授权').waitFor();
 assert(await button('连接 Codex').isEnabled());
 await page.keyboard.press('Escape');
 await button('查看 GPT-001 详情').click();
+await details.locator('.cli-options summary').click();
 await details.getByLabel('用无痕窗口打开授权').waitFor();
 assert(await details.getByLabel('用无痕窗口打开授权').isChecked());
 await details.getByRole('button',{name:'刷新',exact:true}).click();
@@ -144,6 +147,7 @@ assert.deepEqual((await readdir(profileRoot)).sort(),accounts.sort());
 await page.keyboard.press('Escape');
 
 await button('查看 GPT-005 详情').click();
+await details.locator('.cli-options summary').click();
 await details.getByLabel('用无痕窗口打开授权').uncheck();
 await button('连接 Codex').click();
 await waitForRequest();
@@ -159,6 +163,7 @@ assert(await automatic.isDisabled());
 await button('编辑账号').click();
 await page.getByLabel('密码',{exact:true}).fill('synthetic CLI fixture password');
 await button('保存账号').click();
+await details.locator('.cli-options:not([open]) summary').click();
 await automatic.waitFor();
 assert(await automatic.isEnabled());
 await writeFile(join(profileRoot,'simulate-automatic-login'),'');

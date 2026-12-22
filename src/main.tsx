@@ -1,3 +1,4 @@
+import { SwitchPrompt } from './desktop-access';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -5,7 +6,7 @@ import {
   ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
-import { Fragment, FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Account, AccountFilters, AccountInput, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, fingerprintFilterKey, formatDate, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
@@ -21,7 +22,6 @@ import { AccountReceipt } from './account-receipt';
 import { QuotaMeter } from './quota-ui';
 import {makeReport, RefreshResults, type RefreshReport} from './refresh-report';
 import { useRowReorder } from './reorder';
-import { useOwnerGroupReorder } from './owner-reorder';
 import { UsageView } from './usage-view';
 import { createUsageCache, useLedger, usageScope } from './usage-cache';
 import { PriceView } from './price-view';
@@ -32,7 +32,8 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
-import { DeviceDesk, useDeviceSync } from './device-desk';
+import { monitorPlan } from './domain';
+import { DeviceDesk, TeamAnnouncement, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
 import {
@@ -42,7 +43,7 @@ import {
   resolveOwnerColor, teamNumberStyle,
   type OwnerColorMap,
 } from './owner-colors';
-import { Brand, Button, ConnectionPill, Detail, Editor, FingerprintPill, FINGERPRINT_TOAST_MS, FingerprintToastStack, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill, type FingerprintToastItem } from './ui';
+import { Brand, Button, ConnectionPill, Detail, Editor, FingerprintPill, SubscriptionButton, FINGERPRINT_TOAST_MS, FingerprintToastStack, FreezeDialog, Gate, Modal, NoticeContext, PlanPill, RebindPill, SettingsView, StatusPill, type FingerprintToastItem } from './ui';
 import './style.css';
 import './fluent.css';
 import './workspace.css';
@@ -57,7 +58,7 @@ import './account-editor.css';
 import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
 import { QuickFingerprint, QuickPreferences, fingerprintBlock, readQuickDefaults } from './quick-fingerprint';
 import './account-actions.css';
-import './owner-groups.css';
+import './settings.css';
 import { ArchivePrompt, ArchivedAccounts } from './archived-accounts';
 
 const desktop = isTauri();
@@ -166,17 +167,14 @@ function App() {
   const filterPage = page === 'review' ? 'review' : 'accounts';
   const detailed = accountPreset ? defaultDetailedFilters : savedFilters[filterPage];
   const [descending, setDescending] = useState(false);
-  const [groupMode, setGroupMode] = useState<'owner' | 'plan' | 'number'>(() => {
+  const [groupMode, setGroupMode] = useState<'plan' | 'number'>(() => {
     try {
-      const saved = localStorage.getItem('accountdesk.accountGrouping');
-      return saved === 'owner' || saved === 'plan' || saved === 'number' ? saved : 'owner';
+      return localStorage.getItem('accountdesk.accountGrouping') === 'number' ? 'number' : 'plan';
     } catch {
-      return 'owner';
+      return 'plan';
     }
   });
   const [collapsedPlans, setCollapsedPlans] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedPlans.v1')));
-  const [collapsedOwners, setCollapsedOwners] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedOwners.v1')));
-  const [ownerOrder, setOwnerOrder] = useState<string[]>(() => readStoredStringArray('accountdesk.ownerOrder.v1'));
   const localOwnerColors = useMemo(() => readOwnerColors(), []);
   useEffect(() => {
     try {
@@ -185,20 +183,6 @@ function App() {
       // Persisting the preferred grouping is optional.
     }
   }, [groupMode]);
-  useEffect(() => {
-    try {
-      localStorage.setItem('accountdesk.ownerOrder.v1', JSON.stringify(ownerOrder));
-    } catch {
-      // Persisting the owner group order is optional.
-    }
-  }, [ownerOrder]);
-  useEffect(() => {
-    try {
-      localStorage.setItem('accountdesk.collapsedOwners.v1', JSON.stringify([...collapsedOwners]));
-    } catch {
-      // Persisting collapsed groups is optional.
-    }
-  }, [collapsedOwners]);
   useEffect(() => {
     try {
       localStorage.setItem('accountdesk.accountCardView', String(cardView));
@@ -214,6 +198,8 @@ function App() {
     }
   }, [collapsedPlans]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [directDesktop,setDirectDesktop]=useState<'authorize'|'switch'|false>(false);
+  const [desktopIssues,setDesktopIssues]=useState<Record<string,string>>({});
   const [quickSwitchId, setQuickSwitchId] = useState<string | null>(null);
   const passOrigin = useRef<DOMRect | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -499,8 +485,11 @@ function App() {
   const usageKey = usageScope(current);
   const usageCache = useMemo(createUsageCache, [usageKey, current?.vaultGeneration]);
   const ledger = useLedger(usageCache.receipts, !!current);
-  const allAccounts = current?.accounts ?? [];
-  const accounts = useMemo(() => (current?.accounts ?? []).filter(account => !account.archivedAt), [current?.accounts]);
+  const [quotaNow, setQuotaNow] = useState(seconds);
+  const allAccounts = useMemo(()=>current?.accounts.map(row=>({...row,desktopIssue:desktopIssues[row.id],
+    monitorHint:monitorPlan(row,current,quotaNow,row.id===localLogin.accountId).hint}))??[],
+    [current,desktopIssues,quotaNow,localLogin.accountId]);
+  const accounts = useMemo(() => allAccounts.filter(account => !account.archivedAt), [allAccounts]);
   const [origin,setOrigin]=useState('all');
   const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}));
   const deviceLabels=new Map(current?.devices?.devices?.map(d=>[d.id,d.name]));
@@ -520,17 +509,6 @@ function App() {
   const ownerColors: OwnerColorMap = current?.devices?.deviceColor
     ? serverOwnerColors
     : { ...localOwnerColors, ...serverOwnerColors };
-  const allOwnerKeys = (() => {
-    const seen = new Set(accounts.map(originOf));
-    const base = configuredOwners.filter(id => seen.has(id));
-    for (const row of accounts) {
-      const id = originOf(row);
-      if (id !== 'personal' && !base.includes(id)) base.push(id);
-    }
-    if (seen.has('personal')) base.push('personal');
-    const saved = ownerOrder.filter(id => seen.has(id));
-    return [...saved, ...base.filter(id => !saved.includes(id))];
-  })();
   const numberColor=(row:Account)=>resolveOwnerColor(originOf(row),configuredOwners,ownerColors);
   const migratedOwnerColor = useRef('');
   useEffect(() => {
@@ -554,7 +532,6 @@ function App() {
   const totalLinked = accounts.filter(row => row.linkProfile && row.observed && row.observed.state !== 'reauth' && !isManuallyUnavailable(row)).length;
   const [report,setReport] = useState<RefreshReport|null>(null);
   const [showReport,setShowReport] = useState(false);
-  const [quotaNow, setQuotaNow] = useState(seconds);
   const logins=loginMarks(current?.devices, localLogin.accountId, quotaNow, id=>resolveOwnerColor(id,configuredOwners,ownerColors));
   const dueFreezes = accounts.filter(row=>row.availability==='frozen' && row.freezeUntil && row.freezeUntil<=quotaNow);
   useEffect(() => {
@@ -577,13 +554,88 @@ function App() {
 
   const manualRefreshing = refreshing || (!totalLinked && localLogin.checking);
   const localActiveId = accounts.find(account => account.id === localLogin.accountId)?.id;
-  const manualDisabled = (!totalLinked && !localActiveId) || !!busy || manualRefreshing;
+  const savedRows=accounts.filter(row=>(row.desktopSaved||row.instanceReady)&&!isManuallyUnavailable(row)&&!row.pendingDisconnect&&!row.pendingEmail&&row.id!==localActiveId&&!!row.editVersion);
+  const savedChecks=useRef(new Map<string,number>());
+  const [sampling,setSampling]=useState(false);
+  const samplePending=useRef(false);
+  async function sampleSaved(rows:Account[],manual=false){
+    if(!current || samplePending.current || !rows.length)return;
+    const start=epoch.current;
+    samplePending.current=true;
+    if(manual)setSampling(true);
+    let done=0, failure='';
+    try{
+      for(const row of rows){
+        if(start!==epoch.current || busyRef.current)break;
+        try{
+          await invoke('refresh_saved_desktop',{automatic:!manual,id:row.id,editVersion:row.editVersion,vaultGeneration:current.vaultGeneration});
+          if(start!==epoch.current)return;
+          setDesktopIssues(prev=>prev[row.id]?{...prev,[row.id]:''}:prev);
+          savedChecks.current.set(row.id,seconds()+60);
+          done++;
+        }catch(e){
+          if(start!==epoch.current)return;
+          failure=errText(e);
+          const issue = failure;
+          if(!busyRef.current)setDesktopIssues(prev=>({...prev,[row.id]:issue}));
+          savedChecks.current.set(row.id,seconds()+900);
+        }
+      }
+      if(start!==epoch.current)return;
+      if(done || failure)await refreshSnapshot();
+      if(manual && start===epoch.current)setNotice({text:failure || `已更新 ${done} 个本机授权账号。`,error:!!failure});
+    }finally{samplePending.current=false;if(manual)setSampling(false);}
+  }
+  const subscriptionAttempts=useRef(new Map<string,number>());
+  const subscriptionBusy=useRef(false);
+  const [subscriptionQueryId,setSubscriptionQueryId]=useState<string | null>(null);
+  async function checkSubscription(row:Account,manual=false){
+    if(!current||subscriptionBusy.current||!row.editVersion)return;
+    const start=epoch.current;
+    subscriptionBusy.current=true;
+    setSubscriptionQueryId(row.id);
+    subscriptionAttempts.current.set(row.id,seconds());
+    try{
+      await invoke('refresh_subscription',{automatic:!manual,id:row.id,vaultGeneration:current.vaultGeneration,editVersion:row.editVersion});
+      if(start===epoch.current)await refreshSnapshot();
+      if(manual && start===epoch.current)setNotice({text:'已更新该工作区的订阅信息。'});
+    }catch(e){
+      if(manual && start===epoch.current)setNotice({text:errText(e),error:true});
+    }finally{
+      subscriptionBusy.current=false;
+      setSubscriptionQueryId(null);
+    }
+  }
+  const checkSaved=useRef(()=>{});
+  checkSaved.current=()=>{
+    if(busyRef.current||refreshingRef.current||confirmation||!current?.settings.desktopMonitor)return;
+    const now=seconds();
+    const row=savedRows.find(a=>{
+      const plan=monitorPlan(a,current,now);
+      return plan.canPoll && !a.desktopCurrent && (savedChecks.current.get(a.id)??0)<=now && plan.due<=now;
+    });
+    if(row)void sampleSaved([row]);
+    const subscription=accounts.find(a=>(a.desktopCurrent||a.desktopSaved||a.instanceReady)
+      && monitorPlan(a,current,now).canPoll
+      && now-Math.max(subscriptionAttempts.current.get(a.id)??0,a.subscriptionCheckedAt??0)>=3600);
+    if(subscription)void checkSubscription(subscription);
+  };
+  useEffect(()=>{
+    savedChecks.current.clear();subscriptionAttempts.current.clear();setDesktopIssues({});
+    if(!current?.settings.desktopMonitor)return;
+    const timer=setInterval(()=>checkSaved.current(),5000);
+    return ()=>clearInterval(timer);
+  },[current?.vaultGeneration,current?.settings.desktopMonitor]);
+  const manualDisabled = sampling || (!totalLinked && !localActiveId && !savedRows.length) || !!busy || manualRefreshing;
   function refreshManual() {
     if (!totalLinked && localActiveId) localLogin.refresh(localActiveId);
-    else void refresh();
+    if(totalLinked)void refresh();
+    void sampleSaved(savedRows.filter(row=>!row.linkProfile),true);
   }
 
   function refreshOne(id:string) {
+    const local=savedRows.find(row=>row.id===id);
+    if(local){void sampleSaved([local],true);return;}
     if (localLogin.accountId === id && !allAccounts.find(a=>a.id===id)?.linkProfile) {
       localLogin.refresh(id);
     } else if (installReady) void refresh([id]);
@@ -707,35 +759,7 @@ function App() {
   const displayRows = page === 'review' && lane !== 'all'
     ? matchingRows.filter(row => reviewLane(row) === lane)
     : matchingRows;
-  const ownerGroups = page === 'accounts' ? (() => {
-    const seen = new Set(displayRows.map(row => originOf(row)));
-    const order = allOwnerKeys.filter(id => seen.has(id));
-    for (const row of displayRows) {
-      const id = originOf(row);
-      if (id !== 'personal' && !order.includes(id)) order.push(id);
-    }
-    if (seen.has('personal') && !order.includes('personal')) order.push('personal');
-    return order.map(key => {
-      const ownerRows = displayRows.filter(row => originOf(row) === key);
-      const color = resolveOwnerColor(key, configuredOwners, ownerColors);
-      const planGroups = planOrder.map(planKey => ({
-        key: `${key}::${planKey}`,
-        ownerId: key,
-        plan: planKey,
-        label: plans[planKey],
-        pillClass: `plan-${planKey}`,
-        rows: ownerRows.filter(row => planGroup(row) === planKey),
-      })).filter(group => group.rows.length);
-      return {
-        key,
-        label: key === 'personal' ? '本地' : key === IDLE_OWNER ? '空闲' : (deviceLabels.get(key) ?? '—'),
-        color,
-        rows: ownerRows,
-        plans: planGroups,
-      };
-    }).filter(group => group.rows.length);
-  })() : [];
-  const planOnlyGroups = page === 'accounts' && groupMode === 'plan'
+  const planGroups = page === 'accounts' && groupMode === 'plan'
     ? planOrder.map(planKey => ({
         key: `plan::${planKey}`,
         label: plans[planKey],
@@ -743,15 +767,10 @@ function App() {
         rows: displayRows.filter(row => planGroup(row) === planKey),
       })).filter(group => group.rows.length)
     : [];
-  const visiblePlanGroups = page !== 'accounts'
-    ? []
-    : groupMode === 'owner'
-      ? ownerGroups.flatMap(owner =>
-          collapsedOwners.has(owner.key) ? [] : owner.plans.filter(group => !collapsedPlans.has(group.key)))
-      : groupMode === 'plan'
-        ? planOnlyGroups.filter(group => !collapsedPlans.has(group.key))
-        : [{ key: 'number', rows: displayRows }];
-  const visibleRows = page === 'accounts' ? visiblePlanGroups.flatMap(group => group.rows) : displayRows;
+  const visibleGroups = page === 'accounts' && groupMode === 'plan'
+    ? planGroups.filter(group => !collapsedPlans.has(group.key))
+    : [{rows:displayRows}];
+  const visibleRows = visibleGroups.flatMap(group => group.rows);
   const visibleRowIdSet = useMemo(() => new Set(visibleRows.map(row => row.id)), [visibleRows]);
   useEffect(() => {
     setSelected(previous => {
@@ -795,15 +814,6 @@ function App() {
     });
   }
 
-  function toggleOwner(ownerId: string, rows: Account[], expanded: boolean) {
-    setCollapsedOwners(previous => {
-      const next = new Set(previous);
-      if (expanded) next.add(ownerId); else next.delete(ownerId);
-      return next;
-    });
-    if (expanded) clearSelected(rows.map(row => row.id));
-  }
-
   function togglePlanGroup(key: string, rows: Account[], expanded: boolean) {
     setCollapsedPlans(previous => {
       const next = new Set(previous);
@@ -813,23 +823,12 @@ function App() {
     if (expanded) clearSelected(rows.map(row => row.id));
   }
 
-  function reorderOwner(from: string, target: { id: string; after: boolean }) {
-    if (from === target.id) return;
-    setOwnerOrder(previous => {
-      const order = allOwnerKeys.filter(id => id !== from);
-      const index = order.indexOf(target.id);
-      if (index < 0) return previous;
-      order.splice(index + (target.after ? 1 : 0), 0, from);
-      return order;
-    });
-  }
-
   const hasDetailedFilters = Object.values(detailed).some(values => values !== null);
   const hasFilters = !!(query.trim() || plan || availability || hasDetailedFilters || (page === 'review' && lane !== 'all') || (page === 'accounts' && origin!=='all'));
   const canReorder = page === 'accounts' && !busy;
   function reorder(id: string, target: {id: string; after: boolean}) {
     if (!canReorder || id === target.id) return;
-    const group = visiblePlanGroups.find(g => g.rows.some(row => row.id === id));
+    const group = visibleGroups.find(g => g.rows.some(row => row.id === id));
     if (!group || !group.rows.some(row => row.id === target.id)) return;
     const ids = group.rows.map(row => row.id);
     const slots = new Set(ids);
@@ -847,10 +846,6 @@ function App() {
     void run('reorder', () => invoke<Snapshot>('reorder_accounts', {ids:order}), applySnapshot);
   }
   const {hold, drag, preview: dragPreview, blocksClick} = useRowReorder(canReorder, reorder);
-  const {holdOwner, ownerDrag} = useOwnerGroupReorder(
-    page === 'accounts' && groupMode === 'owner' && ownerGroups.length > 1,
-    reorderOwner,
-  );
   function setOrder(manual: boolean) {
     setDescending(false);
     if (manual === current?.manualOrder) return;
@@ -1197,7 +1192,7 @@ function App() {
   if (!book) return <>{frame}<p className="loading" role="status">{gateError || '正在打开账号簿…'}</p></>;
   if (compact) return <LocalAccount.Provider value={localLogin.accountId}>
     <CompactPass accounts={accounts} now={quotaNow} selectedId={passId} select={setPassId}
-      locked={!current} refreshing={refreshing || localLogin.checking} refresh={!busy ? refreshOne : undefined} cliReady={installReady} expand={() => void changeMode(false)} error={notice?.error ? notice.text : undefined}/>
+      locked={!current} refreshing={sampling || refreshing || localLogin.checking} refresh={!busy ? refreshOne : undefined} cliReady={installReady} expand={() => void changeMode(false)} error={notice?.error ? notice.text : undefined}/>
   </LocalAccount.Provider>;
   if (!current) return <NoticeContext.Provider value={alert}>{frame}<Gate key={book.phase} create={book.phase === 'new'} working={!!busy} error={gateError} onUnlock={unlock}
     trusted={book.deviceTrusted} onDevice={() => void unlockDevice()} onRestore={() => setConfirmation('restore')}/>{restoreModal}{alert}
@@ -1260,7 +1255,7 @@ function App() {
             <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
             <InboxButton/>
             <Button onClick={previewFingerprintBatch} disabled={batchDisabled}
-              title={fingerprintBlocked || (selected.size ? '确认后测试已选账号' : '确认后测试所有已连接且可用的账号')}>
+              title={fingerprintBlocked || (selected.size ? '确认后测试已选账号' : '确认后测试所有已授权且可用的账号')}>
               <Fingerprint size={16}/>{fingerprintBatch ? '测试中 '+fingerprintBatch.done+'/'+fingerprintBatch.total : selected.size ? '测试已选（'+selected.size+'）' : '一键测试'}
             </Button>
             {current.devices?.enabled&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
@@ -1280,7 +1275,7 @@ function App() {
         : page === 'value' ? <AccountValueView accounts={accounts} now={quotaNow} refreshing={manualRefreshing}
           refreshDisabled={manualDisabled} onRefresh={refreshManual} onOpen={setActiveId}/>
         : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={manualRefreshing} feed={priceFeed}
-          refreshDisabled={manualDisabled} onRefresh={refreshManual} switchAccount={id=>{setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
+          refreshDisabled={manualDisabled} onRefresh={refreshManual} switchAccount={id=>{const row=accounts.find(a=>a.id===id);setDirectDesktop(row?.desktopSaved||row?.instanceReady||localLogin.accountId===id?'switch':false);setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>
         : page === 'usage' ? <UsageView book={current} busy={busy} cache={usageCache.reports} connected={!!usageKey}
           addSource={(account, useDefault) => run<Snapshot | null>('add-usage-source', () => invoke('add_usage_source', {account, useDefault}), result => {
             if (result) applySnapshot(result);
@@ -1317,7 +1312,7 @@ function App() {
               <td className="check-col"><input type="checkbox" aria-label={`选择 ${row.number}`} checked={selected.has(row.id)} onChange={() => toggle(row.id)}/></td>
               <td className="identity-col"><div className="identity-actions">
                 {page==='accounts' && <button type="button" className="drag-grip" aria-disabled={!canReorder || siblings.length<2}
-                  title={siblings.length<2?'当前归属与套餐只显示一个账号，暂无可交换的位置':'拖动可在同归属、同套餐内排序，也可使用上下方向键'} aria-label={`移动 ${row.number}`}
+                  title={siblings.length<2?'当前分组只显示一个账号，暂无可交换的位置':'拖动可在当前分组内排序，也可使用上下方向键'} aria-label={`移动 ${row.number}`}
                   onKeyDown={event => {
                     const offset = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
                     const target = siblings[index + offset];
@@ -1337,6 +1332,10 @@ function App() {
                   running={!!fingerprintJobs[row.id]} start={()=>void startFingerprint(row,quickDefaults.model,quickDefaults.effort)}>
                   <FingerprintPill fingerprint={row.fingerprint}/>
                 </QuickFingerprint>
+              </td>
+              <td className="subscription-column">
+                <SubscriptionButton account={row} now={quotaNow} queryingId={subscriptionQueryId} busy={!!busy}
+                  refresh={()=>void checkSubscription(row,true)}/>
               </td>
               {page === 'review' ? <td><div className="review-action">
                 <Button disabled={!!busy} onClick={() => mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
@@ -1372,13 +1371,10 @@ function App() {
                 onOpen={() => setAccountPreset(false)} onChange={changeDetailedFilters}/>
               {page === 'accounts' && <label className="filter-select group-control"><span className="sr-only">分组方式</span>
                 <select aria-label="分组方式" value={groupMode} onChange={event => {
-                  const next = event.target.value === 'owner' || event.target.value === 'plan' ? event.target.value : 'number';
-                  setGroupMode(next);
-                  setCollapsedOwners(new Set());
+                  setGroupMode(event.target.value === 'number' ? 'number' : 'plan');
                   setCollapsedPlans(new Set());
                   setSelected(new Set());
                 }}>
-                  <option value="owner">归属 → 套餐</option>
                   <option value="plan">按套餐分组</option>
                   <option value="number">按编号排序</option>
                 </select><ChevronDown size={13}/></label>}
@@ -1397,62 +1393,15 @@ function App() {
           <div className="table-scroller" data-cards={page === 'accounts' && cardView}><table>
             <thead><tr><th className="check-col"><input ref={selectAll} type="checkbox" aria-label="选择当前列表所有账号" checked={allChecked} disabled={!visibleRows.length} onChange={toggleAll}/></th>
               <th><button type="button" className="sort-button" aria-label="按账号编号排序" onClick={() => current.manualOrder ? setOrder(false) : setDescending(!descending)}>账号 {!current.manualOrder && (descending ? <ArrowDown size={13}/> : <ArrowUp size={13}/>)}</button></th>
-              <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th><th className="fingerprint-column">模型指纹</th>
+              <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th><th className="fingerprint-column">模型指纹</th><th className="subscription-column">订阅</th>
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
-            {page === 'accounts' && groupMode === 'owner' && ownerGroups.map(owner => {
-              const ownerExpanded = !collapsedOwners.has(owner.key);
-              const ownerDragging = ownerDrag?.from === owner.key;
-              const ownerDrop = ownerDrag?.target?.id === owner.key
-                ? ownerDrag.target.after ? ' owner-drop-after' : ' owner-drop-before'
-                : '';
-              return <tbody key={owner.key} aria-label={owner.label}
-                data-owner-group={owner.key}
-                className={'account-owner-body' + (drag ? ' dragging-rows' : '') + (ownerDragging ? ' owner-dragging' : '') + ownerDrop}
-                data-owner-color=""
-                style={{'--owner-color': owner.color} as CSSProperties}>
-                <tr className="account-owner-heading">
-                  <th scope="rowgroup" colSpan={9}>
-                    <div className="account-owner-bar">
-                      <button type="button" className="owner-drag-grip"
-                        aria-label={`拖动调整 ${owner.label} 分组顺序`} title="拖动调整分组上下位置"
-                        onPointerDown={event => holdOwner(event, owner.key)}>
-                        <GripVertical size={15}/>
-                      </button>
-                      <button type="button" className="account-owner-toggle" aria-expanded={ownerExpanded}
-                        onClick={() => toggleOwner(owner.key, owner.rows, ownerExpanded)}>
-                        <span className="owner-color-dot" style={{background: owner.color}} aria-hidden="true"/>
-                        <strong>{owner.label}</strong>
-                        <small>{owner.rows.length} 个账号</small>
-                        <span className="account-plan-action">{ownerExpanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
-                      </button>
-                    </div>
-                  </th>
-                </tr>
-                {ownerExpanded && owner.plans.map(group => {
-                  const expanded = !collapsedPlans.has(group.key);
-                  return <Fragment key={group.key}>
-                    <tr className="account-plan-heading account-subplan-heading">
-                      <th scope="rowgroup" colSpan={9}>
-                        <button type="button" className="account-plan-toggle" aria-expanded={expanded}
-                          onClick={() => togglePlanGroup(group.key, group.rows, expanded)}>
-                          <span className={`pill ${group.pillClass}`}>{group.label}</span>
-                          <span className="account-plan-count">{group.rows.length} 个账号</span>
-                          <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
-                        </button>
-                      </th>
-                    </tr>
-                    {expanded && group.rows.map((row, index) => renderAccountRow(row, group.rows, index))}
-                  </Fragment>;
-                })}
-              </tbody>;
-            })}
-            {page === 'accounts' && groupMode === 'plan' && planOnlyGroups.map(group => {
+            {page === 'accounts' && groupMode === 'plan' && planGroups.map(group => {
               const expanded = !collapsedPlans.has(group.key);
               return <tbody key={group.key} aria-label={group.label}
                 className={drag ? 'dragging-rows' : ''}>
                 <tr className="account-plan-heading">
-                  <th scope="rowgroup" colSpan={9}>
+                  <th scope="rowgroup" colSpan={10}>
                     <button type="button" className="account-plan-toggle" aria-expanded={expanded}
                       onClick={() => togglePlanGroup(group.key, group.rows, expanded)}>
                       <span className={`pill ${group.pillClass}`}>{group.label}</span>
@@ -1500,13 +1449,13 @@ function App() {
        archive={() => active.archivedAt ? archiveAccount(active) : setConfirmation('archive')}
       remove={() => setConfirmation('remove')} rebind={() => setConfirmation('rebind')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}
-      switchDesktop={() => setConfirmation('switch-desktop')}
+      switchDesktop={direct => {setDirectDesktop(direct);setConfirmation('switch-desktop');}}
       reveal={() => invoke('reveal_password', {id: active.id})}
       code={() => readCode(active.id)} connect={automatic => connect(active, automatic)} disconnect={() => setConfirmation('disconnect')}
       privateWindow={privateWindow} setPrivateWindow={setPrivateWindow}
       loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
-      refresh={() => refreshOne(active.id)} jumpSettings={() => go('settings')} busy={busy} refreshing={refreshing || localLogin.checking} codexReady={installReady} quotaNow={quotaNow}
+      refresh={() => refreshOne(active.id)} refreshSubscription={()=>void checkSubscription(active,true)} subscriptionQueryId={subscriptionQueryId} jumpSettings={() => go('settings')} busy={busy} refreshing={sampling || refreshing || localLogin.checking} codexReady={installReady} quotaNow={quotaNow}
       fingerprintJob={fingerprintJobs[active.id] ?? null}
       fingerprintOtherBusy={Object.keys(fingerprintJobs).some(id => id !== active.id) || (!!fingerprintBatch && !fingerprintJobs[active.id])}
       fingerprintError={fingerprintErrors[active.id] ?? ''}
@@ -1576,31 +1525,15 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : active.pendingDisconnect ? '仅清理本地关联' : '断开连接'}</Button></div>
     </Modal>}
-    {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id + switchTarget.editVersion}
-      target={switchTarget} dismiss={dismissSwitch} confirm={confirmAction}/>}
+    {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id} direct={directDesktop} updated={()=>{subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
+      target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
+      perform={perform} switched={(message,changed)=>{dismissSwitch();if(changed)localLogin.markSwitched();setNotice({text:message});}}/>}
     {restoreModal}{alert}{fingerprintToastNode}{update.installing && <UpdateInProgress/>}
-    {!update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
+    {current.devices && deviceSync.announcement && !update.installing &&
+      <TeamAnnouncement key={deviceSync.announcement.id} sync={deviceSync} space={current.devices}/>}
+    {!deviceSync.announcement && !update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
       <UpdateReminder update={update} view={() => go('settings')}/>}
   </div></NoticeContext.Provider></LocalAccount.Provider>;
-}
-
-function SwitchPrompt({target, dismiss, confirm}: {target: Account; dismiss: () => void; confirm: (acknowledged: boolean) => void}) {
-  const [checked, setChecked] = useState(false);
-  const blocked = desktopSwitchBlock(target);
-  return <Modal title="自动切换 Codex 账号" close={dismiss}
-    onPresent={dialog => { dialog.querySelector<HTMLButtonElement>('[data-cancel]')?.focus(); return undefined; }}>
-    <div className="modal-body small-modal-body">
-      <p>将退出当前桌面账号，并用无痕窗口登录下方账号。换号可能中断任务，旧会话也可能需要重新核验授权。</p>
-      <strong className="confirm-email">{target.email}</strong>
-      {blocked ? <p role="alert">{blocked}</p> : <>
-        <p role="status">无法确认全部任务状态。请检查 Codex 的其他会话与后台任务。</p>
-        <label className="checkbox-text"><input type="checkbox" checked={checked} onChange={e => setChecked(e.target.checked)}/>
-          我已确认没有需要继续运行的任务</label>
-      </>}
-    </div>
-    <div className="modal-footer"><Button data-cancel="true" onClick={dismiss}>取消</Button>
-      <Button kind="danger" disabled={!!blocked || !checked} onClick={() => confirm(checked)}>退出并自动登录</Button></div>
-  </Modal>;
 }
 
 function Filter({label, value, options, onChange}: {label: string; value: string; options: Record<string, string>; onChange: (value: string) => void}) {

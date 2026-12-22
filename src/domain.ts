@@ -195,6 +195,9 @@ export interface DeviceState {
   suspended?: boolean;
   deviceAccess?: boolean;
   deviceColor?: boolean;
+  monitorLeases?: boolean;
+  announcements?: boolean;
+  announcement?: {id:string; publisher:string; at:number; text:string} | null;
   clearClaims?: boolean;
   idleManager?: boolean;
   protocol?:number;
@@ -253,6 +256,9 @@ export interface Account {
   deleteLocked?:boolean;
   deviceName?:string;
   deviceReading?:Reading & {name:string};
+  monitor?:{device:string|null;mine:boolean;name:string|null;until:number|null};
+  monitorPaused?:boolean;
+  monitorHint?:string;
 
   id: string;
   editVersion?: string;
@@ -279,6 +285,14 @@ export interface Account {
   hasTotp: boolean;
   observed: Observation | null;
   observedOnDesktop?: boolean;
+  desktopCurrent?:boolean;
+  subscriptionCheckedAt?:number;
+  subscriptionDevice?:string;
+  subscriptionSource?:'subscription'|'entitlement'|'free';
+  desktopSaved?: boolean;
+  desktopIssue?: string;
+  instanceReady?: boolean;
+  subscriptionUntil?: number | null;
   linkedEmail: string | null;
   linkProfile: string | null;
   pendingDisconnect?: string | null;
@@ -294,6 +308,8 @@ export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'h
 
 export interface Settings {
   desktopMonitor: boolean;
+  cooperativeMonitor: boolean;
+  smartMonitor: boolean;
   lockMinutes: number;
   reviewDays: number;
   autoRefreshMinutes: 0 | 5 | 10;
@@ -386,11 +402,12 @@ export function subscriptionObservationProgress(account: Account, now: number) {
 }
 
 export function subscriptionLifetime(account: Account, now: number) {
+  if(account.subscriptionSource==='free')return {label:'无有效订阅',expiresAt:null};
   const expiry = subscriptionExpiryDate(account);
   const time = account.subscriptionPurchaseTime || '00:00';
-  const expiresAt = expiry ? Date.parse(`${expiry}T${time}:00`) / 1000 : NaN;
+  const expiresAt = account.subscriptionUntil ?? (expiry ? Date.parse(`${expiry}T${time}:00`) / 1000 : NaN);
   if (!Number.isFinite(expiresAt)) return {label: '未记录', expiresAt: null};
-  if (subscriptionObservationProgress(account, now) !== null) return {label: '观察期', expiresAt};
+  if (!account.subscriptionUntil && subscriptionObservationProgress(account, now) !== null) return {label: '观察期', expiresAt};
   if (now >= expiresAt) {
     const through = isManuallyUnavailable(account)
       ? Math.min(now, account.unavailableSince ?? account.verifiedAt ?? account.updatedAt)
@@ -428,13 +445,17 @@ export function connectionState(account: Account): ConnectionState | undefined {
 }
 
 export const isManuallyUnavailable = (account: Account) => account.availability === 'unavailable' || account.availability === 'frozen';
-export function desktopSwitchBlock(account: Account) {
+export function desktopAccessBlock(account: Account) {
+  if (account.archivedAt) return '请先恢复归档账号';
+  if (account.pendingEmail) return '请先核对团队换绑';
   if (account.pendingDisconnect) return '请先核对未完成的断开操作';
   if (account.availability==='frozen') return '账号冻结中，请先解除冻结';
   if (isManuallyUnavailable(account)) return '账号已停用，请先确认可用';
-  if (!account.hasPassword) return '请先保存登录密码';
   if (!account.editVersion) return '账号状态待更新，请重新打开详情';
   return null;
+}
+export function desktopSwitchBlock(account: Account) {
+  return desktopAccessBlock(account) ?? (!account.hasPassword ? '请先保存登录密码' : null);
 }
 export function manualStatusSummary(accounts: Account[]) {
   const counts = {available: 0, frozen: 0, unavailable: 0, unchecked: 0};
@@ -454,6 +475,35 @@ export function needsAttention(account: Account): boolean {
 export function activeObservation(account: Account): Observation | null {
   if (isManuallyUnavailable(account) || connectionState(account) === 'identityMismatch') return null;
   return account.observed;
+}
+
+// A remote sample can postpone work, but never implies a local login.
+export function monitorPlan(row:Account, book:Unlocked, now:number, foreground=false) {
+  const settings=book.settings, space=book.devices, entry=space?.accounts?.[row.id];
+  const shared=!!entry && settings.cooperativeMonitor && !!space?.monitorLeases;
+  const grant=row.monitor;
+  const active=!!grant?.device && (grant.until??0)>now;
+  const local=foreground || row.desktopCurrent;
+  const selected=!settings.autoRefreshAccounts || settings.autoRefreshAccounts.includes(row.id);
+  const enabled=settings.desktopMonitor && selected && !row.monitorPaused && !row.pendingDisconnect
+    && !row.pendingEmail && !row.archivedAt && !isManuallyUnavailable(row) && !(entry && space?.suspended);
+  const canPoll=enabled && (!shared || (active && !!grant?.mine));
+  const last=Math.max(row.observed?.onlineVerifiedAt??0, shared ? row.deviceReading?.at??0 : 0);
+  const activity=Math.max(0,...Object.values(entry?.activity??{}));
+  const idle=activity>0 && activity<=now-86400;
+  const quota=displayObservation(row,now)?.quota;
+  const resets=quota?.windows.filter(w=>w.usedPercent>=100 && (w.resetsAt??0)>last).map(w=>w.resetsAt!)??[];
+  const delay=local?60:settings.smartMonitor&&idle?900:300;
+  const due=settings.smartMonitor && resets.length
+    ? Math.max(last+60,Math.min(...resets)-60) : last+delay;
+  const status=shared && active ? '监控设备　'+(grant?.name??'团队设备')+(grant?.mine?'（本机）':'')
+    : row.monitorPaused ? '授权已失效，后台监控暂停'
+    : shared ? '等待团队分配监控设备'
+    : enabled && (local || row.desktopSaved || row.instanceReady) ? '监控设备　本机' : '';
+  const next=canPoll && (local||row.desktopSaved||row.instanceReady)
+    ? (due>now?'预计下次检查　'+formatDate(due,true):'等待后台检查'):'';
+  const hint=status?[status, last && '最近核验　'+formatDate(last,true),next].filter(Boolean).join('\n'):'';
+  return {canPoll,due,hint};
 }
 
 // Synced measurements are for display only. They never imply a local login.

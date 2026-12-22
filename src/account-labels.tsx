@@ -81,7 +81,7 @@ export function AccountLabels({account,owner,color,login}:{account:Account;owner
   },[open,extra]);
   const badge=(tag:string)=><span key={tag} className="label-chip" data-tone={tone(tag)} title={tag}>{tag}</span>;
   const number=(full=false)=><span className={'account-number '+(account.deviceName?'team-number':'personal-number')}
-    style={account.deviceName?teamNumberStyle(color):undefined} title={source+' · '+account.number}>{source} {full?account.number:compactNumber(account.number)}</span>;
+    style={account.deviceName?teamNumberStyle(color):undefined} title={source+' · '+account.number}><span className="number-owner">{source} </span>{full?account.number:compactNumber(account.number)}</span>;
   const mark=login&&<span className="login-chip" style={teamNumberStyle(login.color||'#13865f')} title={login.title} aria-label={login.title}>{login.label}</span>;
   return <small ref={line} className="account-labels">
     {number()}{mark}{labels.slice(0,visible).map(badge)}

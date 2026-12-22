@@ -70,10 +70,10 @@ fn beta(version: &Version) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn published_version(release: &Release, current: &Version) -> Option<Version> {
+fn published_version(release: &Release, current: &Version, include_beta: bool) -> Option<Version> {
     let version = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
     let eligible = if release.prerelease {
-        beta(current) && beta(&version)
+        include_beta && beta(&version)
     } else {
         version.pre.is_empty()
     };
@@ -81,10 +81,14 @@ fn published_version(release: &Release, current: &Version) -> Option<Version> {
 }
 
 // The first item is not necessarily the highest version (backports, server tags).
-fn newest(releases: Vec<Release>, current: &Version) -> Option<(Version, Release)> {
+fn newest(
+    releases: Vec<Release>,
+    current: &Version,
+    include_beta: bool,
+) -> Option<(Version, Release)> {
     releases
         .into_iter()
-        .filter_map(|r| published_version(&r, current).map(|v| (v, r)))
+        .filter_map(|r| published_version(&r, current, include_beta).map(|v| (v, r)))
         .max_by(|a, b| a.0.cmp_precedence(&b.0))
 }
 
@@ -315,8 +319,11 @@ async fn latest() -> Result<Release, String> {
     serde_json::from_slice(&body).map_err(|_| "无法识别 GitHub 发布信息。".into())
 }
 
-async fn candidate(current: &Version) -> Result<Option<(Version, Release)>, String> {
-    let releases = if beta(current) {
+async fn candidate(
+    current: &Version,
+    include_beta: bool,
+) -> Result<Option<(Version, Release)>, String> {
+    let releases = if include_beta {
         let body = gh_get(
             &format!("{API}?per_page=50"),
             "Accept: application/vnd.github+json",
@@ -328,7 +335,7 @@ async fn candidate(current: &Version) -> Result<Option<(Version, Release)>, Stri
     } else {
         vec![latest().await?]
     };
-    Ok(newest(releases, current))
+    Ok(newest(releases, current, include_beta))
 }
 
 async fn download_package(asset: &Asset, digest: &str) -> Result<Vec<u8>, String> {
@@ -348,9 +355,9 @@ async fn download_package(asset: &Asset, digest: &str) -> Result<Vec<u8>, String
 }
 
 #[tauri::command]
-pub async fn check_update() -> Result<UpdateInfo, String> {
+pub async fn check_update(include_beta: bool) -> Result<UpdateInfo, String> {
     let current = Version::parse(CURRENT).expect("Cargo version is valid");
-    let available = candidate(&current)
+    let available = candidate(&current, include_beta)
         .await?
         .map(|(version, release)| Available {
             version: version.to_string(),
@@ -370,11 +377,10 @@ pub async fn check_update() -> Result<UpdateInfo, String> {
 }
 
 #[tauri::command]
-pub fn open_update_page(version: Option<String>) -> Result<(), String> {
-    let current = Version::parse(CURRENT).expect("Cargo version is valid");
+pub fn open_update_page(version: Option<String>, include_beta: bool) -> Result<(), String> {
     let url = match version.and_then(|v| Version::parse(&v).ok()) {
         Some(v) => format!("{RELEASES}/tag/v{v}"),
-        None if beta(&current) => RELEASES.to_owned(),
+        None if include_beta => RELEASES.to_owned(),
         None => format!("{RELEASES}/latest"),
     };
     open::that(url).map_err(|_| "无法打开 GitHub 发布页。".into())
@@ -386,6 +392,7 @@ pub async fn install_update(
     updater: State<'_, Updater>,
     state: State<'_, crate::AppState>,
     version: String,
+    include_beta: bool,
 ) -> Result<(), String> {
     let _installation = updater.0.try_lock().map_err(|_| "更新已经在进行中。")?;
     let executable = std::env::current_exe().map_err(|_| "无法定位当前程序。")?;
@@ -399,7 +406,7 @@ pub async fn install_update(
         .map_err(|_| "安装目录不可写，请从 GitHub 发布页手动升级。")?;
 
     let current = Version::parse(CURRENT).expect("Cargo version is valid");
-    let Some((latest_version, release)) = candidate(&current).await? else {
+    let Some((latest_version, release)) = candidate(&current, include_beta).await? else {
         return Err("版本信息已变化，请重新检查更新。".into());
     };
     if latest_version.to_string() != version {
@@ -585,16 +592,18 @@ mod tests {
         .unwrap();
         let current = Version::parse("0.2.9").unwrap();
         assert_eq!(
-            published_version(&release, &current).unwrap().to_string(),
+            published_version(&release, &current, false)
+                .unwrap()
+                .to_string(),
             "0.2.10"
         );
         assert!(update_asset(&release).is_some());
         release.assets[0].digest = None;
         assert!(update_asset(&release).is_none());
         release.prerelease = true;
-        assert!(published_version(&release, &current).is_none());
+        assert!(published_version(&release, &current, false).is_none());
         release.prerelease = false;
-        assert!(published_version(&release, &Version::parse("0.3.0").unwrap()).is_none());
+        assert!(published_version(&release, &Version::parse("0.3.0").unwrap(), false).is_none());
     }
 
     #[test]
@@ -621,15 +630,28 @@ mod tests {
                 release("v3.0.0", true, false),
             ]
         };
-        assert!(newest(list(), &stable).is_none());
-        assert!(newest(vec![release("v2.2.0-beta.2", true, false)], &current).is_none());
+        assert!(newest(list(), &stable, false).is_none());
+        assert!(newest(list(), &current, false).is_none());
         assert_eq!(
-            newest(list(), &current).unwrap().0.to_string(),
+            newest(list(), &stable, true).unwrap().0.to_string(),
+            "2.2.0-beta.10"
+        );
+        assert!(newest(vec![release("v2.1.1", false, false)], &current, false).is_none());
+        assert_eq!(
+            newest(vec![release("v2.2.0", false, false)], &current, false)
+                .unwrap()
+                .0
+                .to_string(),
+            "2.2.0"
+        );
+        assert!(newest(vec![release("v2.2.0-beta.2", true, false)], &current, true).is_none());
+        assert_eq!(
+            newest(list(), &current, true).unwrap().0.to_string(),
             "2.2.0-beta.10"
         );
         let mut all = list();
         all.push(release("v2.2.0", false, false));
-        assert_eq!(newest(all, &current).unwrap().0.to_string(), "2.2.0");
+        assert_eq!(newest(all, &current, true).unwrap().0.to_string(), "2.2.0");
     }
 
     #[test]
@@ -666,7 +688,10 @@ mod tests {
     #[ignore = "checks published beta upgrade via GitHub CLI"]
     async fn published_beta_reaches_earlier_beta_and_verifies_package() {
         let earlier = Version::parse("2.2.0-beta.2").unwrap();
-        let (v, r) = candidate(&earlier).await.unwrap().expect("published beta");
+        let (v, r) = candidate(&earlier, true)
+            .await
+            .unwrap()
+            .expect("published beta");
         assert_eq!(v.to_string(), CURRENT);
         assert!(r.prerelease);
         let (asset, digest) = update_asset(&r).unwrap();

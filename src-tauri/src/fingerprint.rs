@@ -280,11 +280,7 @@ fn extract_error(stderr: &str) -> String {
         .or_else(|| stderr.lines().rev().find(|line| !line.trim().is_empty()))
         .unwrap_or("Dubias 指纹测试失败。")
         .trim();
-    let mut text = line.chars().take(360).collect::<String>();
-    if text.is_empty() {
-        text = "Dubias 指纹测试失败。".into();
-    }
-    text
+    diagnostic(line)
 }
 
 fn parse_json_output(stdout: &str) -> Result<Value, String> {
@@ -303,7 +299,24 @@ fn parse_json_output(stdout: &str) -> Result<Value, String> {
         .map_err(|_| "无法解析 Dubias 返回结果。".to_string())
 }
 
-fn truncate_message(value: &str) -> String {
+fn diagnostic(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("not logged in") || lower.contains("login did not make it") {
+        return "Codex 未能读取本次测试授权。请先刷新账号额度，核对登录状态后重试。".into();
+    }
+    if lower.contains("401 unauthorized")
+        || lower.contains("token_revoked")
+        || lower.contains("refresh_token_reused")
+    {
+        return "Codex 拒绝了测试授权（401）。请检查对应账号的登录状态，必要时重新授权。".into();
+    }
+    if lower.contains("access_token")
+        || lower.contains("refresh_token")
+        || lower.contains("bearer ")
+        || lower.contains("eyj")
+    {
+        return "指纹测试失败，已隐藏可能包含凭据的错误详情。".into();
+    }
     value.chars().take(360).collect()
 }
 
@@ -352,17 +365,57 @@ fn failure_from_json(
     fallback: String,
 ) -> FingerprintRecord {
     let reason = json_error_reason(value)
-        .map(|value| truncate_message(&value))
+        .map(|value| diagnostic(&value))
         .unwrap_or(fallback);
     let status = classify_failure(&reason);
     failure_record(model, effort, status, &reason)
+}
+
+fn sample_command(
+    runtime: &Runtime,
+    executable: &Path,
+    home: &Path,
+    proxy: crate::codex_proxy::Mode,
+    model: &str,
+    effort: &str,
+) -> Result<tokio::process::Command, String> {
+    let mut command = runtime.command(home, proxy)?;
+    command
+        .args(["--codex-cli", "--codex-cli-path"])
+        .arg(executable)
+        .args([
+            "-m",
+            model,
+            "-e",
+            effort,
+            "--timeout",
+            SAMPLE_TIMEOUT_SECONDS,
+            "--retries",
+            "0",
+            "--json",
+            "--no-update-check",
+        ]);
+    Ok(command)
+}
+
+fn evaluate_output(output: &std::process::Output, model: &str, effort: &str) -> FingerprintRecord {
+    if let Ok(value) = parse_json_output(&String::from_utf8_lossy(&output.stdout)) {
+        return parse_result(&value, model, effort)
+            .unwrap_or_else(|reason| failure_from_json(&value, model, effort, reason));
+    }
+    let reason = if output.status.success() {
+        "Dubias 未返回可解析的结果。".into()
+    } else {
+        extract_error(&String::from_utf8_lossy(&output.stderr))
+    };
+    failure_record(model, effort, classify_failure(&reason), &reason)
 }
 
 fn save_record(
     state: &State<'_, AppState>,
     id: Uuid,
     generation: u64,
-    profile: Uuid,
+    profile: Option<Uuid>,
     email: &str,
     record: &FingerprintRecord,
 ) -> Result<Vec<FingerprintRecord>, String> {
@@ -371,10 +424,13 @@ fn save_record(
         return Err(crate::LOCKED.into());
     }
     let vault = inner.vault()?;
+    crate::device_book::guard_desktop(vault, &state.path, id)?;
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, id)?;
     if !row.info.email.eq_ignore_ascii_case(email)
-        || row.link.as_ref().is_none_or(|link| link.profile != profile)
+        || row.link.as_ref().map(|link| link.profile) != profile
+        || row.is_manually_unavailable()
+        || row.archived_at.is_some()
     {
         return Err("账号或 Codex 连接已变化，未保存本次指纹。".into());
     }
@@ -454,7 +510,7 @@ pub async fn run_fingerprint_test(
         account: id,
         id: job_id,
     };
-    let (executable, profile, email, proxy) = {
+    let (executable, profile, email, proxy, version) = {
         let mut inner = state.guard()?;
         inner.expire();
         let executable = inner
@@ -469,25 +525,37 @@ pub async fn run_fingerprint_test(
         vault.activity();
         let row = get_account(&vault.book.accounts, id)?;
         row.require_stable_link()?;
-        let link = row
-            .link
-            .as_ref()
-            .ok_or("请先连接此账号的 Codex CLI，再运行指纹测试。")?;
+        if row.archived_at.is_some() || row.is_manually_unavailable() {
+            return Err("账号已归档、冻结或停用，无法运行指纹测试。".into());
+        }
+        crate::device_book::guard_desktop(vault, &state.path, id)?;
         (
             executable,
-            link.profile,
+            row.link.as_ref().map(|link| link.profile),
             row.info.email.clone(),
             vault.book.settings.codex_proxy,
+            vault.edit_version(row)?,
         )
     };
-    let profile_home = state.profile(profile);
-    if !profile_home.is_dir() {
-        return Err("此账号的 Codex profile 不存在，请重新连接后再试。".into());
-    }
     let cancelled = async {
         let _ = cancel.wait_for(|value| *value).await;
     };
     tokio::pin!(cancelled);
+    if let Some(profile) = profile {
+        if !state.profile(profile).is_dir() {
+            return Err("此账号的 Codex profile 不存在，请重新连接后再试。".into());
+        }
+    } else if !crate::quick_switch::has_saved(&state, id)
+        && !crate::quick_switch::has_instance(&state, id)
+        && state
+            .guard()?
+            .verified_desktop
+            .as_ref()
+            .and_then(|v| v.account(generation))
+            != Some(id)
+    {
+        return Err("请先授权 Codex，或核验本机当前登录。".into());
+    }
     let runtime = tokio::select! {
         biased;
         _ = &mut cancelled => return Ok(None),
@@ -501,59 +569,40 @@ pub async fn run_fingerprint_test(
         }
         let row = get_account(&inner.vault()?.book.accounts, id)?;
         if !row.info.email.eq_ignore_ascii_case(&email)
-            || row.link.as_ref().is_none_or(|link| link.profile != profile)
+            || row.link.as_ref().map(|link| link.profile) != profile
+            || row.is_manually_unavailable()
+            || row.archived_at.is_some()
         {
             return Err("账号或 Codex 连接已变化，未启动指纹测试。".into());
         }
         row.require_stable_link()?;
     }
-    let _config_guard = ProfileConfigGuard::apply(&profile_home)?;
-    let mut command = runtime.command(&profile_home, proxy)?;
-    command
-        .arg("--codex-cli")
-        .arg("--codex-cli-path")
-        .arg(&executable)
-        .args([
-            "-m",
-            &model,
-            "-e",
-            &effort,
-            "--timeout",
-            SAMPLE_TIMEOUT_SECONDS,
-        ])
-        .args(["--retries", "0", "--json", "--no-update-check"]);
+    let managed;
+    let temporary;
+    let _config;
+    let home = match profile {
+        Some(profile) => {
+            managed = state.profile(profile);
+            _config = ProfileConfigGuard::apply(&managed)?;
+            managed.as_path()
+        }
+        None => {
+            temporary = tokio::select! {
+                biased;
+                _ = &mut cancelled => return Ok(None),
+                result = crate::quick_switch::fingerprint_home(&state,id,generation,version) => result?,
+            };
+            temporary.path()
+        }
+    };
+    let command = sample_command(runtime, &executable, home, proxy, &model, &effort)?;
     let record = tokio::select! {
         biased;
         _ = &mut cancelled => return Ok(None),
         result = tokio::time::timeout(TEST_TIMEOUT, runtime::run(command)) => match result {
             Err(_) => failure_record(&model, &effort, "overloaded", "疑似满载：未在等待期限内收到完整回复。"),
             Ok(Err(_)) => return Err("无法启动隔离的 Dubias CLI，请检查 Node.js 安装。".into()),
-            Ok(Ok(output)) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let parsed = parse_json_output(&stdout).ok();
-                if output.status.success() {
-                    match parsed {
-                        Some(value) => match parse_result(&value, &model, &effort) {
-                            Ok(record) => record,
-                            Err(fallback) => failure_from_json(&value, &model, &effort, fallback),
-                        },
-                        None => {
-                            let reason = "Dubias 未返回可解析的结果。".to_string();
-                            failure_record(&model, &effort, "failed", &reason)
-                        }
-                    }
-                } else if let Some(value) = parsed {
-                    match parse_result(&value, &model, &effort) {
-                        Ok(record) => record,
-                        Err(fallback) => failure_from_json(&value, &model, &effort, fallback),
-                    }
-                } else {
-                    let message = extract_error(&stderr);
-                    let status = classify_failure(&message);
-                    failure_record(&model, &effort, status, &message)
-                }
-            }
+            Ok(Ok(output)) => evaluate_output(&output,&model,&effort),
         }
     };
     let fingerprint_history = save_record(&state, id, generation, profile, &email, &record)?;
@@ -564,8 +613,22 @@ pub async fn run_fingerprint_test(
 }
 
 #[cfg(test)]
+#[path = "fingerprint_exec_test.rs"]
+mod exec_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_sample_errors_report_auth_before_noise() {
+        let error="codex exec exited with status 1. Codex CLI returned no final agent message. Error: Not logged in. Run codex login";
+        let item = serde_json::json!({"rounds":[{"samples":[{"error":error},{"error":error}]}]});
+        let outcome = failure_from_json(&item, "fixture", "low", "fallback".into());
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.reason.unwrap().contains("测试授权"));
+        assert!(!diagnostic("Bearer secret").contains("secret"));
+    }
 
     #[test]
     fn temporary_profile_config_keeps_existing_settings() {

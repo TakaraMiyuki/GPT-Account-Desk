@@ -240,6 +240,18 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     {id:randomUUID(),accountId:null,folder:mixed}
   ];
   if (mode === 'store-fixture') for (const account of accounts) account.link = null;
+  if (endpoint === 'Fingerprint') {
+    for (const [index, days] of [7,2,1,-1].entries()) {
+      accounts[index].subscriptionPurchaseDate=day(days-30);
+    }
+    const row=accounts[4];
+    row.link=null;
+    row.desktop={state:'connected',email:row.email,userId:'user_haven',workspaceId:'fake-space',
+      plan:'free',checkedAt:now,onlineVerifiedAt:now,lastSuccessAt:now,quota:{status:'available',windows:[{durationMinutes:300,usedPercent:2,resetsAt:now+3000}]},
+      subscriptionCheck:{source:'subscription',until:now+7*86400+3600,checkedAt:now}};
+    await mkdir(join(data,'desktop-local'),{recursive:true});
+    await writeFile(join(data,'desktop-local',row.id+'.dpapi'),'mock-indicator-only');
+  }
   if (endpoint === 'Health') await (await import('./health-smoke.mjs')).seed(localHome, accounts, now);
   const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
@@ -480,11 +492,19 @@ if (mode !== 'update-live') {
     });
     window.fetch = async (url, options) => {
       if (url === 'http://ipc.localhost/check_update') {
+        const {includeBeta} = JSON.parse(options.body);
+        window.lastCheckBeta = includeBeta;
         if (window.fixtureCheckFails) return result('无法访问私有发布。请运行 gh auth status 检查当前账号。','error');
-        const available = window.offerFixtureUpdate ? {version:'9.9.9',notes:'模拟版本说明',canInstall:true} : null;
+        const version = includeBeta && window.offerBeta ? '9.10.0-beta.3' : window.offerFixtureUpdate ? '9.9.9' : null;
+        const available = version ? {version,notes:'模拟版本说明',canInstall:true} : null;
         return result({currentVersion,available});
       }
-      if (url === 'http://ipc.localhost/install_update' && JSON.parse(options.body).version === '9.9.9') {
+      if (url === 'http://ipc.localhost/open_update_page') {
+        window.releasePageArgs = JSON.parse(options.body);
+        return result(null);
+      }
+      if (url === 'http://ipc.localhost/install_update') {
+        window.installArgs = JSON.parse(options.body);
         await new Promise(resolve => setTimeout(resolve,650));
         return result('模拟下载中断','error');
       }
@@ -505,6 +525,12 @@ if (mode === 'compact') {
   });
 }
 await heading('解锁账号库').waitFor();
+if (mode === 'fingerprint') {
+  await page.evaluate(()=>localStorage.setItem('accountdesk.accountGrouping','owner'));
+  await page.reload();
+  await heading('解锁账号库').waitFor();
+  await page.waitForFunction(()=>localStorage.getItem('accountdesk.accountGrouping')==='plan');
+}
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('ChatGPT 账号簿').waitFor();
@@ -719,7 +745,31 @@ if (mode === 'fingerprint') {
   await page.evaluate(() => {
     const fetch = window.fetch.bind(window);
     window.fingerprintRequests = [];
+    window.subscriptionRequests = [];
+    window.switchRequests=[];
     window.fetch = async (url, options) => {
+      const reply=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+      if(String(url).endsWith('/desktop_authorization'))return reply({supported:true,saved:true,valid:true,current:false,instance:false});
+      if(String(url).endsWith('/refresh_subscription')){
+        window.subscriptionRequests.push(JSON.parse(options.body));
+        await new Promise(resolve=>{window.releaseSubscription=resolve;});
+        window.refreshedSubscription=true;
+        return reply(null);
+      }
+      if(window.refreshedSubscription && String(url).endsWith('/snapshot')){
+        const data=await (await fetch(url, options)).json();
+        const row=data.accounts.find(a=>a.number==='GPT-005');
+        row.subscriptionUntil=Math.floor(Date.now()/1000)-90;
+        const shared=data.accounts.find(a=>a.number==='GPT-004');
+        const at=Math.floor(Date.now()/1000);
+        Object.assign(shared,{subscriptionUntil:at+9*86400+600,subscriptionSource:'entitlement',
+          subscriptionDevice:'工作电脑',subscriptionCheckedAt:at});
+        return reply(data);
+      }
+      if(String(url).endsWith('/quick_desktop')){
+        window.switchRequests.push(JSON.parse(options.body).request.action);
+        return reply('模拟切换已完成');
+      }
       if (!String(url).endsWith('/run_fingerprint_test')) return fetch(url, options);
       const number = window.fingerprintRequests.push(JSON.parse(options.body));
       const delayed = window.holdFingerprint;
@@ -741,6 +791,58 @@ if (mode === 'fingerprint') {
   // Atlas starts with a manual Free plan. Batch defaults use its detected
   // Pro plan only after the asynchronous fixture refresh has completed.
   await page.locator('tr[data-row]').filter({hasText:'atlas@example.com'}).locator('.pill.plan-pro200').waitFor();
+  const saved=(await snapshot()).accounts.find(row=>row.number==='GPT-005');
+  assert.equal(await page.getByLabel('分组方式',{exact:true}).inputValue(),'plan');
+  assert(!saved.linkProfile && saved.desktopSaved);
+  const calendar=button('刷新订阅 GPT-005');
+  const tones=['warning','warning','critical','expired','healthy'];
+  for(const [i,tone] of tones.entries()){
+    const chip=button('刷新订阅 GPT-00'+(i+1));
+    assert.equal(await chip.getAttribute('data-tone'),tone);
+    assert.equal(await chip.getAttribute('aria-disabled'),String(i!==4));
+  }
+  assert.equal(await calendar.innerText(),'8 天');
+  for (const [index, label] of ['7 天','2 天','1 天','-2 天'].entries()) {
+    const chip=button('刷新订阅 GPT-00'+(index+1));
+    assert.equal(await chip.innerText(),label);
+    assert.match(await chip.getAttribute('title'),/预计到期/);
+  }
+  await calendar.scrollIntoViewIfNeeded();
+  await page.screenshot({path:join(output,'subscription-shortcuts.png'),animations:'disabled'});
+  await calendar.click();
+  await page.waitForFunction(()=>!!window.releaseSubscription);
+  assert.equal(await calendar.getAttribute('aria-busy'),'true');
+  assert.equal(await button('刷新订阅 GPT-001').getAttribute('aria-busy'),'false');
+  assert.equal(await page.locator('dialog[open]').count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.subscriptionRequests.map(r=>r.id)),[saved.id]);
+  await page.evaluate(()=>window.releaseSubscription());
+  await page.locator('.quick-subscription[data-tone=expired][aria-label="刷新订阅 GPT-005"]').waitFor();
+  assert.equal(await calendar.innerText(),'-1 天');
+  assert.match(await calendar.getAttribute('title'),/已逾期 1 天/);
+  assert.deepEqual(await page.evaluate(()=>window.fingerprintRequests),[]);
+  const peerCalendar=button('刷新订阅 GPT-004');
+  assert.equal(await peerCalendar.innerText(),'10 天');
+  assert.equal(await peerCalendar.getAttribute('aria-disabled'),'true');
+  assert.match(await peerCalendar.getAttribute('title'),/订阅到期.*团队同步自 工作电脑.*上次刷新/);
+  console.log('PASS: subscription day boundaries, paired-device expiry and isolated desktop-only calendar refresh');
+  await button('查看 GPT-005 详情').click();
+  const detail=page.getByRole('dialog',{name:'账号详情'});
+  assert(await detail.getByRole('button',{name:'发送指纹测试'}).isEnabled());
+  await detail.getByText(/订阅有效至 .*订阅明细/).waitFor();
+  assert.equal(await detail.getByText(/重启默认客户端/).count(),0);
+  const switchDialog=page.getByRole('dialog',{name:'确认切换 Codex 账号'});
+  await button('一键切换').click();
+  await switchDialog.getByText(/重启默认客户端/).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.switchRequests),[]);
+  await switchDialog.screenshot({path:join(output,'confirm-switch.png'),animations:'disabled'});
+  await switchDialog.getByRole('button',{name:'取消',exact:true}).click();
+  assert.deepEqual(await page.evaluate(()=>window.switchRequests),[]);
+  await button('一键切换').click();
+  await switchDialog.getByRole('button',{name:'确认切换',exact:true}).click();
+  await detail.waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.switchRequests),['switch']);
+  await page.keyboard.press('Escape');
+  console.log('PASS: desktop-only fingerprint enabled, subscription source shown and restart requires confirmation');
   for (const number of ['GPT-001','GPT-002']) {
     await page.getByRole('checkbox',{name:'选择 '+number,exact:true}).check();
   }
@@ -1024,23 +1126,33 @@ if (mode === 'team') {
   await page.screenshot({path:join(output,'personal-refresh.png'),animations:'disabled'});
   const initialSize=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
   const grouping=page.getByLabel('分组方式',{exact:true});
-  assert.equal(await grouping.inputValue(),'owner');
-  assert.deepEqual(await grouping.locator('option').allTextContents(),['归属 → 套餐','按套餐分组','按编号排序']);
+  assert.equal(await grouping.inputValue(),'plan');
+  assert.deepEqual(await grouping.locator('option').allTextContents(),['按套餐分组','按编号排序']);
   const listRows=page.locator('tr[data-row]');
   assert.equal(await listRows.count(),localRows.length);
-  const owner=page.locator('tbody[data-owner-group="personal"]');
-  const ownerToggle=owner.locator('.account-owner-toggle');
-  assert.equal(await owner.locator('tr[data-row]').count(),localRows.length);
-  assert(await owner.locator('.account-subplan-heading').count()>1);
-  await ownerToggle.click();
-  assert.equal(await ownerToggle.getAttribute('aria-expanded'),'false');
-  assert.equal(await listRows.count(),0);
-  await ownerToggle.click();
-  assert.equal(await listRows.count(),localRows.length);
+  assert(await page.locator('.account-plan-heading').count()>1);
   await grouping.selectOption('number');
   assert.equal(await page.locator('.account-plan-heading').count(),0);
   assert.equal(await listRows.count(),localRows.length);
   await grouping.selectOption('plan');
+  const shortcutsFit=()=>listRows.evaluateAll(rows=>{
+    const icons=rows[0].closest('.table-scroller').dataset.cards==='true' && innerWidth>1150;
+    const centers=row=>['.quick-fp','.quick-subscription'].map(selector=>{
+      const rect=row.querySelector(selector).getBoundingClientRect();
+      return rect.left+rect.width/2;
+    });
+    const expected=centers(rows[0]);
+    const [width,height]=icons?[66,27]:[48,25];
+    const sameSize=rect=>Math.abs(rect.width-width)<1 && Math.abs(rect.height-height)<1;
+    return rows.every(row=>{
+      const box=selector=>row.querySelector(selector).getBoundingClientRect();
+      const fp=box('.quick-fp'), calendar=box('.quick-subscription');
+      return [fp,box('.fingerprint-indicator'),calendar].every(sameSize)
+        && fp.right<calendar.left && calendar.left-fp.right<=11 && calendar.right<=box('.quota-column').left+1
+        && centers(row).every((x,i)=>Math.abs(x-expected[i])<1)
+        && ['.quick-fp svg','.quick-subscription svg'].every(selector=>(box(selector).width>0)===icons);
+    });
+  });
   for(const width of [1920,1280,960,840]){
     await page.setViewportSize({width,height:880});
     await page.evaluate(()=>document.querySelector('.page-header').closest('.workspace')?.scrollTo(0,0));
@@ -1060,6 +1172,7 @@ if (mode === 'team') {
     assert.deepEqual(await bounds(),cards,'table frame at '+width);
     const heights=async()=>listRows.evaluateAll(rows=>rows.map(r=>r.getBoundingClientRect().height));
     const tableHeights=await heights();
+    assert(await shortcutsFit(),'table shortcut sizes, alignment or icons at '+width);
     console.log('table heights',width,Math.min(...tableHeights),Math.max(...tableHeights));
     if(width===1280||width===840) await page.screenshot({path:join(output,'account-table-'+width+'.png'),animations:'disabled'});
     await button('卡片视图').click();
@@ -1074,6 +1187,7 @@ if (mode === 'team') {
         meterEnd:right(row)-right(row.querySelector('.quota-meter'))};
     });
     const cardHeights=await heights();
+    assert(await shortcutsFit(),'card shortcut sizes, alignment or icons at '+width);
     console.log('Account cards',width,JSON.stringify(layout),Math.min(...cardHeights),Math.max(...cardHeights));
     assert(Math.max(...cardHeights)-Math.min(...cardHeights)<1,'consistent card heights');
     assert(Math.max(...tableHeights)-Math.min(...tableHeights)<1,'consistent table heights');
@@ -1170,14 +1284,36 @@ if (mode === 'team') {
   const atlasDetail = page.getByRole('dialog',{name:'账号详情'});
   await atlasDetail.getByText('atlas@example.com',{exact:true}).first().waitFor();
   assert.equal(await atlasDetail.getByText(/小周近期选择/).count(),0);
-  await atlasDetail.getByRole('button',{name:'自动切换 Codex 账号'}).click();
+  await atlasDetail.getByRole('button',{name:'管理本机授权'}).click();
   const warning = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
   assert.equal(await warning.getByText(/其他成员近期选择或登录过此账号/).count(),0);
-  assert(await warning.getByRole('button',{name:'退出并自动登录'}).isDisabled());
+  const quick = warning.getByRole('button',{name:'授权 Codex',exact:true});
+  await warning.getByText('首次需授权',{exact:true}).waitFor();
+  await warning.screenshot({path:join(output,'desktop-authorization.png'),animations:'disabled'});
+  assert(await quick.isEnabled());
   assert(await warning.getByRole('button',{name:'取消',exact:true}).evaluate(b=>document.activeElement===b));
+  await warning.getByText('高级选项',{exact:true}).click();
+  assert(await warning.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   await warning.getByRole('checkbox',{name:/我已确认/}).check();
   assert(await warning.getByRole('button',{name:'退出并自动登录'}).isEnabled());
-  await warning.getByRole('button',{name:'取消'}).click();
+  assert(await quick.isEnabled());
+  await warning.getByRole('button',{name:'取消',exact:true}).click();
+  await atlasDetail.getByRole('button',{name:'授权 Codex',exact:true}).click();
+  const staging=join(data,'desktop-local');
+  const hasStagedLogin=async()=>{
+    for (const name of await readdir(staging).catch(()=>[])) {
+      if(name.startsWith('login-') && (await readdir(join(staging,name)).catch(()=>[])).includes('request-received.txt')) return true;
+    }
+    return false;
+  };
+  for(let i=0;i<100 && !await hasStagedLogin();i++) await page.waitForTimeout(75);
+  assert(await hasStagedLogin(),await warning.innerText());
+  await warning.getByRole('button',{name:'取消操作'}).click();
+  await warning.getByText(/已取消，本次没有替换/).waitFor();
+  assert.equal(await hasStagedLogin(),false);
+  assert(!(await readdir(staging)).some(name=>name.endsWith('.dpapi')));
+  console.log('PASS: cancelled desktop authorization removes staging and preserves the default desktop');
+  await warning.getByRole('button',{name:'取消',exact:true}).click();
   // The pending mock sends no OAuth URL and opens no browser. Cancellation
   // must not change either the original binding or the team marker.
   const snapshotBinding = () => page.evaluate(async () => {
@@ -1186,6 +1322,7 @@ if (mode === 'team') {
   });
   const originalBinding = await snapshotBinding();
   assert(originalBinding);
+  await atlasDetail.locator('.cli-options summary').click();
   await atlasDetail.getByRole('button',{name:'重新连接',exact:true}).click();
   const cancelLogin = atlasDetail.getByRole('button',{name:'取消登录',exact:true});
   await cancelLogin.waitFor();
@@ -1405,6 +1542,7 @@ if (mode === 'desktop') {
   await page.keyboard.press('Space');
   await button('快捷切换账号').click();
   const confirmation = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
+  await confirmation.getByText('高级选项',{exact:true}).click();
   assert(await confirmation.getByRole('button',{name:'退出并自动登录'}).isDisabled());
   assert.equal(await confirmation.locator('.confirm-email').textContent(),'atlas@example.com');
   await confirmation.getByRole('button',{name:'取消',exact:true}).click();
@@ -1428,6 +1566,11 @@ if (mode === 'update') {
   await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
   await panel.getByText('已通过 GitHub CLI 检查发布版本。',{exact:true}).waitFor();
   assert.equal(await panel.locator('code').count(),0);
+  const beta = panel.getByRole('switch',{name:'接收 Beta 版本更新'});
+  const defaultBeta = (await panel.getByText(/^当前版本 v/).innerText()).includes('-beta.');
+  assert.equal(await beta.isChecked(), defaultBeta);
+  assert.equal(await page.evaluate(() => window.lastCheckBeta), defaultBeta);
+  if (defaultBeta) await beta.uncheck();
   await page.evaluate(() => { window.fixtureCheckFails = true; });
   await panel.getByRole('button',{name:'检查更新'}).click();
   await panel.getByRole('status').filter({hasText:'未能确认最新版本'}).waitFor();
@@ -1466,6 +1609,37 @@ if (mode === 'update') {
   await panel.getByRole('alert').filter({hasText:'模拟下载中断'}).waitFor();
   assert.equal(await page.getByRole('dialog',{name:'应用更新'}).count(),0);
   await screenshot('app-update-preview.png');
+  assert.deepEqual(await page.evaluate(()=>window.installArgs), {version:'9.9.9',includeBeta:false});
+  await page.evaluate(()=>{window.offerBeta = true;});
+  await beta.check();
+  assert.equal(await panel.getByText('发现新版本 v9.9.9',{exact:true}).count(),0);
+  const betaReminder = page.getByRole('dialog',{name:'发现新版本 v9.10.0-beta.3'});
+  await betaReminder.getByRole('button',{name:'查看更新'}).click();
+  await panel.getByText('发现新版本 v9.10.0-beta.3',{exact:true}).waitFor();
+  await button('打开 GitHub 发布页').click();
+  assert.deepEqual(await page.evaluate(()=>window.releasePageArgs), {version:'9.10.0-beta.3',includeBeta:true});
+  await button('更新并重启').click();
+  await panel.getByRole('alert').filter({hasText:'模拟下载中断'}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.installArgs), {version:'9.10.0-beta.3',includeBeta:true});
+  await button('锁定账号库').click();
+  await heading('解锁账号库').waitFor();
+  await page.reload();
+  await page.getByLabel('主密码',{exact:true}).fill(master);
+  await button('解锁').click();
+  await button('设置').click();
+  await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
+  assert(await beta.isChecked());
+  assert.equal(await page.evaluate(()=>window.lastCheckBeta),true);
+  await screenshot('settings-beta.png');
+  await page.evaluate(()=>{window.offerBeta = true;});
+  await button('检查更新').click();
+  await panel.getByText('发现新版本 v9.10.0-beta.3',{exact:true}).waitFor();
+  await beta.uncheck();
+  assert.equal(await panel.getByRole('button',{name:'更新并重启'}).count(),0);
+  await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
+  assert.equal(await page.evaluate(()=>window.lastCheckBeta),false);
+  assert.equal(await betaReminder.count(),0);
+  console.log('PASS: beta opt-in, saved preference after reload, manual/automatic checks, release page, install and opt-out');
   console.log('PASS: window maximize and restore, dismissible update reminder, download progress, and retry after failure');
   await browser.close();
   process.exit(0);
@@ -2459,11 +2633,15 @@ for (const target of skipClipboard ? [] : ['邮箱','密码','2FA 验证码']) {
 }
 const credentialSection = dialog.locator('.detail-section').filter({has:page.getByRole('heading',{name:'登录凭据',exact:true})});
 const connectionSection = dialog.locator('.detail-section').filter({has:page.getByRole('heading',{name:'Codex 连接',exact:true})});
+await connectionSection.locator('.cli-options summary').click();
 assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isEnabled());
-await credentialSection.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).click();
+await credentialSection.getByRole('button',{name:'管理本机授权',exact:true}).click();
 const switchConfirm = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
 await switchConfirm.getByText('atlas@example.com',{exact:true}).waitFor();
 await switchConfirm.getByText(/无痕窗口/).waitFor();
+await switchConfirm.getByText('高级选项',{exact:true}).click();
+await switchConfirm.getByText('独立实例',{exact:true}).waitFor();
+assert(await switchConfirm.getByRole('button',{name:'授权 Codex'}).isEnabled());
 assert(await switchConfirm.getByRole('button',{name:'退出并自动登录',exact:true}).isDisabled());
 await switchConfirm.getByRole('checkbox',{name:/我已确认/}).check();
 assert(await switchConfirm.getByRole('button',{name:'退出并自动登录',exact:true}).isEnabled());
@@ -2480,7 +2658,9 @@ for (const id of ['GPT-002','GPT-003','GPT-005']) {
   await button('查看 '+id+' 详情').click();
   await dialog.waitFor();
   assert.equal(await reset.count(),0);
-  assert(await dialog.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).isDisabled());
+  await connectionSection.locator('.cli-options summary').click();
+  // Passwordless accounts can complete browser authorization. Unavailable accounts stay blocked.
+  assert.equal(await credentialSection.getByRole('button',{name:'授权 Codex',exact:true}).isDisabled(),id==='GPT-005');
   assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isDisabled());
   await button('关闭').click();
 }
@@ -2499,8 +2679,9 @@ await freezeMode.selectOption('timed');
 await button('5 小时').click();
 await button('确认冻结').click();
 await dialog.getByText('冻结中',{exact:true}).waitFor();
+await connectionSection.locator('.cli-options summary').click();
 await connectionSection.getByRole('button',{name:'连接 Codex',exact:true}).waitFor();
-assert(await dialog.getByRole('button',{name:'自动切换 Codex 账号',exact:true}).isDisabled());
+assert(await credentialSection.getByRole('button',{name:/^(授权 Codex|打开 Codex|一键切换)$/}).isDisabled());
 assert.equal((await avatarTexture(dialog)).shape,atlasTexture.shape);
 assert(await connectionSection.getByRole('button',{name:'自动连接 Codex CLI',exact:true}).isDisabled());
 assert(await connectionSection.getByRole('button',{name:'连接 Codex',exact:true}).isDisabled());
@@ -2550,6 +2731,7 @@ assert.equal(await unavailableAtlas.getByRole('progressbar').count(),0);
 await button('查看 GPT-001 详情').click();
 await button('解除冻结').click();
 assert.equal(await reset.count(),0);
+await connectionSection.locator('.cli-options summary').click();
 // The verified CLI plan survives disconnect, even before desktop verification.
 await dialog.locator('.avatar.plan-pro200').waitFor();
 assert.equal((await atlasState()).plan,'pro200');
@@ -2608,7 +2790,7 @@ await purchase.fill('2028-02-01');
 await page.getByText('到期日 2028-03-02',{exact:true}).waitFor();
 await button('保存账号').click();
 await dialog.getByText('2028-02-01',{exact:true}).waitFor();
-await dialog.getByText('2028-03-02',{exact:true}).waitFor();
+await dialog.getByText('2028-03-02 （估算）',{exact:true}).waitFor();
 const nativePill = page.locator('tbody tr').filter({hasText:'atlas@example.com'}).getByText('原生',{exact:true});
 await nativePill.waitFor();
 assert(await nativePill.evaluate(el => el.classList.contains('tone-blue')));
@@ -2627,6 +2809,11 @@ const saveRefreshMode = async minutes => {
   await page.waitForFunction(async expected =>
     (await window.__TAURI_INTERNALS__.invoke('snapshot')).settings.autoRefreshMinutes === expected, minutes);
 };
+await refreshMode.selectOption('10');
+await page.getByRole('combobox',{name:'登录浏览器'}).selectOption('edge');
+await button('放弃更改').click();
+assert.equal(await refreshMode.inputValue(),'5');
+assert.equal(await page.getByRole('combobox',{name:'登录浏览器'}).inputValue(),'system');
 await saveRefreshMode(10);
 await saveRefreshMode(0);
 await button('账号枢纽').click();
@@ -2659,12 +2846,12 @@ console.log('PASS: legacy smart refresh, 5/10/off options, and manual refresh wh
 const loginBrowser = page.getByRole('combobox',{name:'登录浏览器'});
 assert.equal(await loginBrowser.inputValue(), 'system');
 await loginBrowser.selectOption('brave');
-await button('保存所有设置').click();
-await button('保存所有设置').waitFor({state:'detached'});
+await button('保存设置').click();
+await button('保存设置').waitFor({state:'detached'});
 assert.equal(await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('snapshot')).settings.browser), 'brave');
 await loginBrowser.selectOption('system');
-await button('保存所有设置').click();
-await button('保存所有设置').waitFor({state:'detached'});
+await button('保存设置').click();
+await button('保存设置').waitFor({state:'detached'});
 const windowSettings = page.getByRole('region',{name:'外观与窗口'});
 const themeSelect = windowSettings.getByRole('combobox',{name:'界面主题'});
 assert.equal(await themeSelect.inputValue(),'fluent');
@@ -3067,7 +3254,7 @@ for (const [number,email] of [['GPT-006','batch-first@example.test'],['GPT-007',
   await accountRow(email).getByText('本地 '+number.replace(/^GPT-/,''),{exact:true}).waitFor();
   await button('查看 '+number+' 详情').click();
   await dialog.getByText('2028-02-29',{exact:true}).waitFor();
-  await dialog.getByText('2028-03-30',{exact:true}).waitFor();
+  await dialog.getByText('2028-03-30 （估算）',{exact:true}).waitFor();
   const editor = page.getByRole('dialog',{name:'编辑账号',exact:true});
   const pass = editor.getByLabel('密码',{exact:true});
   const seed = editor.getByLabel('验证器密钥',{exact:true});

@@ -1,8 +1,10 @@
 //! A personal book is enrolled explicitly. Neither this file nor its pairing
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
+mod announcement;
+pub(crate) mod monitor;
 use crate::account_activity::{combine, Event};
 use crate::{
-    model::{now, Account, AccountInfo},
+    model::{now, Account, AccountInfo, SubscriptionCheck, TeamSubscription},
     quota::Quota,
     AppState, Vault, LOCKED,
 };
@@ -111,6 +113,7 @@ impl Portable {
     fn materialize(&self) -> Account {
         let mut info = self.info.clone();
         let fingerprint = info.team_fingerprint.take();
+        info.team_subscription = None;
         Account {
             info,
             password: self.password.clone(),
@@ -126,15 +129,15 @@ impl Portable {
         }
     }
     fn same(&self, other: &Self) -> bool {
-        self.password == other.password
-            && self.totp == other.totp
-            && serde_json::to_value(&self.info).ok() == serde_json::to_value(&other.info).ok()
+        self.same_core(other) && self.info.team_fingerprint == other.info.team_fingerprint
     }
     fn same_core(&self, other: &Self) -> bool {
         let mut mine = self.info.clone();
         let mut theirs = other.info.clone();
-        mine.team_fingerprint = None;
-        theirs.team_fingerprint = None;
+        for info in [&mut mine, &mut theirs] {
+            info.team_fingerprint = None;
+            info.team_subscription = None;
+        }
         self.password == other.password
             && self.totp == other.totp
             && serde_json::to_value(&mine).ok() == serde_json::to_value(&theirs).ok()
@@ -208,6 +211,12 @@ struct Local {
     device_access: bool,
     #[serde(default, rename = "deviceColor")]
     device_color: bool,
+    #[serde(default, rename = "monitorLeases")]
+    monitor_leases: bool,
+    #[serde(default)]
+    announcements: bool,
+    #[serde(default)]
+    announcement: Option<announcement::Envelope>,
     #[serde(default, rename = "clearClaims")]
     clear_claims: bool,
     #[serde(default)]
@@ -265,7 +274,131 @@ impl Intent {
         })
     }
 }
+// Prefer a subscription lookup over a date from login metadata. A confirmed
+// Free result is a dated observation too, so an old paid date cannot resurrect.
+fn subscription_rank(s: &TeamSubscription) -> (bool, u64, bool, Uuid) {
+    (
+        s.check.source != "authorization",
+        s.check.checked_at,
+        s.check.source == "free",
+        s.device,
+    )
+}
+
+fn newest_subscription<'a>(
+    values: impl IntoIterator<Item = &'a TeamSubscription>,
+) -> Option<&'a TeamSubscription> {
+    let limit = now().saturating_add(30);
+    values
+        .into_iter()
+        .filter(|s| {
+            let c = &s.check;
+            c.checked_at > 0
+                && c.checked_at <= limit
+                && !s.scope.is_empty()
+                && match c.source.as_str() {
+                    "free" => c.until.is_none(),
+                    "subscription" | "entitlement" | "authorization" => {
+                        c.until.is_some_and(|t| (1..=253402300799).contains(&t))
+                    }
+                    _ => false,
+                }
+        })
+        .max_by_key(|s| subscription_rank(s))
+}
+
 impl Local {
+    fn subscription_scope(&self, email: &str, workspace: &str) -> String {
+        self.tag("subscription/", &format!("{email}\n{workspace}"))
+    }
+
+    fn subscription_sample(&self, a: &Account) -> Option<TeamSubscription> {
+        let obs = a.desktop.as_ref()?;
+        let workspace = obs.workspace_id.as_deref().filter(|v| !v.is_empty())?;
+        let at = obs.online_verified_at?;
+        if a.is_manually_unavailable()
+            || a.pending_disconnect().is_some()
+            || obs.identity_unverified
+            || !matches!(obs.state, crate::model::ConnectionState::Connected)
+            || obs.user_id.as_deref().is_none_or(str::is_empty)
+            || !obs.email.as_deref()?.eq_ignore_ascii_case(&a.info.email)
+            || a.owner.as_ref().is_some_and(|owner| {
+                Some(&owner.user_id) != obs.user_id.as_ref()
+                    || owner
+                        .workspace_id
+                        .as_deref()
+                        .is_some_and(|id| id != workspace)
+            })
+        {
+            return None;
+        }
+        let check = match &obs.subscription_check {
+            Some(check) => check.clone(),
+            None => SubscriptionCheck {
+                checked_at: at,
+                until: Some(obs.subscription_until?),
+                source: "authorization".into(),
+            },
+        };
+        Some(TeamSubscription {
+            device: self.device,
+            scope: self.subscription_scope(&a.info.email, workspace),
+            check,
+        })
+    }
+
+    fn portable(&self, a: &Account, old: Option<&Portable>) -> Portable {
+        let mut row = Portable::local(a, self.device, old);
+        let sample = self.subscription_sample(a);
+        let prior = old
+            .filter(|r| same_email(&row, r))
+            .and_then(|r| r.info.team_subscription.as_ref());
+        row.info.team_subscription =
+            newest_subscription(prior.into_iter().chain(sample.as_ref())).cloned();
+        row
+    }
+
+    // Only expose a display value, never the workspace tag or a synthetic login.
+    fn subscription_view(&self, a: &Account) -> Option<Value> {
+        let id = &a.info.id;
+        if !self.shared(id)
+            || self.held.contains(id)
+            || self.parked.is_some()
+            || a.pending_disconnect().is_some()
+            || a.is_manually_unavailable()
+        {
+            return None;
+        }
+        let row = self.base.get(id)?;
+        if !row.info.email.eq_ignore_ascii_case(&a.info.email) {
+            return None;
+        }
+        let shared = newest_subscription(&row.info.team_subscription)?;
+        let matches =
+            |workspace: &str| self.subscription_scope(&a.info.email, workspace) == shared.scope;
+        if a.owner
+            .as_ref()
+            .and_then(|o| o.workspace_id.as_deref())
+            .is_some_and(|w| !matches(w))
+            || a.desktop
+                .iter()
+                .chain(a.link.iter().map(|l| &l.observation))
+                .any(|obs| {
+                    obs.identity_unverified
+                        || matches!(obs.state, crate::model::ConnectionState::IdentityMismatch)
+                        || obs.workspace_id.as_deref().is_some_and(|w| !matches(w))
+                })
+        {
+            return None;
+        }
+        if let Some(local) = self.subscription_sample(a) {
+            if subscription_rank(&local) >= subscription_rank(shared) {
+                return None;
+            }
+        }
+        Some(json!({"device":shared.device,"check":shared.check}))
+    }
+
     fn shared(&self, id: &Uuid) -> bool {
         self.base.contains_key(id) && !self.private_collisions.contains(id)
     }
@@ -436,7 +569,7 @@ impl Local {
     fn view(&self) -> Value {
         if self.parked.is_some() {
             let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"primary":false,"suspended":true,"color":d.color})).collect();
-            return json!({"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"idleManager":self.idle_manager,"accounts":{}});
+            return json!({"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"idleManager":self.idle_manager,"accounts":{}});
         }
         let devices: Vec<_> = self
             .devices
@@ -468,7 +601,8 @@ impl Local {
                 "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
-        json!({"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"clearClaims":self.clear_claims,
+        json!({"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
+        "announcements": self.announcements, "announcement":self.announcement.as_ref().and_then(|a| a.view(self)),
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
     fn validate_identity(&self, res: &Response) -> Result<()> {
@@ -491,6 +625,9 @@ impl Local {
         self.device_roles_v2 = res.device_roles_v2;
         self.device_access = res.device_access;
         self.device_color = res.device_color;
+        self.monitor_leases = res.monitor_leases;
+        self.announcements = res.announcements;
+        self.announcement = res.announcement.clone();
         self.clear_claims = res.clear_claims;
         self.protocol = res.protocol;
         self.device_pass = res.device_pass;
@@ -683,6 +820,16 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
     if !entry.is_null() && entry["canManage"] != true {
         out["numberLocked"] = json!(true);
     }
+    let check = &entry["subscription"]["check"];
+    if check.is_object() {
+        let source = &check["source"];
+        out["subscriptionUntil"] = check["until"].clone();
+        if source != "authorization" {
+            out["subscriptionCheckedAt"] = check["checkedAt"].clone();
+            out["subscriptionSource"] = source.clone();
+        }
+        out["subscriptionDevice"] = label(&entry["subscription"]["device"]);
+    }
     let r = &entry["reading"];
     if r.is_null() {
         return;
@@ -723,6 +870,11 @@ pub fn summary(v: &Vault, p: &Path) -> Value {
             let mut view = s.view();
             if s.parked.is_some() {
                 return view;
+            }
+            for account in &v.book.accounts {
+                if let Some(subscription) = s.subscription_view(account) {
+                    view["accounts"][account.info.id.to_string()]["subscription"] = subscription;
+                }
             }
             for (id, r) in &s.base {
                 if s.held.contains(id) {
@@ -836,10 +988,17 @@ struct Response {
     device_access: bool,
     #[serde(default, rename = "deviceColor")]
     device_color: bool,
+    #[serde(default, rename = "monitorLeases")]
+    monitor_leases: bool,
+    #[serde(default)]
+    announcements: bool,
+    #[serde(default)]
+    announcement: Option<announcement::Envelope>,
     #[serde(default, rename = "clearClaims")]
     clear_claims: bool,
     #[serde(default, rename = "idleManager")]
     idle_manager: bool,
+    leases: Option<BTreeMap<String, monitor::Lease>>,
     registry: Option<Registry>,
     claims: Value,
     book: Uuid,
@@ -992,12 +1151,7 @@ fn rows(s: &Local, accounts: &[Account], selected: &BTreeMap<Uuid, String>) -> R
     accounts
         .iter()
         .filter(|a| s.shared(&a.info.id) || selected.contains_key(&a.info.id))
-        .map(|a| {
-            (
-                a.info.id,
-                Portable::local(a, s.device, s.base.get(&a.info.id)),
-            )
-        })
+        .map(|a| (a.info.id, s.portable(a, s.base.get(&a.info.id))))
         .collect()
 }
 fn digest<T: Serialize>(rows: &T) -> Result<[u8; 32]> {
@@ -1091,6 +1245,13 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
             row.info.unavailable_since = other.info.unavailable_since;
             row.info.review_confirmed = false;
         }
+        row.info.team_subscription = newest_subscription(
+            [mine, other]
+                .into_iter()
+                .filter(|r| same_email(&row, r))
+                .filter_map(|r| r.info.team_subscription.as_ref()),
+        )
+        .cloned();
         row.origin = other.origin;
         row.activity = other.activity.clone();
         row.events = other.events.clone();
@@ -1238,7 +1399,7 @@ fn resolve_rows(
         return Err("当前设备无权移交该账号，或有认领待处理。".into());
     }
     let mut selected = if let Some(a) = candidate.filter(|a| a.info.id == action.source) {
-        Portable::local(a, s.device, None)
+        s.portable(a, None)
     } else if ids.contains(&action.source) {
         remote[&action.source].clone()
     } else {
@@ -1255,6 +1416,14 @@ fn resolve_rows(
         if r.reading.as_ref().map(|r| r.at) > selected.reading.as_ref().map(|r| r.at) {
             selected.reading = r.reading;
         }
+        selected.info.team_subscription = newest_subscription(
+            selected
+                .info
+                .team_subscription
+                .iter()
+                .chain(&r.info.team_subscription),
+        )
+        .cloned();
         combine(&mut selected.events, r.events, 64);
         for (dev, t) in r.activity {
             let v = selected.activity.entry(dev).or_default();
@@ -1349,7 +1518,7 @@ fn fold_local(
             }
             original
                 .entry(use_id)
-                .or_insert_with(|| Portable::local(active, s.device, None));
+                .or_insert_with(|| s.portable(active, None));
         }
         if local.is_some() {
             s.intents.remove(&group);
@@ -1416,6 +1585,7 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             let incoming_fingerprint = r.info.team_fingerprint.clone();
             let mut info = r.info.clone();
             info.team_fingerprint = None;
+            info.team_subscription = None;
             a.info = info;
             if same {
                 a.info.tracked_quota = tracked;
@@ -1506,6 +1676,26 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
     }
     store(v, &state.path, s)
 }
+pub(crate) fn guard_desktop(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
+    if let Some(s) = load(v, path)? {
+        if s.shared(&id)
+            && (s.parked.is_some()
+                || s.held.contains(&id)
+                || s.leaving
+                || s.leave_requested
+                || s.end().is_some_and(|end| end <= crate::model::now())
+                || s.expires.is_some_and(|end| end <= crate::model::now())
+                || !s.base[&id]
+                    .info
+                    .email
+                    .eq_ignore_ascii_case(&crate::get_account(&v.book.accounts, id)?.info.email))
+        {
+            return Err("团队授权已变化，请同步设备并核对邮箱后再切换。".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
     let Some(s) = load(v, path)? else {
         return Ok(());
@@ -1852,6 +2042,8 @@ fn compact_numbers(s: &Local) -> Result<Vec<(Uuid, String, String)>> {
         .collect()
 }
 
+pub(crate) use announcement::publish as publish_announcement;
+
 pub(crate) async fn compact_team_numbers(
     state: &AppState,
     apply: bool,
@@ -1947,8 +2139,15 @@ async fn sync_inner(
             )?);
         }
     }
+    let started = std::time::Instant::now();
+    if s.monitor_leases {
+        pull["monitor"] = monitor::offer(state, g, s)?;
+    }
     let mut res = request(&s.server, &s.token, pull).await?;
     s.update(&res)?;
+    if let Some(leases) = &res.leases {
+        monitor::accept(state, g, s, leases, started)?;
+    }
     if compact && res.version != s.version {
         return Err("团队账号已变化，请在客户端同步后重新预览编号。".into());
     }
@@ -2630,6 +2829,9 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 parked: None,
                 device_access: res.device_access,
                 device_color: res.device_color,
+                monitor_leases: res.monitor_leases,
+                announcements: res.announcements,
+                announcement: res.announcement,
                 clear_claims: res.clear_claims,
                 idle_manager: res.idle_manager,
                 wire: BTreeMap::new(),
@@ -2728,6 +2930,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         let updated = crate::get_account_mut(&mut book.accounts, account)?;
                         // Keep the verified owner and local UUID as historical anchors only.
                         updated.info = incoming.info.clone();
+                        updated.info.team_subscription = None;
                         updated.password = incoming.password.clone();
                         updated.totp = incoming.totp.clone();
                         updated.desktop = None;
@@ -3422,6 +3625,125 @@ mod tests {
         assert!(decoded.login.is_some() && decoded.usage.as_ref() == Some(&usage));
     }
 
+    fn subscription_account() -> Account {
+        let mut a = crate::import::plan("sub@example.com----example----", &[], &Default::default())
+            .unwrap()
+            .0
+            .remove(0);
+        let mut obs = crate::codex::initial_observation(&crate::codex::Identity {
+            email: a.info.email.clone(),
+            user_id: Some("private-user".into()),
+            workspace_id: Some("private-workspace".into()),
+            plan: Some("plus".into()),
+        });
+        obs.online_verified_at = Some(100);
+        obs.subscription_check = Some(SubscriptionCheck {
+            source: "entitlement".into(),
+            until: Some(1900000000),
+            checked_at: 100,
+        });
+        a.record_desktop(obs);
+        a
+    }
+
+    #[test]
+    fn subscription_is_visible_on_paired_device_without_local_access() {
+        let sender = test_local();
+        let a = subscription_account();
+        let id = a.info.id;
+        let mut peer = test_local();
+        peer.key = sender.key.clone();
+        let published = rows(&sender, &[a], &BTreeMap::from([(id, String::new())]));
+        let wire = serde_json::to_string(&published).unwrap();
+        assert!(!wire.contains("private-user") && !wire.contains("private-workspace"));
+        let sealed = seal(&sender.key, "book/fixture", wire.as_bytes()).unwrap();
+        peer.base =
+            serde_json::from_slice(&open(&peer.key, "book/fixture", &sealed).unwrap()).unwrap();
+        let mut recipient = peer.base[&id].materialize();
+        assert!(recipient.info.team_subscription.is_none());
+        assert!(recipient.desktop.is_none() && recipient.link.is_none());
+        let shared = peer.subscription_view(&recipient).unwrap();
+        let devices = json!({"device":peer.device, "devices":[{"id":sender.device,"name":"Office"}],
+            "accounts":{(id.to_string()):{"subscription":shared}}});
+        let mut view = json!(recipient.view());
+        annotate(&devices, &recipient, &mut view);
+        assert_eq!(view["subscriptionUntil"], 1900000000);
+        assert_eq!(view["subscriptionCheckedAt"], 100);
+        assert_eq!(view["subscriptionSource"], "entitlement");
+        assert_eq!(view["subscriptionDevice"], "Office");
+        assert!(view["observed"].is_null());
+        assert!(peer.publish_login(&recipient).is_none());
+        let next = rows(&peer, &[recipient.clone()], &BTreeMap::new());
+        assert_eq!(digest(&peer.base).unwrap(), digest(&next).unwrap());
+        peer.held.insert(id);
+        assert!(peer.subscription_view(&recipient).is_none());
+        peer.held.clear();
+        recipient.info.email = "changed@example.com".into();
+        assert!(peer.subscription_view(&recipient).is_none());
+        assert!(peer
+            .portable(&recipient, peer.base.get(&id))
+            .info
+            .team_subscription
+            .is_none());
+    }
+
+    #[test]
+    fn subscription_updates_merge_independently_of_profile_edits_and_login() {
+        let mut space = test_local();
+        let mut a = subscription_account();
+        let id = a.info.id;
+        let published = space.portable(&a, None);
+        let mut legacy = published.clone();
+        legacy.info.team_subscription = None;
+        let old_wire = serde_json::to_string(&legacy).unwrap();
+        assert!(!old_wire.contains("teamSubscription"));
+        space
+            .base
+            .insert(id, serde_json::from_str(&old_wire).unwrap());
+        assert!(published.same(&legacy));
+        let mut remote = Rows::from([(id, published)]);
+        let peer = remote.get_mut(&id).unwrap();
+        peer.info.notes = "peer edit".into();
+        peer.info.team_subscription.as_mut().unwrap().check = SubscriptionCheck {
+            checked_at: 200,
+            source: "free".into(),
+            until: None,
+        };
+        let local = rows(&space, &[a.clone()], &BTreeMap::new());
+        let merged = merge(&space, &local, &remote, &HashSet::new()).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[&id].info.notes, "peer edit");
+        space.base = merged;
+        let view = space.subscription_view(&a).unwrap();
+        assert_eq!(view["check"]["source"], "free");
+        assert!(view["check"]["until"].is_null());
+        let obs = a.desktop.as_mut().unwrap();
+        obs.subscription_check.as_mut().unwrap().checked_at = 300;
+        assert!(space.subscription_view(&a).is_none());
+        let local = rows(&space, &[a.clone()], &BTreeMap::new());
+        assert_eq!(
+            merge(&space, &local, &remote, &HashSet::new()).unwrap()[&id]
+                .info
+                .team_subscription
+                .as_ref()
+                .unwrap()
+                .check
+                .checked_at,
+            300
+        );
+        let obs = a.desktop.as_mut().unwrap();
+        obs.subscription_check = None;
+        obs.subscription_until = Some(1900000000);
+        assert_eq!(
+            space.subscription_sample(&a).unwrap().check.source,
+            "authorization"
+        );
+        a.desktop.as_mut().unwrap().workspace_id = Some("another".into());
+        assert!(space.subscription_view(&a).is_none());
+        a.desktop.as_mut().unwrap().identity_unverified = true;
+        assert!(space.subscription_sample(&a).is_none());
+    }
+
     #[test]
     fn fingerprint_round_trips_in_team_wire_and_keeps_newest_copy() {
         let mut accounts = crate::import::plan(
@@ -3716,6 +4038,9 @@ mod tests {
             parked: None,
             device_access: true,
             device_color: false,
+            monitor_leases: false,
+            announcements: false,
+            announcement: None,
             clear_claims: false,
             idle_manager: false,
             wire: BTreeMap::new(),

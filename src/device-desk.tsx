@@ -1,6 +1,6 @@
 import {invoke} from '@tauri-apps/api/core';
 import {useEffect,useRef,useState} from 'react';
-import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox} from 'lucide-react';
+import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox,Megaphone} from 'lucide-react';
 import {plans,formatDate,type SpaceEvent,type Account,type Machine,type DeviceState,type Unlocked} from './domain';
 import {Button,Modal} from './ui';
 import {MemberPass} from './member-pass';
@@ -24,6 +24,8 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const generation=book?.vaultGeneration,enabled=book?.devices?.enabled;
   const [error,setError]=useState('');
   const [busy,setBusy]=useState(false);
+  const [announcementId,setAnnouncementId]=useState<string>();
+  const dismissed=useRef<string|undefined>(undefined);
   const active=useRef(false);
   const epoch=useRef(generation);
   epoch.current=generation;
@@ -37,6 +39,13 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       if(epoch.current!==generation)return;
       setError('');
       await refresh();
+      if(epoch.current!==generation)return;
+      if(reply?.announcement && !reply.suspended){
+        const id=reply.announcement.id;
+        let seen=dismissed.current===id;
+        try { seen ||= localStorage.getItem(announcementKey(reply.device))===id; } catch {}
+        if(!seen)setAnnouncementId(id);
+      }
       const previous=book?.devices;
       const linked=action.op==='resolve' && previous?.accounts[action.decision.account]?.candidate &&
         action.decision.manager!==previous.device;
@@ -53,7 +62,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       setBusy(false);
     }
   }
-  useEffect(()=>{setError('');},[generation]);
+  useEffect(()=>{setError('');setAnnouncementId(undefined);},[generation]);
   useEffect(()=>{
     if(!enabled)return;
     const pull=()=>{if(navigator.onLine)void run({op:'sync'});};
@@ -70,13 +79,52 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
     },1000);
     return ()=>clearInterval(tick);
   },[generation,enabled,deadline]);
-  return {busy,error,run};
+  const space=book?.devices;
+  const announcement=space?.enabled && !space.suspended ? space.announcement : null;
+  function closeAnnouncement(){
+    if(announcement && space){
+      dismissed.current=announcement.id;
+      try { localStorage.setItem(announcementKey(space.device),announcement.id); } catch {}
+    }
+    setAnnouncementId(undefined);
+  }
+  return {busy,error,run,showAnnouncement:()=>setAnnouncementId(announcement?.id),closeAnnouncement,
+    announcement:announcement?.id===announcementId ? announcement : null};
+}
+
+const announcementKey=(device:string)=>'account-desk.announcement.seen.'+device;
+
+export function TeamAnnouncement({sync,space}:{sync:Sync;space:DeviceState}){
+  const message=sync.announcement;
+  const [blocked,setBlocked]=useState(true);
+  // Don't interrupt another dialog. Check after React has mounted all dialogs for this frame.
+  useEffect(()=>{
+    const check=()=>setBlocked(!!document.querySelector('dialog[open]:not(.team-announcement)'));
+    check();
+    document.addEventListener('close',check,true);
+    return ()=>document.removeEventListener('close',check,true);
+  },[]);
+  if(!message || blocked)return null;
+  const publisher=space.devices.find(item=>item.id===message.publisher);
+  return <Modal title="团队公告" variant="team-announcement" close={sync.closeAnnouncement}>
+    <div className="modal-body">
+      <div className="announcement-byline"><Megaphone size={17}/>
+        <strong>{publisher?.name || '团队管理员'}</strong>
+        <time>{formatDate(message.at,true)}</time>
+      </div>
+      <p className="announcement-text">{message.text}</p>
+    </div>
+    <div className="modal-footer">
+      <small>可在「同步管理」中再次查看</small>
+      <Button kind="primary" onClick={sync.closeAnnouncement}>知道了</Button>
+    </div>
+  </Modal>;
 }
 
 function Scope(){
   return <aside className="device-box device-scope">
     <h2><ShieldCheck size={20}/>同步范围</h2>
-    <div><LockKeyhole/><section><h3>端到端加密</h3><p>同步团队账号资料、手动保存的密码、二次验证密钥和每台设备最近一次已归属请求的时间。工牌同步设备累计绩效和近七天用量汇总。本机 Codex 核验后，团队账号的套餐、额度和状态会同步到已配对设备。</p></section></div>
+    <div><LockKeyhole/><section><h3>端到端加密</h3><p>同步团队账号资料、手动保存的密码、二次验证密钥和每台设备最近一次已归属请求的时间。工牌同步设备累计绩效和近七天用量汇总。本机 Codex 核验后，团队账号的套餐、订阅到期日、额度和状态会同步到已配对设备。</p></section></div>
     <div><Laptop/><section><h3>仅保留在本机</h3><p>Codex 会话、登录缓存、CLI 绑定、消费账本与日志。换号时只在当前设备授权。</p></section></div>
     <div><Cloud/><section><h3>服务端可见</h3><p>设备名称、身份和合同、最近连接时间、同步版本、密文大小，以及账号标识、编号和邮箱的比对值、认领关系及变更时间。</p></section></div>
   </aside>
@@ -719,6 +767,9 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
     <header className="page-header k-heading"><h1>{settings?'同步管理':'成员工牌'}</h1>
       {settings&&ready&&local&&<div className="wb-identity">
         <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!error&&!!space.last} title={formatDate(space.last,true)}>{space.suspended?'访问已冻结':error?'同步异常':busy?'同步中…':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
+        {!space.suspended && <Button className="announcement-link" disabled={!space.announcement}
+          title={space.announcement?'查看最新团队公告':space.announcements?'暂无团队公告':'当前服务端暂不支持公告'}
+          onClick={sync.showAnnouncement}><Megaphone size={16}/>查看公告</Button>}
         <Button aria-label="立即同步" title="立即同步" disabled={busy} onClick={()=>void run({op:'sync'})}><RefreshCw size={16} className={busy?'spin':''}/></Button>
       </div>}
     </header>

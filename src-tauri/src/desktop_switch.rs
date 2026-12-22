@@ -29,6 +29,9 @@ fn switch_target<'a>(
     if account.is_manually_unavailable() {
         return Err("目标账号已停用。请先确认可用，再切换 Codex。".into());
     }
+    if account.archived_at.is_some() {
+        return Err("账号已归档，请先恢复。".into());
+    }
     if account.password.is_empty() {
         return Err("请先保存目标账号的登录密码。".into());
     }
@@ -44,6 +47,7 @@ pub enum LoginTarget<'a> {
     Desktop(&'a str),
     TeamDesktop,
     Managed(&'a str),
+    Staging(&'a str, &'a str),
 }
 
 #[tauri::command]
@@ -65,6 +69,7 @@ pub async fn switch_desktop_account(
             .info
             .email
             .clone();
+        crate::device_book::guard_desktop(inner.vault()?, &state.path, id)?;
         if tasks_confirmed != Some(true) {
             return Err("无法确认全部任务状态。请先检查 Codex 中的任务，再确认换号。".into());
         }
@@ -102,7 +107,7 @@ pub async fn fill_browser_login(
 ) -> Result<(), String> {
     let authorization_url = match target {
         LoginTarget::Desktop(_) | LoginTarget::TeamDesktop => None,
-        LoginTarget::Managed(url) => Some(url),
+        LoginTarget::Managed(url) | LoginTarget::Staging(url, _) => Some(url),
     };
     let validate = || -> Result<(), String> {
         let id = match &source {
@@ -110,8 +115,9 @@ pub async fn fill_browser_login(
             LoginSource::Local(id) => *id,
         };
         let mut inner = state.guard()?;
-        if let LoginTarget::Desktop(version) = target {
+        if let LoginTarget::Desktop(version) | LoginTarget::Staging(_, version) = target {
             switch_target(&mut inner, id, Some(generation), Some(version))?;
+            crate::device_book::guard_desktop(inner.vault()?, &state.path, id)?;
         } else {
             if inner.generation != generation {
                 return Err(crate::LOCKED.into());
@@ -270,6 +276,7 @@ pub async fn fill_browser_login(
                             tokio::time::sleep(Duration::from_secs(remaining)).await;
                         }
                     }
+                    validate()?;
                     let mut value = match &source {
                         LoginSource::Team(login) => login.field(state, email, is_password).await?,
                         LoginSource::Local(id) => {
@@ -431,6 +438,7 @@ mod tests {
             current: Some(vault),
             generation: 2,
             notify_lock: false,
+            monitor: Default::default(),
             codex_exe: None,
         };
         let check =

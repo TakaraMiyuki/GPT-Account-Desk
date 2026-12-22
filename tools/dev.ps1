@@ -6,6 +6,7 @@ param(
     [ValidateRange(1024,65535)]
     [int]$Port = 1420,
     [switch]$Release,
+    [switch]$SkipClipboard,
     [switch]$SkipDeploy
 )
 
@@ -95,7 +96,7 @@ try {
         }
         'Smoke' {
             if ($Port -eq 1420) { $Port = 19746 }
-            ./tools/desktop-smoke.ps1 -Executable $program -Port $Port
+            ./tools/desktop-smoke.ps1 -Executable $program -Port $Port -SkipClipboard:$SkipClipboard
         }
     }
 } finally {

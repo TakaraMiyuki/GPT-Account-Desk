@@ -60,7 +60,7 @@ export function accountValue(account: Account, now: number) {
     ? Math.min(100, Math.max(0, (weeklyDays - daysToUseWeekly) * weeklyBurnPerDay)) : 0;
   const cardUrgency = reachableExpiry === undefined ? 0
     : Math.max(0, 1 - (reachableExpiry - now) / (cardUrgencyDays * daySeconds));
-  const days = daysUntil(subscriptionExpiryDate(account), now);
+  const days = account.subscriptionSource==='free'?null:account.subscriptionUntil ? (account.subscriptionUntil-now)/daySeconds : daysUntil(subscriptionExpiryDate(account), now);
   const progress = subscriptionObservationProgress(account, now);
   const lowQuota = Math.min(1, short / 20, weekly / 10);
   const availabilityWeight = quota.status === 'available' ? lowQuota ** 2 : 0;

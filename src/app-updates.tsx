@@ -7,6 +7,15 @@ import { Button, Modal } from './ui';
 type UpdateInfo = {currentVersion: string; available: {version: string; notes: string; canInstall: boolean} | null};
 const checkInterval = 4 * 60 * 60 * 1000;
 const dismissedUpdateKey = 'account-desk.update-reminder-v2';
+const betaKey = 'account-desk.update-beta';
+function readBetaPreference() {
+  try {
+    const stored = localStorage.getItem(betaKey);
+    if (stored !== null) return stored === 'true';
+  } catch {}
+  return version.includes('-beta.');
+}
+
 type Dismissal = {version:string; until:number|null};
 export function updateHidden(entry:Dismissal|undefined,version:string,now:number) {
   return entry?.version === version && (entry.until===null || entry.until>now);
@@ -14,6 +23,8 @@ export function updateHidden(entry:Dismissal|undefined,version:string,now:number
 const errorText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
 
 export function useAppUpdates(enabled: boolean) {
+  const [includeBeta, setIncludeBeta] = useState(readBetaPreference);
+  const [preferenceWarning, setPreferenceWarning] = useState(false);
   const [info, setInfo] = useState<UpdateInfo>();
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -28,7 +39,7 @@ export function useAppUpdates(enabled: boolean) {
     setChecking(true);
     setError('');
     try {
-      setInfo(await invoke<UpdateInfo>('check_update'));
+      setInfo(await invoke<UpdateInfo>('check_update', {includeBeta}));
       setError('');
     } catch (reason) {
       setInfo(undefined);
@@ -37,7 +48,19 @@ export function useAppUpdates(enabled: boolean) {
       setChecking(false);
       operation.current = false;
     }
-  }, []);
+  }, [includeBeta]);
+
+  function changeBeta(next: boolean) {
+    if (operation.current || next === includeBeta) return;
+    try {
+      localStorage.setItem(betaKey, String(next));
+      setPreferenceWarning(false);
+    } catch { setPreferenceWarning(true); }
+    setInfo(undefined);
+    setError('');
+    setIncludeBeta(next);
+  }
+
   useEffect(() => {
     if (!enabled) return;
     const start = window.setTimeout(() => void check(), 1400);
@@ -51,14 +74,14 @@ export function useAppUpdates(enabled: boolean) {
     setInstalling(true);
     setError('');
     try {
-      await invoke('install_update', {version: info.available.version});
+      await invoke('install_update', {version: info.available.version, includeBeta});
     } catch (reason) {
       setError(errorText(reason));
       operation.current = false;
       setInstalling(false);
     }
   };
-  const openReleasePage = () => void invoke('open_update_page', {version:info?.available?.version??null}).catch(reason => setError(errorText(reason)));
+  const openReleasePage = () => void invoke('open_update_page', {version:info?.available?.version??null, includeBeta}).catch(reason => setError(errorText(reason)));
   const reminder = enabled && info?.available && !updateHidden(dismissed,info.available.version,Date.now()) ? info?.available : null;
   const dismissReminder = (skip=false) => {
     if (!info?.available) return;
@@ -66,7 +89,7 @@ export function useAppUpdates(enabled: boolean) {
     setDismissed(next);
     try { localStorage.setItem(dismissedUpdateKey, JSON.stringify(next)); } catch {}
   };
-  return {info, checking, installing, error, check, install, openReleasePage, reminder, dismissReminder};
+  return {includeBeta, changeBeta, preferenceWarning, info, checking, installing, error, check, install, openReleasePage, reminder, dismissReminder};
 }
 
 export function UpdateReminder({update, view}: {update: ReturnType<typeof useAppUpdates>; view: () => void}) {
@@ -88,21 +111,33 @@ export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppU
   const current = update.info?.currentVersion ?? version;
   return <section id="pref-5" className="settings-card settings-update" aria-label="应用更新">
     <div className="settings-heading"><div className="section-icon"><Download size={19}/></div>
-      <div><h3>应用更新</h3><p>当前版本 v{current}{current.includes('-beta.')?' · 接收 Beta 和正式版更新':''}</p></div></div>
-    <p className="usage-note">{update.checking ? '正在通过 GitHub CLI 检查更新…'
-      : update.info ? '已通过 GitHub CLI 检查发布版本。'
-      : <>自动使用 GitHub CLI 当前账号。尚未登录时，请运行 <code>gh auth login --hostname github.com</code>。</>}</p>
+      <h3>应用更新</h3><span className="settings-version">当前版本 v{current}</span></div>
+    <label className="settings-row">
+      <span className="path-info"><strong>接收 Beta 版本更新</strong>
+        <small>{update.includeBeta ? '同时接收正式版和测试版，测试版可能不稳定。'
+          : current.includes('-beta.') ? '仅接收更高版本的正式版，不会降级。' : '仅接收正式版。开启后可提前体验新功能。'}</small>
+      </span>
+      <input type="checkbox" role="switch" aria-label="接收 Beta 版本更新" checked={update.includeBeta}
+        disabled={update.checking || update.installing} onChange={e => update.changeBeta(e.target.checked)}/>
+    </label>
+    {update.preferenceWarning && <p className="usage-note text-bad" role="alert">无法保存更新偏好，本次运行中生效。</p>}
     <div className="settings-row">
-      <span role="status">{update.checking ? '正在检查更新…' : available ? '发现新版本 v' + available.version
-        : update.info ? '已是最新版本' : update.error ? '未能确认最新版本' : '点击检查更新'}</span>
+      <span className="path-info">
+        <strong role="status">{update.checking ? '正在检查更新…' : available ? '发现新版本 v' + available.version
+          : update.info ? '已是最新版本' : update.error ? '未能确认最新版本' : '等待检查更新'}</strong>
+        <small>{update.checking ? '正在通过 GitHub CLI 检查更新…'
+          : update.info ? '已通过 GitHub CLI 检查发布版本。'
+          : update.error ? <>请确认已登录 GitHub CLI。登录命令为 <code>gh auth login --hostname github.com</code></>
+          : '解锁后每 4 小时自动检查一次。'}</small>
+      </span>
       <Button disabled={busy || update.checking || update.installing} onClick={() => void update.check()}>
         <RefreshCw size={15} className={update.checking ? 'spin' : ''}/> 检查更新
       </Button>
     </div>
     {available?.notes && <details className="update-notes"><summary>版本说明</summary><p>{available.notes}</p></details>}
     {update.error && <p className="usage-note text-bad" role="alert">{update.error}</p>}
-    <div className="settings-actions">
-      <Button onClick={update.openReleasePage}>打开 GitHub 发布页</Button>
+    <div className="settings-row update-actions">
+      <Button className="release-link" onClick={update.openReleasePage}>打开 GitHub 发布页</Button>
       {available?.canInstall && <Button kind="primary" disabled={busy || update.checking || update.installing}
         onClick={() => void update.install()}>更新并重启</Button>}
     </div>

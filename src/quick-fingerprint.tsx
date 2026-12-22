@@ -33,7 +33,7 @@ export function QuickPreferences({value, change}: {value: QuickDefaults; change:
   }
   return <section className="settings-card quick-preferences" aria-label="快捷指纹测试">
     <div className="settings-heading"><div className="section-icon"><Fingerprint size={19}/></div><h3>快捷指纹测试</h3></div>
-    <p>在账号列表长按指纹图标 1.4 秒即可测试，松开可中止长按。单账号快捷测试与一键测试共用以下设置。</p>
+    <p>在账号列表长按指纹按钮 1.4 秒开始测试，提前松开可取消。快捷测试和批量测试共用以下设置。</p>
     <label className="settings-row"><span>测试模型</span><span className="select-wrap">
       <select aria-label="快捷指纹测试模型" value={value.model} onChange={e=>update({...value,model:e.target.value})}>
         {fingerprintModels.map(model=><option key={model}>{model}</option>)}
@@ -50,7 +50,9 @@ export function fingerprintBlock(account: Account) {
   if (account.availability==='frozen') return '账号已冻结';
   if (isManuallyUnavailable(account)) return '账号已标记为不可用';
   if (account.pendingDisconnect) return '请先核对断开状态';
-  if (!account.linkProfile) return '请先连接独立 Codex CLI';
+  if(account.archivedAt || account.pendingEmail)return '请先核对账号状态';
+  if (!account.linkProfile && !account.desktopSaved && !account.instanceReady && !account.desktopCurrent)
+    return '请先授权 Codex 或核验本机登录';
   return '';
 }
 

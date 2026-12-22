@@ -102,11 +102,11 @@ export async function verify(page,data,master) {
   await button('保存设置').click();
   await wait(async()=>(await snap()).settings.autoRefreshAccounts?.length===0,'empty scope');
   await select('Codex 代理变量').selectOption('off');
-  await button('保存所有设置').click();
+  await button('保存设置').click();
   await page.getByText(/当前来源 · 已关闭传递/).waitFor();
   await page.locator('.proxy-report').scrollIntoViewIfNeeded();
   await page.screenshot({path:join(data,'settings.png'),animations:'disabled'});
-  assert(await button('保存设置').isDisabled());
+  await button('保存设置').waitFor({state:'detached'});
   await lock();await unlock();
   assert.deepEqual((await snap()).settings.autoRefreshAccounts,[]);
   assert.equal((await snap()).settings.codexProxy,'off');
@@ -127,24 +127,43 @@ export async function verify(page,data,master) {
   // would log it out before the identity and interrupted-logout tests.
   assert(!(await get(4)).linkProfile);
   await button('查看 GPT-005 详情').click();
-  const toggle = button('自动切换 Codex 账号',detail);
+  const toggle = button('授权 Codex',detail);
   const guard = {id:id(4),editVersion:(await get(4)).editVersion,vaultGeneration:(await snap()).vaultGeneration,tasksConfirmed:false};
   const refused = async expected => {
     const reason = await invoke('switch_desktop_account',guard).then(()=>'',e=>String(e));
     assert.match(reason,expected);
   };
+  const quickRefused = async expected => {
+    const request = {...guard, editVersion:(await get(4)).editVersion, action:'switch',
+      attempt:crypto.randomUUID(), waitForIdle:false, automatic:false};
+    const reason = await invoke('quick_desktop',{request}).then(()=>'',e=>String(e));
+    assert.match(reason,expected);
+  };
+
   await refused(/任务状态/);
-  await toggle.click();
+  await button('管理本机授权',detail).click();
   const prompt = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
   await prompt.waitFor();
   assert(await button('取消',prompt).evaluate(b=>b===document.activeElement));
+  await prompt.getByText('高级选项',{exact:true}).click();
   assert(await button('退出并自动登录',prompt).isDisabled());
+  assert(await button('授权 Codex',prompt).isEnabled());
+  await prompt.getByText('首次需授权',{exact:true}).waitFor();
+  assert(await button('授权 Codex',prompt).isEnabled());
   await page.screenshot({path:join(data,'prompt.png'),animations:'disabled'});
   await button('取消',prompt).click();
   await button('标记不可用',detail).click();
   await detail.getByText('不可用',{exact:true}).waitFor();
   assert(await toggle.isDisabled());
   await refused(/已停用/);
+  await quickRefused(/停用/);
+  await button('管理本机授权',detail).click();
+  await prompt.waitFor();
+  await prompt.getByText('高级选项',{exact:true}).click();
+  assert(await button('授权 Codex',prompt).isDisabled());
+  assert(await button('授权并打开',prompt).isDisabled());
+  await button('取消',prompt).click();
+  console.log('PASS: browser fallback requires task confirmation and blocks disabled accounts in UI and Rust');
   await refresh([4]);
   assert.deepEqual(events('initialize').sort(),[0,1,2,3]);
   await page.keyboard.press('Escape');
@@ -259,6 +278,7 @@ export async function verify(page,data,master) {
     // Lock the vault while the mock app-server is processing account/logout.
     await button('查看 GPT-001 详情').click();
     touch(0,'slow');
+    await detail.locator('.cli-options summary').click();
     await button('断开 Codex',detail).click();
     await button('断开连接',page.getByRole('dialog',{name:'断开 Codex'})).click();
     await wait(()=>existsSync(join(folder(0),'inside-logout')),'pending logout');

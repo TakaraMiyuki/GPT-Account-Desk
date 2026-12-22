@@ -3,7 +3,7 @@ import { CircleAlert, LoaderCircle, Monitor } from 'lucide-react';
 import { createContext, useEffect, useRef, useState } from 'react';
 import { isManuallyUnavailable, type Account, type Unlocked, type DeviceState } from './domain';
 
-type Identity = {teamNumber?:number|null; teamChecked?: boolean; teamError?: string | null; email: string; userId: string | null; quotaError?: string | null; verifiedAccount: string | null; };
+type Identity = {teamNumber?:number|null; teamChecked?: boolean; teamError?: string | null; email: string; userId: string | null; quotaError?: string | null; waiting?:boolean; verifiedAccount: string | null; };
 const issues = {reauth:'需重新授权', signedOut:'未登录 ChatGPT', temporary:'刷新暂不可用', quotaDenied:'额度被拒绝',
   workspace:'工作区不可用', changed:'登录已变化，请重新检测', review:'身份待核对', unavailable:'读取失败'};
 type Issue = {status: keyof typeof issues; message: string};
@@ -64,14 +64,14 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
     let active = true;
     let timer:number|undefined;
     let delay=60000;
-    async function sample(expectedAccount?:string) {
+    async function sample(expectedAccount?:string,automatic=true) {
       if (!active) return;
       if (!pending.current) {
         pending.current=true;
         try {
-          const result=await invoke<Identity|null>('monitor_desktop',{expectedAccount:expectedAccount??null});
+          const result=await invoke<Identity|null>('monitor_desktop',{automatic,expectedAccount:expectedAccount??null});
           if(active) updateLogin(result ?? 'idle');
-          delay=60000;
+          delay=result?.waiting?15000:60000;
         } catch {
           if(active)
             updateLogin({status:'temporary',message:'只读监控未能核验当前额度，保留上次数据并稍后重试。'});
@@ -86,7 +86,7 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
       if(!executable){
         window.clearTimeout(timer);
         setChecking(true);
-        try { await sample(expectedAccount); } finally { setChecking(false); }
+        try { await sample(expectedAccount,false); } finally { setChecking(false); }
         return;
       }
       window.clearTimeout(timer);
