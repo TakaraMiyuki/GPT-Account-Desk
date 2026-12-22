@@ -1714,6 +1714,86 @@ async fn local_claim_commits_once_and_keeps_temporary_approvals() {
 }
 
 #[tokio::test]
+async fn only_current_k8_can_replace_the_latest_announcement_without_changing_book_revision() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let post = |content: &str| json!({"op":"publishAnnouncement","ciphertext":content});
+    let create = json!({"op":"create","name":"Desk","setup":"a".repeat(64)});
+    let a: Value = request("1", create).await.unwrap().json().await.unwrap();
+    assert_eq!(a["announcements"], true);
+    assert!(a["announcement"].is_null());
+    assert_eq!(request("1", post("invalid")).await.unwrap().status(), 400);
+    assert_eq!(
+        request("1", post(&"A".repeat(13000)))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let first: Value = request("1", post(&"A".repeat(96)))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["announcement"]["publisher"], a["device"]);
+    let ticket = "b".repeat(64);
+    let offer = json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)});
+    request("1", offer)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let b: Value = request("2", json!({"op":"join","name":"Peer","ticket":ticket}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(b["announcement"], first["announcement"]);
+    let publish = post(&"B".repeat(96));
+    assert_eq!(request("2", publish.clone()).await.unwrap().status(), 403);
+    let access = |primary| json!({"op":"access","id":b["device"],"primary":primary});
+    request("1", access(true))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let second: Value = request("2", publish.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(first["announcement"]["id"], second["announcement"]["id"]);
+    assert_eq!(second["announcement"]["publisher"], b["device"]);
+    request("1", access(false))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(request("2", publish).await.unwrap().status(), 403);
+    for device in ["1", "2"] {
+        let sync: Value = request(device, json!({"op":"sync","version":0}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sync["announcement"], second["announcement"]);
+        assert_eq!(sync["version"], 0);
+        assert!(sync["payload"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
     let s = spawn().await;
     let url = format!("http://{}/v1/device-books", s.addr);
@@ -2481,7 +2561,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 16);
+            assert_eq!(body["databaseVersion"], 18);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }

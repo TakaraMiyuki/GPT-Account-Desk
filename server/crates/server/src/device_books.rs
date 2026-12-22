@@ -1,3 +1,4 @@
+mod monitors;
 use crate::{auth::hash_token, error::ApiError, state::AppState};
 use account_desk_protocol::now_seconds;
 use axum::{extract::State, http::HeaderMap, Json};
@@ -111,6 +112,9 @@ pub enum Request {
         #[serde(default)]
         color: Option<String>,
     },
+    PublishAnnouncement {
+        ciphertext: String,
+    },
     Sync {
         version: i64,
         payload: Option<String>,
@@ -119,6 +123,7 @@ pub enum Request {
         legacy_managers: Option<BTreeMap<String, String>>,
         resolve: Option<Resolution>,
         performance: Option<String>,
+        monitor: Option<monitors::Offer>,
     },
 }
 
@@ -299,8 +304,8 @@ pub async fn handle(
             "团队库访问已冻结。",
         ));
     }
-    let (index, raw): (Option<String>, String) =
-        sqlx::query_as("SELECT registry,claims FROM device_books WHERE id=?")
+    let (index, raw, message): (Option<String>, String, Option<String>) =
+        sqlx::query_as("SELECT registry,claims,announcement FROM device_books WHERE id=?")
             .bind(&book)
             .fetch_one(&mut *tx)
             .await?;
@@ -312,7 +317,26 @@ pub async fn handle(
     if !state.rate_limit.allow(&device) {
         return Err(ApiError::rate_limited());
     }
+    let mut announcement: Option<Value> = message
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(ApiError::internal)?;
+    let mut monitor = None;
     match action {
+        Request::PublishAnnouncement { ciphertext } if principal => {
+            envelope(&ciphertext, 12 * 1024)?;
+            let latest = json!({
+                "id": Uuid::new_v4().to_string(), "publisher": device,
+                "at": now, "ciphertext": ciphertext
+            });
+            sqlx::query("UPDATE device_books SET announcement=? WHERE id=?")
+                .bind(latest.to_string())
+                .bind(&book)
+                .execute(&mut *tx)
+                .await?;
+            announcement = Some(latest);
+        }
         Request::Create { .. } if principal => {}
         Request::Join { .. } if wrapped.is_some() => {}
         Request::Pair {
@@ -458,7 +482,9 @@ pub async fn handle(
             legacy_managers,
             resolve,
             performance,
+            monitor: offer,
         } => {
+            monitor = offer;
             known = version;
             if legacy_managers.is_some() {
                 if deadline.is_some()
@@ -724,9 +750,14 @@ pub async fn handle(
             .execute(&mut *tx)
             .await?;
     }
+    let leases = if let Some(offer) = monitor {
+        Some(monitors::coordinate(&mut tx, &book, &device, &devices, offer, now_seconds()).await?)
+    } else {
+        None
+    };
     tx.commit().await?;
     Ok(Json(
-        json!({"protocol":2,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        json!({"protocol":2,"announcements":true,"announcement":announcement,"monitorLeases":true,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }
