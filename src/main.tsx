@@ -172,7 +172,13 @@ function App() {
   const [groupMode, setGroupMode] = useState<'owner' | 'plan' | 'number'>(() => {
     try {
       const saved = localStorage.getItem('accountdesk.accountGrouping');
-      return saved === 'owner' || saved === 'plan' || saved === 'number' ? saved : 'owner';
+      if (saved === 'owner' || saved === 'number') return saved;
+      if (saved === 'plan') {
+        if (localStorage.getItem('accountdesk.ownerGroupingRestored.v1')) return 'plan';
+        localStorage.setItem('accountdesk.ownerGroupingRestored.v1', '1');
+        return 'owner';
+      }
+      return 'owner';
     } catch {
       return 'owner';
     }
