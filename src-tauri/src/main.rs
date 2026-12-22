@@ -1416,13 +1416,8 @@ async fn connect_codex(
             return Err(LOCKED.into());
         }
         let vault = inner.vault()?;
-        ownership::validate(
-            &vault.book.accounts,
-            id,
-            observation.user_id.as_deref(),
-            observation.workspace_id.as_deref(),
-        )?;
         let mut book = vault.book.clone();
+        ownership::reconcile_login(&mut book.accounts, id, &observation, true)?;
         let row = get_account_mut(&mut book.accounts, id)?;
         if row.is_manually_unavailable() {
             return Err(cli_block_reason(row.info.availability).into());
