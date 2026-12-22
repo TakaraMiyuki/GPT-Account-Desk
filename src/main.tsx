@@ -831,13 +831,16 @@ function App() {
         rows: displayRows.filter(row => planGroup(row) === planKey),
       })).filter(group => group.rows.length)
     : [];
+  // Card sections always show their rows. Keep collapsed groups specific to the table.
+  const showOwner = (key: string) => cardView || !collapsedOwners.has(key);
+  const showPlan = (group: {key: string}) => cardView || !collapsedPlans.has(group.key);
   const visiblePlanGroups = page !== 'accounts'
     ? []
     : groupMode === 'owner'
       ? ownerGroups.flatMap(owner =>
-          collapsedOwners.has(owner.key) ? [] : owner.plans.filter(group => !collapsedPlans.has(group.key)))
+          showOwner(owner.key) ? owner.plans.filter(showPlan) : [])
       : groupMode === 'plan'
-        ? planOnlyGroups.filter(group => !collapsedPlans.has(group.key))
+        ? planOnlyGroups.filter(showPlan)
         : [{ key: 'number', rows: displayRows }];
   const visibleRows = page === 'accounts' ? visiblePlanGroups.flatMap(group => group.rows) : displayRows;
   const visibleRowIdSet = useMemo(() => new Set(visibleRows.map(row => row.id)), [visibleRows]);
@@ -1493,7 +1496,12 @@ function App() {
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
             {page === 'accounts' && groupMode === 'owner' && ownerGroups.map(owner => {
-              const ownerExpanded = !collapsedOwners.has(owner.key);
+              const ownerExpanded = showOwner(owner.key);
+              const ownerLabel = <>
+                <span className="owner-color-dot" style={{background: owner.color}} aria-hidden="true"/>
+                <strong>{owner.label}</strong>
+                <small>{owner.rows.length} 个账号</small>
+              </>;
               const ownerDragging = ownerDrag?.from === owner.key;
               const ownerDrop = ownerDrag?.target?.id === owner.key
                 ? ownerDrag.target.after ? ' owner-drop-after' : ' owner-drop-before'
@@ -1511,20 +1519,19 @@ function App() {
                         onPointerDown={event => holdOwner(event, owner.key)}>
                         <GripVertical size={15}/>
                       </button>
+                      {cardView ? ownerLabel :
                       <button type="button" className="account-owner-toggle" aria-expanded={ownerExpanded}
                         onClick={() => toggleOwner(owner.key, owner.rows, ownerExpanded)}>
-                        <span className="owner-color-dot" style={{background: owner.color}} aria-hidden="true"/>
-                        <strong>{owner.label}</strong>
-                        <small>{owner.rows.length} 个账号</small>
+                        {ownerLabel}
                         <span className="account-plan-action">{ownerExpanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
-                      </button>
+                      </button>}
                     </div>
                   </th>
                 </tr>
                 {ownerExpanded && owner.plans.map(group => {
-                  const expanded = !collapsedPlans.has(group.key);
+                  const expanded = showPlan(group);
                   return <Fragment key={group.key}>
-                    <tr className="account-plan-heading account-subplan-heading">
+                    {!cardView && <tr className="account-plan-heading account-subplan-heading">
                       <th scope="rowgroup" colSpan={10}>
                         <button type="button" className="account-plan-toggle" aria-expanded={expanded}
                           onClick={() => togglePlanGroup(group.key, group.rows, expanded)}>
@@ -1533,24 +1540,28 @@ function App() {
                           <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
                         </button>
                       </th>
-                    </tr>
+                    </tr>}
                     {expanded && group.rows.map((row, index) => renderAccountRow(row, group.rows, index))}
                   </Fragment>;
                 })}
               </tbody>;
             })}
             {page === 'accounts' && groupMode === 'plan' && planOnlyGroups.map(group => {
-              const expanded = !collapsedPlans.has(group.key);
+              const expanded = showPlan(group);
               return <tbody key={group.key} aria-label={group.label}
                 className={drag ? 'dragging-rows' : ''}>
                 <tr className="account-plan-heading">
                   <th scope="rowgroup" colSpan={10}>
+                    {cardView ? <div className="account-plan-summary">
+                      <span className={`pill ${group.pillClass}`}>{group.label}</span>
+                      <span className="account-plan-count">{group.rows.length} 个账号</span>
+                    </div> :
                     <button type="button" className="account-plan-toggle" aria-expanded={expanded}
                       onClick={() => togglePlanGroup(group.key, group.rows, expanded)}>
                       <span className={`pill ${group.pillClass}`}>{group.label}</span>
                       <span className="account-plan-count">{group.rows.length} 个账号</span>
                       <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
-                    </button>
+                    </button>}
                   </th>
                 </tr>
                 {expanded && group.rows.map((row, index) => renderAccountRow(row, group.rows, index))}
