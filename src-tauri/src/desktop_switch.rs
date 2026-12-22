@@ -136,6 +136,14 @@ pub async fn fill_browser_login(
     if authorization_url.is_some_and(|url| !is_oauth_issuer_url(url)) {
         return Err("授权链接的来源无法确认。".into());
     }
+    let prefer_team = match &source {
+        LoginSource::Local(id) => {
+            let mut inner = state.guard()?;
+            let row = get_account(&inner.vault()?.book.accounts, *id)?;
+            row.prefers_team()
+        }
+        LoginSource::Team(login) => login.prefers_team(state),
+    };
     let (browser_wait_seconds, total_seconds) = if authorization_url.is_some() {
         // The CLI owns the OAuth attempt and cancels it after 180 seconds.
         (150, 175)
@@ -185,12 +193,14 @@ pub async fn fill_browser_login(
         email: &'a str,
         authorization_url: Option<&'a str>,
         browser_wait_seconds: u64,
+        prefer_team: bool,
     }
     let mut request = Zeroizing::new(
         serde_json::to_vec(&Request {
             email,
             authorization_url,
             browser_wait_seconds,
+            prefer_team,
         })
         .map_err(|_| "无法准备自动登录。")?,
     );
@@ -315,9 +325,9 @@ pub async fn fill_browser_login(
                         .await
                         .map_err(|_| "登录程序已结束。")?;
                 }
-                // Stop the helper after its last input. The CLI callback and identity
+                // Workspace selection is not consent. The CLI callback and identity
                 // check in codex::authorize remain the only way to finish linking.
-                Some("await-callback") if authorization_url.is_some() && otp_sent => return Ok(()),
+                Some("await-callback") if authorization_url.is_some() && (otp_sent || (prefer_team && password_sent)) => return Ok(()),
                 Some("ok") => return Ok(()),
                 Some("active-task") => {
                     return Err("检测到 Codex 正在运行任务，已停止换号。请等待任务结束。".into())

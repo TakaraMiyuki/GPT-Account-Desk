@@ -77,6 +77,104 @@ pub fn validate(
     Ok(())
 }
 
+// Only an explicit replacement login may move a pinned account between a
+// personal and a team workspace. Never use this in polling or cached switches.
+// The caller operates on a copy of the book and commits only after validation.
+pub fn reconcile_login(
+    rows: &mut [Account],
+    id: Uuid,
+    verified: &Observation,
+    replacing_cli: bool,
+) -> Result<bool, &'static str> {
+    let user = verified.user_id.as_deref();
+    let workspace = verified.workspace_id.as_deref();
+    let Err(conflict) = validate(rows, id, user, workspace) else {
+        return Ok(false);
+    };
+    let row = rows.iter().find(|a| a.info.id == id).ok_or(conflict)?;
+    let (Some(user), Some(workspace), Some(at)) = (user, workspace, verified.online_verified_at)
+    else {
+        return Err(conflict);
+    };
+    if user.is_empty()
+        || workspace.is_empty()
+        || verified.identity_unverified
+        || !matches!(verified.state, ConnectionState::Connected)
+        || !verified
+            .email
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&row.info.email))
+        || rows.iter().any(|a| {
+            a.info.id != id
+                && (a.info.email.eq_ignore_ascii_case(&row.info.email)
+                    || a.owner.as_ref().is_some_and(|x| x.user_id == user))
+        })
+    {
+        return Err(conflict);
+    }
+    let owner = row.owner.as_ref().ok_or(conflict)?;
+    let old = owner.workspace_id.as_deref().ok_or(conflict)?;
+    if owner.user_id != user || old == workspace || at < owner.confirmed_at {
+        return Err(conflict);
+    }
+    let mut old_team = false;
+    let mut old_personal = false;
+    let personal = |plan: Option<&str>| {
+        matches!(
+            plan,
+            Some(
+                "free"
+                    | "plus"
+                    | "go"
+                    | "pro"
+                    | "prolite"
+                    | "promax"
+                    | "pro100"
+                    | "pro200"
+                    | "pro500"
+            )
+        )
+    };
+    for prior in row
+        .desktop
+        .iter()
+        .chain(row.link.iter().map(|l| &l.observation))
+    {
+        if prior.user_id.as_deref() != Some(user)
+            || prior.workspace_id.as_deref() != Some(old)
+            || prior.online_verified_at.is_some_and(|checked| checked > at)
+            || !prior
+                .email
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&row.info.email))
+        {
+            return Err(conflict);
+        }
+        old_team |= crate::model::team_plan(prior.plan.as_deref());
+        old_personal |= personal(prior.plan.as_deref());
+    }
+    if old_team == old_personal
+        || !(old_team && personal(verified.plan.as_deref())
+            || old_personal && crate::model::team_plan(verified.plan.as_deref()))
+    {
+        return Err(conflict);
+    }
+    if !replacing_cli && row.link.is_some() {
+        return Err(
+            "独立 CLI 仍绑定旧工作区。请先在账号详情中重新连接或断开旧 CLI，再授权新工作区。",
+        );
+    }
+    let row = rows.iter_mut().find(|a| a.info.id == id).ok_or(conflict)?;
+    retain_usage_windows(row);
+    row.desktop = None;
+    row.owner = Some(Owner {
+        user_id: user.into(),
+        workspace_id: Some(workspace.into()),
+        confirmed_at: at,
+    });
+    Ok(true)
+}
+
 pub fn pin(row: &mut Account, verified: &Observation) {
     let (Some(user), Some(confirmed_at)) = (&verified.user_id, verified.online_verified_at) else {
         return;

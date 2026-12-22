@@ -9,7 +9,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$t
 if ($parseErrors.Count) { throw ($parseErrors.Message -join "`n") }
 
 # Load the actual selection logic without running the script or opening any apps.
-$functions = @('Get-AuthDocuments', 'Get-WindowKey', 'Test-AuthUrl', 'Test-AuthorizationLink', 'Find-Control', 'Get-SignInButton', 'Get-LoginAction', 'Get-CurrentLoginAction',
+$functions = @('Get-AuthDocuments', 'Get-WindowKey', 'Test-AuthUrl', 'Test-AuthorizationLink', 'Find-Control', 'Get-SignInButton', 'Get-LoginAction', 'Get-CurrentLoginAction', 'Get-WorkspaceChoice', 'Invoke-WorkspaceChoice',
     'Find-LoginSubmit', 'Get-LoginSubmission', 'Confirm-Target', 'Get-DesktopLoginResult',
     'Test-PrivateWindow', 'Test-PrivateMarker', 'Test-EmailEdit', 'Test-NewLoginView', 'Submit-LoginEmail')
 foreach ($definition in $ast.FindAll({
@@ -74,6 +74,38 @@ foreach ($label in @('InPrivate 浏览','InPrivate (2)浏览','InPrivate (12) Br
 foreach ($label in @('InPrivate (0)浏览','InPrivate (other)浏览','关闭 InPrivate (2)浏览','InPrivate (2)浏览 - page','普通窗口')) {
     Assert-Equal (Test-PrivateMarker $label) $false 'Require a complete private marker'
 }
+$radio='radio'
+$listItem='listItem'
+$picker=New-Control $heading '选择工作空间' 'picker'
+$personal=New-Control $radio '个人空间' 'personal'
+$firstTeam=New-Control $radio '设计部' 'first'
+$secondTeam=New-Control $radio 'Development' 'second'
+$view=[pscustomobject]@{Root=@($picker,$firstTeam,$secondTeam,$personal);Path='/login';Key='picker';Window='workspace-window'}
+Assert-Equal (Get-WorkspaceChoice $view).Name '设计部' 'Choose first named team without requiring a plan label'
+$view.Root=@($picker,$personal,$firstTeam,$secondTeam)
+Assert-Equal (Get-WorkspaceChoice $view).Name '设计部' 'Skip personal when listed first'
+$firstTeam.Current.IsEnabled=$false
+Assert-Equal (Get-WorkspaceChoice $view).Name 'Development' 'Skip disabled workspace'
+$view.Root=@($picker,$personal)
+Assert-Equal (Get-WorkspaceChoice $view).Name '个人空间' 'Only personal remains'
+$view.Root=@($personal,$secondTeam)
+Assert-Equal (Get-WorkspaceChoice $view) $null 'Do not touch unrelated actions'
+$view.Root=@((New-Control $heading 'Choose a workspace' 'heading'),(New-Control $button 'Continue' 'next'),(New-Control $button 'Design Studio' 'team'),(New-Control $button 'Personal workspace' 'me'))
+Assert-Equal (Get-WorkspaceChoice $view).Name 'Design Studio' 'Buttons on picker'
+$view.Root += New-Control $textType 'Choose a workspace' 'duplicate'
+$loginWindow='workspace-window'
+$views=@($view)
+function Invoke-Control($control) { $script:clicked = $control.Current.AutomationId; $true }
+Assert-Equal (Invoke-WorkspaceChoice) $true 'Activate first team even with repeated heading'
+Assert-Equal $clicked 'team' 'Only the named workspace was activated'
+$views=@($view,$view)
+Assert-Equal (Invoke-WorkspaceChoice) $false 'Skip multiple private documents'
+$views=@($view)
+$loginWindow='other-window'
+Assert-Equal (Invoke-WorkspaceChoice) $false 'Skip different private window'
+$loginWindow=$null
+$scanCount=0
+Write-Output 'PASS: Team workspace preference and personal fallback'
 $submitted = [Collections.Generic.HashSet[string]]::new()
 $emailField = New-Control $edit '电子邮件地址' '_R_35H1_-email'
 $emailField.Current | Add-Member NoteProperty Value 'different@example.test'

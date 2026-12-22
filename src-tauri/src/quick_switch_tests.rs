@@ -321,7 +321,11 @@ async fn staged_login_and_renewal_use_only_the_provided_home() {
             }else console.log(JSON.stringify({id,result:{}}));
         });
     "#).unwrap();
-    for stage in [codex::DesktopStage::Login, codex::DesktopStage::Renew] {
+    for stage in [
+        codex::DesktopStage::Login,
+        codex::DesktopStage::Renew,
+        codex::DesktopStage::TeamLogin,
+    ] {
         codex::stage_desktop(
             &node,
             Mode::Process,
@@ -418,4 +422,100 @@ fn fingerprint_preserves_source_date_without_copying_extra_fields() {
     let projected: Value = serde_json::from_slice(&sample).unwrap();
     assert_eq!(projected["last_refresh"], doc["last_refresh"]);
     assert!(!String::from_utf8_lossy(&sample).contains("fixture-only"));
+}
+
+fn verified_for(raw: &[u8], plan: &str) -> crate::model::Observation {
+    let mut obs = codex::initial_observation(&identify(raw).unwrap());
+    obs.online_verified_at = Some(obs.checked_at);
+    obs.plan = Some(plan.into());
+    obs
+}
+
+#[test]
+fn explicit_team_login_updates_personal_free_and_drops_old_expiry() {
+    let f = Fixture::new("ok");
+    let old = session("bob", "w2");
+    let mut team = verified_for(&old, "business");
+    team.subscription_until = Some(1900000000);
+    team.subscription_check = Some(crate::model::SubscriptionCheck {
+        source: "subscription".into(),
+        until: Some(1900000000),
+        checked_at: team.checked_at,
+    });
+    store_sample(&f.state, &f.request(1), team).unwrap();
+    let mut req = f.request(1);
+    req.action = Action::Authorize;
+    let personal = session("bob", "personal");
+    let job = f.job(&req);
+    let path = cache(&f.state, req.id);
+    assert!(job.target.prefer_team);
+    assert!(req
+        .check(&f.state, Some(&identify(&personal).unwrap()))
+        .is_err());
+    let mut unverified = verified_for(&personal, "free");
+    unverified.online_verified_at = None;
+    assert!(job
+        .finish_authorization(&path, &personal, unverified)
+        .is_err());
+    for (raw, plan) in [
+        (session("alice", "personal"), "free"),
+        (session("bob", "other"), "team"),
+    ] {
+        assert!(job
+            .finish_authorization(&path, &raw, verified_for(&raw, plan))
+            .is_err());
+    }
+    assert_eq!(&*load(&path, req.id).unwrap(), &old);
+    job.finish_authorization(&path, &personal, verified_for(&personal, "free"))
+        .unwrap();
+    let saved = crate::Vault::from_file(&f.state.path, "only-for-fake-tests").unwrap();
+    let row = &saved.book.accounts[1];
+    assert_eq!(row.info.plan, crate::model::Plan::Free);
+    assert_eq!(
+        row.owner.as_ref().unwrap().workspace_id.as_deref(),
+        Some("personal")
+    );
+    assert_eq!(row.desktop.as_ref().unwrap().subscription_until, None);
+    assert_eq!(
+        row.desktop
+            .as_ref()
+            .unwrap()
+            .subscription_check
+            .as_ref()
+            .unwrap()
+            .source,
+        "free"
+    );
+    assert_eq!(&*load(&path, req.id).unwrap(), &personal);
+    assert_eq!(f.current(), session("alice", "w1"));
+    assert!(f
+        .request(1)
+        .check(&f.state, Some(&identify(&old).unwrap()))
+        .is_err());
+}
+
+#[test]
+fn free_online_observation_clears_paid_dates_even_with_same_workspace() {
+    let f = Fixture::new("ok");
+    let raw = session("bob", "w2");
+    let mut team = verified_for(&raw, "team");
+    team.subscription_until = Some(1900000000);
+    store_sample(&f.state, &f.request(1), team).unwrap();
+    let mut free = verified_for(&raw, "free");
+    free.subscription_until = Some(1900000000);
+    store_sample(&f.state, &f.request(1), free).unwrap();
+    let mut inner = f.state.guard().unwrap();
+    let row = &inner.vault().unwrap().book.accounts[1];
+    assert_eq!(row.info.plan, crate::model::Plan::Free);
+    assert_eq!(row.desktop.as_ref().unwrap().subscription_until, None);
+    drop(inner);
+    let mut upgraded = verified_for(&raw, "business");
+    upgraded.subscription_until = Some(1900000000);
+    store_sample(&f.state, &f.request(1), upgraded).unwrap();
+    let mut inner = f.state.guard().unwrap();
+    let row = &inner.vault().unwrap().book.accounts[1];
+    assert!(row.prefers_team());
+    let obs = row.desktop.as_ref().unwrap();
+    assert_eq!(obs.subscription_until, Some(1900000000));
+    assert!(obs.subscription_check.is_none());
 }

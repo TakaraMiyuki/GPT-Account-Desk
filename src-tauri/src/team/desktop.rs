@@ -35,6 +35,17 @@ impl Login {
         login.check(state)?;
         Ok(login)
     }
+    pub(crate) fn prefers_team(&self, state: &AppState) -> bool {
+        state.team.accounts.lock().is_ok_and(|rows| {
+            rows.iter().any(|row| {
+                row.remote_id == self.id
+                    && row.revision == self.revision
+                    && (model::team_plan(Some(&row.plan))
+                        || model::team_plan(row.latest.as_ref().map(|o| o.plan.as_str())))
+            })
+        })
+    }
+
     pub(crate) fn check(&self, state: &AppState) -> Result<(), String> {
         self.session.check(state)?;
         let current = state.team.status.lock().is_ok_and(|s| {

@@ -613,6 +613,7 @@ pub async fn discover_executable() -> Option<PathBuf> {
 #[derive(Clone, Copy, PartialEq)]
 pub enum DesktopStage {
     Login,
+    TeamLogin,
     Renew,
 }
 
@@ -633,7 +634,9 @@ pub async fn stage_desktop<F: Future<Output = ()>>(
     if stage != DesktopStage::Renew {
         server.login(attempt, &mut signal, open, fill).await?;
     }
-    if stage == DesktopStage::Renew {
+    // Refresh the official account state while the temporary server is still
+    // alive. A browser callback alone can carry the previous team selection.
+    if stage != DesktopStage::Login {
         let result = tokio::select! {
             biased;
             _ = login::cancelled(&mut signal) => return Err(login::Error::Cancelled),

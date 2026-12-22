@@ -377,6 +377,16 @@ pub struct AccountView<'a> {
     pub fingerprint_history: &'a [crate::fingerprint::FingerprintRecord],
 }
 
+pub fn team_plan(plan: Option<&str>) -> bool {
+    matches!(
+        plan.unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "team" | "business" | "self_serve_business_prolite" | "self_serve_business_usage_based"
+    )
+}
+
 impl AccountInfo {
     /// Match the plan groups shown by the client. A missing or unrecognised
     /// value must never erase the last known subscription.
@@ -490,6 +500,13 @@ impl Account {
         }
     }
 
+    pub fn prefers_team(&self) -> bool {
+        matches!(self.info.plan, Plan::Team | Plan::Business)
+            || self
+                .observation()
+                .is_some_and(|o| team_plan(o.plan.as_deref()))
+    }
+
     pub fn record_desktop(&mut self, mut observation: Observation) {
         if let Some(prior) = self.desktop.as_ref().filter(|old| {
             old.user_id.is_some()
@@ -531,6 +548,28 @@ impl Account {
                     quota.retain_card_inventory(at, old_quota, old_at);
                 }
             }
+        }
+        // An online Free result supersedes any previous paid entitlement, even
+        // when the service retains the same workspace ID.
+        if observation
+            .plan
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("free"))
+            && observation.online_verified_at.is_some()
+            && !observation.identity_unverified
+            && matches!(observation.state, ConnectionState::Connected)
+            && observation.user_id.is_some()
+            && observation
+                .email
+                .as_deref()
+                .is_some_and(|email| email.eq_ignore_ascii_case(&self.info.email))
+        {
+            observation.subscription_until = None;
+            observation.subscription_check = Some(SubscriptionCheck {
+                checked_at: observation.checked_at,
+                source: "free".into(),
+                until: None,
+            });
         }
         self.track_observation(&observation);
         self.info.remember_cli_plan(&observation);

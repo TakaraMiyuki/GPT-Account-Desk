@@ -213,13 +213,28 @@ pub(crate) async fn preflight(
     proxy: crate::codex_proxy::Mode,
     raw: &[u8],
 ) -> Result<(Identity, crate::model::Observation), String> {
+    verify_desktop(proxy, raw, false).await
+}
+
+pub(crate) async fn verify_desktop(
+    proxy: crate::codex_proxy::Mode,
+    raw: &[u8],
+    check_team: bool,
+) -> Result<(Identity, crate::model::Observation), String> {
     let doc: Auth = serde_json::from_slice(raw).map_err(|_| CHANGED)?;
     let mut id = identity(&doc.tokens).ok_or(CHANGED)?;
     // A work account may have no quota windows. Require the online identity,
     // but don't conflate absent quota data with an invalid session.
     let value = usage_response(proxy, &doc.tokens).await?;
     check_usage_identity(&value, &id)?;
-    if let Some(plan) = value["plan_type"].as_str() {
+    if check_team {
+        let roster = read_workspaces(proxy, &doc.tokens).await?;
+        id.plan = Some(confirmed_plan(
+            &roster,
+            &doc.tokens.account_id,
+            value["plan_type"].as_str(),
+        )?);
+    } else if let Some(plan) = value["plan_type"].as_str() {
         id.plan = Some(plan.into());
     }
     let mut obs = codex::initial_observation(&id);
@@ -291,6 +306,32 @@ fn workspace_record<'a>(value: &'a Value, workspace: &str) -> Option<&'a Value> 
     } else {
         accounts.as_array()?.iter().find(|row| matches(None, row))
     }
+}
+// Do not infer Free from a denied request, an incomplete list or a different
+// account's entitlement. Only the workspace selected by the official login
+// is eligible to supply a plan.
+fn confirmed_plan(roster: &Value, workspace: &str, usage: Option<&str>) -> Result<String, String> {
+    let row = workspace_record(roster, workspace)
+        .ok_or("未在当前工作区列表中找到授权的工作区。请重新授权并选择仍可访问的空间。")?;
+    let data = row.get("account").unwrap_or(row);
+    if data["is_deactivated"] == true || data["is_active"] == false || row["is_deactivated"] == true
+    {
+        return Err("原工作区已停用，请重新授权并选择可用的工作区。".into());
+    }
+    let plan = data["plan_type"]
+        .as_str()
+        .or_else(|| row["entitlement"]["subscription_plan"].as_str());
+    let team = crate::model::team_plan;
+    if let (Some(a), Some(b)) = (usage, plan) {
+        if team(Some(a)) != team(Some(b)) && (a == "free" || b == "free") {
+            return Err("工作区的套餐与在线额度不一致，请重新授权并核对工作区。".into());
+        }
+    }
+    usage
+        .or(plan)
+        .filter(|name| !name.is_empty())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "未核验到当前工作区套餐，已保留原记录。".into())
 }
 async fn read_workspaces(proxy: crate::codex_proxy::Mode, auth: &Tokens) -> Result<Value, String> {
     let zone = (chrono::Local::now().offset().utc_minus_local() / 60).to_string();
@@ -493,6 +534,22 @@ pub async fn monitor_desktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn team_login_must_match_the_selected_active_workspace() {
+        let roster = json!({"accounts":{"one":{"account":{"account_id":"personal","plan_type":"free"}},"two":{"account":{"account_id":"team","plan_type":"business"}},"old":{"account":{"is_deactivated":true,"plan_type":"team"}}}});
+        assert_eq!(
+            confirmed_plan(&roster, "personal", Some("free")).unwrap(),
+            "free"
+        );
+        assert_eq!(
+            confirmed_plan(&roster, "team", Some("team")).unwrap(),
+            "team"
+        );
+        assert!(confirmed_plan(&roster, "old", Some("team")).is_err());
+        assert!(confirmed_plan(&roster, "missing", Some("team")).is_err());
+        assert!(confirmed_plan(&roster, "personal", Some("team")).is_err());
+        assert!(confirmed_plan(&Value::Null, "personal", Some("free")).is_err());
+    }
     #[test]
     fn subscription_matches_the_workspace_and_prefers_subscription_records() {
         let data = json!({"accounts":{"other":{"entitlement":{"expires_at":1850000000}},"org":{"account":{"account_id":"a","plan_type":"plus"},"entitlement":{"expires_at":1900000000}}}});

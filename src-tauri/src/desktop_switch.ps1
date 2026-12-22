@@ -235,6 +235,52 @@ function Test-EmailEdit($props) {
         $props.AutomationId -match '^(?:email(?:-input)?|username|_r_[a-z0-9_]+-email)$'
     )
 }
+# A workspace may have only a display name. Scope choices to the current
+# private picker, not to arbitrary actions on the account or consent pages.
+function Get-WorkspaceChoice($view) {
+    $prompt = '^(?:(?:Choose|Select|Pick) (?:a |your |the )?(?:ChatGPT )?workspace|(?:请|請)?(?:选择|選擇)(?:你|您)?(?:的|要使用的|一个|一個)?\s*(?:ChatGPT\s*)?(?:工作区|工作空间|工作區|工作空間))[\s:：.。]*$'
+    if ($view.Path -notmatch '/(?:workspace(?:s|[-_]selection)?|select[-_]workspace)(?:/|$)' -and
+        !(Find-Controls $view.Root $heading | Where-Object { ([string]$_.Current.Name).Trim() -match $prompt }) -and
+        !(Find-Controls $view.Root $textType | Where-Object { ([string]$_.Current.Name).Trim() -match $prompt })) { return }
+    $personal = '^(?:Personal(?: (?:account|workspace))?|个人(?:空间|工作区|工作空间|账号|账户)?|個人(?:空間|工作區|工作空間|帳戶)?)(?:\s+.*)?$'
+    foreach ($kind in @($radio,$listItem,$button)) {
+        $options = @(Find-Controls $view.Root $kind | Where-Object {
+            $name = ([string]$_.Current.Name).Trim()
+            $name -and $name -notmatch '^(?:Continue|Next|Back|Cancel|Return|Allow|Authorize|Accept|Deny|Close|Log out|Sign out|Help|Settings|Menu|继续|下一步|返回|取消|授权|允许|同意|拒绝|关闭|退出登录|帮助|设置|菜单)$' -and
+                $name -notmatch '^(?:Create |Add |Join |Switch |Use another |创建|新建|加入|切换|使用其他)'
+        })
+        if (!$options.Count) { continue }
+        $own = @($options | Where-Object { $_.Current.Name.Trim() -match $personal })
+        if ($own.Count -gt 1 -or ($kind -eq $button -and !$own.Count)) { return }
+        $team = $options | Where-Object { $_.Current.Name.Trim() -notmatch $personal } | Select-Object -First 1
+        $pick = if ($team) { $team } else { $own[0] }
+        return [pscustomobject]@{ Control=$pick; Name=$pick.Current.Name; Kind=$kind }
+    }
+}
+function Invoke-WorkspaceChoice {
+    $views = @(Get-LoginViews)
+    if ($views.Count -ne 1 -or $views[0].Window -ne $loginWindow) { return $false }
+    $choice = Get-WorkspaceChoice $views[0]
+    if (!$choice) { return $false }
+    if (!(Invoke-Control $choice.Control)) { return $false }
+    # Some pickers navigate on selection. Only advance a separate Next button
+    # on the same picker after UIA confirms the selected option.
+    if ($choice.Kind -ne $button) {
+        Start-Sleep -Milliseconds 180
+        $again = @(Get-LoginViews)
+        if ($again.Count -eq 1 -and $again[0].Key -ceq $views[0].Key) {
+            $current = Get-WorkspaceChoice $again[0]
+            $selection = $null
+            if ($current -and $current.Name -ceq $choice.Name -and
+                $current.Control.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection) -and
+                $selection.Current.IsSelected) {
+                $next = Find-Control $again[0].Root '^(Continue|Next|继续|下一步)$' $button
+                if ($next) { [void](Invoke-Control $next) }
+            }
+        }
+    }
+    return $true
+}
 function Get-LoginAction {
     $candidates = @(Get-LoginViews)
     if ($candidates.Count -ne 1) { return }
@@ -381,6 +427,8 @@ function Get-DesktopLoginResult {
 }
 
 $controlFilters = @{}
+$radio = [System.Windows.Automation.ControlType]::RadioButton
+$listItem = [System.Windows.Automation.ControlType]::ListItem
 $button = [System.Windows.Automation.ControlType]::Button
 $edit = [System.Windows.Automation.ControlType]::Edit
 $menuItem = [System.Windows.Automation.ControlType]::MenuItem
@@ -459,12 +507,19 @@ try {
 
     $submitted = [Collections.Generic.HashSet[string]]::new()
     $selectedOther = $false
+    $workspaceDone = $false
     $lastStep = ''
     $deadline = (Get-Date).AddSeconds($target.browser_wait_seconds)
     $pause = 100
     while ((Get-Date) -lt $deadline) {
         try {
-            # No browser interaction remains after the authenticator step.
+            if ($target.prefer_team -and !$workspaceDone -and $loginWindow -and $submitted.Contains('password')) {
+                $workspaceDone = Invoke-WorkspaceChoice
+                if ($workspaceDone) {
+                    if (!$desktop) { Send-Step 'await-callback'; exit }
+                    continue
+                }
+            }
             $action = if (!$submitted.Contains('otp')) { Get-LoginAction }
             if ($action) {
                 if (!$loginWindow) { $loginWindow = $action.View.Window }
@@ -511,7 +566,7 @@ try {
                         exit
                     }
                     [void]$submitted.Add($action.Step)
-                    if (!$desktop -and $action.Step -eq 'otp') { Send-Step 'await-callback'; exit }
+                    if (!$desktop -and !$target.prefer_team -and $action.Step -eq 'otp') { Send-Step 'await-callback'; exit }
                     $pause = 100
                 }
             } elseif ($lastStep -eq 'email' -and $submitted.Contains('email') -and

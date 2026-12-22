@@ -124,6 +124,7 @@ struct Target {
     exe: Option<PathBuf>,
     proxy: Mode,
     password: bool,
+    prefer_team: bool,
 }
 impl Request {
     fn check(&self, state: &AppState, identity: Option<&Identity>) -> Result<Target, String> {
@@ -168,6 +169,7 @@ impl Request {
             exe,
             proxy: vault.book.settings.codex_proxy,
             password: !row.password.is_empty(),
+            prefer_team: row.prefers_team(),
         })
     }
 }
@@ -495,6 +497,8 @@ impl<D: Desktop> Job<'_, D> {
             &self.attempt,
             if existing.is_some() {
                 codex::DesktopStage::Renew
+            } else if self.target.prefer_team {
+                codex::DesktopStage::TeamLogin
             } else {
                 codex::DesktopStage::Login
             },
@@ -643,15 +647,11 @@ impl<D: Desktop> Job<'_, D> {
             return Err(CHANGED.into());
         }
         let mut book = vault.book.clone();
-        ownership::validate(
-            &book.accounts,
-            self.req.id,
-            obs.user_id.as_deref(),
-            obs.workspace_id.as_deref(),
-        )?;
+        let moved = ownership::reconcile_login(&mut book.accounts, self.req.id, &obs, false)?;
         let row = crate::get_account_mut(&mut book.accounts, self.req.id)?;
         ownership::pin(row, &obs);
         row.record_desktop(obs);
+        let free = row.info.plan == crate::model::Plan::Free;
         let prior = optional_read(path)?;
         if !self.attempt.begin_commit() {
             return Err(CANCEL.into());
@@ -666,7 +666,21 @@ impl<D: Desktop> Job<'_, D> {
             return Err(error);
         }
         inner.monitor.resume(self.req.id);
-        Ok("已授权，临时登录进程已退出。下次点「一键切换」即可。".into())
+        if moved
+            && inner
+                .verified_desktop
+                .as_ref()
+                .and_then(|v| v.account(self.req.vault_generation))
+                == Some(self.req.id)
+        {
+            inner.verified_desktop = None;
+        }
+        Ok(if free && self.target.prefer_team {
+            "已授权，在线核验显示当前为 Free，已更新订阅状态。"
+        } else {
+            "已授权，临时登录进程已退出。下次点「一键切换」即可。"
+        }
+        .into())
     }
     async fn prepare(&self, path: &Path) -> Result<(Bytes, Identity), String> {
         if !path.try_exists().map_err(|_| STORE)? {
@@ -831,7 +845,11 @@ impl<D: Desktop> Job<'_, D> {
         if self.req.action == Action::Authorize {
             let raw = self.stage(None).await?;
             self.step("在线核对账号、工作区和套餐");
-            let (id, obs) = self.window.verify(self.target.proxy, &raw).await?;
+            let (id, obs) = if self.target.prefer_team {
+                crate::desktop_monitor::verify_desktop(self.target.proxy, &raw, true).await?
+            } else {
+                self.window.verify(self.target.proxy, &raw).await?
+            };
             if !same(&id, &identify(&raw)?) {
                 return Err(CHANGED.into());
             }
