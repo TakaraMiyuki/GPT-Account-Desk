@@ -1714,6 +1714,82 @@ async fn local_claim_commits_once_and_keeps_temporary_approvals() {
 }
 
 #[tokio::test]
+async fn cluster_layout_is_optional_and_only_replaces_the_calling_devices_snapshot() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let create = json!({"op":"create","name":"Desk","setup":"a".repeat(64)});
+    let a: Value = request("1", create).await.unwrap().json().await.unwrap();
+    let ticket = "b".repeat(64);
+    let offer = json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)});
+    request("1", offer)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let b: Value = request("2", json!({"op":"join","name":"Peer","ticket":ticket}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a["clusterLayouts"], true);
+    let sync = |layout: Value| json!({"op":"sync","version":0,"layout":layout});
+    let published = request("1", sync(json!({"publish":"A".repeat(96)})))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(published["version"], a["version"]);
+    let peer = request("2", sync(json!({"publish":"B".repeat(96)})))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        peer["layouts"][a["device"].as_str().unwrap()],
+        "A".repeat(96)
+    );
+    assert_eq!(
+        peer["layouts"][b["device"].as_str().unwrap()],
+        "B".repeat(96)
+    );
+    let legacy = request("1", json!({"op":"sync","version":0}))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(legacy["layouts"].is_null());
+    assert_eq!(
+        request("2", sync(json!({"device":a["device"],"clear":true})))
+            .await
+            .unwrap()
+            .status(),
+        422
+    );
+    let cleared = request("2", sync(json!({"clear":true})))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(cleared["layouts"][b["device"].as_str().unwrap()].is_null());
+    assert_eq!(
+        cleared["layouts"][a["device"].as_str().unwrap()],
+        "A".repeat(96)
+    );
+}
+
+#[tokio::test]
 async fn only_current_k8_can_replace_the_latest_announcement_without_changing_book_revision() {
     let s = spawn().await;
     let url = format!("http://{}/v1/device-books", s.addr);
@@ -2561,7 +2637,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 18);
+            assert_eq!(body["databaseVersion"], 19);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }

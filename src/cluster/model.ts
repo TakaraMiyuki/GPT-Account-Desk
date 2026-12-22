@@ -1,0 +1,146 @@
+import {
+  displayObservation,
+  effectiveStatus,
+  desktopAccessBlock,
+  planGroup,
+  fingerprintFilterKey,
+  subscriptionLifetime,
+  windowEnded,
+  type Account,
+  type DeviceState,
+  type FingerprintJob,
+} from '../domain';
+import { IDLE_OWNER } from '../owner-colors';
+import { fingerprintBlock } from '../quick-fingerprint';
+
+export type ClusterCommand =
+  | 'freeze'
+  | 'thaw'
+  | 'edit'
+  | 'switch'
+  | 'detail'
+  | 'transfer'
+  | 'scan'
+  | 'batch'
+  | 'auth';
+export type Dispatch = (command: ClusterCommand, ids: string[], target?: string) => void;
+export interface ClusterSource {
+  accounts: Account[];
+  space?: DeviceState | null;
+  now: number;
+  currentId?: string | null;
+  jobs: Record<string, FingerprintJob>;
+  authorizing?: string | null;
+}
+export function clusterModel({ accounts, space, now, currentId, jobs, authorizing }: ClusterSource) {
+  const self = space?.device || 'local';
+  const team = space?.enabled;
+  const elevated = !!(space?.primary || (space?.deviceRolesV2 && !space.end));
+  const machines = new Map(space?.devices?.map((d) => [d.id, d]));
+  const holders = new Set([self, ...machines.keys()]);
+  const duplicates = new Map<string, number>();
+  const emailKey = (a: Account) => a.email.trim().toLowerCase();
+  for (const row of accounts) {
+    const shared = space?.accounts?.[row.id];
+    if (!shared) continue;
+    holders.add(shared.manager);
+    duplicates.set(emailKey(row), (duplicates.get(emailKey(row)) || 0) + 1);
+  }
+  if (team && space?.idleManager && elevated) holders.add(IDLE_OWNER);
+  if (team) holders.add('personal');
+  const hosts = [...holders].map((key) => {
+    const d = machines.get(key);
+    const mine = key === self;
+    const personal = key === 'personal';
+    const idle = key === IDLE_OWNER;
+    const layout =
+      team && !mine && !space.suspended && space.clusterLayouts ? space.layouts?.[key] : undefined;
+    const rank = d ? (d.primary ? 'K8' : d.end ? 'K6' : 'K7') : '';
+    return {
+      key,
+      name: personal ? '本地账号' : idle ? '空闲' : d?.name || (mine ? '本机' : '未连接设备'),
+      personal,
+      rank,
+      mine,
+      layout,
+      sharing: !!(mine && team && space.clusterLayouts && !space.suspended),
+      writable: personal || mine || Boolean(!layout && team && elevated && !space?.suspended && (d || idle)),
+      target:
+        !!team &&
+        !space?.suspended &&
+        (idle ? !!space?.idleManager : !!d && !d.suspended && (!d.end || d.end > now)),
+    };
+  });
+  const index = new Map(hosts.map((d, i) => [d.key, i]));
+  const rows = accounts.map((a) => {
+    const entry = space?.accounts?.[a.id];
+    const owner = index.get(entry?.manager || (team ? 'personal' : self)) ?? 0;
+    const manage = !entry || !!(team && !space?.suspended && (entry.canManage || space?.primary));
+    const review =
+      entry?.candidate ||
+      entry?.stale ||
+      entry?.claim?.pending.length ||
+      (duplicates.get(emailKey(a)) || 0) > 1;
+    const status = effectiveStatus(a, now);
+    const observation = displayObservation(a, now);
+    const windows = observation?.quota?.windows ?? [];
+    const remaining = (duration: number) => {
+      const w = windows.find((v) => v.durationMinutes === duration);
+      if (
+        !w ||
+        !observation?.onlineVerifiedAt ||
+        observation.identityUnverified ||
+        windowEnded(w.resetsAt, now)
+      )
+        return -1;
+      return Math.min(100, Math.max(0, Math.ceil(100 - w.usedPercent)));
+    };
+    const plan = planGroup(a);
+    const h =
+      !windows.some((w) => w.durationMinutes === 300) &&
+      (plan === 'free' || windows.some((w) => w.durationMinutes === 10080))
+        ? null
+        : remaining(300);
+    const fp = fingerprintFilterKey(a.fingerprint);
+    const auth = !!(a.desktopSaved || a.instanceReady || a.desktopCurrent || a.id === currentId);
+    return {
+      uid: a.id,
+      id: a.number,
+      email: a.email,
+      tag: a.tags[0] || '',
+      owner,
+      plan,
+      h,
+      w: remaining(10080),
+      status: status.label,
+      live: status.kind === 'available',
+      empty: status.kind === 'limitReached',
+      frozen: a.availability === 'frozen',
+      disabled: a.availability === 'unavailable',
+      expiry: subscriptionLifetime(a, now).label,
+      fp,
+      fpName:
+        a.fingerprint?.status === 'ok'
+          ? a.fingerprint.predictionName || a.fingerprint.prediction
+          : a.fingerprint
+            ? '测试未完成'
+            : '未测试',
+      current: a.id === currentId || !!a.desktopCurrent,
+      auth,
+      manage,
+      scanBlock: fingerprintBlock(a),
+      accessBlock: desktopAccessBlock(a) || '',
+      transferBlock: !entry
+        ? '本地账号需先在团队空间完成同步'
+        : !manage
+          ? '无移交权限'
+          : review
+            ? '请先在团队空间处理重复账号或认领申请'
+            : '',
+      job: jobs[a.id] ? 'scan' : authorizing === a.id ? 'auth' : '',
+      stamp: a.fingerprint?.detectedAt ?? 0,
+    };
+  });
+  return { hosts, rows };
+}
+export type GraphData = ReturnType<typeof clusterModel>;

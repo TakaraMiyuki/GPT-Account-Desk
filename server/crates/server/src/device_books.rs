@@ -58,6 +58,14 @@ fn check_end(end: Option<i64>, now: i64) -> Result<(), ApiError> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutSync {
+    publish: Option<String>,
+    #[serde(default)]
+    clear: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Request {
     Create {
@@ -123,6 +131,7 @@ pub enum Request {
         legacy_managers: Option<BTreeMap<String, String>>,
         resolve: Option<Box<Resolution>>,
         performance: Option<String>,
+        layout: Option<LayoutSync>,
         monitor: Option<monitors::Offer>,
     },
 }
@@ -323,6 +332,7 @@ pub async fn handle(
         .transpose()
         .map_err(ApiError::internal)?;
     let mut monitor = None;
+    let mut read_layouts = false;
     match action {
         Request::PublishAnnouncement { ciphertext } if principal => {
             envelope(&ciphertext, 12 * 1024)?;
@@ -482,6 +492,7 @@ pub async fn handle(
             legacy_managers,
             resolve,
             performance,
+            layout,
             monitor: offer,
         } => {
             monitor = offer;
@@ -495,6 +506,20 @@ pub async fn handle(
                     return Err(ApiError::forbidden());
                 }
                 backfill = legacy_managers;
+            }
+            if let Some(layout) = layout {
+                read_layouts = true;
+                if let Some(ref cipher) = layout.publish {
+                    envelope(cipher, 48 * 1024)?;
+                }
+                if layout.clear || layout.publish.is_some() {
+                    sqlx::query("UPDATE book_devices SET cluster_layout=? WHERE book=? AND id=?")
+                        .bind(if layout.clear { None } else { layout.publish })
+                        .bind(&book)
+                        .bind(&device)
+                        .execute(&mut *tx)
+                        .await?;
+                }
             }
             if let Some(cipher) = performance {
                 envelope(&cipher, 2048)?;
@@ -755,9 +780,19 @@ pub async fn handle(
     } else {
         None
     };
+    let layouts = if read_layouts {
+        let rows: Vec<(String,String)> = sqlx::query_as(
+            "SELECT id,cluster_layout FROM book_devices WHERE book=? AND suspended=0 AND (deadline IS NULL OR deadline>?) AND cluster_layout IS NOT NULL"
+        ).bind(&book).bind(now).fetch_all(&mut *tx).await?;
+        // Bound metadata independently of the account book response.
+        (rows.iter().map(|(_, v)| v.len()).sum::<usize>() <= 512 * 1024)
+            .then(|| rows.into_iter().collect::<BTreeMap<_, _>>())
+    } else {
+        None
+    };
     tx.commit().await?;
     Ok(Json(
-        json!({"protocol":2,"announcements":true,"announcement":announcement,"monitorLeases":true,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        json!({"protocol":2,"clusterLayouts":true,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":true,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }

@@ -53,6 +53,8 @@ cd F:\GPT-Account-Desk-example
 ./tools/desktop-smoke.ps1 -Scenario UpdateLive
 ./tools/desktop-smoke.ps1 -Scenario Team
 ./tools/desktop-smoke.ps1 -Scenario Editor -SkipClipboard
+./tools/desktop-smoke.ps1 -Scenario Cluster -SkipClipboard
+node tools/cluster-team-test.mjs
 ./tools/desktop-smoke.ps1 -Scenario Fingerprint
 ./tools/desktop-smoke.ps1 -Scenario Rebind
 ./tools/update-smoke.ps1
@@ -63,6 +65,10 @@ cd F:\GPT-Account-Desk-example
 ./tools/desktop-runtime-test.ps1
 node tools/edge-email-smoke.mjs
 ```
+
+`Cluster` 在模拟库中验证账号球的额度、视角复原、拖入冻结、批测确认范围和锁库后布局恢复。批测在发送前取消。`cluster-team-test.mjs` 使用 Edge 和三台模拟设备验证同图展示、K8 移交确认与 K6 只读范围，命令只记录在测试页面内。测试还会检查收到托盘后再次启动能否恢复同一窗口。集群规则、队列和坐标默认保存在本机加密库，团队归属继续通过现有同步命令变更。
+
+同步服务数据库迁移到第 19 版后会声明 `clusterLayouts`。在集群目录开启「共享本机布局」后，下一轮团队同步会上传按设备加密的子集群名称、规则、层级和名下团队账号的相对坐标。关闭共享会在下次同步中移除本设备的服务端副本。单设备密文上限 48 KiB，团队布局响应上限 512 KiB。个人账号、批量队列及视角保留在本机。
 
 用 PowerShell 7 运行换号脚本测试。`desktop-switch-smoke.ps1` 用模拟控件检查无套餐标记的团队名称、个人空间排在首位、只剩个人空间、选项不可用及多窗口场景。Rust 测试覆盖重新授权时同一用户从团队切换至个人工作区、拒绝不匹配的身份及旧订阅状态清理。`edge-email-smoke.mjs` 在 `.qa` 使用独立 Edge 配置和本地模拟表单，先后打开两个 InPrivate 窗口，验证只有新窗口提交模拟邮箱，并覆盖首次输入后页面重建输入框的情况。可在命令末尾指定 Edge 可执行文件路径。
 

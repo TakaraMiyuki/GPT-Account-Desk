@@ -57,6 +57,7 @@ use vault::Vault;
 use zeroize::Zeroizing;
 
 const LOCKED: &str = "账号库已锁定，请先解锁。";
+const ALREADY_OPEN: &str = "账号簿已打开，请切换到已有窗口。";
 fn cli_block_reason(status: Availability) -> &'static str {
     if status == Availability::Frozen {
         "此账号冻结中，请先解除冻结。"
@@ -147,8 +148,7 @@ impl AppState {
             .truncate(false)
             .open(directory.join("instance.lock"))
             .map_err(|_| "无法打开账号簿。")?;
-        file.try_lock_exclusive()
-            .map_err(|_| "账号簿已打开，请切换到已有窗口。")?;
+        file.try_lock_exclusive().map_err(|_| ALREADY_OPEN)?;
         let executable_config = directory.join("codex-path.txt");
         let codex_exe = fs::read_to_string(&executable_config)
             .ok()
@@ -1008,6 +1008,36 @@ fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<Value
 }
 
 #[tauri::command]
+fn account_cluster_layout(
+    state: State<AppState>,
+    generation: u64,
+    layout: Option<Value>,
+) -> Result<Option<Value>, String> {
+    let mut inner = state.guard()?;
+    inner.expire();
+    if inner.generation != generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let Some(layout) = layout else {
+        return Ok(vault.book.cluster_layout.clone());
+    };
+    if layout["version"].as_u64() != Some(1)
+        || !layout["groups"].is_array()
+        || !layout["positions"].is_object()
+        || layout.to_string().len() > 2_000_000
+    {
+        return Err("账号集群布局无效或过大".into());
+    }
+    if vault.book.cluster_layout.as_ref() != Some(&layout) {
+        let mut book = vault.book.clone();
+        book.cluster_layout = Some(layout);
+        vault.commit(&state.path, book)?;
+    }
+    Ok(None)
+}
+
+#[tauri::command]
 fn save_account_filters(state: State<AppState>, filters: AccountFilters) -> Result<(), String> {
     let mut inner = state.guard()?;
     let vault = inner.vault()?;
@@ -1739,6 +1769,40 @@ fn commit_refresh_results(
     Ok(())
 }
 
+// Tauri treats a failed setup hook as a panic. Resolve the single-instance
+// handoff before run() creates a WebView or starts any background tasks.
+fn prepare_desktop(app: &tauri::App) -> Result<bool, String> {
+    let mut args = std::env::args_os();
+    let directory = match args.nth(1) {
+        Some(flag) if flag == "--data-dir" => args
+            .next()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("数据目录须为完整路径。")?,
+        _ => app.path().app_local_data_dir().map_err(|e| e.to_string())?,
+    };
+    // The previous instance may still be starting or releasing its lock.
+    for attempt in 0..=20 {
+        match AppState::new(&directory) {
+            Ok(state) => {
+                app.manage(state);
+                app.manage(window_behavior::ClosePreference::load(&directory));
+                return Ok(true);
+            }
+            Err(e) if e == ALREADY_OPEN => {
+                if window_behavior::activate_existing(&directory) {
+                    return Ok(false);
+                }
+                if attempt < 20 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err("账号库仍在使用中。请从系统托盘打开账号簿，或等上一个进程退出后重试。".into())
+}
+
 fn main() {
     if let Some(code) = cli::run() {
         std::process::exit(code);
@@ -1748,20 +1812,11 @@ fn main() {
         .manage(rebind::PageJob::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let mut args = std::env::args_os();
-            let directory = match args.nth(1) {
-                Some(flag) if flag == "--data-dir" => args
-                    .next()
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .ok_or("数据目录须为完整路径。")?,
-                _ => app.path().app_local_data_dir()?,
-            };
-            let state = AppState::new(&directory)?;
-            app.manage(state);
+            if let Some(directory) = app.state::<AppState>().path.parent() {
+                window_behavior::register_main(app.handle(), directory);
+            }
             tauri::async_runtime::spawn(disconnect::drain_blocked(app.handle().clone()));
             tauri::async_runtime::spawn(recover_codex(app.handle().clone()));
-            app.manage(window_behavior::ClosePreference::load(&directory));
             app.manage(compact_window::CompactWindow::default());
             let price_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -1805,9 +1860,7 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                window_behavior::close_requested(window, api);
-            }
+            window_behavior::on_event(window, event);
         })
         .invoke_handler(inbox::local_only(tauri::generate_handler![
             inbox::open_inbox,
@@ -1841,6 +1894,7 @@ fn main() {
             remove_account,
             save_settings,
             save_account_filters,
+            account_cluster_layout,
             read_editor_credentials,
             reveal_password,
             read_totp,
@@ -1889,8 +1943,12 @@ fn main() {
             device_book::device_action
         ]))
         .build(tauri::generate_context!());
+    let app = app
+        .map_err(|e| e.to_string())
+        .and_then(|app| prepare_desktop(&app).map(|start| start.then_some(app)));
     match app {
-        Ok(app) => app.run(|handle, event| {
+        Ok(None) => (),
+        Ok(Some(app)) => app.run(|handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = handle.state::<AppState>();
                 let release = state.guard().ok().and_then(|mut inner| {

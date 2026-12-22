@@ -1,6 +1,7 @@
 //! A personal book is enrolled explicitly. Neither this file nor its pairing
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
 mod announcement;
+mod layout;
 pub(crate) mod monitor;
 use crate::account_activity::{combine, Event};
 use crate::{
@@ -205,6 +206,10 @@ struct Local {
     device_roles_v2: bool,
     #[serde(default, rename = "devicePass")]
     device_pass: bool,
+    #[serde(default)]
+    cluster_layouts: bool,
+    #[serde(default)]
+    layouts: BTreeMap<Uuid, String>,
     #[serde(default, rename = "retainManager")]
     retain_manager: bool,
     #[serde(default, rename = "deviceAccess")]
@@ -602,6 +607,7 @@ impl Local {
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
         json!({"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
+        "clusterLayouts":self.cluster_layouts, "layouts":layout::views(self),
         "announcements": self.announcements, "announcement":self.announcement.as_ref().and_then(|a| a.view(self)),
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
@@ -631,6 +637,12 @@ impl Local {
         self.clear_claims = res.clear_claims;
         self.protocol = res.protocol;
         self.device_pass = res.device_pass;
+        self.cluster_layouts = res.cluster_layouts;
+        if !res.cluster_layouts {
+            self.layouts.clear();
+        } else if let Some(layouts) = &res.layouts {
+            self.layouts = layouts.clone();
+        }
         self.retain_manager = res.retain_manager;
         self.idle_manager = res.idle_manager;
         self.primary_account_control = self.primary && res.primary_account_control;
@@ -982,6 +994,10 @@ struct Response {
     device_roles_v2: bool,
     #[serde(default, rename = "devicePass")]
     device_pass: bool,
+    #[serde(default, rename = "clusterLayouts")]
+    cluster_layouts: bool,
+    #[serde(default)]
+    layouts: Option<BTreeMap<Uuid, String>>,
     #[serde(default, rename = "retainManager")]
     retain_manager: bool,
     #[serde(default, rename = "deviceAccess")]
@@ -2104,6 +2120,10 @@ async fn sync_inner(
 ) -> Result<()> {
     let compact = matches!(&edit, Some(IndexEdit::Compact(_)));
     let mut pull = json!({"op":"sync","version":s.version});
+    if s.cluster_layouts && s.parked.is_none() && !s.leave_requested {
+        let layout = unlocked(state, g, |vault| Ok(vault.book.cluster_layout.clone()))?;
+        pull["layout"] = layout::offer(s, layout.as_ref());
+    }
     if s.device_pass && s.parked.is_none() {
         let ledger = state
             .usage_cache
@@ -2841,6 +2861,8 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 primary_account_control: false,
                 device_roles_v2: false,
                 device_pass: res.device_pass,
+                cluster_layouts: res.cluster_layouts,
+                layouts: BTreeMap::new(),
                 retain_manager: res.retain_manager,
                 journal: None,
                 claims: Value::Null,
@@ -4050,12 +4072,50 @@ mod tests {
             primary_account_control: false,
             device_roles_v2: false,
             device_pass: false,
+            cluster_layouts: false,
+            layouts: BTreeMap::new(),
             retain_manager: false,
             journal: None,
             claims: Value::Null,
             pending: BTreeMap::new(),
         }
     }
+    #[test]
+    fn cluster_layout_shares_only_owned_team_geometry() {
+        let mut s = test_local();
+        let (accounts, _) = crate::import::plan(
+            "one@example.com----fixture----\ntwo@example.com----fixture----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let local = accounts[0].info.id;
+        let wire = Uuid::new_v4();
+        s.wire.insert(local, wire);
+        s.base
+            .insert(local, Portable::local(&accounts[0], s.device, None));
+        let private = accounts[1].info.id;
+        let v = json!({"shareWith":s.device,"positions":{"device:local":[50,60],"g1":[61,122],local.to_string():[72,92,"g1"],private.to_string():[66,77,"g1"]},
+            "groups":[{"id":"g1","host":"local","type":"folder","name":"Desk"},{"id":"g2","type":"auth","name":"queue"}],
+            "entries":{local.to_string():{"folder":"g1","queue":"g2"}}});
+        let update = layout::offer(&s, Some(&v));
+        let cipher = update["publish"].as_str().unwrap().to_string();
+        let bytes = open(
+            &s.key,
+            &format!("cluster/1/{}/{}", s.book, s.device),
+            &cipher,
+        )
+        .unwrap();
+        let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(decoded["accounts"].as_object().unwrap().len(), 1);
+        assert_eq!(decoded["accounts"][wire.to_string()]["xy"], json!([22, 32]));
+        assert!(!decoded.to_string().contains("queue"));
+        s.layouts.insert(s.device, cipher);
+        assert_eq!(layout::offer(&s, Some(&v)), json!({}));
+        assert_eq!(layout::offer(&s, None)["clear"], true);
+    }
+
     #[test]
     fn compact_preview_preserves_number_order_and_reuses_freed_slots() {
         let mut s = test_local();
