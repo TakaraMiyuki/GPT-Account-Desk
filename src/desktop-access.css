@@ -1,0 +1,28 @@
+.modal.desktop-access {width:min(520px,calc(100% - 24px))}
+.desktop-access .modal-body {display:grid;gap:15px;font-size:13px;color:var(--ink);line-height:1.55}
+.desktop-access p {margin:0;color:var(--muted)}
+.da-target,.da-title,.da-row,.da-row strong,.da-actions,.da-progress {display:flex;align-items:center;gap:8px}
+.da-target strong {font-size:16px}
+.da-target svg,.da-progress svg {flex:none}
+.da-card {padding:14px;border:1px solid var(--line);background:var(--canvas);border-radius:12px;display:grid;gap:6px}
+.da-title {font-size:14px;font-weight:650}
+.da-title span {font-size:12px;margin-left:auto;color:var(--ring)}
+.da-scope {overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.da-actions {flex-wrap:wrap}
+.da-card .da-actions {margin-top:6px}
+.da-actions .checkbox-text {margin-left:auto}
+.da-row {justify-content:space-between;padding-bottom:13px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.da-row p,.da-checks p {font-size:12px}
+.da-checks {display:grid;gap:8px}
+.da-progress {color:var(--ring)}
+.da-progress svg {animation:da-spin 1.3s linear infinite}
+@keyframes da-spin {to{transform:rotate(360deg)}}
+.desktop-access p.form-error {color:#c34c37}
+.desktop-access .modal-footer {flex-wrap:wrap}
+.desktop-access [data-cancel] {margin-right:auto}
+
+
+.da-advanced summary,.cli-options summary {cursor:pointer;color:var(--muted);font-size:13px;padding:6px 0}
+.da-advanced[open] summary,.cli-options[open] summary {margin-bottom:8px}
+.da-advanced .da-row {margin:6px 0}
+.da-progress {flex-wrap:wrap}

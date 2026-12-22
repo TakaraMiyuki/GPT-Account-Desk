@@ -170,7 +170,7 @@ async function enroll(page,name,code,joining){
 
 }
 console.log(dir);
-try{
+exercise: try{
   await writeFile(config,'bind = "'+address+'"\ndatabase = '+JSON.stringify(join(dir,'pair.sqlite'))+
     '\ntoken_pepper = "'+randomBytes(32).toString('hex')+'"\ndevice_setup_hash = "'+hash+'"\n');
   await serve();
@@ -193,6 +193,59 @@ try{
   assert.equal(Object.keys((await snap(a)).devices.accounts).length,0);
   assert.equal((await snap(b)).accounts.length,second.accounts.length);
   assert.equal((await invoke(a,'local_codex_identity',{force:true})).teamChecked,false);
+  if(process.env.QA_ANNOUNCEMENT_ONLY==='1'){
+    const dialog=p=>p.getByRole('dialog',{name:'团队公告',exact:true});
+    const note=join(dir,'公告 preview.txt');
+    const post=(device,apply=true)=>promisify(execFile)(desktop,
+      ['--announce-team',note,'--data-dir',join(dir,device),...(apply?['--apply']:[])],
+      {windowsHide:true,encoding:'utf8',timeout:30000,env:{...process.env,NO_PROXY:'127.0.0.1,localhost'}});
+    for(const p of [a,b])await invoke(p,'trust_device',{trusted:true});
+    const initial=(await snap(a)).devices.version;
+    const first='周五维护提醒\n请提前保存进度。<b>纯文本</b>';
+    await writeFile(note,first);
+    assert.match((await post('A',false)).stdout,/公告预览/);
+    await assert.rejects(()=>post('B'),err=>err.stderr.includes('K8'));
+    await pull(b);
+    assert(await b.getByRole('button',{name:'查看公告'}).isDisabled());
+    assert.match((await post('A')).stdout,/团队公告已发布/);
+    for(const p of [b,a]){
+      await click(p,'立即同步');
+      await dialog(p).waitFor();
+      assert.equal(await dialog(p).locator('.announcement-text').textContent(),first);
+      assert.equal(await dialog(p).locator('.announcement-text b').count(),0);
+      assert(await dialog(p).evaluate(el=>el.scrollWidth<=el.clientWidth),'announcement fits inside its dialog');
+      if(p===b)await p.screenshot({path:join(dir,'announcement.png'),animations:'disabled'});
+      await click(dialog(p),p===a?'关闭':'知道了');
+      await pull(p);
+      assert.equal(await dialog(p).count(),0);
+      assert.equal((await snap(p)).devices.version,initial);
+    }
+    await b.reload();
+    await b.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
+    await pull(b);
+    assert.equal(await dialog(b).count(),0);
+    await b.screenshot({path:join(dir,'announcement-entry.png'),animations:'disabled'});
+    await click(b,'查看公告');
+    await dialog(b).getByText('周五维护提醒',{exact:false}).waitFor();
+    await b.keyboard.press('Escape');
+    await dialog(b).waitFor({state:'hidden'});
+    await nav(b,'账号枢纽');
+    await writeFile(note,'第二条公告');
+    await post('A');
+    const latest='第三条公告 · 最新';
+    await writeFile(note,latest);
+    await post('A');
+    await b.evaluate(()=>window.dispatchEvent(new Event('online')));
+    await dialog(b).getByText(latest,{exact:true}).waitFor();
+    await click(dialog(b),'知道了');
+    await desk(b);
+    await click(b,'查看公告');
+    assert.equal(await dialog(b).locator('.announcement-text').textContent(),latest);
+    assert.equal((await snap(b)).devices.version,initial);
+    assert(!(await readFile(join(dir,'pair.sqlite'))).includes(Buffer.from(latest)));
+    console.log('PASS: K8-only CLI preview and publish with running desktop, both popups, dismissal across reload, latest only and reconnect');
+    break exercise;
+  }
   const secret=original.accounts[0];
   await assert.rejects(()=>command(a,'publish',{versions:{[secret.id]:'stale'}}));
   if(lostReplies){
@@ -211,6 +264,53 @@ try{
   assert.equal(await b.locator('.wb-group').count(),0);
   const email='haven@example.com',mine=second.accounts.find(r=>r.email===email).id,first=original.accounts.find(r=>r.email===email).id;
   await assert.rejects(()=>command(b,'publish',{versions:{[mine]:before.accounts.find(r=>r.id===mine).editVersion}}),/同名/);
+  if(process.env.QA_MONITOR_ONLY==='1') {
+    assert.equal(before.devices.monitorLeases,true);
+    // Just a synthetic presence marker. No login or user account is opened.
+    for(const name of ['A','B']){
+      const folder=join(dir,name,'desktop-local');
+      await mkdir(folder,{recursive:true});
+      await writeFile(join(folder,first+'.dpapi'),'mock-indicator-only');
+    }
+    const account=async p=>(await snap(p)).accounts.find(r=>r.id===first);
+    await Promise.all([command(a,'sync'),command(b,'sync')]);
+    await Promise.all([command(a,'sync'),command(b,'sync')]);
+    const current=await Promise.all([account(a),account(b)]);
+    assert.equal(current.filter(r=>r.monitor.mine).length,1);
+    assert.equal(current[0].monitor.device,current[1].monitor.device);
+    assert(current[0].monitor.until>Date.now()/1000);
+    const [owner,peer]=current[0].monitor.mine?[a,b]:[b,a];
+    const ctx=await snap(peer);
+    const target=await account(peer);
+    for(const cmd of ['refresh_saved_desktop','refresh_subscription']){
+      await assert.rejects(()=>invoke(peer,cmd,{automatic:true,id:first,editVersion:target.editVersion,
+        vaultGeneration:ctx.vaultGeneration}),/监控分配已变化/);
+    }
+    console.log('PASS: simultaneous offers from two clients, single grant, peer blocks quota and subscription dispatch');
+    await invoke(owner,'save_settings',{settings:{...(await snap(owner)).settings,desktopMonitor:false}});
+    await command(owner,'sync');
+    await command(peer,'sync');
+    assert.equal((await account(peer)).monitor.mine,true);
+    assert.equal((await account(owner)).monitor.mine,false);
+    console.log('PASS: disabling monitoring transfers the grant to the other client');
+    await nav(peer,'设置');
+    const section=peer.locator('#pref-1');
+    await section.scrollIntoViewIfNeeded();
+    assert(await section.getByRole('checkbox',{name:/团队协同监控/}).isChecked());
+    assert(await section.getByRole('checkbox',{name:/智能调整监控频率/}).isChecked());
+    await section.screenshot({path:join(dir,'monitor-settings.png'),animations:'disabled'});
+    console.log('PASS: monitoring preferences enabled on a paired client');
+    await invoke(owner,'save_settings',{settings:{...(await snap(owner)).settings,desktopMonitor:true}});
+    await command(owner,'sync');
+    assert.equal((await account(owner)).monitor.mine,false);
+    await invoke(peer,'lock');
+    await until(async()=>{
+      await command(owner,'sync');
+      return (await account(owner)).monitor.mine;
+    },'release on lock');
+    console.log('PASS: locking a client releases the grant before lease expiry');
+    break exercise;
+  }
   assert.equal(before.devices.deviceRolesV2,true);
   assert.equal(before.devices.accounts[first].canManage,true);
   const originalNumber=before.accounts.find(r=>r.id===first).number;

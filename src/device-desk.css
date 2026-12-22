@@ -62,6 +62,15 @@
 .wb-identity .button{width:36px;height:36px;flex:none;padding:0}
 .wb-presence{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;line-height:1.5}
 .wb-identity .wb-presence{justify-content:end}
+.wb-identity .button.announcement-link {width:auto;padding-inline:12px;gap:6px}
+.modal.team-announcement {width:min(510px,calc(100vw - 40px))}
+.announcement-byline {display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
+.announcement-byline svg {color:var(--accent)}
+.announcement-byline time {margin-left:auto;font-size:12px}
+.team-announcement .announcement-text {margin:16px 0 4px;padding-top:16px;border-top:1px solid var(--line);
+  color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;line-height:1.8;user-select:text}
+.team-announcement .modal-footer small {margin-right:auto;color:var(--muted);font-size:12px}
+@media(max-width:960px){.wb-identity:has(.announcement-link){gap:8px;max-width:72%}}
 .wb-presence:before{content:'';width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
 .wb-presence[data-online=true]:before{background:var(--good,#159269)}
 .wb{container-type:inline-size;display:grid;grid-template-columns:minmax(0,1fr);gap:20px;min-width:0}

@@ -91,8 +91,8 @@ export function AccountReceipt({rows, accountId, close, select, ledger, connecte
         <AccountAvatar account={row}/>
         <h2 title={row.email}>{row.email}</h2>
         <div className="receipt-account-tag"><PlanPill account={row}/><span>{row.number}</span></div>
-        <p>{row.subscriptionPurchaseDate
-          ? <><time>{row.subscriptionPurchaseDate}</time> 订阅 <span>·</span> <time>{subscriptionExpiryDate(row)}</time> 到期</>
+        <p>{row.subscriptionSource==='free'?'无有效付费订阅':row.subscriptionUntil?<><time>{formatDate(row.subscriptionUntil,true)}</time> 到期</>:row.subscriptionPurchaseDate
+          ? <><time>{row.subscriptionPurchaseDate}</time> 订阅 <span>·</span> <time>{subscriptionExpiryDate(row)}</time> 预计到期</>
           : '订阅日期未记录'}</p>
       </header>
       <section className="receipt-totals" aria-label="累计用量">

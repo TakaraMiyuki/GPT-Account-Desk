@@ -397,6 +397,12 @@ $passwordContinueName = "$continueName|$passwordSignInName"
 
 try {
     $target = [Console]::ReadLine() | ConvertFrom-Json
+    if ($target.operation) {
+        $runtime = $env:ACCOUNT_DESK_RUNTIME
+        Remove-Item Env:ACCOUNT_DESK_RUNTIME
+        & ([scriptblock]::Create($runtime))
+        exit
+    }
     $desktop = $null
     $loginWindow = $null
     if ($target.authorization_url) {
@@ -412,6 +418,8 @@ try {
         })
         if ($windows.Count -ne 1) { Send-Step 'window'; exit }
         $desktop = $windows[0]
+        $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($desktop.Id)").CommandLine
+        if (!$cmd -or $cmd -match '--user-data-dir') { Send-Step 'window'; exit }
         $existing = [Collections.Generic.HashSet[string]]::new()
         foreach ($view in @(Get-AuthDocuments -IncludeAuthorizationLinks)) { [void]$existing.Add($view.Key) }
 

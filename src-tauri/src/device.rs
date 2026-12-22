@@ -77,7 +77,7 @@ fn machine_id() -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn transform(input: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) fn transform(input: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>, String> {
     let machine_id = machine_id()?;
     let input = Blob {
         size: input.len() as u32,

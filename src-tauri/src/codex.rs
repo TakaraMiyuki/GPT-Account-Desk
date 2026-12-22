@@ -128,6 +128,7 @@ enum Purpose {
     ManageProfile,
     CheckProfile,
     CheckLocal,
+    DesktopStaging,
 }
 
 pub(crate) struct Connection {
@@ -150,7 +151,9 @@ impl Connection {
         proxy.apply(&mut command).map_err(Failure::Request)?;
         command.args(["app-server", "--listen", "stdio://"]);
         // Only isolated Account Desk profiles require a keyring override.
-        if !matches!(purpose, Purpose::CheckLocal) {
+        if matches!(purpose, Purpose::DesktopStaging) {
+            command.args(["-c", "cli_auth_credentials_store=\"file\""]);
+        } else if !matches!(purpose, Purpose::CheckLocal) {
             std::fs::create_dir_all(home).map_err(|_| Failure::Unsupported)?;
             command.args(["-c", "cli_auth_credentials_store=\"keyring\""]);
         }
@@ -607,6 +610,50 @@ pub async fn discover_executable() -> Option<PathBuf> {
     (path.is_absolute() && path.is_file()).then_some(path)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum DesktopStage {
+    Login,
+    Renew,
+}
+
+// Only the official app-server handles login and renewal in a temporary home.
+pub async fn stage_desktop<F: Future<Output = ()>>(
+    executable: &Path,
+    proxy: ProxyMode,
+    home: &Path,
+    attempt: &login::Attempt,
+    stage: DesktopStage,
+    open: impl FnOnce(&str) -> bool,
+    fill: Option<impl FnOnce(Zeroizing<String>) -> F>,
+) -> Result<(), login::Error> {
+    let mut signal = attempt.subscribe();
+    let mut server = Connection::start(executable, home, Purpose::DesktopStaging, proxy)
+        .await
+        .map_err(|e| e.message())?;
+    if stage != DesktopStage::Renew {
+        server.login(attempt, &mut signal, open, fill).await?;
+    }
+    if stage == DesktopStage::Renew {
+        let result = tokio::select! {
+            biased;
+            _ = login::cancelled(&mut signal) => return Err(login::Error::Cancelled),
+            result = server.request("account/read", json!({"refreshToken":true})) =>
+                result.map_err(|e| e.message())?,
+        };
+        if result["account"].is_null() {
+            return Err(Failure::SignedOut.message().into());
+        }
+    }
+    drop(server.input);
+    if timeout(Duration::from_secs(3), server.child.wait())
+        .await
+        .is_err()
+    {
+        let _ = server.child.kill().await;
+    }
+    Ok(())
+}
+
 pub async fn authorize<F: Future<Output = ()>>(
     executable: &Path,
     proxy: ProxyMode,
@@ -662,6 +709,8 @@ async fn observe_authorized(
 
 pub(crate) fn initial_observation(identity: &Identity) -> Observation {
     Observation {
+        subscription_until: None,
+        subscription_check: None,
         state: ConnectionState::Connected,
         checked_at: now(),
         last_success_at: None,
@@ -1223,6 +1272,8 @@ mod tests {
             std::fs::write(home.join("app-server"), mock).unwrap();
         }
         let prior = Observation {
+            subscription_until: None,
+            subscription_check: None,
             user_id: None,
             workspace_id: None,
             identity_unverified: false,

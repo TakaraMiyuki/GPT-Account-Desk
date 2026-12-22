@@ -36,7 +36,7 @@ export function QuotaMeter({account, now, compact = false, dashboard=false}: {ac
   const observation = displayObservation(account,now);
   const raw = observation?.quota?.windows ?? [];
   const windows=dashboard&&!hasDashboardShortWindow(planGroup(account))?raw.filter(w=>w.durationMinutes===10080):raw;
-  if (!windows.length) return <span className="quota-empty" title={observation?.detail ?? undefined}>
+  if (!windows.length) return <span className="quota-empty" title={[account.monitorHint,observation?.detail].filter(Boolean).join('\n')||undefined}>
     {!account.observed ? '—' : !observation ? '待确认账号' : observation.state === 'reauth' ? '待重新登录'
       : observation.state === 'unreachable' ? '读取失败' : '未返回额度'}
   </span>;
@@ -48,7 +48,7 @@ export function QuotaMeter({account, now, compact = false, dashboard=false}: {ac
       const label = duration(window.durationMinutes, index, false);
       const reset = until(window.resetsAt, now, compact);
       return <span className="quota-line" data-ended={windowEnded(window.resetsAt, now)} key={index}
-        title={`${observation!==account.observed ? observation?.detail : account.observedOnDesktop ? '本机 Codex' : '托管 Codex'} · ${formatDate(observation?.onlineVerifiedAt,true)} · ${label} · 已用 ${window.usedPercent}% · 剩余 ${display}%${window.resetsAt ? ` · 重置 ${formatDate(window.resetsAt, true)}` : ''}`}>
+        title={`${account.monitorHint?account.monitorHint+'\n':''}${observation!==account.observed ? observation?.detail : account.observedOnDesktop ? '本机 Codex' : '托管 Codex'} · ${formatDate(observation?.onlineVerifiedAt,true)} · ${label} · 已用 ${window.usedPercent}% · 剩余 ${display}%${window.resetsAt ? ` · 重置 ${formatDate(window.resetsAt, true)}` : ''}`}>
         <span className="quota-duration">{duration(window.durationMinutes, index, compact)}</span>
         <progress className={remaining <= 10 ? 'quota-low' : remaining <= 25 ? 'quota-warm' : ''}
           aria-label={`${label}剩余 ${display}%`} max={100} value={remaining}/>

@@ -5,7 +5,7 @@ import { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef
 import { ArrowUpRight, ChevronLeft, ChevronRight, Fingerprint, PictureInPicture2, Nfc, Star } from 'lucide-react';
 import { accountValue } from './account-value';
 import { QuotaMeter } from './quota-ui';
-import { desktopSwitchBlock, planGroup, plans, type Account } from './domain';
+import { desktopAccessBlock, planGroup, plans, type Account } from './domain';
 
 /* A luminous folded surface, rendered locally at the card's native resolution. */
 export function PassLight({seed}: {seed: string}) {
@@ -111,7 +111,7 @@ export function AccountDeck({accounts = [], now = 0, onOpen, onSwitch, switchBus
   const [departing, setDeparting] = useState<Draw>();
   const score = value?.kind==='ranked' ? Number(value.score.toFixed(1))+' 分' : '待评分';
   const quick = !!(account && onSwitch);
-  const switchDisabled = switchBusy || !!(account && desktopSwitchBlock(account));
+  const switchDisabled = switchBusy || !!(account && desktopAccessBlock(account));
   const openDetails = () => {
     if (account && mount.current) onOpen?.(account.id,mount.current.getBoundingClientRect());
   };
@@ -229,7 +229,7 @@ export function AccountDeck({accounts = [], now = 0, onOpen, onSwitch, switchBus
                 </span>
               </button>
               {account && onSwitch && <button className="pass-switch" type="button" disabled={switchDisabled}
-                inert={!flipped} aria-hidden={!flipped} title={desktopSwitchBlock(account) ?? '自动切换 Codex 账号'}
+                inert={!flipped} aria-hidden={!flipped} title={desktopAccessBlock(account) ?? '自动切换 Codex 账号'}
                 onClick={()=>onSwitch(account.id)}>快捷切换账号 <ArrowUpRight size={13}/></button>}
             </div>
           </div>

@@ -24,6 +24,7 @@ mod mail;
 mod model;
 mod ownership;
 mod prices;
+mod quick_switch;
 mod quota;
 mod radar;
 mod rebind;
@@ -66,6 +67,7 @@ fn cli_block_reason(status: Availability) -> &'static str {
 
 struct Inner {
     verified_desktop: Option<desktop_monitor::VerifiedDesktop>,
+    monitor: device_book::monitor::Schedule,
     current: Option<Vault>,
     generation: u64,
     notify_lock: bool,
@@ -81,6 +83,10 @@ impl Inner {
     }
 
     fn lock(&mut self) {
+        if let Some(release) = self.monitor.take_release(self.current.as_ref()) {
+            tauri::async_runtime::spawn(release);
+        }
+        self.monitor = Default::default();
         self.verified_desktop = None;
         self.current = None;
         self.generation += 1;
@@ -167,6 +173,7 @@ impl AppState {
             device_token,
             inner: Mutex::new(Inner {
                 verified_desktop: None,
+                monitor: Default::default(),
                 current,
                 generation: 0,
                 notify_lock: false,
@@ -201,6 +208,10 @@ impl AppState {
             .map(|path| path.to_string_lossy());
         match &inner.current {
             Some(vault) => {
+                let active = inner
+                    .verified_desktop
+                    .as_ref()
+                    .and_then(|v| v.account(inner.generation));
                 let devices = device_book::summary(vault, &self.path);
                 let accounts: Vec<Value> = vault
                     .book
@@ -208,8 +219,29 @@ impl AppState {
                     .iter()
                     .map(|account| {
                         let mut value = serde_json::to_value(account.view()).unwrap_or(Value::Null);
-                        device_book::annotate(&devices, account, &mut value);
                         value["editVersion"] = json!(vault.edit_version(account).ok());
+                        value["desktopSaved"] =
+                            json!(quick_switch::has_saved(self, account.info.id));
+                        value["instanceReady"] =
+                            json!(quick_switch::has_instance(self, account.info.id));
+                        value["desktopCurrent"] = json!(active == Some(account.info.id));
+                        let desktop = account.desktop.as_ref().filter(|obs| {
+                            obs.email
+                                .as_ref()
+                                .is_some_and(|e| e.eq_ignore_ascii_case(&account.info.email))
+                        });
+                        if let Some(check) = desktop.and_then(|o| o.subscription_check.as_ref()) {
+                            value["subscriptionUntil"] = json!(check.until);
+                            value["subscriptionCheckedAt"] = json!(check.checked_at);
+                            value["subscriptionSource"] = json!(check.source);
+                        } else {
+                            value["subscriptionUntil"] =
+                                json!(desktop.and_then(|obs| obs.subscription_until));
+                        }
+                        device_book::annotate(&devices, account, &mut value);
+                        inner
+                            .monitor
+                            .annotate(&devices, account.info.id, &mut value);
                         value
                     })
                     .collect();
@@ -482,6 +514,7 @@ async fn local_codex_identity(
                         }
                         vault.commit(&state.path, book)?;
                         if identified {
+                            inner.monitor.resume(id);
                             inner.verified_desktop =
                                 Some(desktop_monitor::VerifiedDesktop::new(generation, id));
                             verified = Some(id);
@@ -925,6 +958,9 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         if profile.is_some() && exe.as_ref().is_none_or(|path| !path.is_file()) {
             return Err("请先恢复 Codex CLI 路径，以便移除此账号的本地授权。".into());
         }
+        if quick_switch::has_instance(&state, id) {
+            return Err("请先在本机授权中解除该账号的独立实例，保留会话后再删除。".into());
+        }
         book.accounts.retain(|row| row.info.id != id);
         book.history.remove(&id);
         if book.last_desktop == Some(id) {
@@ -942,10 +978,12 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         vault.activity();
         (profile, exe, vault.book.settings.codex_proxy)
     };
+    let cleanup = quick_switch::discard_cache(&state, id);
     let warning = match profile {
         Some(profile) if !release_profile(&state, exe.as_deref(), profile, proxy).await => {
             Some("记录已删除，但 Codex 本地授权清理失败。")
         }
+        _ if cleanup.is_err() => Some("记录已删除，但本机快速换号缓存清理失败。"),
         _ => None,
     };
     let inner = state.guard()?;
@@ -1822,6 +1860,10 @@ fn main() {
             window_behavior::set_close_action,
             credential_window::pin_credential,
             desktop_switch::switch_desktop_account,
+            quick_switch::desktop_authorization,
+            quick_switch::quick_desktop,
+            quick_switch::refresh_saved_desktop,
+            quick_switch::refresh_subscription,
             credential_window::read_pinned_credential,
             credential_window::copy_pinned_credential,
             credential_window::close_pinned_credential,
@@ -1856,6 +1898,15 @@ fn main() {
         Ok(app) => app.run(|handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = handle.state::<AppState>();
+                let release = state.guard().ok().and_then(|mut inner| {
+                    let Inner {
+                        monitor, current, ..
+                    } = &mut *inner;
+                    monitor.take_release(current.as_ref())
+                });
+                if let Some(release) = release {
+                    tauri::async_runtime::block_on(release);
+                }
                 state.team.stop();
                 state.clear_clipboard(None);
             }

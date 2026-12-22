@@ -7,7 +7,8 @@ use std::{
 use zeroize::Zeroizing;
 
 const COMMAND: &str = "--renumber-team";
-const USAGE: &str = "Account Desk.exe --renumber-team [--apply] [--data-dir <绝对路径>]";
+const ANNOUNCE: &str = "--announce-team";
+const USAGE: &str = "Account Desk.exe --renumber-team [--apply] [--data-dir <绝对路径>]\nAccount Desk.exe --announce-team <UTF-8 文本文件> [--apply] [--data-dir <绝对路径>]";
 
 type Handle = *mut c_void;
 #[link(name = "kernel32")]
@@ -82,7 +83,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, St
     Ok(Some(options))
 }
 
-fn renumber(options: Options) -> Result<(), String> {
+fn execute(options: Options, announcement: Option<PathBuf>) -> Result<(), String> {
     let directory = options
         .directory
         .or_else(|| {
@@ -92,6 +93,25 @@ fn renumber(options: Options) -> Result<(), String> {
         .ok_or("无法定位账号簿的数据目录。")?;
     if !directory.join("accounts.vault").is_file() {
         return Err("该目录没有账号库。".into());
+    }
+    if let Some(file) = announcement {
+        use std::io::Read;
+        let mut text = String::new();
+        std::fs::File::open(file)
+            .and_then(|file| file.take(8196).read_to_string(&mut text))
+            .map_err(|_| "无法读取公告，请检查文件路径及 UTF-8 编码。")?;
+        if text.len() >= 8196 {
+            return Err("公告文件过大，纯文本正文最多 8192 字节。".into());
+        }
+        let path = directory.join("accounts.vault");
+        let vault = Vault::from_device(&path, &directory.join("trusted-device.dat"))
+            .or_else(|_| Vault::from_file(&path, &read_password()?))?;
+        return tauri::async_runtime::block_on(device_book::publish_announcement(
+            &vault,
+            &path,
+            &text,
+            options.apply,
+        ));
     }
     let state = AppState::open(&directory, false)?;
     let needs_password = state.guard()?.current.is_none();
@@ -123,13 +143,26 @@ fn renumber(options: Options) -> Result<(), String> {
 
 pub(crate) fn run() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new(COMMAND)) {
-        return None;
-    }
+    let announce = match args.next()?.to_str()? {
+        COMMAND => false,
+        ANNOUNCE => true,
+        _ => return None,
+    };
     // SAFETY: attach this GUI executable to its invoking terminal in command-line mode only.
     unsafe { AttachConsole(u32::MAX) };
+    let mut args = args.peekable();
+    let file = if announce
+        && args
+            .peek()
+            .is_some_and(|name| !name.to_string_lossy().starts_with("--"))
+    {
+        args.next().map(PathBuf::from)
+    } else {
+        None
+    };
     let result = match parse(args) {
-        Ok(Some(options)) => renumber(options),
+        Ok(Some(_)) if announce && file.is_none() => Err(format!("用法：{USAGE}")),
+        Ok(Some(options)) => execute(options, file),
         Ok(None) => {
             println!("{USAGE}");
             Ok(())

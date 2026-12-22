@@ -58,7 +58,27 @@ pub enum ConnectionState {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SubscriptionCheck {
+    pub checked_at: u64,
+    pub until: Option<u64>,
+    pub source: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSubscription {
+    pub device: Uuid,
+    pub scope: String,
+    pub check: SubscriptionCheck,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Observation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_check: Option<SubscriptionCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_until: Option<u64>,
     pub state: ConnectionState,
     pub checked_at: u64,
     pub last_success_at: Option<u64>,
@@ -125,6 +145,9 @@ pub struct AccountInfo {
     // so older clients ignore it instead of rejecting the wire payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_fingerprint: Option<crate::fingerprint::FingerprintRecord>,
+    // Wire-only, like team_fingerprint. A peer's check never grants local access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_subscription: Option<TeamSubscription>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -194,6 +217,10 @@ pub struct Settings {
     pub auto_refresh_minutes: u16,
     #[serde(default = "monitor_default")]
     pub desktop_monitor: bool,
+    #[serde(default = "monitor_default")]
+    pub cooperative_monitor: bool,
+    #[serde(default = "monitor_default")]
+    pub smart_monitor: bool,
     // Missing/null preserves prior behavior. An empty set means no targets.
     #[serde(default)]
     pub auto_refresh_accounts: Option<std::collections::BTreeSet<Uuid>>,
@@ -217,6 +244,8 @@ impl Default for Settings {
             review_days: 30,
             auto_refresh_minutes: 0,
             desktop_monitor: true,
+            cooperative_monitor: true,
+            smart_monitor: true,
             auto_refresh_accounts: None,
             codex_proxy: Default::default(),
             browser: default_browser_setting(),
@@ -462,6 +491,27 @@ impl Account {
     }
 
     pub fn record_desktop(&mut self, mut observation: Observation) {
+        if let Some(prior) = self.desktop.as_ref().filter(|old| {
+            old.user_id.is_some()
+                && old.user_id == observation.user_id
+                && old.workspace_id.is_some()
+                && old.workspace_id == observation.workspace_id
+                && old
+                    .email
+                    .as_deref()
+                    .zip(observation.email.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        }) {
+            if observation.subscription_check.is_none() {
+                // A previous Free result must not mask a newly paid plan.
+                observation.subscription_check = prior
+                    .subscription_check
+                    .clone()
+                    .filter(|check| check.source != "free" || observation.plan.is_none());
+            }
+            observation.subscription_until =
+                observation.subscription_until.or(prior.subscription_until);
+        }
         if let (Some(at), Some(quota)) =
             (observation.online_verified_at, observation.quota.as_mut())
         {
@@ -782,6 +832,7 @@ impl AccountInput {
                 updated_at,
                 tracked_quota,
                 team_fingerprint: None,
+                team_subscription: None,
             },
             password,
             totp,

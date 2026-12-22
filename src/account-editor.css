@@ -130,38 +130,73 @@ dialog.studio-editor:has(.creating) {width:min(710px,calc(100vw - 32px));}
 .legacy-labels>div {display:flex;align-items:center;justify-content:space-between;gap:10px;}
 .legacy-labels .button {flex:none;}
 .dossier-record .note-text {line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;}
-.fingerprint-indicator {
+.account-hub .fingerprint-column {text-align:right;min-width:0;}
+.account-hub .subscription-column {text-align:left;min-width:0;}
+.account-hub .table-scroller {
+  --shortcut-width:48px;
+  --shortcut-height:25px;
+  --shortcut-icon:none;
+}
+@media(min-width:1151px){
+  .account-hub .table-scroller[data-cards=true] {
+    --shortcut-width:66px;
+    --shortcut-height:27px;
+    --shortcut-icon:block;
+  }
+}
+.account-hub :is(.quick-fp,.quick-subscription) {
+  position:relative;width:var(--shortcut-width);height:var(--shortcut-height);border-radius:6px;
+}
+/* Keep the hit area taller than the compact badges. */
+.account-hub :is(.quick-fp,.quick-subscription)::after {
+  content:"";position:absolute;inset:-2px 0;
+}
+.account-hub .quick-fp .fingerprint-indicator {width:100%;height:100%;}
+.account-hub :is(.fingerprint-indicator,.quick-subscription) {
+  justify-content:center;padding:0 2px;gap:3px;font-size:10.5px;border-radius:6px;
+}
+.account-hub :is(.fingerprint-indicator,.quick-subscription) svg {
+  display:var(--shortcut-icon);flex:none;width:14px;height:14px;
+}
+.fingerprint-indicator,.quick-subscription {
   display:inline-flex;align-items:center;gap:5px;vertical-align:middle;max-width:100%;
   padding:5px 8px;border-radius:9px;font-size:11px;font-weight:650;line-height:1.25;
   color:var(--accent);background:color-mix(in srgb,currentColor 7%,var(--paper));
   box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 15%,transparent);
 }
+.quick-subscription {
+  border:0;justify-content:center;white-space:nowrap;vertical-align:middle;
+  font-variant-numeric:tabular-nums;cursor:pointer;color:var(--muted);
+}
+.quick-subscription[data-tone=healthy] {color:#147447;}
+.quick-subscription[data-tone=critical] {color:#bc283b;}
+.quick-subscription[data-tone=expired] {color:#68717d;}
+:root[data-theme=night] .quick-subscription[data-tone=healthy] {color:#72deac;}
+:root[data-theme=night] .quick-subscription[data-tone=critical] {color:#ff909c;}
+:root[data-theme=night] .quick-subscription[data-tone=expired] {color:#a5acb7;}
+.quick-subscription[aria-disabled=true] {cursor:default;}
+.quick-subscription[aria-busy=true] {cursor:progress;}
+.quick-subscription[aria-disabled=false]:is(:hover,:focus-visible) {outline:1px solid currentColor;outline-offset:1px;}
 .fingerprint-indicator svg {flex:none;}
 .fingerprint-indicator>span {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .fingerprint-indicator[data-result=idle] {color:var(--muted);background:none;box-shadow:none;font-weight:500;}
 .fingerprint-indicator[data-result=astra] {color:#7148b4;}
 .fingerprint-indicator:is([data-result=luna],[data-result=error]) {color:#b43f52;}
-.fingerprint-indicator[data-result=wait] {color:#956010;}
+:is(.fingerprint-indicator[data-result=wait],.quick-subscription[data-tone=warning]) {color:#956010;}
 :root[data-theme=night] .fingerprint-indicator[data-result=astra] {color:#c9adff;}
 :root[data-theme=night] .fingerprint-indicator:is([data-result=luna],[data-result=error]) {color:#ff9aab;}
-:root[data-theme=night] .fingerprint-indicator[data-result=wait] {color:#ffd182;}
-@media(max-width:1150px){
-  .fingerprint-indicator {gap:3px;padding:4px 5px;font-size:10.5px;}
-  .fingerprint-indicator svg {width:15px;height:15px;}
-}
-@media(max-width:990px){
-  .table-scroller[data-cards=false] .fingerprint-indicator {flex-direction:column;gap:2px;padding:3px 4px;line-height:1.1;}
-  .table-scroller[data-cards=false] .fingerprint-column {text-align:center;}
-  .table-scroller[data-cards=false] .fingerprint-indicator>span {max-width:100%;}
-}
-.table-scroller[data-cards=false] .fingerprint-column {width:96px;min-width:68px;white-space:normal;}
+:root[data-theme=night] :is(.fingerprint-indicator[data-result=wait],.quick-subscription[data-tone=warning]) {color:#ffd182;}
+/* Text-only shortcuts in tables and narrower card lists. */
+.table-scroller[data-cards=false] :is(.fingerprint-column,.subscription-column) {width:62px;padding-inline:4px;}
 .account-hub .quota-compact .quota-line {grid-template-columns:22px minmax(20px,1fr) 30px 36px;gap:3px;}
 .account-hub .quota-compact .quota-line strong {width:auto;}
 .table-scroller[data-cards=false] td.identity-col {min-width:209px;}
+[data-page=review] .review-action {flex-wrap:wrap;padding-block:5px;}
 @media(max-width:1150px){
   .account-hub .table-scroller[data-cards=false] :is(td,th):not(.check-col,.detail-col) {padding-inline:5px;}
+  .account-hub .table-scroller[data-cards=false] :is(.fingerprint-column,.subscription-column) {width:62px;}
   .account-hub .table-scroller[data-cards=false] .quota-column {min-width:122px;width:139px;}
-  .account-hub .table-scroller[data-cards=false] .review-action {flex-wrap:wrap;gap:3px;}
+  .account-hub .table-scroller[data-cards=false] .review-action {gap:3px;}
   .account-hub .table-scroller[data-cards=false] .review-action .button {padding-inline:6px;}
 }
 
@@ -173,14 +208,13 @@ dialog.studio-editor:has(.creating) {width:min(710px,calc(100vw - 32px));}
   .account-hub .table-scroller[data-cards=false] .identity-button .avatar {display:none;}
   .account-hub .table-scroller[data-cards=false] td.identity-col {min-width:170px;}
   .account-hub .table-scroller[data-cards=false] .pill {padding-inline:4px;}
-  .account-hub .table-scroller[data-cards=false] .fingerprint-column {width:68px;}
+  .account-hub .table-scroller[data-cards=false] :is(.fingerprint-column,.subscription-column) {width:56px;}
   .account-hub .table-scroller[data-cards=false] .detail-col button {min-width:0;width:26px;padding:0;}
   [data-page=accounts] .account-hub .table-scroller[data-cards=false] table {table-layout:fixed;min-width:660px;}
   [data-page=accounts] .table-scroller[data-cards=false] thead th:nth-child(3) {width:51px;}
   [data-page=accounts] .table-scroller[data-cards=false] thead th:nth-child(4) {width:84px;}
   [data-page=accounts] .table-scroller[data-cards=false] thead th:nth-child(5) {width:50px;}
   [data-page=accounts] .table-scroller[data-cards=false] thead th:nth-child(6) {width:66px;}
-  [data-page=accounts] .account-hub .table-scroller[data-cards=false] .fingerprint-column {width:62px;min-width:0;}
   [data-page=accounts] .account-hub .table-scroller[data-cards=false] .quota-column {width:123px;}
   [data-page=accounts] .account-hub .table-scroller[data-cards=false] :is(td,th):not(.check-col,.detail-col) {padding-inline:3px;}
   [data-page=accounts] .table-scroller[data-cards=false] td :is(.pill,.plain-indicator) {font-size:10px;gap:3px;}

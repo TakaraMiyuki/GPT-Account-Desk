@@ -43,6 +43,7 @@ impl VerifiedDesktop {
     }
 }
 
+pub(crate) const REAUTH: &str = "桌面授权被拒绝，请重新授权。";
 const FAILED: &str = "本机额度暂时无法核验，稍后自动重试。";
 const CHANGED: &str = "登录身份或工作区变化，已忽略此次额度。";
 
@@ -73,6 +74,9 @@ fn session() -> Option<Tokens> {
         .read_to_end(&mut raw)
         .ok()?;
     serde_json::from_slice::<Auth>(&raw).ok().map(|a| a.tokens)
+}
+pub(crate) fn current_identity() -> Option<Identity> {
+    identity(&session()?)
 }
 pub fn current_email() -> Option<String> {
     Some(claims(&session()?.id_token)?["email"].as_str()?.to_owned())
@@ -110,7 +114,7 @@ fn identity(tokens: &Tokens) -> Option<Identity> {
     })
 }
 
-fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static str> {
+fn check_usage_identity(v: &Value, id: &Identity) -> Result<(), &'static str> {
     if v["account_id"].as_str() != id.workspace_id.as_deref()
         || v["user_id"].as_str() != id.user_id.as_deref()
         || v["email"]
@@ -119,6 +123,10 @@ fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static st
     {
         return Err(CHANGED);
     }
+    Ok(())
+}
+fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static str> {
+    check_usage_identity(v, id)?;
     let limit = &v["rate_limit"];
     let mut windows = Vec::new();
     for w in [&limit["primary_window"], &limit["secondary_window"]] {
@@ -166,11 +174,203 @@ fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static st
     })
 }
 
+pub(crate) fn file_identity(raw: &[u8]) -> Option<Identity> {
+    let doc: Auth = serde_json::from_slice(raw).ok()?;
+    identity(&doc.tokens)
+}
+
+fn subscription_until(tokens: &Tokens) -> Option<u64> {
+    [&tokens.id_token, &tokens.access_token]
+        .into_iter()
+        .find_map(|jwt| {
+            let payload = claims(jwt)?;
+            let date = &payload["https://api.openai.com/auth"]["chatgpt_subscription_active_until"];
+            parse_expiry(date)
+        })
+}
+fn parse_expiry(date: &Value) -> Option<u64> {
+    let epoch = date
+        .as_u64()
+        .or_else(|| date.as_str()?.parse().ok())
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(date.as_str()?)
+                .ok()?
+                .timestamp()
+                .try_into()
+                .ok()
+        })?;
+    let seconds = if epoch >= 1_000_000_000_000 {
+        epoch / 1000
+    } else {
+        epoch
+    };
+    (1_000_000_000..4_102_444_800)
+        .contains(&seconds)
+        .then_some(seconds)
+}
+
+pub(crate) async fn preflight(
+    proxy: crate::codex_proxy::Mode,
+    raw: &[u8],
+) -> Result<(Identity, crate::model::Observation), String> {
+    let doc: Auth = serde_json::from_slice(raw).map_err(|_| CHANGED)?;
+    let mut id = identity(&doc.tokens).ok_or(CHANGED)?;
+    // A work account may have no quota windows. Require the online identity,
+    // but don't conflate absent quota data with an invalid session.
+    let value = usage_response(proxy, &doc.tokens).await?;
+    check_usage_identity(&value, &id)?;
+    if let Some(plan) = value["plan_type"].as_str() {
+        id.plan = Some(plan.into());
+    }
+    let mut obs = codex::initial_observation(&id);
+    obs.last_success_at = Some(obs.checked_at);
+    obs.online_verified_at = Some(obs.checked_at);
+    obs.quota = measurement(&value, &id, obs.checked_at).ok();
+    obs.subscription_until = subscription_until(&doc.tokens);
+    Ok((id, obs))
+}
+
+async fn usage_response(proxy: crate::codex_proxy::Mode, auth: &Tokens) -> Result<Value, String> {
+    read_account(proxy, auth, "wham/usage", &[]).await
+}
+
+async fn read_account(
+    proxy: crate::codex_proxy::Mode,
+    auth: &Tokens,
+    route: &str,
+    params: &[(&str, &str)],
+) -> Result<Value, String> {
+    let client = proxy
+        .quota_client(reqwest::Client::builder())?
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|_| FAILED)?;
+    let mut url = reqwest::Url::parse(&format!("https://chatgpt.com/backend-api/{route}"))
+        .map_err(|_| FAILED)?;
+    if !params.is_empty() {
+        url.query_pairs_mut().extend_pairs(params.iter().copied());
+    }
+    let mut response = client
+        .get(url)
+        .bearer_auth(auth.access_token.as_str())
+        .header("ChatGPT-Account-Id", &auth.account_id)
+        .send()
+        .await
+        .map_err(|_| FAILED)?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(REAUTH.into());
+    }
+    if !response.status().is_success() {
+        return Err(FAILED.into());
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
+        if raw.len() + chunk.len() > 1024 * 1024 {
+            return Err(FAILED.into());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&raw).map_err(|_| FAILED.into())
+}
+
+fn workspace_record<'a>(value: &'a Value, workspace: &str) -> Option<&'a Value> {
+    let accounts = value.get("accounts").unwrap_or(value);
+    let matches = |key: Option<&str>, row: &Value| {
+        let data = row.get("account").unwrap_or(row);
+        ["account_id", "chatgpt_account_id", "workspace_id", "id"]
+            .iter()
+            .find_map(|field| data[*field].as_str())
+            .or(key)
+            == Some(workspace)
+    };
+    if let Some(map) = accounts.as_object() {
+        map.iter()
+            .find(|(k, row)| matches(Some(k), row))
+            .map(|(_, row)| row)
+    } else {
+        accounts.as_array()?.iter().find(|row| matches(None, row))
+    }
+}
+async fn read_workspaces(proxy: crate::codex_proxy::Mode, auth: &Tokens) -> Result<Value, String> {
+    let zone = (chrono::Local::now().offset().utc_minus_local() / 60).to_string();
+    read_account(
+        proxy,
+        auth,
+        "accounts/check/v4-2023-04-27",
+        &[("timezone_offset_min", &zone)],
+    )
+    .await
+}
+
+fn subscription_result(
+    workspace: &str,
+    accounts: &Value,
+    details: &Value,
+    at: u64,
+) -> Option<crate::model::SubscriptionCheck> {
+    let row = workspace_record(accounts, workspace).unwrap_or(&Value::Null);
+    let entitlement = &row["entitlement"];
+    let data = row.get("account").unwrap_or(row);
+    let until =
+        parse_expiry(&entitlement["expires_at"]).or_else(|| parse_expiry(&data["expires_at"]));
+    let free = data["plan_type"]
+        .as_str()
+        .or_else(|| entitlement["subscription_plan"].as_str())
+        .is_some_and(|plan| plan.eq_ignore_ascii_case("free"))
+        && until.is_none_or(|end| end <= at);
+    let detail = if ["account_id", "workspace_id", "chatgpt_account_id"]
+        .iter()
+        .any(|k| details[*k].as_str().is_some_and(|id| id != workspace))
+    {
+        None
+    } else {
+        parse_expiry(&details["active_until"]).or_else(|| parse_expiry(&details["expires_at"]))
+    };
+    let (source, until) = if free {
+        ("free", None)
+    } else if let Some(date) = detail {
+        ("subscription", Some(date))
+    } else {
+        ("entitlement", Some(until?))
+    };
+    Some(crate::model::SubscriptionCheck {
+        checked_at: at,
+        source: source.into(),
+        until,
+    })
+}
+
+// Keep subscription requests off the login, quota and switching paths.
+pub(crate) async fn query_subscription(
+    proxy: crate::codex_proxy::Mode,
+    raw: &[u8],
+) -> Result<crate::model::SubscriptionCheck, String> {
+    let doc: Auth = serde_json::from_slice(raw).map_err(|_| CHANGED)?;
+    let auth = &doc.tokens;
+    let workspace = auth.account_id.as_str();
+    let accounts = match read_workspaces(proxy, auth).await {
+        Ok(v) => v,
+        Err(e) if e == REAUTH => return Err(e),
+        Err(_) => Value::Null,
+    };
+    let fallback = subscription_result(workspace, &accounts, &Value::Null, now());
+    if fallback.as_ref().is_some_and(|c| c.source == "free") {
+        return Ok(fallback.unwrap());
+    }
+    let details = read_account(proxy, auth, "subscriptions", &[("account_id", workspace)])
+        .await
+        .unwrap_or(Value::Null);
+    subscription_result(workspace, &accounts, &details, now())
+        .ok_or_else(|| "未获取到工作区订阅日期，已保留原记录。".into())
+}
+
 #[tauri::command]
 pub async fn monitor_desktop(
     app: AppHandle,
     state: State<'_, AppState>,
     expected_account: Option<uuid::Uuid>,
+    automatic: Option<bool>,
 ) -> Result<Option<Value>, String> {
     let _desktop = state.reserve_desktop()?;
     let (generation, proxy) = {
@@ -203,30 +403,46 @@ pub async fn monitor_desktop(
     if expected_account.is_some_and(|expected| expected != target) {
         return Ok(None);
     }
-    let client = proxy
-        .quota_client(reqwest::Client::builder())?
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|_| FAILED)?;
-    let mut response = client
-        .get("https://chatgpt.com/backend-api/wham/usage")
-        .bearer_auth(auth.access_token.as_str())
-        .header("ChatGPT-Account-Id", &auth.account_id)
-        .send()
-        .await
-        .map_err(|_| FAILED)?;
-    if !response.status().is_success() {
-        return Err(FAILED.into());
-    }
-    let mut raw = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
-        if raw.len() + chunk.len() > 1024 * 1024 {
-            return Err(FAILED.into());
+    if automatic == Some(true) {
+        let allowed = crate::device_book::monitor::allowed(&state, generation, target)?;
+        let mut inner = state.guard()?;
+        if inner.generation != generation {
+            return Err(CHANGED.into());
         }
-        raw.extend_from_slice(&chunk);
+        let verified = inner
+            .verified_desktop
+            .as_ref()
+            .and_then(|v| v.account(generation))
+            .filter(|id| *id == target);
+        let vault = inner.vault()?;
+        let exhausted = vault.book.settings.smart_monitor
+            && verified.is_some()
+            && crate::get_account(&vault.book.accounts, target)?
+                .desktop
+                .as_ref()
+                .and_then(|o| o.quota.as_ref())
+                .is_some_and(|q| {
+                    q.windows.iter().any(|w| {
+                        w.used_percent >= 100. && w.resets_at.is_some_and(|t| t > now() + 60)
+                    })
+                });
+        if !allowed || exhausted {
+            return Ok(Some(
+                json!({"email":id.email,"userId":id.user_id,"verifiedAccount":verified,"waiting":!allowed}),
+            ));
+        }
     }
-    let v: Value = serde_json::from_slice(&raw).map_err(|_| FAILED)?;
+    // Do not make a foreground switch wait behind network polling.
+    drop(_desktop);
+    let v = usage_response(proxy, &auth).await.map_err(|err| {
+        crate::device_book::monitor::on_error(&state, generation, target, &err);
+        if err == REAUTH {
+            REAUTH
+        } else {
+            FAILED
+        }
+    })?;
+    let _desktop = state.desktop_job.try_lock().map_err(|_| CHANGED)?;
     let time = now();
     let quota = measurement(&v, &id, time)?;
     if !session().is_some_and(|s| {
@@ -260,10 +476,12 @@ pub async fn monitor_desktop(
     obs.last_success_at = Some(time);
     obs.online_verified_at = Some(time);
     obs.quota = Some(quota);
+    obs.subscription_until = subscription_until(&auth);
     crate::ownership::pin(row, &obs);
     row.record_desktop(obs);
     book.desktop_seen(vault, &state.path, target);
     vault.commit(&state.path, book)?;
+    inner.monitor.resume(target);
     inner.verified_desktop = Some(VerifiedDesktop::new(generation, target));
     drop(inner);
     let _ = app.emit("personal-changed", ());
@@ -275,6 +493,48 @@ pub async fn monitor_desktop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subscription_matches_the_workspace_and_prefers_subscription_records() {
+        let data = json!({"accounts":{"other":{"entitlement":{"expires_at":1850000000}},"org":{"account":{"account_id":"a","plan_type":"plus"},"entitlement":{"expires_at":1900000000}}}});
+        let sample = |details: Value| {
+            subscription_result("a", &data, &details, 1800000000)
+                .unwrap()
+                .until
+        };
+        assert_eq!(sample(json!({"active_until":1910000000})), Some(1910000000));
+        assert_eq!(
+            sample(json!({"account_id":"other","active_until":1910000000})),
+            Some(1900000000)
+        );
+        assert!(subscription_result("missing", &data, &Value::Null, 1800000000).is_none());
+        let free = json!({"accounts":[{"account":{"id":"a","plan_type":"free"}}]});
+        assert_eq!(
+            subscription_result("a", &free, &Value::Null, 1800000000)
+                .unwrap()
+                .source,
+            "free"
+        );
+    }
+    #[test]
+    fn subscription_is_never_derived_from_access_token_expiration() {
+        for (date, expected) in [
+            (Value::Null, None),
+            (json!("2030-01-01T00:00:00Z"), Some(1893456000)),
+            (json!(1893456000000_u64), Some(1893456000)),
+        ] {
+            let payload = json!({"exp":1999999999,"https://api.openai.com/auth":{"chatgpt_subscription_active_until":date}});
+            let jwt = format!(
+                "mock.{}.mock",
+                data_encoding::BASE64URL_NOPAD.encode(payload.to_string().as_bytes())
+            );
+            let auth = Tokens {
+                account_id: "fixture".into(),
+                id_token: Zeroizing::new(jwt),
+                access_token: Zeroizing::new(String::new()),
+            };
+            assert_eq!(subscription_until(&auth), expected)
+        }
+    }
     #[test]
     fn isolated_measurements_check_identity_and_windows() {
         let jwt = |v: Value| {
@@ -296,6 +556,12 @@ mod tests {
         let mut data = json!({"account_id":"w","user_id":"user-123","rate_limit":{"allowed":true,
             "primary_window":{"used_percent":20,"limit_window_seconds":18000,"reset_at":400},
             "secondary_window":{"used_percent":3,"limit_window_seconds":604800,"reset_after_seconds":401}}});
+        assert!(check_usage_identity(&json!({"account_id":"w","user_id":"user-123"}), &id).is_ok());
+        assert!(check_usage_identity(
+            &json!({"account_id":"w","user_id":"user-123","email":"other@example.com"}),
+            &id
+        )
+        .is_err());
         let q = measurement(&data, &id, 1).unwrap();
         assert_eq!(q.status, QuotaStatus::Available);
         assert_eq!(q.windows[0].duration_minutes, Some(300));

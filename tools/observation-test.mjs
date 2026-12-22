@@ -31,6 +31,31 @@ const row = {id:'one',email:'one@example.com',availability:'available',observed,
 assert.equal(domain.effectiveStatus(row,now).kind,'limitReached');
 assert.equal(accountPool([row],now).available,0);
 assert.equal(accountValue(row,now).usable,0);
+{
+  const config = {settings:{desktopMonitor:true,cooperativeMonitor:true,smartMonitor:true},
+    devices:{enabled:true,monitorLeases:true,accounts:{one:{activity:{a:now-86401}}}}};
+  const saved = {...row,desktopSaved:true,deviceReading:null};
+  const owned = {...saved,monitor:{name:'工作电脑',mine:true,device:'a',until:now+89}};
+  const peer = {...owned,monitor:{...owned.monitor,mine:false}};
+  const plan = (a,book=config)=>domain.monitorPlan(a,book,now);
+  assert.equal(plan(saved).canPoll,false);
+  assert.equal(plan(peer).canPoll,false);
+  assert.equal(plan(owned).canPoll,true);
+  assert.match(plan(peer).hint,/工作电脑/);
+  assert.equal(plan(owned).due,now-100+900);
+  assert.equal(plan({...owned,desktopCurrent:true}).due,now-100+60);
+  assert.equal(plan({...owned,observed:{...observed,quota:quota(100)}}).due,now+3540);
+  assert.equal(plan({...owned,monitorPaused:true}).canPoll,false);
+  assert.equal(plan({...owned,monitor:{...owned.monitor,until:now}}).canPoll,false);
+  assert.equal(plan({...owned,availability:'frozen'}).canPoll,false);
+  const legacy = {...config,devices:{...config.devices,monitorLeases:false}};
+  assert.equal(plan(saved,legacy).canPoll,true);
+  assert.equal(plan(saved,{settings:config.settings}).canPoll,true);
+  const due=[owned,peer].map(a=>plan({...a,observed:{...observed,onlineVerifiedAt:now-1200}}))
+    .filter(p=>p.canPoll && p.due<=now);
+  assert.equal(due.length,1);
+  console.log('PASS: one scheduled poll across two peers, expiry, adaptive intervals and legacy fallback');
+}
 const received = {...row,observed:null,deviceReading:{...row.deviceReading,quota:quota(10)}};
 assert.equal(accountPool([received],now).available,1);
 assert.equal(domain.effectiveStatus(received,now).kind,'available');

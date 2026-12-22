@@ -51,11 +51,16 @@ main .table-scroller:not([data-cards=true]) tr[data-login-color]>td:last-child {
   .table-id .login-chip:before {display:none;}
   .table-id small.account-labels:has(.login-chip) .account-number[title] {padding-inline:3px;font-size:10px;}
   .table-id small.account-labels:has(.login-chip) .label-more {padding-inline:1px;}
-
+}
+@container identity (max-width:166px) {
+  .table-id small.account-labels:has(.login-chip) .number-owner {display:none;}
+}
+@media(max-width:920px) {
+  .account-hub .table-scroller[data-cards=true] .identity-button:has(.login-chip) .avatar {display:none;}
 }
 .quick-fp {
   position:relative;display:inline-flex;align-items:center;justify-content:center;
-  background:none;border:0;border-radius:9px;min-height:30px;max-width:100%;padding:0;
+  background:none;border:0;max-width:100%;padding:0;
   vertical-align:middle;touch-action:pan-y;user-select:none;cursor:pointer;
 }
 .quick-fp[aria-disabled=true] {cursor:default;}

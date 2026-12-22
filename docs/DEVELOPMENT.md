@@ -36,7 +36,7 @@ cd F:\GPT-Account-Desk-example
 
 - `Check` 构建前端、检查 Rust 格式并运行 Rust 测试。首次原生构建可能需要数分钟。
 - `Build` 生成 `src-tauri\target\release\account-desk.exe` 和 `WebView2Loader.dll`。运行时两者放在同一目录。
-- `Smoke` 用独立的模拟库启动发布版，覆盖账号详情、改绑标签、重置卡、页面缩放、用量归属、价格区间与库存筛选。截图和测试库位于 `.qa\desktop-*`。同一目录的 `fixture`、`preload`（仅 Team）和 `verify` 分别保留 Node 的 `.stdout.log` 与 `.stderr.log`。失败时按控制台提示查看对应的错误日志，其中保留了断言和堆栈。并行运行时可用 `-Port 19747` 指定独立端口。
+- `Smoke` 可用 `-SkipClipboard` 跳过系统剪贴板读写。用独立的模拟库启动发布版，覆盖账号详情、改绑标签、重置卡、页面缩放、用量归属、价格区间与库存筛选。截图和测试库位于 `.qa\desktop-*`。同一目录的 `fixture`、`preload`（仅 Team）和 `verify` 分别保留 Node 的 `.stdout.log` 与 `.stderr.log`。失败时按控制台提示查看对应的错误日志，其中保留了断言和堆栈。并行运行时可用 `-Port 19747` 指定独立端口。
 
 ### 本机客户端验收
 
@@ -60,10 +60,11 @@ cd F:\GPT-Account-Desk-example
 ./tools/codex-login-smoke.ps1 -Executable src-tauri/target/release/account-desk.exe -Output .qa/login
 ./tools/desktop-switch-smoke.ps1
 ./tools/switch-guard-test.ps1
+./tools/desktop-runtime-test.ps1
 node tools/edge-email-smoke.mjs
 ```
 
-用 PowerShell 7 运行换号脚本测试。`edge-email-smoke.mjs` 在 `.qa` 使用独立 Edge 配置和本地模拟表单，先后打开两个 InPrivate 窗口，验证只有新窗口提交模拟邮箱，并覆盖首次输入后页面重建输入框的情况。可在命令末尾指定 Edge 可执行文件路径。
+用 PowerShell 7 运行换号脚本测试。`desktop-switch-smoke.ps1` 用模拟控件检查无套餐标记的团队名称、个人空间排在首位、只剩个人空间、选项不可用及多窗口场景。Rust 测试覆盖重新授权时同一用户从团队切换至个人工作区、拒绝不匹配的身份及旧订阅状态清理。`edge-email-smoke.mjs` 在 `.qa` 使用独立 Edge 配置和本地模拟表单，先后打开两个 InPrivate 窗口，验证只有新窗口提交模拟邮箱，并覆盖首次输入后页面重建输入框的情况。可在命令末尾指定 Edge 可执行文件路径。
 
 脚本按毫秒输出耗时。`handoff` 从启动 PowerShell 到请求打开新窗口，`form` 从该请求到本地表单收到邮箱，`total` 覆盖两段。性能对比建议在同一台机器连续运行三次，取 `total` 的中位数。这些耗时不包含真实网络授权、验证码和额度查询。
 
@@ -75,7 +76,14 @@ node tools/edge-email-smoke.mjs
 
 `Archive` 验证取消归档、原因多选、组合筛选与搜索、重新解锁和恢复账号。
 
-`Fingerprint` 和 `Rebind` 使用模拟指纹结果和换绑页面响应。前者还会检查快捷设置、长按单账号测试、短按取消、整块填色动效、批量测试默认跳过 Free、全选、清空及按勾选清单执行，同时验证打开和关闭账号详情时指纹提示的倒计时保持连续。指纹工具的版本、传递依赖及完整性校验值记录在 `src-tauri/src/fingerprint_runtime/package-lock.json`。实际使用时需要 Node.js 22+ 和随附的 npm，每次启动账号簿后首次运行指纹测试会通过 npm 公共仓库安装锁定依赖。
+`Fingerprint` 和 `Rebind` 使用模拟指纹结果和换绑页面响应。前者还会验证无独立 CLI 连接时的指纹入口、订阅来源、日历按钮的天数和颜色边界、无本机授权时展示团队订阅来源、单账号订阅刷新、切换弹窗取消与确认，再检查快捷设置、长按单账号测试、短按取消、整块填色动效、批量测试默认跳过 Free、全选、清空及按勾选清单执行，同时验证打开和关闭账号详情时指纹提示的倒计时保持连续。指纹工具的版本、传递依赖及完整性校验值记录在 `src-tauri/src/fingerprint_runtime/package-lock.json`。实际使用时需要 Node.js 22+ 和随附的 npm，每次启动账号簿后首次运行指纹测试会通过 npm 公共仓库安装锁定依赖。
+
+仅桌面授权的指纹链路另有集成测试。先确保 PATH 中有原生 `codex.exe`、Node.js 和 npm，且能下载锁定的 Dubias 依赖。测试在 `.qa` 下构造缺少 `last_refresh` 的模拟登录，调用真实 Dubias 和 `codex exec`，由本机模拟服务核对三次请求的授权和工作区。它还检查临时文件清理和续期密钥隔离。此测试不使用真实账号，默认 `Check` 跳过它。
+
+```powershell
+. ./tools/rust-env.ps1
+cargo test --manifest-path src-tauri/Cargo.toml --release --features tauri/custom-protocol --locked desktop_only_exec -- --ignored
+```
 
 ### Codex 联动回归
 
@@ -100,6 +108,8 @@ foreach ($case in 'Inherited','Missing','Override','Empty') {
 - 冷启动脚本使用从指定端口开始的 5 个端口。它只中断自己启动的测试进程，验证注销前、注销中、清理完成后和写回前的恢复。保留目录时只允许明确清理本地关联。
 - 更新脚本在模拟安装目录中替换程序。`Inherited` 保留调用者的环境，`Missing` 删除四项进程变量，`Override` 模拟部分覆盖，`Empty` 模拟显式空值。每组均由模拟 CLI 核对自动、关闭、进程与用户四种模式。只输出来源、字段数量与相等性。普通终端继承测试无法证明其父进程是 Explorer，复核启动链时应另行记录父进程。
 
+设置 `$env:QA_ANNOUNCEMENT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，在隔离双端模拟库测试公告预览、K8 权限、自动弹窗、本机关闭、重新查看与重连收取最新公告。运行其他场景前清除该变量。
+
 运行 `node tools/observation-test.mjs` 验证多设备额度汇总、空读数撤销登录徽标和更新提醒到期。桌面 Offline 场景还会在模拟库内验证本机刷新、退出登录和历史账号筛选。DefaultLogs 验证移除再接入默认目录会同步恢复历史记录。
 
 ### 双客户端回归
@@ -115,9 +125,11 @@ cargo build --manifest-path server/Cargo.toml --locked
 node ./tools/team-pair-smoke.mjs
 ```
 
+运行 `node tools/observation-test.mjs` 检查自动调度。用 PowerShell 设置 `$env:QA_MONITOR_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，可单独验证两个模拟库同时申领同一任务、非持有者禁止自动查询、禁用后的接管和设置页面。测试在 .qa 生成模拟授权存在标记，不使用实际登录。执行完整配对回归前清除该环境变量。
+
 为双客户端脚本设置 `QA_LOST_REPLIES=1` 可在本机模拟服务提交后丢失响应，检查创建、加入、首次同步和主设备退出能否恢复。
 
-`Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，使用当前用户已登录的 gh 验证真实的后台版本检查，不执行安装。实际请求调用已登录的 `gh.exe api --hostname github.com`，只访问固定仓库的版本信息和附件。正式版使用最新正式发布，Beta 客户端从最近 50 条发布中按 SemVer 选择更高的正式版或标记为预发布的 `vX.Y.Z-beta.N`，忽略草稿、服务端标签和其他预发布类型。安装时重新检查版本并校验附件 SHA-256。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理。如果 Windows 手动代理指向回环地址，遇到临时网络错误时，第一次重试仅让 api.github.com 直连，附件重定向仍走代理。最后一次重试恢复原路由。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。
+`Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，使用当前用户已登录的 gh 验证真实的后台版本检查，不执行安装。实际请求调用已登录的 `gh.exe api --hostname github.com`，只访问固定仓库的版本信息和附件。「接收 Beta 版本更新」由本机偏好控制，未选择时沿用当前安装版本的通道。关闭时使用最新正式发布，开启时从最近 50 条发布中按 SemVer 选择更高的正式版或标记为预发布的 `vX.Y.Z-beta.N`，忽略草稿、服务端标签和其他预发布类型。安装时重新检查版本并校验附件 SHA-256。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理。如果 Windows 手动代理指向回环地址，遇到临时网络错误时，第一次重试仅让 api.github.com 直连，附件重定向仍走代理。最后一次重试恢复原路由。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。
 
 通过 `gh auth login --hostname github.com` 登录有私有仓库访问权限的账号后，可运行以下真实网络测试。它们读取最新版本、下载附件，并在临时目录校验解压，不会安装或重启客户端。
 
