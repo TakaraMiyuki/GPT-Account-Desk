@@ -91,15 +91,13 @@
   border-top: 6px solid var(--paper);
 }
 
-/* Card view: each owner becomes a full-width section containing plan subgroups. */
+/* Card view: owner sections keep the compact account-hub card layout. */
 [data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body {
-  flex: 1 1 100%;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 275px), 1fr));
-  gap: 9px 12px;
-  align-items: start;
-  margin: 0;
-  padding: 9px 11px 12px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin: 0 0 10px;
+  padding: 8px 10px 10px;
   border: 1px solid color-mix(in srgb, var(--owner-color) 42%, var(--line));
   border-left: 4px solid var(--owner-color);
   border-radius: 13px;
@@ -137,18 +135,8 @@
   margin-left: auto;
 }
 [data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] {
-  grid-column: auto;
-  grid-row: auto;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-template-rows: auto;
-  align-items: stretch;
-  align-content: start;
-  gap: 7px 10px;
-  padding: 12px;
-  border: 1px solid color-mix(in srgb, var(--owner-color) 42%, var(--line));
+  border-color: color-mix(in srgb, var(--owner-color) 42%, var(--line));
   border-left: 4px solid var(--owner-color);
-  border-radius: 11px;
   background: linear-gradient(115deg, var(--paper), color-mix(in srgb, var(--owner-color) 5%, var(--panel, #f7f8fa)));
   box-shadow: 0 5px 16px -11px color-mix(in srgb, var(--owner-color) 55%, transparent);
 }
@@ -177,39 +165,6 @@
   border-color: color-mix(in srgb, var(--login-edge, #79c8af) 60%, var(--line));
   border-left-color: var(--owner-color);
   background: linear-gradient(105deg, var(--login-fill, #e0f6ee), color-mix(in srgb, var(--owner-color) 5%, var(--paper)));
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .identity-col {
-  grid-column: 1 / -1;
-  grid-row: 1;
-  max-width: none;
-  padding: 0 18px 8px 0;
-  border-bottom: 1px dashed var(--edge);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .check-col {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  left: auto;
-  transform: none;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] td:nth-child(3),
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] td:nth-child(4),
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] td:nth-child(5),
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] td:nth-child(6) {
-  grid-area: auto;
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .quota-column {
-  grid-column: 1 / -1;
-  grid-row: auto;
-  padding: 6px 29px 0 0;
-  border: 0;
-  border-top: 1px solid var(--edge);
-}
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .detail-col {
-  position: absolute;
-  right: 7px;
-  bottom: 7px;
-  grid-area: auto;
 }
 
 /* Owner group drag handles and drop markers. */
@@ -253,13 +208,4 @@
 }
 [data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body.owner-drop-after {
   box-shadow: inset 0 -4px 0 var(--accent);
-}
-
-/* v2.2.0+ fingerprint and subscription cells inside owner-grouped account cards. */
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .fingerprint-column,
-[data-page="accounts"] .table-scroller[data-cards="true"] tbody.account-owner-body tr[data-row] .subscription-column {
-  grid-area: auto;
-  grid-column: 1 / -1;
-  padding: 4px 0 0;
-  border-top: 1px dashed var(--edge);
 }
