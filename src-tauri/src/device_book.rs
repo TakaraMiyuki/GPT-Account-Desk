@@ -1,6 +1,7 @@
 //! A personal book is enrolled explicitly. Neither this file nor its pairing
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
 mod announcement;
+mod delta;
 mod layout;
 pub(crate) mod monitor;
 use crate::account_activity::{combine, Event};
@@ -28,8 +29,30 @@ use zeroize::Zeroizing;
 
 const BAD: &str = "设备同步数据校验失败，已保留本地记录。";
 const CHANGED: &str = "账号簿有新改动，将在下一轮重新合并。";
+const LOCAL_EDIT: &str = "同步期间本机共享资料发生编辑，已保留新改动。";
 const REVISION_CONFLICT: &str = "另一台设备刚完成同步，团队数据版本已更新。请重新同步。";
+const PAIR_CHECKPOINT: &str = "配对前需要合并增量记录。";
 const SYNC_RETRY_LIMIT: usize = 3;
+static REFRESHES_DURING_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn diagnostics_enabled() -> bool {
+    std::env::var_os("ACCOUNT_DESK_SYNC_DIAGNOSTICS").is_some_and(|v| v == "1")
+}
+
+#[derive(Default)]
+struct RoundStats {
+    uploads: usize,
+    deltas: usize,
+    samples: usize,
+    upload_bytes: usize,
+    conflicts: usize,
+    reconnects: usize,
+    deferred: bool,
+    changes: std::collections::BTreeSet<&'static str>,
+}
+tokio::task_local! {
+    static ROUND: std::cell::RefCell<RoundStats>;
+}
 type Result<T> = std::result::Result<T, String>;
 type Secret = Zeroizing<String>;
 type Key = Zeroizing<[u8; 32]>;
@@ -236,6 +259,10 @@ struct Local {
     version: i64,
     expires: Option<u64>,
     last: u64,
+    #[serde(default)]
+    last_large_push: u64,
+    #[serde(default)]
+    sample_count: i64,
     base: Rows,
     // A restored personal record can have the same UUID as an existing
     // remote row. Keep both independent until explicit enrollment.
@@ -268,6 +295,18 @@ const REMOVED: &str = "本机已被移除，已返回个人空间。";
 const LEFT: &str = "已断开团队空间，仅保留本机账号。";
 const EXPIRED: &str = "临时设备合同已到期，配对已清除，本地账号已保留。";
 const OFFLINE: &str = "无法连接设备同步服务，本机账号簿仍可使用。";
+const CONNECT_FAILED: &str = "同步连接建立失败，请检查网络或代理。本机账号簿仍可使用。";
+const PULL_TIMEOUT: &str = "拉取团队数据超时，已保留本地记录。";
+const PUSH_TIMEOUT: &str = "等待上传确认超时，下次同步会先核对服务器版本。";
+const INTERRUPTED: &str = "同步响应传输中断，下次同步会先核对服务器版本。";
+const GATEWAY_FAILED: &str = "同步网关暂时不可用，已保留本地记录。";
+
+fn transport_error(reason: &str) -> bool {
+    matches!(
+        reason,
+        CONNECT_FAILED | PULL_TIMEOUT | PUSH_TIMEOUT | INTERRUPTED | GATEWAY_FAILED
+    )
+}
 impl Intent {
     fn completed(&self, claim: &Value, device: Uuid) -> bool {
         self.receipt.is_some_and(|receipt| {
@@ -731,7 +770,9 @@ fn store(vault: &Vault, path: &Path, local: &Local) -> Result<()> {
     key.write(&file, local)
 }
 fn wire_rows(local: &Local, reply: &Response) -> Result<Rows> {
-    let rows = if reply.version == local.version {
+    let rows = if let Some(head) = &reply.delta_sync {
+        head.restore(local, reply)?
+    } else if reply.version == local.version {
         local.on_wire(&local.base)?
     } else {
         let data = open(
@@ -982,6 +1023,8 @@ fn open(key: &Key, aad: &str, cipher: &str) -> Result<Zeroizing<Vec<u8>>> {
 }
 #[derive(Deserialize)]
 struct Response {
+    #[serde(default, rename = "deltaSync")]
+    delta_sync: Option<delta::Head>,
     #[serde(default, rename = "legacyManagers")]
     legacy_managers: bool,
     #[serde(default, rename = "directClaim")]
@@ -1045,6 +1088,7 @@ fn conflict_message(reply: Option<&Value>) -> &'static str {
         .and_then(|v| v["error"]["message"].as_str());
     match message {
         Some("另一台设备刚完成同步，请重试。") => REVISION_CONFLICT,
+        Some(PAIR_CHECKPOINT) => PAIR_CHECKPOINT,
         Some("账号编号重复或索引无效。") => {
             "团队账号编号重复或账号索引无效，请检查团队编号后重新同步。"
         }
@@ -1087,7 +1131,7 @@ async fn verify_replacement_server(local: &Local, server: &str) -> Result<i64> {
     let reply = request(
         server,
         &local.token,
-        json!({"op":"sync","version":local.version}),
+        json!({"op":"sync","version":local.version,"sampleCursor":local.sample_count}),
     )
     .await
     .map_err(|reason| match reason.as_str() {
@@ -1106,15 +1150,65 @@ async fn verify_replacement_server(local: &Local, server: &str) -> Result<i64> {
     Ok(reply.version)
 }
 
+fn forbidden_message(headers: &reqwest::header::HeaderMap) -> &'static str {
+    if headers
+        .get("ngrok-error-code")
+        .is_some_and(|value| value == "ERR_NGROK_725")
+    {
+        "同步入口本月流量已用尽。请在「同步管理 → 服务器连接」更换可用地址，无需重新配对。"
+    } else {
+        "请检查开通码、配对码有效期或设备权限。"
+    }
+}
+
 async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
-    let mut res = crate::team::http_client()?
+    request_with(&crate::team::http_client()?, server, token, body).await
+}
+
+async fn request_with(
+    client: &reqwest::Client,
+    server: &str,
+    token: &str,
+    mut body: Value,
+) -> Result<Response> {
+    let mut req = client
         .post(format!("{server}/v1/device-books"))
+        .header("x-account-desk-delta", "1");
+    if let Some(cursor) = body
+        .as_object_mut()
+        .and_then(|m| m.remove("sampleCursor"))
+        .and_then(|v| v.as_i64())
+    {
+        req = req.header("x-account-desk-samples", cursor.to_string());
+    }
+    let is_sync = body["op"] == "sync";
+    let upload = body.get("payload").is_some() || body.get("delta").is_some();
+    // Even a small pull can receive an entire encrypted snapshot. Keep the
+    // normal connection deadline and the shorter limits on control operations.
+    if is_sync {
+        req = req.timeout(std::time::Duration::from_secs(90));
+    }
+    let mut res = req
         .bearer_auth(token)
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&body).map_err(|_| BAD)?)
         .send()
         .await
-        .map_err(|_| OFFLINE)?;
+        .map_err(|err| {
+            if !is_sync {
+                OFFLINE
+            } else if err.is_connect() {
+                CONNECT_FAILED
+            } else if err.is_timeout() {
+                if upload {
+                    PUSH_TIMEOUT
+                } else {
+                    PULL_TIMEOUT
+                }
+            } else {
+                INTERRUPTED
+            }
+        })?;
     match res.status().as_u16() {
         200 => {}
         410 => return Err(EXPIRED.into()),
@@ -1137,15 +1231,16 @@ async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
             }
             return Err("服务端身份校验失败，未更改本机数据。".into());
         }
-        403 => return Err("请检查开通码、配对码有效期或设备权限。".into()),
+        403 => return Err(forbidden_message(res.headers()).into()),
         409 => return Err(conflict_message(control_reply(res).await.as_ref()).into()),
         413 => return Err("账号簿超过同步容量。".into()),
         429 => return Err("同步操作太频繁，请稍后重试。".into()),
+        502..=504 if is_sync => return Err(GATEWAY_FAILED.into()),
         _ => return Err("服务未开通设备同步或请求无效，请检查地址和输入。".into()),
     }
     let mut bytes = vec![];
-    while let Some(part) = res.chunk().await.map_err(|_| BAD)? {
-        if bytes.len() + part.len() > 5 * 1024 * 1024 {
+    while let Some(part) = res.chunk().await.map_err(|_| INTERRUPTED)? {
+        if bytes.len() + part.len() > 5 * 1024 * 1024 + 512 * 1024 {
             return Err(BAD.into());
         }
         bytes.extend_from_slice(&part);
@@ -1173,6 +1268,68 @@ fn rows(s: &Local, accounts: &[Account], selected: &BTreeMap<Uuid, String>) -> R
 fn digest<T: Serialize>(rows: &T) -> Result<[u8; 32]> {
     let data = Zeroizing::new(serde_json::to_vec(rows).map_err(|_| BAD)?);
     Ok(Sha256::digest(&*data).into())
+}
+
+// apply() starts from the live vault. Refreshed quota, usage and timestamps
+// survive the commit and can be published on the next pass. Check the fields
+// the proposal can overwrite, membership and login associations. Explicit
+// operations and pending claims still require the exact reviewed state.
+fn sync_guard(
+    s: &Local,
+    accounts: &[Account],
+    ordinary: bool,
+    reviewed: &HashSet<Uuid>,
+) -> Result<[u8; 32]> {
+    if !ordinary {
+        return digest(&accounts);
+    }
+    fn identity(o: &crate::model::Observation) -> (Option<&str>, Option<&str>, Option<&str>, bool) {
+        (
+            o.email.as_deref(),
+            o.user_id.as_deref(),
+            o.workspace_id.as_deref(),
+            o.identity_unverified,
+        )
+    }
+    let mut rows = BTreeMap::new();
+    for a in accounts {
+        let id = a.info.id;
+        let hash = if reviewed.contains(&id)
+            || s.publishing.contains_key(&id)
+            || s.receiving.contains(&id)
+        {
+            digest(a)?
+        } else if !s.shared(&id) {
+            digest(&(&a.info.number, &a.info.email))?
+        } else {
+            let mut info = a.info.clone();
+            info.tracked_quota = None;
+            digest(&(
+                info,
+                &a.password,
+                &a.totp,
+                a.archived_at,
+                &a.archive_reason,
+                &a.fingerprint,
+                &a.fingerprint_history,
+                a.owner.as_ref().map(|o| (&o.user_id, &o.workspace_id)),
+                a.desktop_windows.is_empty(),
+                a.desktop.as_ref().map(identity),
+                a.link.as_ref().map(|l| {
+                    (
+                        l.profile,
+                        &l.email,
+                        l.pending_disconnect,
+                        identity(&l.observation),
+                    )
+                }),
+            ))?
+        };
+        if rows.insert(id, hash).is_some() {
+            return Err(BAD.into());
+        }
+    }
+    digest(&rows)
 }
 // Both devices may have brought their own GPT-001. Prefer the existing
 // server number and allocate the next free number for the newcomer.
@@ -1298,6 +1455,95 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
     }
     number(&mut out, remote);
     Ok(out)
+}
+
+// Track categories only, never the changed records or their identifiers.
+fn describe_changes(merged: &Rows, remote: &Rows) {
+    let _ = ROUND.try_with(|stats| {
+        let mut stats = stats.borrow_mut();
+        let flags = &mut stats.changes;
+        if merged.keys().ne(remote.keys()) {
+            flags.insert("membership");
+        }
+        for (id, row) in merged {
+            let Some(old) = remote.get(id) else { continue };
+            if digest(row).ok() == digest(old).ok() {
+                continue;
+            }
+            if !row.same(old) {
+                flags.insert("profile");
+            }
+            if row.events != old.events {
+                flags.insert("events");
+            }
+            if row.activity != old.activity {
+                flags.insert("activity");
+            }
+            if digest(&row.info.team_subscription).ok() != digest(&old.info.team_subscription).ok()
+            {
+                flags.insert("subscription");
+            }
+            if digest(&row.reading).ok() != digest(&old.reading).ok() {
+                flags.insert("reading");
+            }
+        }
+    });
+}
+
+// Compare against the last server value, not the last sample. Minor consumption
+// accumulates until the next batch. A reset, limit, card, plan, or profile
+// change must never be normalized away.
+fn routine_samples(merged: &Rows, remote: &Rows, device: Uuid, batch_usage: bool) -> Result<bool> {
+    if merged.len() != remote.len() {
+        return Ok(false);
+    }
+    for (id, row) in merged {
+        let Some(old) = remote.get(id) else {
+            return Ok(false);
+        };
+        let mut comparable = row.clone();
+        if let (Some(at), Some(prior)) = (
+            comparable.activity.get_mut(&device),
+            old.activity.get(&device),
+        ) {
+            if *at >= *prior {
+                *at = *prior;
+            }
+        }
+        if let (Some(r), Some(previous)) = (&mut comparable.reading, &old.reading) {
+            if r.device == device && r.at >= previous.at {
+                if batch_usage
+                    && r.device == previous.device
+                    && r.quota.status == crate::quota::QuotaStatus::Available
+                {
+                    for (current, prior) in r.quota.windows.iter_mut().zip(&previous.quota.windows)
+                    {
+                        if current.used_percent < 90.0
+                            && (0.0..=2.0).contains(&(current.used_percent - prior.used_percent))
+                        {
+                            current.used_percent = prior.used_percent;
+                        }
+                    }
+                }
+                r.at = previous.at;
+                if r.quota.cards_checked_at >= previous.quota.cards_checked_at {
+                    r.quota.cards_checked_at = previous.quota.cards_checked_at;
+                }
+            }
+        }
+        if let (Some(sub), Some(previous)) = (
+            &mut comparable.info.team_subscription,
+            &old.info.team_subscription,
+        ) {
+            if sub.device == device && sub.check.checked_at >= previous.check.checked_at {
+                sub.check.checked_at = previous.check.checked_at;
+            }
+        }
+        if digest(&comparable)? != digest(old)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn latest_fingerprint(
@@ -1937,7 +2183,8 @@ fn expire_on_error<T>(state: &AppState, g: u64, s: &mut Local, result: Result<T>
         if (s.device_roles_v2 || !s.primary)
             && (reason == REMOVED
                 || reason == EXPIRED
-                || (reason == OFFLINE && s.end().is_some_and(|end| end <= now())))
+                || ((reason == OFFLINE || transport_error(reason))
+                    && s.end().is_some_and(|end| end <= now())))
         {
             disconnect(state, g, s)?;
             return Err(if reason == REMOVED { REMOVED } else { EXPIRED }.into());
@@ -1946,13 +2193,33 @@ fn expire_on_error<T>(state: &AppState, g: u64, s: &mut Local, result: Result<T>
     result
 }
 async fn sync(state: &AppState, g: u64, s: &mut Local) -> Result<()> {
+    sync_round(state, g, s, false).await
+}
+async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -> Result<()> {
     let mut retries = 0;
+    let mut reconnected = false;
+    let started = std::time::Instant::now();
     loop {
-        let result = sync_selection(state, g, s, &BTreeMap::new(), None).await;
-        if !matches!(&result, Err(reason) if reason == REVISION_CONFLICT) {
+        let result = sync_selection(state, g, s, &BTreeMap::new(), None, background).await;
+        let local_edit = matches!(&result, Err(reason) if reason == LOCAL_EDIT);
+        let interrupted = matches!(&result, Err(reason) if transport_error(reason));
+        if interrupted {
+            // A missing acknowledgement is not proof of a failed write. Pull
+            // from the persisted revision on a fresh connection before merging.
+            if reconnected || retries == SYNC_RETRY_LIMIT || started.elapsed().as_secs() >= 120 {
+                return result;
+            }
+            reconnected = true;
+            let _ = ROUND.try_with(|r| r.borrow_mut().reconnects += 1);
+        } else if !local_edit && !matches!(&result, Err(reason) if reason == REVISION_CONFLICT) {
             return result;
+        } else if !local_edit {
+            let _ = ROUND.try_with(|r| r.borrow_mut().conflicts += 1);
         }
         if retries == SYNC_RETRY_LIMIT {
+            if local_edit {
+                return result;
+            }
             return Err(
                 "其他设备仍在更新团队数据，自动重试 3 次后仍有冲突。请稍后重新同步。".into(),
             );
@@ -1961,12 +2228,22 @@ async fn sync(state: &AppState, g: u64, s: &mut Local) -> Result<()> {
         // Recalculate from the committed local baseline. A failed proposal may
         // already have changed the in-memory wire mapping, claims or held rows.
         // Never replay its encrypted payload against a newer revision.
-        let delay = 150 * (1u64 << retries) + rand::random::<u64>() % 150;
+        let delay = if interrupted {
+            1000
+        } else {
+            150 * (1u64 << retries)
+        } + rand::random::<u64>() % 350;
         retries += 1;
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         *s = unlocked(state, g, |v| {
             let current = load(v, &state.path)?.ok_or(CHANGED)?;
-            if current.book != s.book || current.device != s.device {
+            if current.book != s.book
+                || current.device != s.device
+                || current.server != s.server
+                || current.leave_requested
+                || current.leaving
+                || current.parked.is_some()
+            {
                 return Err(CHANGED.into());
             }
             Ok(current)
@@ -1974,6 +2251,7 @@ async fn sync(state: &AppState, g: u64, s: &mut Local) -> Result<()> {
     }
 }
 enum IndexEdit {
+    Checkpoint,
     Withdraw(Uuid),
     Renumber(Uuid, String),
     Compact(BTreeMap<Uuid, String>),
@@ -2093,6 +2371,7 @@ pub(crate) async fn compact_team_numbers(
         &BTreeMap::new(),
         Some(IndexEdit::Compact(changes)),
         None,
+        false,
     )
     .await
 }
@@ -2102,12 +2381,13 @@ async fn sync_selection(
     s: &mut Local,
     selected: &BTreeMap<Uuid, String>,
     edit: Option<IndexEdit>,
+    background: bool,
 ) -> Result<()> {
     if s.leaving {
         disconnect(state, g, s)?;
         return Err(LEFT.into());
     }
-    let result = sync_inner(state, g, s, selected, edit, None).await;
+    let result = sync_inner(state, g, s, selected, edit, None, background).await;
     expire_on_error(state, g, s, result)
 }
 async fn sync_inner(
@@ -2117,9 +2397,11 @@ async fn sync_inner(
     selected: &BTreeMap<Uuid, String>,
     edit: Option<IndexEdit>,
     resolve: Option<&Resolve>,
+    background: bool,
 ) -> Result<()> {
     let compact = matches!(&edit, Some(IndexEdit::Compact(_)));
-    let mut pull = json!({"op":"sync","version":s.version});
+    let checkpoint = matches!(&edit, Some(IndexEdit::Checkpoint));
+    let mut pull = json!({"op":"sync","version":s.version,"sampleCursor":s.sample_count});
     if s.cluster_layouts && s.parked.is_none() && !s.leave_requested {
         let layout = unlocked(state, g, |vault| Ok(vault.book.cluster_layout.clone()))?;
         pull["layout"] = layout::offer(s, layout.as_ref());
@@ -2163,7 +2445,10 @@ async fn sync_inner(
     if s.monitor_leases {
         pull["monitor"] = monitor::offer(state, g, s)?;
     }
-    let mut res = request(&s.server, &s.token, pull).await?;
+    // Reuse the verified TLS connection for this pull + push only. A later
+    // attempt starts fresh and observes any system proxy changes.
+    let client = crate::team::http_client()?;
+    let mut res = request_with(&client, &s.server, &s.token, pull).await?;
     s.update(&res)?;
     if let Some(leases) = &res.leases {
         monitor::accept(state, g, s, leases, started)?;
@@ -2219,14 +2504,18 @@ async fn sync_inner(
         }
     }
     let inverse = s.wire.iter().map(|(id, wire)| (*wire, *id)).collect();
-    let mut remote = remap(wire_remote, &inverse)?;
+    let mut remote = remap(wire_remote.clone(), &inverse)?;
     if resolve.is_some() && s.version != res.version {
         return Err(CHANGED.into());
     }
     if s.parked.is_some() {
         park(state, g, s, false)?;
     }
-    let (mut local, protected_ids, initial, candidate) = unlocked(state, g, |v| {
+    let ordinary = selected.is_empty() && edit.is_none() && resolve.is_none();
+    // Recovery may retire an intent during this very pass. Keep the same
+    // snapshot rules on both sides of the network request.
+    let reviewed = s.intents.values().map(|intent| intent.id).collect();
+    let (mut local, protected_ids, initial, full_snapshot, candidate) = unlocked(state, g, |v| {
         // Record personal ownership before recovering a first upload into the shared baseline.
         remember_local(s, &v.book.accounts);
         // An earlier push may have committed on the server but lost its reply.
@@ -2328,7 +2617,10 @@ async fn sync_inner(
                 .filter(|a| protected(a))
                 .map(|a| a.info.id)
                 .collect::<HashSet<_>>(),
-            digest(&v.book.accounts)?,
+            sync_guard(s, &v.book.accounts, ordinary, &reviewed)?,
+            (ordinary && diagnostics_enabled())
+                .then(|| digest(&v.book.accounts))
+                .transpose()?,
             candidate,
         ))
     })?;
@@ -2412,6 +2704,7 @@ async fn sync_inner(
         // Apply the number to the proposed snapshot only. A rejected write must
         // not leave an unsynced number in the local vault.
         match edit {
+            IndexEdit::Checkpoint => {}
             IndexEdit::Withdraw(id) => {
                 checked_index_row(s, &remote, id)?;
                 merged.remove(&id);
@@ -2436,9 +2729,9 @@ async fn sync_inner(
         }
         number(&mut merged, &remote);
     }
-    let check = |v: &Vault| -> Result<()> {
-        if digest(&v.book.accounts)? != initial {
-            Err(CHANGED.into())
+    let check = |v: &Vault, s: &Local| -> Result<()> {
+        if sync_guard(s, &v.book.accounts, ordinary, &reviewed)? != initial {
+            Err(if ordinary { LOCAL_EDIT } else { CHANGED }.into())
         } else {
             Ok(())
         }
@@ -2485,16 +2778,74 @@ async fn sync_inner(
             .map(|_| ())
         })?;
     }
-    if resolution.is_some() || res.registry.is_none() || digest(&merged)? != digest(&remote)? {
+    let mut dirty =
+        resolution.is_some() || res.registry.is_none() || digest(&merged)? != digest(&remote)?;
+    if dirty {
+        describe_changes(&merged, &remote);
+    }
+    let push_age = now().checked_sub(s.last_large_push).unwrap_or(u64::MAX);
+    if dirty
+        && res.delta_sync.is_none()
+        && background
+        && ordinary
+        && res.registry.is_some()
+        && s.pending.is_empty()
+        && s.publishing.is_empty()
+        && confirmed.is_none()
+        && push_age < 180
+        && routine_samples(&merged, &remote, s.device, push_age < 90)?
+    {
+        // Keep the committed baseline equal to the server. The source observations
+        // and activity ledger remain local and are reconsidered on each pull.
+        merged = remote;
+        dirty = false;
+        let _ = ROUND.try_with(|r| r.borrow_mut().deferred = true);
+    }
+    let head = res.delta_sync.as_ref();
+    if dirty || head.is_some_and(|h| h.checkpoint || checkpoint && h.count > 0) {
         let wire = s.on_wire(&merged)?;
-        let next = res.version.checked_add(1).ok_or(BAD)?;
         let data = Zeroizing::new(serde_json::to_vec(&wire).map_err(|_| BAD)?);
-        let payload = seal(&s.key, &format!("book/1/{}/{next}", s.book), &data)?;
-        if payload.len() > 4 * 1024 * 1024 {
+        if (data.len() + 28).saturating_mul(4).div_ceil(3) > 4 * 1024 * 1024 {
             return Err("账号簿超出同步容量，已保留本机记录。".into());
         }
+        let patch = if let Some(h) =
+            head.filter(|_| !checkpoint && resolution.is_none() && res.registry.is_some())
+        {
+            h.encode(s, res.version, &wire_remote, &wire, data.len())?
+        } else {
+            None
+        };
+        let samples = patch.is_some() && head.is_some_and(delta::Head::mixed);
+        let next = res
+            .version
+            .checked_add(if samples { 0 } else { 1 })
+            .ok_or(BAD)?;
+        let mut body = json!({"op":"sync","version":res.version});
+        let index = s.registry(&wire);
+        if let Some(h) = head {
+            body["deltaCount"] = json!(h.count);
+        }
+        let expected_count = if let Some(cipher) = patch {
+            body["delta"] = Value::String(cipher);
+            body["samples"] = json!(samples);
+            if samples {
+                body["sampleCursor"] = json!(head.ok_or(BAD)?.count + 1);
+            }
+            if res.registry.as_ref() != Some(&index) {
+                body["registry"] = json!(&index);
+            }
+            head.ok_or(BAD)?.count + 1
+        } else {
+            body["payload"] =
+                Value::String(seal(&s.key, &format!("book/1/{}/{next}", s.book), &data)?);
+            body["registry"] = json!(&index);
+            0
+        };
+        let large = body["payload"]
+            .as_str()
+            .is_some_and(|v| v.len() >= 128 * 1024);
         unlocked(state, g, |v| {
-            check(v)?;
+            check(v, s)?;
             if !selected.is_empty() {
                 let mut previous = load(v, &state.path)?.ok_or(BAD)?;
                 previous.publishing.extend(selected.clone());
@@ -2502,7 +2853,6 @@ async fn sync_inner(
             }
             Ok(())
         })?;
-        let mut body = json!({"op":"sync","version":res.version,"payload":payload,"registry":s.registry(&wire)});
         let mut legacy_group = None;
         if let Some(mut r) = resolution {
             if candidate.is_some() && s.end().is_none() {
@@ -2527,9 +2877,20 @@ async fn sync_inner(
                 {
                     return Err(CHANGED.into());
                 }
-                unlocked(state, g, |v| check(v))?;
+                unlocked(state, g, |v| check(v, s))?;
             }
-            request(&s.server, &s.token, body).await
+            let _ = ROUND.try_with(|r| {
+                let mut stats = r.borrow_mut();
+                stats.uploads += 1;
+                if let Some(cipher) = body["delta"].as_str() {
+                    stats.deltas += 1;
+                    stats.samples += usize::from(samples);
+                    stats.upload_bytes += cipher.len();
+                } else {
+                    stats.upload_bytes += body["payload"].as_str().map_or(0, str::len);
+                }
+            });
+            request_with(&client, &s.server, &s.token, body).await
         }
         .await;
         if pushed.is_err() {
@@ -2539,12 +2900,23 @@ async fn sync_inner(
         }
         res = pushed?;
         s.update(&res)?;
-        if res.version != next || res.registry.as_ref() != Some(&s.registry(&wire)) {
+        if res.version != next
+            || res.registry.as_ref() != Some(&index)
+            || res.delta_sync.as_ref().map_or(0, |h| h.count) != expected_count
+            || res.delta_sync.as_ref().is_some_and(|h| h.samples) != samples
+        {
             return Err(BAD.into());
         }
+        s.last_large_push = if large { now() } else { 0 };
     }
+    s.sample_count = res.delta_sync.as_ref().map_or(0, delta::Head::cursor);
     unlocked(state, g, |v| {
-        check(v)?;
+        check(v, s)?;
+        if let Some(before) = full_snapshot {
+            if digest(&v.book.accounts)? != before {
+                REFRESHES_DURING_SYNC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let hidden = fold_local(s, &v.book.accounts, &mut merged, &mut original, confirmed)?;
         s.private_collisions
             .retain(|id| merged.contains_key(id) && !selected.contains_key(id));
@@ -2616,7 +2988,10 @@ pub enum Action {
     ChangeServer {
         server: String,
     },
-    Sync,
+    Sync {
+        #[serde(default)]
+        background: bool,
+    },
     Publish {
         versions: BTreeMap<Uuid, String>,
     },
@@ -2702,7 +3077,60 @@ pub async fn device_action(
     generation: u64,
 ) -> Result<Value> {
     let voluntary = matches!(action, Action::Detach);
-    let result = process(&state, action, generation).await;
+    let trace = (matches!(action, Action::Sync { .. }) && diagnostics_enabled())
+        .then(std::time::Instant::now);
+    let (result, stats) = if trace.is_some() {
+        ROUND
+            .scope(Default::default(), async {
+                let result = process(&state, action, generation).await;
+                (result, ROUND.with(|r| r.take()))
+            })
+            .await
+    } else {
+        (
+            process(&state, action, generation).await,
+            RoundStats::default(),
+        )
+    };
+    if let Some(started) = trace {
+        // Keep a bounded record of command outcomes only. Never persist the
+        // response, server URL, raw error text, device IDs or account data.
+        static HISTORY: std::sync::Mutex<std::collections::VecDeque<Value>> =
+            std::sync::Mutex::new(std::collections::VecDeque::new());
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(e) if e == CHANGED => "changed",
+            Err(e) if e == LOCAL_EDIT => "local_edit",
+            Err(e) if e == OFFLINE => "offline",
+            Err(e) if e == CONNECT_FAILED => "connect_failed",
+            Err(e) if e == PUSH_TIMEOUT => "upload_timeout",
+            Err(e) if e == PULL_TIMEOUT => "pull_timeout",
+            Err(e) if e == INTERRUPTED => "interrupted",
+            Err(e) if e == GATEWAY_FAILED => "gateway_unavailable",
+            Err(e) if e == BAD => "validation",
+            Err(e) if e.contains("自动重试 3 次") => "revision_conflict",
+            Err(_) => "other_error",
+        };
+        if let Ok(mut history) = HISTORY.lock() {
+            if history.len() >= 12 {
+                history.pop_front();
+            }
+            history.push_back(json!({
+                "at":now(), "durationMs":started.elapsed().as_millis(), "outcome":outcome,
+                "uploads":stats.uploads,"encryptedBytes":stats.upload_bytes,"deltas":stats.deltas,"samples":stats.samples,
+                "changes":stats.changes,
+                "conflicts":stats.conflicts,"reconnects":stats.reconnects,"deferred":stats.deferred,
+                "version":result.as_ref().ok().and_then(|r|r["version"].as_i64()),
+                "concurrentRefreshes":REFRESHES_DURING_SYNC.load(std::sync::atomic::Ordering::Relaxed),
+            }));
+            if let Ok(data) = serde_json::to_vec(&*history) {
+                let _ = crate::vault::write_atomic(
+                    &state.path.with_file_name("device-sync-status.json"),
+                    &data,
+                );
+            }
+        }
+    }
     if result.as_ref().is_err_and(|e| e == SUSPENDED) {
         crate::credential_window::close_all(&app);
         use tauri::Emitter;
@@ -2838,6 +3266,8 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 version: 0,
                 expires: None,
                 last: 0,
+                last_large_push: 0,
+                sample_count: 0,
                 base: Rows::new(),
                 private_collisions: HashSet::new(),
                 owned: Some(BTreeMap::new()),
@@ -2925,7 +3355,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 disconnect(state, generation, &mut s)?;
                 return Ok(Value::Null);
             }
-            if s.parked.is_some() && !matches!(other, Action::Sync) {
+            if s.parked.is_some() && !matches!(other, Action::Sync { .. }) {
                 return Err(SUSPENDED.into());
             }
             let body = match other {
@@ -3097,7 +3527,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     Some(json!({"op":"clearClaims","group":group}))
                 }
                 Action::Publish { versions } if !versions.is_empty() => {
-                    sync_selection(state, generation, &mut s, &versions, None).await?;
+                    sync_selection(state, generation, &mut s, &versions, None, false).await?;
                     return Ok(s.view());
                 }
                 Action::Withdraw { account } => {
@@ -3107,6 +3537,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         &mut s,
                         &BTreeMap::new(),
                         Some(IndexEdit::Withdraw(account)),
+                        false,
                     )
                     .await?;
                     return Ok(s.view());
@@ -3211,6 +3642,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         &BTreeMap::new(),
                         None,
                         Some(&decision),
+                        false,
                     )
                     .await;
                     expire_on_error(state, generation, &mut s, result)?;
@@ -3237,6 +3669,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         &mut s,
                         &BTreeMap::new(),
                         Some(IndexEdit::Renumber(account, number.to_owned())),
+                        false,
                     )
                     .await?;
                     return Ok(s.view());
@@ -3261,11 +3694,27 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     };
                     Some(json!({"op":"color","color":color}))
                 }
-                Action::Sync => None,
+                Action::Sync { background } => {
+                    sync_round(state, generation, &mut s, background).await?;
+                    return Ok(s.view());
+                }
                 _ => return Err("只有主设备可以管理配对。".into()),
             };
             if let Some(body) = body {
-                let response = request(&s.server, &s.token, body).await;
+                let mut response = request(&s.server, &s.token, body.clone()).await;
+                if issued.is_some() && matches!(&response,Err(reason) if reason == PAIR_CHECKPOINT)
+                {
+                    sync_selection(
+                        state,
+                        generation,
+                        &mut s,
+                        &BTreeMap::new(),
+                        Some(IndexEdit::Checkpoint),
+                        false,
+                    )
+                    .await?;
+                    response = request(&s.server, &s.token, body).await;
+                }
                 let res = expire_on_error(state, generation, &mut s, response)?;
                 s.update(&res)?;
                 unlocked(state, generation, |v| store(v, &state.path, &s))?;
@@ -3285,6 +3734,16 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_bandwidth_exhaustion_from_permission_denial() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert!(forbidden_message(&headers).contains("设备权限"));
+        headers.insert("ngrok-error-code", "ERR_NGROK_725".parse().unwrap());
+        assert!(forbidden_message(&headers).contains("流量已用尽"));
+        headers.insert("ngrok-error-code", "ERR_NGROK_999".parse().unwrap());
+        assert!(forbidden_message(&headers).contains("设备权限"));
+    }
 
     #[test]
     fn replacement_address_requires_https_without_embedded_credentials() {
@@ -3371,6 +3830,7 @@ mod tests {
     // and encrypted push after a concurrent write.
     fn retry_fixture(
         responses: Vec<(u16, Value)>,
+        mut on_request: impl FnMut(usize) + Send + 'static,
     ) -> (String, std::thread::JoinHandle<Vec<Value>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
@@ -3402,6 +3862,11 @@ mod tests {
                 let mut body = vec![0; size.unwrap()];
                 reader.read_exact(&mut body).unwrap();
                 requests.push(serde_json::from_slice(&body).unwrap());
+                on_request(requests.len());
+                if status == 0 {
+                    // Accepted the request, but the connection lost the response.
+                    continue;
+                }
                 let reply = reply.to_string();
                 write!(
                     stream,
@@ -3413,6 +3878,285 @@ mod tests {
             requests
         });
         (url, worker)
+    }
+
+    #[tokio::test]
+    async fn lost_ack_reloads_committed_snapshot_without_replaying_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let mut s = test_local();
+        s.protocol = 2;
+        let mut account = subscription_account();
+        let id = account.info.id;
+        s.base.insert(id, s.portable(&account, None));
+        account.info.notes = "one edit".into();
+        let edited = BTreeMap::from([(id, s.portable(&account, s.base.get(&id)))]);
+        let cipher = seal(
+            &s.key,
+            &format!("book/1/{}/2", s.book),
+            &serde_json::to_vec(&edited).unwrap(),
+        )
+        .unwrap();
+        let reply = |version: i64, payload: Option<String>| {
+            json!({
+                "protocol":2,"book":s.book,"device":s.device,"primary":true,"claims":{},
+                "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+                "version":version,"registry":s.registry(&edited),"payload":payload
+            })
+        };
+        let (url, worker) = retry_fixture(
+            vec![
+                (200, reply(1, None)),
+                (0, Value::Null),
+                (200, reply(2, Some(cipher))),
+            ],
+            |_| {},
+        );
+        s.server = url;
+        let mut vault = Vault::new("qa-network-recovery").unwrap();
+        vault
+            .commit(
+                &state.path,
+                crate::model::Book {
+                    accounts: vec![account],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store(&vault, &state.path, &s).unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(vault);
+            inner.generation
+        };
+        sync_round(&state, g, &mut s, true).await.unwrap();
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1]["payload"].is_string());
+        assert!(requests[2]["payload"].is_null());
+        assert_eq!(requests[2]["version"], 1);
+        assert_eq!(s.version, 2);
+        assert_eq!(s.base[&id].info.notes, "one edit");
+    }
+
+    #[test]
+    fn delta_replay_from_snapshot_and_cursor_preserves_exact_wire_rows() {
+        let mut s = test_local();
+        s.claims = json!({});
+        for n in 0..60 {
+            let mut a = subscription_account();
+            a.info.number = format!("GPT-{n:03}");
+            a.info.email = format!("test-{n}@example.com");
+            a.info.notes = "fixture".repeat(100);
+            s.base.insert(a.info.id, s.portable(&a, None));
+        }
+        let before = s.base.clone();
+        let plain = serde_json::to_vec(&before).unwrap();
+        let full = seal(&s.key, &format!("book/1/{}/1", s.book), &plain).unwrap();
+        let head = |count, mixed| {
+            serde_json::from_value::<delta::Head>(json!({
+                "snapshot":1,"count":count,"entries":[],"samples":false,
+                "mixed":mixed,"remaining":524288,"checkpoint":false
+            }))
+            .unwrap()
+        };
+        let mut after = before.clone();
+        let id = *after.keys().next().unwrap();
+        let mut row = after.remove(&id).unwrap();
+        let removed = *after.keys().next().unwrap();
+        after.remove(&removed);
+        row.info.id = Uuid::new_v4();
+        after.insert(row.info.id, row);
+        let (&changed, r) = after.iter_mut().next().unwrap();
+        r.info.notes.push_str(" edit");
+        let first = head(0, false)
+            .encode(&s, 1, &before, &after, plain.len())
+            .unwrap()
+            .unwrap();
+        assert!(first.len() < full.len() / 8);
+        assert!(head(0, true)
+            .encode(&s, 1, &before, &after, plain.len())
+            .unwrap()
+            .is_none());
+        let mut last = after.clone();
+        last.get_mut(&changed)
+            .unwrap()
+            .activity
+            .insert(s.device, 123);
+        let second = head(1, false)
+            .encode(&s, 2, &after, &last, plain.len())
+            .unwrap()
+            .unwrap();
+        let reply = |entries: Value, payload: Option<&String>| {
+            serde_json::from_value::<Response>(json!({
+                "book":s.book,"device":s.device,"primary":true,"devices":[],"claims":{},"version":3,
+                "registry":s.registry(&last),"payload":payload,"deltaSync":{
+                    "snapshot":1,"count":2,"entries":entries,"samples":false,
+                    "mixed":false,"remaining":400000,"checkpoint":false
+                }
+            }))
+            .unwrap()
+        };
+        let entries = json!([[1, 1, first], [2, 2, second]]);
+        let mut peer = s.clone();
+        peer.version = 0;
+        peer.base.clear();
+        assert_eq!(
+            digest(&wire_rows(&peer, &reply(entries.clone(), Some(&full))).unwrap()).unwrap(),
+            digest(&last).unwrap()
+        );
+        assert_eq!(
+            digest(&wire_rows(&s, &reply(entries.clone(), None)).unwrap()).unwrap(),
+            digest(&last).unwrap()
+        );
+        peer.base = after;
+        peer.version = 2;
+        let tail = reply(json!([[2, 2, second]]), None);
+        assert_eq!(
+            digest(&wire_rows(&peer, &tail).unwrap()).unwrap(),
+            digest(&last).unwrap()
+        );
+        assert!(wire_rows(&s, &tail).is_err());
+        peer.base.get_mut(&changed).unwrap().info.notes.push('x');
+        assert!(wire_rows(&peer, &tail).is_err());
+        assert!(wire_rows(&s, &reply(json!([[1, 1, second], [2, 2, first]]), None)).is_err());
+        assert!(wire_rows(&s, &reply(json!([[1, 1, first], [1, 1, first]]), None)).is_err());
+    }
+
+    #[test]
+    fn mixed_patches_are_small_and_never_replace_newer_or_reassigned_data() {
+        let mut s = test_local();
+        s.claims = json!({});
+        let mut a = subscription_account();
+        let id = a.info.id;
+        a.info.notes = "large-unchanged".repeat(4000);
+        s.base.insert(id, s.portable(&a, None));
+        let mut after = s.base.clone();
+        let row = after.get_mut(&id).unwrap();
+        row.activity.insert(s.device, 130);
+        row.info
+            .team_subscription
+            .as_mut()
+            .unwrap()
+            .check
+            .checked_at = 130;
+        let policy = json!({"snapshot":1,"count":0,"entries":[],"samples":false,
+            "mixed":true,"remaining":524288,"checkpoint":false});
+        let head: delta::Head = serde_json::from_value(policy.clone()).unwrap();
+        let cipher = head.encode(&s, 1, &s.base, &after, 60000).unwrap().unwrap();
+        assert!(cipher.len() < 1024);
+        let reply = |rows: &Rows| {
+            serde_json::from_value::<Response>(json!({
+            "book":s.book,"device":s.device,"primary":true,"devices":[],"claims":{},"version":2,
+            "registry":s.registry(rows),"payload":seal(&s.key,&format!("book/1/{}/2",s.book),&serde_json::to_vec(rows).unwrap()).unwrap(),
+            "deltaSync":{"snapshot":2,"count":1,"entries":[[1,1,cipher]],"samples":true,
+            "mixed":true,"remaining":400000,"checkpoint":false}
+        })).unwrap()
+        };
+        assert_eq!(
+            digest(&wire_rows(&s, &reply(&s.base)).unwrap()).unwrap(),
+            digest(&after).unwrap()
+        );
+        let mut newer = after.clone();
+        newer.get_mut(&id).unwrap().activity.insert(s.device, 150);
+        assert_eq!(
+            digest(&wire_rows(&s, &reply(&newer)).unwrap()).unwrap(),
+            digest(&newer).unwrap()
+        );
+        let mut reassigned = s.base.clone();
+        reassigned.get_mut(&id).unwrap().info.email = "other@example.com".into();
+        assert_eq!(
+            digest(&wire_rows(&s, &reply(&reassigned)).unwrap()).unwrap(),
+            digest(&reassigned).unwrap()
+        );
+        assert!(head
+            .encode(&s, 1, &s.base, &reassigned, 60000)
+            .unwrap()
+            .is_none());
+        assert!(wire_rows(&s, &reply(&Rows::new())).unwrap().is_empty());
+    }
+
+    #[test]
+    fn coalescing_only_accepts_repeated_observations_and_existing_activity() {
+        let s = test_local();
+        let a = subscription_account();
+        let id = a.info.id;
+        let mut r = s.portable(&a, None);
+        r.activity.insert(s.device, 100);
+        r.reading = Some(Reading {
+            device: s.device,
+            at: 100,
+            quota: crate::quota::Quota {
+                windows: vec![],
+                reset_cards: Some(1),
+                cards_checked_at: Some(100),
+                next_card_expiry: None,
+                card_expiries: vec![],
+                status: crate::quota::QuotaStatus::Available,
+            },
+        });
+        let remote = BTreeMap::from([(id, r.clone())]);
+        r.activity.insert(s.device, 120);
+        r.info.team_subscription.as_mut().unwrap().check.checked_at = 120;
+        r.reading.as_mut().unwrap().at = 120;
+        let check = |r: Portable| {
+            routine_samples(&BTreeMap::from([(id, r)]), &remote, s.device, true).unwrap()
+        };
+        assert!(check(r.clone()));
+        for n in 0..6 {
+            let mut changed = r.clone();
+            match n {
+                0 => changed.info.notes.push('x'),
+                1 => changed.reading.as_mut().unwrap().quota.reset_cards = Some(0),
+                2 => changed.info.team_subscription.as_mut().unwrap().check.until = None,
+                3 => changed.password.push('x'),
+                4 => {
+                    changed.reading.as_mut().unwrap().quota.status =
+                        crate::quota::QuotaStatus::LimitReached
+                }
+                _ => {
+                    changed.activity.insert(Uuid::new_v4(), 130);
+                }
+            }
+            assert!(!check(changed));
+        }
+        assert!(!routine_samples(&Rows::new(), &remote, s.device, true).unwrap());
+        let mut earlier = r.clone();
+        earlier
+            .reading
+            .as_mut()
+            .unwrap()
+            .quota
+            .windows
+            .push(crate::quota::QuotaWindow {
+                used_percent: 30.0,
+                duration_minutes: Some(300),
+                resets_at: Some(1000),
+            });
+        let baseline = BTreeMap::from([(id, earlier.clone())]);
+        for (used, reset, batch, expected) in [
+            (31.0, 1000, true, true),
+            (31.0, 1000, false, false),
+            (33.0, 1000, true, false),
+            (29.0, 1000, true, false),
+            (31.0, 1200, true, false),
+        ] {
+            let mut current = earlier.clone();
+            let window = &mut current.reading.as_mut().unwrap().quota.windows[0];
+            window.used_percent = used;
+            window.resets_at = Some(reset);
+            assert_eq!(
+                routine_samples(&BTreeMap::from([(id, current)]), &baseline, s.device, batch)
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(matches!(
+            serde_json::from_value::<Action>(json!({"op":"sync"})).unwrap(),
+            Action::Sync { background: false }
+        ));
+        assert!(!transport_error(OFFLINE));
+        assert!(!transport_error(REMOVED));
     }
 
     #[tokio::test]
@@ -3484,7 +4228,7 @@ mod tests {
                     responses.push((200, response(3, None)));
                 }
             }
-            let (url, worker) = retry_fixture(responses);
+            let (url, worker) = retry_fixture(responses, |_| {});
             local.server = url;
             let mut vault = Vault::new("qa-sync-retry-password").unwrap();
             vault
@@ -3550,6 +4294,121 @@ mod tests {
                 assert_eq!(rows[&b].info.notes, "peer edit");
             }
         }
+    }
+
+    #[test]
+    fn sync_guard_preserves_associations_and_reviewed_edits() {
+        let mut s = test_local();
+        let a = subscription_account();
+        let id = a.info.id;
+        s.base.insert(id, s.portable(&a, None));
+        let check = |a: &Account, ordinary| {
+            sync_guard(&s, std::slice::from_ref(a), ordinary, &HashSet::new()).unwrap()
+        };
+        let mut refreshed = a.clone();
+        refreshed.desktop.as_mut().unwrap().checked_at += 1;
+        assert_eq!(check(&a, true), check(&refreshed, true));
+        assert_ne!(check(&a, false), check(&refreshed, false));
+        for change in 0..6 {
+            let mut edited = a.clone();
+            match change {
+                0 => edited.info.email = "new@example.com".into(),
+                1 => edited.password.push('x'),
+                2 => edited.totp.push('y'),
+                3 => edited.info.notes.push('z'),
+                4 => edited.desktop.as_mut().unwrap().workspace_id = Some("different".into()),
+                _ => edited.desktop = None,
+            }
+            assert_ne!(check(&a, true), check(&edited, true));
+        }
+        assert_ne!(
+            check(&a, true),
+            sync_guard(&s, &[], true, &HashSet::new()).unwrap()
+        );
+        let reviewed = HashSet::from([id]);
+        assert_ne!(
+            sync_guard(&s, &[a], true, &reviewed).unwrap(),
+            sync_guard(&s, &[refreshed], true, &reviewed).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_during_upload_commits_without_losing_fresh_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(AppState::new(dir.path()).unwrap());
+        let mut s = test_local();
+        s.protocol = 2;
+        let mut a = subscription_account();
+        let id = a.info.id;
+        s.base.insert(id, s.portable(&a, None));
+        a.info.notes = "intentional edit".into();
+        let private = crate::import::plan(
+            "private@example.com----fixture----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap()
+        .0
+        .remove(0);
+        let reply = |version| {
+            json!({
+                "protocol":2, "book":s.book, "device":s.device, "primary":true,
+                "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+                "claims":{}, "version":version, "registry":s.registry(&s.base)
+            })
+        };
+        let mut vault = Vault::new("qa-race-test-password").unwrap();
+        vault
+            .commit(
+                &state.path,
+                crate::model::Book {
+                    accounts: vec![a, private],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(vault);
+            inner.generation
+        };
+        let background = state.clone();
+        let (url, worker) = retry_fixture(vec![(200, reply(1)), (200, reply(2))], move |n| {
+            if n == 2 {
+                unlocked(&background, g, |v| {
+                    let mut book = v.book.clone();
+                    book.accounts[0]
+                        .desktop
+                        .as_mut()
+                        .unwrap()
+                        .online_verified_at = Some(200);
+                    book.accounts[1].info.notes = "private change".into();
+                    v.commit(&background.path, book)
+                })
+                .unwrap();
+            }
+        });
+        s.server = url;
+        unlocked(&state, g, |v| store(v, &state.path, &s)).unwrap();
+        sync(&state, g, &mut s).await.unwrap();
+        assert_eq!(worker.join().unwrap().len(), 2);
+        unlocked(&state, g, |v| {
+            let stored = load(v, &state.path)?.unwrap();
+            assert_eq!(stored.version, 2);
+            assert_eq!(stored.base.len(), 1);
+            assert_eq!(stored.base[&id].info.notes, "intentional edit");
+            assert_eq!(
+                v.book.accounts[0]
+                    .desktop
+                    .as_ref()
+                    .unwrap()
+                    .online_verified_at,
+                Some(200)
+            );
+            assert_eq!(v.book.accounts[1].info.notes, "private change");
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
@@ -4049,6 +4908,8 @@ mod tests {
             version: 1,
             expires: None,
             last: 0,
+            last_large_push: 0,
+            sample_count: 0,
             base: Rows::new(),
             private_collisions: HashSet::new(),
             owned: Some(BTreeMap::new()),

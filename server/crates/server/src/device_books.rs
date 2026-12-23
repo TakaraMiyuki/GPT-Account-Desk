@@ -1,3 +1,4 @@
+mod deltas;
 mod monitors;
 use crate::{auth::hash_token, error::ApiError, state::AppState};
 use account_desk_protocol::now_seconds;
@@ -126,6 +127,11 @@ pub enum Request {
     Sync {
         version: i64,
         payload: Option<String>,
+        delta: Option<String>,
+        #[serde(default)]
+        samples: bool,
+        #[serde(rename = "deltaCount")]
+        delta_count: Option<i64>,
         registry: Option<Registry>,
         #[serde(default, rename = "legacyManagers")]
         legacy_managers: Option<BTreeMap<String, String>>,
@@ -313,6 +319,27 @@ pub async fn handle(
             "团队库访问已冻结。",
         ));
     }
+    let capable = headers
+        .get("x-account-desk-delta")
+        .is_some_and(|v| v == "1");
+    if matches!(
+        action,
+        Request::Sync { .. } | Request::Create { .. } | Request::Join { .. }
+    ) {
+        sqlx::query("UPDATE book_devices SET delta_v1=? WHERE id=? AND delta_v1!=?")
+            .bind(capable)
+            .bind(&device)
+            .bind(capable)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut head = deltas::Head::load(&mut tx, &book, now).await?;
+    if !capable && head.has_rows() && matches!(action, Request::Sync { .. }) {
+        // A downgrade or newly paired old client needs a compatible checkpoint.
+        // Never give it a stale snapshot tagged with the latest version.
+        tx.commit().await?;
+        return Err(deltas::conflict());
+    }
     let (index, raw, message): (Option<String>, String, Option<String>) =
         sqlx::query_as("SELECT registry,claims,announcement FROM device_books WHERE id=?")
             .bind(&book)
@@ -357,6 +384,9 @@ pub async fn handle(
         } if principal && proof(&ticket) && !(primary && end.is_some()) => {
             check_end(end, now)?;
             envelope(&wrapped, 512)?;
+            if head.has_rows() {
+                return Err(ApiError::conflict("配对前需要合并增量记录。"));
+            }
             sqlx::query("INSERT INTO book_invitations(issuer,ticket,wrapped,expires,deadline,principal) VALUES(?,?,?,?,?,?) ON CONFLICT(issuer) DO UPDATE SET ticket=excluded.ticket,wrapped=excluded.wrapped,expires=excluded.expires,deadline=excluded.deadline,principal=excluded.principal")
                 .bind(&device).bind(hash_token(&state.pepper,&ticket)).bind(wrapped).bind(now+300).bind(end).bind(primary)
                 .execute(&mut *tx).await?;
@@ -488,6 +518,9 @@ pub async fn handle(
         Request::Sync {
             version,
             payload,
+            delta,
+            samples,
+            delta_count,
             registry: proposed,
             legacy_managers,
             resolve,
@@ -497,6 +530,31 @@ pub async fn handle(
         } => {
             monitor = offer;
             known = version;
+            if samples && delta.is_none()
+                || delta.is_some()
+                    && (payload.is_some()
+                        || !capable
+                        || registry.is_none()
+                        || legacy_managers.is_some())
+            {
+                return Err(ApiError::bad_request("增量参数无效。"));
+            }
+            if capable
+                && (delta.is_some() || payload.is_some())
+                && delta_count.unwrap_or(0) != head.count
+            {
+                return Err(deltas::conflict());
+            }
+            if let Some(cipher) = &delta {
+                envelope(cipher, deltas::LIMIT)?;
+                if !head.accepts(version, samples, cipher.len()) {
+                    return Err(deltas::conflict());
+                }
+                if samples && (proposed.is_some() || resolve.is_some()) {
+                    return Err(ApiError::bad_request("观测更新不能更改账号索引。"));
+                }
+                head.append(&mut tx, &book, samples, cipher).await?;
+            }
             if legacy_managers.is_some() {
                 if deadline.is_some()
                     || payload.is_some()
@@ -530,9 +588,13 @@ pub async fn handle(
                     .execute(&mut *tx)
                     .await?;
             }
-            if let Some(payload) = payload {
-                envelope(&payload, 4 * 1024 * 1024)?;
-                let next = proposed.ok_or_else(|| ApiError::bad_request("请升级客户端。"))?;
+            if payload.is_some() || (delta.is_some() && !samples) {
+                if let Some(cipher) = &payload {
+                    envelope(cipher, 4 * 1024 * 1024)?;
+                }
+                let next = proposed
+                    .or_else(|| delta.as_ref().and(registry.clone()))
+                    .ok_or_else(|| ApiError::bad_request("请升级客户端。"))?;
                 let mut numbers = BTreeSet::new();
                 if next.iter().any(|(id, [n, g])| {
                     Uuid::parse_str(id).is_err()
@@ -699,12 +761,19 @@ pub async fn handle(
                 }
                 let encoded = serde_json::to_string(&next).map_err(ApiError::internal)?;
                 registry = Some(next);
-                let changed=sqlx::query("UPDATE device_books SET payload=?, registry=?, version=version+1, changed=? WHERE id=? AND version=?")
+                if payload.is_some() && capable && head.count > 0 {
+                    sqlx::query("DELETE FROM book_deltas WHERE book=?")
+                        .bind(&book)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                let changed=sqlx::query("UPDATE device_books SET payload=COALESCE(?,payload), registry=?, version=version+1, changed=? WHERE id=? AND version=?")
                     .bind(payload).bind(encoded).bind(now).bind(&book).bind(version).execute(&mut *tx).await?;
                 if changed.rows_affected() == 0 {
                     return Err(ApiError::conflict("另一台设备刚完成同步，请重试。"));
                 }
                 known += 1;
+                head = deltas::Head::load(&mut tx, &book, now).await?;
             }
         }
         _ => return Err(ApiError::forbidden()),
@@ -715,8 +784,18 @@ pub async fn handle(
         .bind(now - 30)
         .execute(&mut *tx)
         .await?;
-    let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN version!=? AND version>0 THEN payload END,changed,(SELECT expires FROM book_invitations WHERE issuer=?) FROM device_books WHERE id=?")
-        .bind(known).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
+    let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN ? AND version>0 THEN payload END,changed,(SELECT expires FROM book_invitations WHERE issuer=?) FROM device_books WHERE id=?")
+        .bind((known < head.snapshot() || known > head.version) && (!head.has_rows() || capable)).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
+    let delta_sync = if capable {
+        let cursor = headers
+            .get("x-account-desk-samples")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        Some(head.response(&mut tx, &book, known, cursor).await?)
+    } else {
+        None
+    };
     let devices=sqlx::query("SELECT id,label,principal,seen,deadline,joined,badge,performance,suspended,color FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,deadline IS NOT NULL,badge")
         .bind(&book).bind(now).fetch_all(&mut *tx).await?.iter().map(|r|json!({"suspended":r.get::<bool,_>("suspended"),"performance":r.get::<Option<String>,_>("performance"),"end":r.get::<Option<i64>,_>("deadline"),"badge":r.get::<i64,_>("badge"),"joined":r.get::<i64,_>("joined"),"id":r.get::<String,_>("id"),"name":r.get::<String,_>("label"),"primary":r.get::<bool,_>("principal"),"seen":r.get::<i64,_>("seen"),"color":r.get::<Option<String>,_>("color")})).collect::<Vec<_>>();
     let active = |id: &str| devices.iter().any(|d| d["id"] == id);
@@ -793,6 +872,6 @@ pub async fn handle(
     tx.commit().await?;
     Ok(Json(
         json!({"protocol":2,"clusterLayouts":true,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":true,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
-        "wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
+        "deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }
