@@ -1,10 +1,8 @@
 name: Team sync server
 
 on:
+  # Required checks must also run for pull requests outside server/.
   pull_request:
-    paths:
-      - 'server/**'
-      - '.github/workflows/team-server.yml'
   push:
     branches: ['**']
     tags: ['server-v*']
@@ -20,6 +18,20 @@ defaults:
     working-directory: server
 
 jobs:
+  frontend:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm run build
+
   test:
     runs-on: ubuntu-latest
     steps:
