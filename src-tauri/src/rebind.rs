@@ -181,14 +181,13 @@ fn mailbox_rows(bytes: &[u8], csv: bool) -> Result<Vec<(String, Zeroizing<String
                     .all(|value| !value.contains(['\0', '\n', '\r']))
                 && row.iter().skip(1).all(|value| !value.trim().is_empty())
             {
+                if row[1].contains("----") || row[2].contains("----") {
+                    return Err("邮箱库中的密码或 clientId 包含分隔符，无法无损导出为 TXT。".into());
+                }
+                // Password whitespace is significant. Only the final field can contain delimiters.
                 rows.push((
                     email.to_lowercase(),
-                    Zeroizing::new(
-                        row.iter()
-                            .map(|value| value.trim())
-                            .collect::<Vec<_>>()
-                            .join("----"),
-                    ),
+                    Zeroizing::new([email, &row[1], row[2].trim(), row[3].trim()].join("----")),
                 ));
             }
         }
@@ -296,6 +295,12 @@ pub async fn export_rebind_batch(
                     "{} 缺少密码或 2FA 密钥，无法导出。",
                     account.info.email
                 ));
+            }
+            if account.password.contains(['\0', '\r', '\n'])
+                || account.totp.contains(['\0', '\r', '\n'])
+                || account.info.email.contains("----")
+            {
+                return Err("账号信息含有无法按行导出的字符，请核对后重试。".into());
             }
             let mut selected = None;
             while candidate_index < candidates.len() {
@@ -892,6 +897,17 @@ pub fn record_rebind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_csv_preserves_password_spaces_and_rejects_ambiguous_fields() {
+        let rows = mailbox_rows(b"a@example.org,\"  test  \",id,token----tail", true).unwrap();
+        assert_eq!(
+            rows[0].1.as_str(),
+            "a@example.org----  test  ----id----token----tail"
+        );
+        assert!(mailbox_rows(b"a@example.org,test----value,id,token", true).is_err());
+        assert!(mailbox_rows(b"a@example.org,test,client----id,token", true).is_err());
+    }
 
     #[test]
     fn mailbox_rows_deduplicate_addresses_and_keep_first_valid_credentials() {
