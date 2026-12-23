@@ -956,6 +956,14 @@ if (mode === 'rebind') {
   await writeFile(library,'first@hotmail.com----ignore----ignore----ignore\nsecond@icloud.com\nFIRST@hotmail.com');
   await writeFile(join(data,'mail-library-path.txt'),library);
   await button('账号枢纽').click();
+  const selectVisible = page.getByRole('checkbox',{name:'选择当前列表所有账号'});
+  const batchExport = button('批量换绑导出');
+  assert.equal(await batchExport.count(),0);
+  await selectVisible.check();
+  await batchExport.waitFor();
+  assert(await batchExport.isEnabled());
+  await selectVisible.uncheck();
+  await batchExport.waitFor({state:'detached'});
   await button('收件箱').click();
   const list = page.getByLabel('邮箱地址列表');
   await list.waitFor();

@@ -161,6 +161,212 @@ fn bulk_row(line: &str, email: &str) -> Option<Zeroizing<String>> {
     }
 }
 
+fn mailbox_rows(bytes: &[u8], csv: bool) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let mut rows = Vec::new();
+    if csv {
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(bytes);
+        for row in reader.records() {
+            let row = row.map_err(|_| "无法读取邮箱库，请检查 CSV 格式。")?;
+            if row.len() != 4 {
+                continue;
+            }
+            let email = row[0].trim();
+            if valid_address(email)
+                && row
+                    .iter()
+                    .skip(1)
+                    .all(|value| !value.contains(['\0', '\n', '\r']))
+                && row.iter().skip(1).all(|value| !value.trim().is_empty())
+            {
+                if row[1].contains("----") || row[2].contains("----") {
+                    return Err("邮箱库中的密码或 clientId 包含分隔符，无法无损导出为 TXT。".into());
+                }
+                // Password whitespace is significant. Only the final field can contain delimiters.
+                rows.push((
+                    email.to_lowercase(),
+                    Zeroizing::new([email, &row[1], row[2].trim(), row[3].trim()].join("----")),
+                ));
+            }
+        }
+    } else {
+        let text = std::str::from_utf8(bytes).map_err(|_| "请使用 UTF-8 邮箱库。")?;
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let parts: Vec<&str> = line.trim().splitn(4, "----").collect();
+            if parts.len() != 4
+                || !valid_address(parts[0].trim())
+                || parts[1..]
+                    .iter()
+                    .any(|value| value.trim().is_empty() || value.contains(['\0', '\n', '\r']))
+            {
+                continue;
+            }
+            let email = parts[0].trim().to_lowercase();
+            rows.push((email, Zeroizing::new(line.trim().to_owned())));
+        }
+    }
+    let mut seen = HashSet::new();
+    rows.retain(|(address, _)| seen.insert(address.clone()));
+    Ok(rows)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebindBatchExport {
+    pub count: usize,
+    pub old_file: String,
+    pub new_file: String,
+}
+
+#[tauri::command]
+pub async fn export_rebind_batch(
+    window: WebviewWindow,
+    ids: Vec<Uuid>,
+    vault_generation: u64,
+) -> Result<Option<RebindBatchExport>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if window.label() != "main" {
+            return Err("请在账号簿主窗口操作。".into());
+        }
+        let app = window.app_handle();
+        if ids.is_empty() {
+            return Err("请先选择要换绑的账号。".into());
+        }
+        let wanted: HashSet<Uuid> = ids.iter().copied().collect();
+        if wanted.len() != ids.len() {
+            return Err("选择列表中有重复账号，请重新选择。".into());
+        }
+        // Ask before reading credentials. Never hold the vault lock across native dialogs.
+        let allowed = app.dialog()
+            .message(format!("将为当前列表中选中的 {} 个账号生成两个明文 TXT 文件。\n\n原账号文件包含邮箱、密码和 2FA 原始密钥。\n目标邮箱文件包含邮箱、密码、clientId 和 refreshToken。\n\n仅保存到可信的本机目录。导出不会预留邮箱，重复导出可能使用相同地址。", ids.len()))
+            .title("批量换绑导出")
+            .parent(&window)
+            .kind(tauri_plugin_dialog::MessageDialogKind::Warning)
+            .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+                "选择保存目录".into(), "取消".into(),
+            ))
+            .blocking_show();
+        if !allowed {
+            return Ok(None);
+        }
+        let Some(folder) = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("选择批量换绑导出目录")
+            .blocking_pick_folder()
+        else {
+            return Ok(None);
+        };
+        let folder = folder.into_path().map_err(|_| "请选择本机文件夹。")?;
+        if !folder.is_absolute() || !folder.is_dir()
+            || !matches!(folder.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) {
+            return Err("请选择有效的本机文件夹。".into());
+        }
+        let state = app.state::<AppState>();
+        let config = state.path.with_file_name("mail-library-path.txt");
+        let library_path = std::fs::read_to_string(&config)
+            .map_err(|_| "请先在邮箱换绑界面选择包含四列凭据的邮箱库。")?;
+        let library_path = std::path::PathBuf::from(library_path.trim());
+        let (bytes, csv) = read_library(&library_path)?;
+        let candidates = mailbox_rows(&bytes, csv)?;
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        let accounts = ids
+            .into_iter()
+            .map(|id| get_account(&vault.book.accounts, id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let used = occupied(&vault.book);
+        let mut pairs = Vec::with_capacity(accounts.len());
+        let mut candidate_index = 0;
+        for account in accounts {
+            account.require_stable_link()?;
+            if account.archived_at.is_some() {
+                return Err("所选账号已归档，请重新选择。".into());
+            }
+            crate::device_book::guard_desktop(vault, &state.path, account.info.id)?;
+            if account.password.is_empty() || account.totp.is_empty() {
+                return Err(format!(
+                    "{} 缺少密码或 2FA 密钥，无法导出。",
+                    account.info.email
+                ));
+            }
+            if account.password.contains(['\0', '\r', '\n'])
+                || account.totp.contains(['\0', '\r', '\n'])
+                || account.info.email.contains("----")
+            {
+                return Err("账号信息含有无法按行导出的字符，请核对后重试。".into());
+            }
+            let mut selected = None;
+            while candidate_index < candidates.len() {
+                let (email, row) = &candidates[candidate_index];
+                candidate_index += 1;
+                if used.contains(email) {
+                    continue;
+                }
+                if validate_change(
+                    vault,
+                    &state.path,
+                    account.info.id,
+                    &vault.edit_version(account)?,
+                    email,
+                )
+                .is_ok()
+                {
+                    selected = Some(row);
+                    break;
+                }
+            }
+            let Some(row) = selected else {
+                return Err("可用的新邮箱凭据少于所选账号，或其中存在重复/团队权限冲突。".into());
+            };
+            let old_line = format!(
+                "{}----{}----{}",
+                account.info.email,
+                account.password.as_str(),
+                account.totp.as_str()
+            );
+            pairs.push((Zeroizing::new(old_line), row));
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+        let old_path = folder.join(format!("chatgpt-rebind-old-{stamp}.txt"));
+        let new_path = folder.join(format!("chatgpt-rebind-new-{stamp}.txt"));
+        let old_text = Zeroizing::new(pairs
+            .iter()
+            .map(|(old_line, _)| old_line.as_str())
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n");
+        let new_text = Zeroizing::new(pairs
+            .iter()
+            .map(|(_, row)| row.as_str())
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n");
+        if old_path.exists() || new_path.exists() {
+            return Err("同名文件已存在，请重新导出。".into());
+        }
+        crate::vault::write_atomic(&old_path, old_text.as_bytes())?;
+        if let Err(error) = crate::vault::write_atomic(&new_path, new_text.as_bytes()) {
+            std::fs::remove_file(&old_path).map_err(|_| format!("导出未完成，请手动删除残留的明文文件 {}",old_path.display()))?;
+            return Err(error);
+        }
+        vault.activity();
+        Ok(Some(RebindBatchExport {
+            count: pairs.len(),
+            old_file: old_path.to_string_lossy().into_owned(),
+            new_file: new_path.to_string_lossy().into_owned(),
+        }))
+    })
+    .await
+    .map_err(|_| "批量导出任务失败。")?
+}
+
 // Return the selected address's full bulk-import line for the inbox helper.
 // It stays in memory and is injected only into the matching inbox window.
 pub(crate) fn library_line(state_path: &std::path::Path, email: &str) -> Option<Zeroizing<String>> {
@@ -691,6 +897,33 @@ pub fn record_rebind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_csv_preserves_password_spaces_and_rejects_ambiguous_fields() {
+        let rows = mailbox_rows(b"a@example.org,\"  test  \",id,token----tail", true).unwrap();
+        assert_eq!(
+            rows[0].1.as_str(),
+            "a@example.org----  test  ----id----token----tail"
+        );
+        assert!(mailbox_rows(b"a@example.org,test----value,id,token", true).is_err());
+        assert!(mailbox_rows(b"a@example.org,test,client----id,token", true).is_err());
+    }
+
+    #[test]
+    fn mailbox_rows_deduplicate_addresses_and_keep_first_valid_credentials() {
+        let txt = b"a@test.org----pw----client----refresh----tail\r\nbad@test----pw----client\r\nA@test.org----pw2----client2----refresh2";
+        let rows = mailbox_rows(txt, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "a@test.org");
+        assert_eq!(
+            rows[0].1.as_str(),
+            "a@test.org----pw----client----refresh----tail"
+        );
+        let csv = b"a@test.org,pw,client,refresh\r\ninvalid,pw,client,refresh\r\n A@test.org ,other,id,token";
+        let rows = mailbox_rows(csv, true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.as_str(), "a@test.org----pw----client----refresh");
+    }
 
     #[test]
     fn returns_matching_bulk_row_without_other_rows() {
