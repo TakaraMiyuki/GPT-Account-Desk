@@ -4,6 +4,10 @@ Run build and installation commands from `server/`. The systemd example uses `/e
 
 ## Upgrade and local administration
 
+Version 0.3.0-dev.17 keeps protocol 2 and adds encrypted patches in schema 20. Back up the matching executable, configuration and database before upgrading. Preserve the two X-Account-Desk headers through reverse proxies. Verify /readyz reports dev.17 and database version 20. Run tools/team-pair-smoke.mjs with QA_DELTA_ONLY=1 against a local test build, then upgrade paired clients. Check for small encrypted uploads, successful incremental pulls and a checkpoint when pairing after a withdrawal. Devices that have not advertised delta support keep their space in compatibility mode.
+
+Include book_deltas in every backup. The payload column alone may be older than the advertised version. To roll back, stop writes, preserve the complete upgraded database and restore the matching pre-upgrade database and executable. Restoring the earlier copy alone loses later writes. Reconcile those writes with a compatible client before switching back.
+
 Version 0.3.0-dev.16 keeps protocol 2 and adds optional encrypted cluster layouts in schema 19. Back up the database and binary before upgrading. Verify `/readyz` reports dev.16 and schema 19. Use two isolated clients that support cluster sharing. Enable sharing on one, sync both, verify the second sees its groups, then disable sharing and verify the shared copy disappears after sync. Older clients do not request layouts. Rollback requires the matching pre-upgrade snapshot and executable. Preserve subsequent writes before restoring.
 
 Version 0.3.0-dev.15 keeps protocol 2 and adds the latest encrypted announcement per device book in schema 18. Back up the database and binary before upgrading. Verify /readyz reports dev.15 and schema 18. Test with a separate fixture and two clients at v2.3.0 or later. Older clients ignore announcements. Rollback requires the matching pre-upgrade snapshot and binary. Preserve writes made after the upgrade before restoring.

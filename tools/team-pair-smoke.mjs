@@ -30,6 +30,8 @@ const address = '127.0.0.1:' + await port();
 const origin = 'http://' + address;
 const lostReplies=process.env.QA_LOST_REPLIES==='1';
 const legacyClaims=process.env.QA_LEGACY_CLAIMS==='1';
+const deltaOnly=process.env.QA_DELTA_ONLY==='1';
+const transfers=[];
 let url=origin,drop='';
 const fixture=createTestServer(async(req,res)=>{
   try{
@@ -37,16 +39,25 @@ const fixture=createTestServer(async(req,res)=>{
     const parts=[];
     for await(const chunk of req)parts.push(chunk);
     const body=Buffer.concat(parts);
-    const {op,payload}=JSON.parse(body);
+    const {op,payload,delta}=JSON.parse(body);
+    const extra={};
+    for(const key of ['x-account-desk-delta','x-account-desk-samples']){
+      if(req.headers[key])extra[key]=req.headers[key];
+    }
     const result=await fetch(origin+'/v1/device-books',{method:'POST',body,
-      headers:{'content-type':'application/json',authorization:req.headers.authorization},redirect:'error'});
+      headers:{...extra,'content-type':'application/json',authorization:req.headers.authorization},redirect:'error'});
     let answer=Buffer.from(await result.arrayBuffer());
+    if(deltaOnly&&result.ok&&op==='sync'){
+      const reply=JSON.parse(answer);
+      transfers.push({snapshot:payload?.length,delta:delta?.length,download:reply.payload?.length,
+        received:reply.deltaSync?.entries?.length,version:reply.version});
+    }
     if(legacyClaims&&result.ok){
       const data=JSON.parse(answer);
       delete data.directClaim;
       answer=Buffer.from(JSON.stringify(data));
     }
-    if(result.ok && drop===op && (op!=='sync'||payload)){
+    if(result.ok && drop===op && (op!=='sync'||payload||delta)){
       drop='';
       return res.destroy();
     }
@@ -174,7 +185,7 @@ exercise: try{
   await writeFile(config,'bind = "'+address+'"\ndatabase = '+JSON.stringify(join(dir,'pair.sqlite'))+
     '\ntoken_pepper = "'+randomBytes(32).toString('hex')+'"\ndevice_setup_hash = "'+hash+'"\n');
   await serve();
-  if(lostReplies||legacyClaims){
+  if(lostReplies||legacyClaims||deltaOnly){
     fixture.listen(0,'127.0.0.1');
     await once(fixture,'listening');
     url='http://127.0.0.1:'+fixture.address().port;
@@ -259,6 +270,36 @@ exercise: try{
   const before=await snap(b);
   assert.equal(before.accounts.length,second.accounts.length+2);
   assert.equal(Object.keys(before.devices.accounts).length,2);
+  if(deltaOnly){
+    const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
+    const initial=Math.max(...transfers.map(t=>t.snapshot??0));
+    assert(initial>40,'non-empty baseline snapshot');
+    transfers.length=0;
+    await command(a,'renumber',{account:id,number:'GPT-918'});
+    await command(b,'sync');
+    assert.equal((await snap(b)).accounts.find(r=>r.id===id).number,'GPT-918');
+    const edit=transfers.find(t=>t.delta);
+    assert(edit&&transfers.some(t=>t.received===1&&!t.download));
+    await lose(a,'withdraw',{account:id},'sync');
+    await command(a,'sync');
+    await command(b,'sync');
+    assert(!(await snap(b)).devices.accounts[id]);
+    assert.equal((await snap(a)).devices.version,(await snap(b)).devices.version);
+    assert.equal(transfers.filter(t=>t.delta).length,2);
+    assert(!transfers.some(t=>t.snapshot||t.download));
+    console.log('PASS: encrypted edit, withdrawal, lost acknowledgement, no snapshot replay', {
+      initial, edit:edit.delta, withdrawal:transfers.filter(t=>t.delta)[1].delta
+    });
+    transfers.length=0;
+    await command(a,'pair',{primary:false,end:null});
+    assert.equal(transfers.filter(t=>t.snapshot).length,1);
+    await command(a,'cancel');
+    await command(b,'sync');
+    assert(!(await snap(b)).devices.accounts[id]);
+    assert.equal((await snap(a)).devices.version,(await snap(b)).devices.version);
+    console.log('PASS: issuing a new invitation checkpoints the withdrawal before pairing');
+    break exercise;
+  }
   assert.equal(before.accounts.filter(r=>r.email==='haven@example.com').length,2);
   assert.equal(await b.locator('.wb-inbox').count(),0);
   assert.equal(await b.locator('.wb-group').count(),0);

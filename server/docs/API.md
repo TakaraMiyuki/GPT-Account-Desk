@@ -217,6 +217,14 @@ Public, checks SQLite with `SELECT 1`. Returns `200` with the same shape, or `50
 
 ## Personal device books, protocol 2
 
+### Optional encrypted deltas (schema 20)
+
+Clients advertise `X-Account-Desk-Delta: 1` and use the extension only after receiving `deltaSync`. A sync request supplies the last committed book version and, for observation patches, the applied count in `X-Account-Desk-Samples`. The response contains a snapshot version and ordered triples of sequence, base version and ciphertext. A client behind the snapshot also receives the encrypted snapshot. A client at the tip receives no patch data. The registry and claims remain authoritative metadata.
+
+Pushes supply `deltaCount` and either a complete `payload` or one encrypted `delta`. Account changes increment the version and reuse the existing registry if omitted. A snapshot from a capable writer atomically clears the chain. The server checks the version, patch count, permissions, and registry in one write transaction. On conflict or an uncertain acknowledgement, pull and merge again. The client authenticates the book, base, sequence and mode with `book-delta/1/{book}/{base}/{sequence}/{samples}`, then verifies the before and after digests for exact patches. Reject gaps or mismatched indexes.
+
+Mixed spaces and unexpired invitations permit only `samples: true` patches for mergeable activity, quota and subscription observations. These advance the sequence without changing the snapshot version. A legacy snapshot write preserves the samples for upgraded readers, who merge them by identity and freshness. After five minutes a capable reader requests compaction. New pairings require an exact record chain to be compacted first. A downgraded reader receives a conflict until an upgraded peer compacts the chain. Both modes are bounded by 64 patches and 512 KiB of encoded ciphertext.
+
 `POST /v1/device-books` returns `protocol: 2` alongside the existing versioned encrypted payload, registry and claim directory. This is separate from the legacy team API. Deploy the server first and upgrade paired clients together. Schema 0011 stores the extended claims as JSON. Back up before rollout. Older readers may reject the new encrypted activity field.
 
 From 0.3.0-dev.11, `clearClaims: true` tells clients that permanent devices may clear pending applications and approvals using `clearClaims`. The schema remains 0016.

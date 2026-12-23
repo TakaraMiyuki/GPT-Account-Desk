@@ -9,7 +9,7 @@ import {teamNumberStyle,OWNER_COLOR_PALETTE,IDLE_OWNER,defaultOwnerColor,hexToRg
 import './team-desk.css';
 import './device-desk.css';
 
-type Change={op:'acceptEmail';account:string;email:string;version:number;edit:string}|{op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync'|'cancel'|'detach'}|{op:'pair';primary?:boolean;end:number|null}|{op:'access';primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
+type Change={op:'acceptEmail';account:string;email:string;version:number;edit:string}|{op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync';background?:boolean}|{op:'cancel'|'detach'}|{op:'pair';primary?:boolean;end:number|null}|{op:'access';primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
   {op:'claim';account:string;local:string;version:string}|{op:'submitApproval';account:string;local:string}|{op:'retract';account:string}|
   {op:'resolve';decision:{account:string;candidate?:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'localNumber';account:string;number:string}|{op:'adoptTeam';account:string;team:string;version:string}|{op:'clearClaims';account?:string|null}|{op:'remove';id:string}|{op:'rename';name:string}|{op:'color';color:string|null}|
   {op:'create'|'join';name:string;server:string;code:string}|{op:'changeServer';server:string};
@@ -65,7 +65,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   useEffect(()=>{setError('');setAnnouncementId(undefined);},[generation]);
   useEffect(()=>{
     if(!enabled)return;
-    const pull=()=>{if(navigator.onLine)void run({op:'sync'});};
+    const pull=()=>{if(navigator.onLine)void run({op:'sync',background:true});};
     pull();
     const timer=setInterval(pull,30000);
     window.addEventListener('online',pull);

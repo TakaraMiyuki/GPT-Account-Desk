@@ -1477,6 +1477,92 @@ b"}),
 }
 
 #[tokio::test]
+async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let send = |d: &str, updated: bool, cursor: u32, body: Value| {
+        let mut r = client().post(&url).bearer_auth(d.repeat(64));
+        if updated {
+            r = r
+                .header("x-account-desk-delta", "1")
+                .header("x-account-desk-samples", cursor);
+        }
+        r.json(&body).send()
+    };
+    let a = |body| send("1", true, 0, body);
+    let b = |body| send("2", true, 0, body);
+    let legacy = |body| send("2", false, 0, body);
+    let pull = |v| json!({"op":"sync","version":v});
+    let snapshot = |v, count| json!({"op":"sync","version":v,"payload":"A".repeat(160),"registry":{},"deltaCount":count});
+    let patch = |v, count, samples| json!({"op":"sync","version":v,"delta":"B".repeat(96),"deltaCount":count,"samples":samples});
+    let ok = |response: Result<reqwest::Response, reqwest::Error>| async move {
+        response
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    ok(a(json!({"op":"create","name":"A","setup":"a".repeat(64)})).await).await;
+    assert_eq!(ok(a(snapshot(0, 0)).await).await["version"], 1);
+    ok(a(json!({"op":"pair","ticket":"b".repeat(64),"wrapped":"C".repeat(96)})).await).await;
+    ok(legacy(json!({"op":"join","ticket":"b".repeat(64),"name":"B"})).await).await;
+    assert_eq!(a(patch(1, 0, false)).await.unwrap().status(), 409);
+    let receipt = ok(a(patch(1, 0, true)).await).await;
+    assert_eq!(receipt["version"], 1);
+    assert_eq!(receipt["deltaSync"]["count"], 1);
+    assert_eq!(a(snapshot(1, 0)).await.unwrap().status(), 409);
+    let seen = ok(send("1", true, 1, pull(1)).await).await;
+    assert_eq!(seen["deltaSync"]["entries"], json!([]));
+    let old = ok(legacy(pull(0)).await).await;
+    assert_eq!(old["payload"], "A".repeat(160));
+    assert!(old["deltaSync"].is_null());
+    ok(legacy(json!({"op":"sync","version":1,"payload":"D".repeat(160),"registry":{}})).await)
+        .await;
+    let updated = ok(b(pull(1)).await).await;
+    assert_eq!(updated["payload"], "D".repeat(160));
+    assert_eq!(
+        updated["deltaSync"]["entries"],
+        json!([[1, 1, "B".repeat(96)]])
+    );
+    assert_eq!(updated["deltaSync"]["checkpoint"], true);
+    ok(a(snapshot(2, 1)).await).await;
+    let mut invalid = patch(3, 0, false);
+    invalid["registry"] = json!({"invalid":["",""]});
+    assert_eq!(a(invalid).await.unwrap().status(), 409);
+    let (first, second) = tokio::join!(a(patch(3, 0, false)), b(patch(3, 0, false)));
+    let mut statuses = [
+        first.unwrap().status().as_u16(),
+        second.unwrap().status().as_u16(),
+    ];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    ok(a(patch(4, 1, false)).await).await;
+    let delta = ok(b(pull(4)).await).await;
+    assert!(delta["payload"].is_null());
+    assert_eq!(
+        delta["deltaSync"]["entries"],
+        json!([[2, 4, "B".repeat(96)]])
+    );
+    let all = ok(b(pull(0)).await).await;
+    assert_eq!(all["version"], 5);
+    assert_eq!(all["payload"], "A".repeat(160));
+    assert_eq!(all["deltaSync"]["entries"].as_array().unwrap().len(), 2);
+    let pair = json!({"op":"pair","ticket":"c".repeat(64),"wrapped":"A".repeat(96)});
+    assert_eq!(a(pair.clone()).await.unwrap().status(), 409);
+    assert_eq!(legacy(pull(3)).await.unwrap().status(), 409);
+    assert_eq!(ok(a(pull(5)).await).await["deltaSync"]["checkpoint"], true);
+    ok(a(snapshot(5, 2)).await).await;
+    assert_eq!(ok(legacy(pull(3)).await).await["version"], 6);
+    ok(b(pull(6)).await).await;
+    ok(a(pair).await).await;
+    assert_eq!(a(patch(6, 0, false)).await.unwrap().status(), 409);
+    ok(a(json!({"op":"cancel"})).await).await;
+    assert_eq!(ok(a(patch(6, 0, false)).await).await["version"], 7);
+}
+
+#[tokio::test]
 async fn independent_primaries_and_reversible_guest_suspension() {
     let s = spawn().await;
     let url = format!("http://{}/v1/device-books", s.addr);
@@ -2637,7 +2723,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 19);
+            assert_eq!(body["databaseVersion"], 20);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }
