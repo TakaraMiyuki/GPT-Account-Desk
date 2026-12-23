@@ -1884,6 +1884,7 @@ fn main() {
             rebind::open_chatgpt_page,
             rebind::cancel_chatgpt_page,
             rebind::prepare_rebind,
+            rebind::export_rebind_batch,
             rebind::record_rebind,
             mail::fetch_mailbox,
             mail::check_rebind_mailbox,
