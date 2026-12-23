@@ -1,6 +1,54 @@
 use super::*;
 use std::sync::Mutex;
 
+#[test]
+fn missing_or_ordinary_executable_cannot_stand_in_for_package_alias() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("chatgpt-desktop.exe");
+    assert!(!is_app_execution_alias(&path));
+    fs::write(&path, []).unwrap();
+    assert!(!is_app_execution_alias(&path));
+}
+
+#[test]
+fn package_launch_keeps_default_and_isolated_profiles_separate() {
+    use std::ffi::OsStr;
+    let alias = Path::new(r"C:\Fake Apps\chatgpt-desktop.exe");
+    let image = Path::new(r"C:\Fake Package\app\ChatGPT.exe");
+    for isolated in [false, true] {
+        let runtime = Runtime {
+            home: PathBuf::from(if isolated {
+                r"D:\mock 2\home"
+            } else {
+                r"D:\mock 1"
+            }),
+            data: isolated.then(|| PathBuf::from(r"D:\mock 2\window")),
+        };
+        let command = runtime.launch_command(alias, image).unwrap();
+        let cmd = command.as_std();
+        assert_eq!(cmd.get_program(), alias.as_os_str());
+        assert_eq!(cmd.get_current_dir(), image.parent());
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            env[OsStr::new("CODEX_HOME")],
+            Some(runtime.home.as_os_str())
+        );
+        assert_eq!(
+            env[OsStr::new("CODEX_ELECTRON_USER_DATA_PATH")],
+            runtime.data.as_deref().map(Path::as_os_str)
+        );
+        for key in ["OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "NODE_OPTIONS"] {
+            assert_eq!(env[OsStr::new(key)], None);
+        }
+        let args: Vec<_> = cmd.get_args().collect();
+        if isolated {
+            assert_eq!(args, [OsStr::new(r"--user-data-dir=D:\mock 2\window")]);
+        } else {
+            assert!(args.is_empty());
+        }
+    }
+}
+
 fn session(name: &str, space: &str) -> Vec<u8> {
     let jwt = |v: Value| {
         format!(

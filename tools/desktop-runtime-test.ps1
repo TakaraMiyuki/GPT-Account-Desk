@@ -30,14 +30,15 @@ Write-Output '7 simulated profile selections passed'
 # Only the decision logic is executed. Never call the installed client.
 $mockSource=$source.Substring($source.IndexOf('function Get-SelectedRuntime'))
 $mockSource=$mockSource.Replace('[void][DeskRuntime]::SetForegroundWindow($desktop.MainWindowHandle)','')
-if ($mockSource -match 'DeskRuntime|Get-Process|Add-Type|SendKeys') {throw 'Missing process interception'}
+if ($mockSource -match 'DeskRuntime|Get-Process|Add-Type|SendKeys|Start-Process') {throw 'Missing process interception'}
 $fixture={
     param($script,$mode,$operation,$requestedPid)
     $ErrorActionPreference='Stop'
     $image='C:\fake\ChatGPT.exe'
     $target=@{operation=$operation;pid=$requestedPid;data=$null}
-    if ($mode -eq 'instance') {$target.data='D:\mock\window'}
-    $global:isVisible=$mode -ne 'empty'
+    if ($mode -like 'instance*') {$target.data='D:\mock\window'}
+    $global:isVisible=$mode -notin 'empty','instance-empty'
+    function Test-DesktopPackage($proc) {return $proc.Id -eq 123 -and $mode -notlike '*legacy'}
     function Find-DesktopRuntime {
         if ($global:isVisible) {
             $item=[pscustomobject]@{Id=123;MainWindowHandle=[IntPtr]123;HasExited=$false}
@@ -75,4 +76,12 @@ Assert-Scenario instance inspect 'open:123'
 Assert-Scenario hidden probe hidden
 Assert-Scenario duplicate probe ambiguous
 Assert-Scenario normal ready opened
-Write-Output '13 simulated lifecycle scenarios passed'
+Assert-Scenario instance-empty launch 'start:C:\fake\ChatGPT.exe'
+Assert-Scenario instance ready opened
+Assert-Scenario legacy ready unpackaged
+Assert-Scenario legacy launch unpackaged
+Assert-Scenario instance-legacy ready unpackaged
+# A legacy process must remain visible for the usual task checks and clean exit.
+Assert-Scenario legacy probe 'open:123'
+Assert-Scenario legacy stop closed
+Write-Output '20 simulated lifecycle scenarios passed'
