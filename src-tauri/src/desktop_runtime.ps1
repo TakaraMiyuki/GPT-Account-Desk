@@ -1,7 +1,7 @@
 # Invoked from the desktop helper after UI Automation initialization.
 # Only act on this user's installed application. Never terminate a process.
 $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
-if (!$package) { Send-Step 'missing'; exit }
+if (!$package -or $package.PackageFamilyName -ne 'OpenAI.Codex_2p2nqsd0c76g0') { Send-Step 'missing'; exit }
 $image = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
 if (!(Test-Path -LiteralPath $image -PathType Leaf)) { Send-Step 'missing'; exit }
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -12,6 +12,17 @@ using System.Runtime.InteropServices;
 public static class DeskRuntime {
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,int id);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr p);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern int GetPackageFullName(IntPtr process, ref uint length, StringBuilder name);
+    public static string PackageName(int id){
+        IntPtr proc=OpenProcess(0x1000,false,id);
+        if(proc==IntPtr.Zero) return null;
+        try {
+            uint length=256;
+            var name=new StringBuilder((int)length);
+            return GetPackageFullName(proc,ref length,name)==0 ? name.ToString() : null;
+        } finally { CloseHandle(proc); }
+    }
     [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr p,int what,IntPtr buf,int size,out int written);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr win);
@@ -94,6 +105,10 @@ function Request-DesktopExit($proc) {
     if (!$proc.CloseMainWindow()) {return $false}
     return $proc.WaitForExit(2500)
 }
+function Test-DesktopPackage($proc) {
+    # Check the actual profile owner. An activation process may hand off and exit.
+    return [DeskRuntime]::PackageName($proc.Id) -eq $package.PackageFullName
+}
 function Get-SelectedRuntime {
     $found = @(Find-DesktopRuntime)
     if ($found.Count -gt 1) { Send-Step 'ambiguous'; exit }
@@ -133,6 +148,7 @@ if ($target.operation -eq 'launch' -or $target.operation -eq 'ready') {
     if (!$ready -and !(Restore-DesktopWindow $desktop)) { Send-Step 'hidden'; exit }
     $desktop.Refresh()
     if ($desktop.HasExited -or $desktop.MainWindowHandle -eq [IntPtr]::Zero) { Send-Step 'launch'; exit }
+    if (!(Test-DesktopPackage $desktop)) { Send-Step 'unpackaged'; exit }
     [void][DeskRuntime]::SetForegroundWindow($desktop.MainWindowHandle)
     Send-Step 'opened'; exit
 }

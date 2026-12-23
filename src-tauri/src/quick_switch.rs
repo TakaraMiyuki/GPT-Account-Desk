@@ -252,6 +252,45 @@ struct Runtime {
     home: PathBuf,
     data: Option<PathBuf>,
 }
+
+const NO_ALIAS: &str = "无法使用 ChatGPT 的程序包启动入口。请检查 Windows「应用执行别名」中的 chatgpt-desktop.exe，再重试。";
+
+// Use the package-specific execution alias. Running the image under WindowsApps
+// directly loses package identity, whereas shell activation cannot carry a
+// per-instance CODEX_HOME and our sanitized child environment.
+fn desktop_alias() -> Result<PathBuf, String> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(NO_ALIAS)?);
+    let alias = local.join(r"Microsoft\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0\chatgpt-desktop.exe");
+    if !alias.is_absolute() || !is_app_execution_alias(&alias) {
+        return Err(NO_ALIAS.into());
+    }
+    Ok(alias)
+}
+
+fn is_app_execution_alias(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+        },
+    };
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000001b;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: wide is NUL-terminated, data is writable and the only valid
+    // search handle is closed here. Inspect the link itself, not its target.
+    unsafe {
+        let handle = FindFirstFileW(wide.as_ptr(), &mut data);
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        FindClose(handle);
+    }
+    data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && data.dwReserved0 == IO_REPARSE_TAG_APPEXECLINK
+}
+
 impl Runtime {
     fn default() -> Result<Self, String> {
         let home = codex::local_home().ok_or(STORE)?;
@@ -280,8 +319,19 @@ impl Runtime {
         {
             return Err("找不到官方客户端。".into());
         }
-        // Never let a long-lived desktop inherit the helper's stdout or its pipes.
-        let mut command = Command::new(&executable);
+        let alias = desktop_alias()?;
+        let mut command = self.launch_command(&alias, &executable)?;
+        let mut launched = command
+            .spawn()
+            .map_err(|e| format!("通过 Windows 程序包启动 Codex 失败。{e}"))?;
+        tauri::async_runtime::spawn(async move {
+            let _ = launched.wait().await;
+        });
+        self.inspect("ready", None, email).await
+    }
+    fn launch_command(&self, alias: &Path, executable: &Path) -> Result<Command, String> {
+        // Keep the working directory on the installed image, never the alias directory.
+        let mut command = Command::new(alias);
         command
             .current_dir(executable.parent().ok_or(STORE)?)
             .env("CODEX_HOME", &self.home)
@@ -306,11 +356,7 @@ impl Runtime {
                 .env("CODEX_ELECTRON_USER_DATA_PATH", dir)
                 .arg(format!("--user-data-dir={}", dir.display()));
         }
-        let mut launched = command.spawn().map_err(|_| "无法启动官方客户端。")?;
-        tauri::async_runtime::spawn(async move {
-            let _ = launched.wait().await;
-        });
-        self.inspect("ready", None, email).await
+        Ok(command)
     }
     async fn inspect(
         &self,
@@ -350,6 +396,7 @@ impl Runtime {
             "tray" => Err("Codex 仍在后台，本次未替换授权。请从托盘退出 Codex 后重试。".into()),
             "identity" => Err("客户端已启动，尚未核对窗口邮箱。请打开侧栏并检查账号。".into()),
             "missing" => Err("未找到 Microsoft Store 版 Codex。".into()),
+            "unpackaged" => Err("当前 Codex 窗口没有正确的程序包身份，Skydive 无法启动。请先保存任务并从托盘退出该窗口，再用账号簿重新打开。".into()),
             "changed" => Err("窗口已发生变化，本次未替换授权。".into()),
             _ => Err("无法唯一确认 Codex 窗口，请检查客户端和后台进程。".into()),
         }
@@ -377,6 +424,8 @@ impl Desktop for WebviewWindow {
         let _ = self.emit("desktop-step", json!({"attempt":attempt,"stage":stage}));
     }
     fn default_runtime(&self) -> Result<Runtime, String> {
+        // Fail before stopping a working client or replacing its authorization.
+        desktop_alias()?;
         Runtime::default()
     }
     async fn verify(
