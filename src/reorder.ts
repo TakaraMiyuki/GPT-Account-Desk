@@ -35,19 +35,24 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
       setDrag(current => current?.from === entry.from && current.target?.id === entry.target?.id
         && current.target?.after === entry.target?.after ? current : {from: entry.from, target: entry.target});
     };
+    const schedule = () => {
+      if (!scroller && pending.current?.active) scroller = requestAnimationFrame(scroll);
+    };
     const scroll = () => {
+      scroller = 0;
       const entry = pending.current;
       if (!entry?.active) return;
+      const limit = 48;
+      const delta = entry.y < limit ? -9 : entry.y > innerHeight - limit ? 9 : 0;
+      if (delta) window.scrollBy(0, delta);
+      // Read the drop target before writing the preview transform. Continued
+      // auto-scroll schedules another frame through the scroll event.
+      locate(entry);
       if (preview.current) {
         const left = Math.max(4, Math.min(entry.x+14, innerWidth-preview.current.offsetWidth-5));
         const top = Math.max(4, Math.min(entry.y+14, innerHeight-preview.current.offsetHeight-5));
         preview.current.style.transform = `translate(${left}px,${top}px)`;
       }
-      const limit = 48;
-      if (entry.y < limit) window.scrollBy(0, -9);
-      if (entry.y > innerHeight - limit) window.scrollBy(0, 9);
-      locate(entry);
-      scroller = requestAnimationFrame(scroll);
     };
     const cancel = () => {
       if (pending.current) window.clearTimeout(pending.current.timer);
@@ -65,7 +70,7 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
       }
       if (entry.active) {
         event.preventDefault();
-        if (!scroller) scroller = requestAnimationFrame(scroll);
+        schedule();
       }
       entry.x = event.clientX;
       entry.y = event.clientY;
@@ -86,12 +91,16 @@ export function useRowReorder(enabled: boolean, move: (id: string, target: Posit
       scroller = 0;
     };
     window.addEventListener('pointermove', track, {passive: false});
+    window.addEventListener('scroll', schedule, true);
+    window.addEventListener('resize', schedule);
     window.addEventListener('pointerup', finish);
     window.addEventListener('pointercancel', cancel);
     window.addEventListener('blur', cancel);
     return () => {
       cancel();
       window.removeEventListener('pointermove', track);
+      window.removeEventListener('scroll', schedule, true);
+      window.removeEventListener('resize', schedule);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', cancel);
       window.removeEventListener('blur', cancel);

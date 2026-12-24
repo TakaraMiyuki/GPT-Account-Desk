@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { ArrowDown, ArrowDownRight, ArrowUp, Coins, Package, RefreshCw } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { type PriceFeed, type MerchantSource, type PricePoint } from './price-feed';
 import { Button } from './ui';
 import { UsageCharts, type UsagePoint } from './usage-charts';
@@ -143,12 +143,14 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
   const now = Math.floor(Date.now() / 1000);
   const from = now - windowDays * 86_400;
   const current = data?.current;
-  const samples = (data?.history ?? []).filter(sample => sample.time >= from && sample.time <= now)
-    .map(sample => ({time: sample.time, ...displayedQuote(sample, excludeSelfHosted)}));
-  const gaps = priceGaps(samples, now);
-  const gapStarts = new Set(gaps.map(gap => gap.start));
-  const {series, durations, details} = observedPrices(samples, gapStarts);
-  const candles = period ? priceCandles(samples, period, gapStarts) : null;
+  const {samples, gaps, gapStarts, series, durations, details} = useMemo(() => {
+    const samples = (data?.history ?? []).filter(sample => sample.time >= from && sample.time <= now)
+      .map(sample => ({time: sample.time, ...displayedQuote(sample, excludeSelfHosted)}));
+    const gaps = priceGaps(samples, now);
+    const gapStarts = new Set(gaps.map(gap => gap.start));
+    return {samples, gaps, gapStarts, ...observedPrices(samples, gapStarts)};
+  }, [data?.history, from, now, excludeSelfHosted]);
+  const candles = useMemo(() => period ? priceCandles(samples, period, gapStarts) : null, [samples, period, gapStarts]);
   const chartPoints = candles?.series ?? series;
   const chartDetails = candles?.details ?? details;
   const values = Array.from(durations.keys());

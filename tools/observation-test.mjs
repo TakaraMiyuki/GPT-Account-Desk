@@ -28,6 +28,39 @@ const observed = {state:'connected',checkedAt:now-100,onlineVerifiedAt:now-100,u
   plan:'free',quota:quota(10)};
 const row = {id:'one',email:'one@example.com',availability:'available',observed,plan:'plus',
   deviceReading:{at:now-1,name:'second',quota:quota(100)}};
+{
+  const first={...row,tags:['one'],editVersion:'unchanged',desktopSaved:true};
+  const second={...structuredClone(row),id:'two',email:'two@example.com'};
+  const prior={phase:'unlocked',vaultGeneration:3,accounts:[first,second]};
+  const reuse=next=>domain.reuseSnapshotAccounts(prior,next);
+  const same={...structuredClone(prior),manualOrder:true};
+  assert.equal(reuse(same).accounts,prior.accounts);
+  assert.equal(reuse(same).manualOrder,true);
+  const moved={...same,accounts:[...same.accounts].reverse()};
+  assert.equal(reuse(moved).accounts[0],second);
+  assert.equal(reuse(moved).accounts[1],first);
+  for(const change of [
+    a=>a.deviceReading.quota.windows[0].usedPercent--,
+    a=>a.tags.push('updated'),
+    a=>delete a.desktopSaved,
+    a=>a.desktopCurrent=true,
+    a=>a.observed=null,
+    a=>a.fingerprintHistory=[{detectedAt:now}],
+  ]){
+    const next=structuredClone(prior);
+    change(next.accounts[0]);
+    const actual=reuse(next);
+    assert.equal(actual.accounts[0],next.accounts[0]);
+    assert.equal(actual.accounts[1],second);
+    assert.deepEqual(actual,next);
+  }
+  const locked={phase:'locked',deviceTrusted:false};
+  assert.equal(reuse(locked),locked);
+  assert.equal(domain.reuseSnapshotAccounts(locked,same),same);
+  const other={...same,vaultGeneration:4};
+  assert.equal(reuse(other),other);
+  console.log('PASS: reorder reuses unchanged accounts, fresh readings and vault boundaries invalidate old views');
+}
 assert.equal(domain.effectiveStatus(row,now).kind,'limitReached');
 assert.equal(accountPool([row],now).available,0);
 assert.equal(accountValue(row,now).usable,0);

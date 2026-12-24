@@ -1,11 +1,37 @@
 use std::{mem::size_of, sync::Mutex};
 use tauri::{LogicalSize, Manager, PhysicalPosition, State, WebviewWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowPlacement, SetWindowPlacement, WINDOWPLACEMENT,
+    GetWindowLongW, GetWindowPlacement, SetWindowPlacement, SetWindowPos, GWL_EXSTYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    WINDOWPLACEMENT, WS_EX_TOPMOST,
 };
 
 const WIDTH: f64 = 348.;
 const HEIGHT: f64 = 202.;
+
+// The framework tracks the requested flag. Windows can keep the previous
+// z-order during a resize, so check the actual extended style as well.
+fn native_topmost(window: &WebviewWindow) -> Result<bool, String> {
+    let hwnd = window.hwnd().map_err(message)?.0;
+    Ok(unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST != 0)
+}
+
+fn ensure_topmost(window: &WebviewWindow, enabled: bool) -> Result<(), String> {
+    if native_topmost(window)? == enabled {
+        return Ok(());
+    }
+    let hwnd = window.hwnd().map_err(message)?.0;
+    let order = if enabled {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+    if unsafe { SetWindowPos(hwnd, order, 0, 0, 0, 0, flags) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
 
 struct Workbench {
     placement: WINDOWPLACEMENT,
@@ -24,7 +50,7 @@ impl Workbench {
         }
         Ok(Self {
             placement,
-            topmost: window.is_always_on_top().map_err(message)?,
+            topmost: native_topmost(window)?,
         })
     }
 
@@ -49,7 +75,7 @@ impl Workbench {
         if unsafe { SetWindowPlacement(window.hwnd().map_err(message)?.0, &self.placement) } == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        Ok(())
+        ensure_topmost(window, self.topmost)
     }
 }
 
@@ -104,7 +130,8 @@ fn shrink(window: &WebviewWindow, previous: Option<PhysicalPosition<i32>>) -> Re
     window
         .set_size(LogicalSize::new(WIDTH, HEIGHT))
         .map_err(message)?;
-    window.set_always_on_top(true).map_err(message)
+    window.set_always_on_top(true).map_err(message)?;
+    ensure_topmost(window, true)
 }
 
 #[tauri::command]

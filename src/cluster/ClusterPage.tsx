@@ -36,6 +36,7 @@ export default function ClusterPage(props: Props) {
       const saved = await invoke<unknown>('account_cluster_layout', { generation, layout: null });
       if (!alive) return;
       scene.current = mountScene(root, latest.current.data, saved, {
+        textureWorker: () => new Worker(new URL('./texture-worker.js', import.meta.url), {type:'module'}),
         dispatch: (...args) => latest.current.props.dispatch(...args),
         blocked: () => latest.current.props.blocked,
         save(layout) {

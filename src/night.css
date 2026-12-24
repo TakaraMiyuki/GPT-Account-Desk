@@ -9,6 +9,7 @@
   --panel:#151d2a;
   --subtle:#1e2939;
   --surface-hover:#243247;
+  --row-highlight:var(--surface-hover);
   --line:#2b3749;
   --ink:#e6edf7;
   --display-ink:#f2f6ff;

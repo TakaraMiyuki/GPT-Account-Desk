@@ -30,7 +30,9 @@ async function fixture() {
   const now = Math.floor(Date.now() / 1000);
   await mkdir(data, {recursive: true});
   const accounts = [];
-  const poolPlans = ['plus','plus','team','pro','pro','pro','pro','pro','go','prolite','business','promax',null,'free','unknown'];
+  const plans = ['plus','plus','team','pro','pro','pro','pro','pro','go','prolite','business','promax',null,'free','unknown'];
+  const performanceCount = endpoint === 'PerformanceLarge' ? 450 : endpoint === 'Performance' ? 150 : 0;
+  const poolPlans = performanceCount ? Array.from({length:performanceCount}, (_,i) => plans[i % plans.length]) : plans;
   const scenarios = mode === 'pool-fixture' ? poolPlans.map((plan, index) => ({
     email:`pool${index}@example.com`,manualPlan:plan === 'free' || plan === 'unknown' ? plan
       : plan === 'team' || !plan ? 'team' : index < 3 ? 'plus' : 'pro',manualStatus:'available',
@@ -176,7 +178,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
           [now - 2 * 3600 + 60, 0, shortReset, 95, weekReset]];
       }
     }
-    accounts.push({id:cohort?.[index]??randomUUID(),number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
+    const id = performanceCount ? '00000000-0000-4000-8000-' + String(index + 1).padStart(12, '0')
+      : cohort?.[index] ?? randomUUID();
+    accounts.push({id,number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
       previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
       rebindDate:'',renewalDate:settings.renewal === undefined ? '' : day(settings.renewal),
       ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
@@ -252,11 +256,20 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     await mkdir(join(data,'desktop-local'),{recursive:true});
     await writeFile(join(data,'desktop-local',row.id+'.dpapi'),'mock-indicator-only');
   }
+  if (performanceCount) accounts.forEach((a, i) => {
+    a.tags = ['项目' + (i % 10), '观察期', '测试账号'];
+    if (a.link) Object.assign(a.link.observation, {
+      plan: a.plan, quota: {status:'available', windows:[300,10080].map(durationMinutes => ({
+        durationMinutes, usedPercent:i % 101, resetsAt:now + durationMinutes * 50,
+      }))},
+    });
+  });
   if (endpoint === 'Health') await (await import('./health-smoke.mjs')).seed(localHome, accounts, now);
   const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
       detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
     settings:{lockMinutes:5,reviewDays:30,autoRefreshMinutes:0,
+      ...(performanceCount ? {codexRefreshMinutes:0, desktopMonitor:false} : {}),
       // Keep the pre-join phase separate from the cohort scheduler test.
       ...(cohort && process.env.TEAM_JOIN_FIXTURE === '1' ? {codexRefreshMinutes:0} : {}),
       ...(endpoint==='CodexSafety'?{codexRefreshMinutes:5,autoRefreshAccounts:[]}: {})}}));
@@ -534,6 +547,11 @@ if (mode === 'fingerprint') {
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('ChatGPT 账号簿').waitFor();
+if (mode === 'performance' || mode === 'performance-large') {
+  try { await (await import('./performance-smoke.mjs')).verify(page, output, mode === 'performance' ? 150 : 450); }
+  finally { await browser.close(); }
+  process.exit(0);
+}
 if (mode === 'cluster') {
   try { await (await import('./cluster-smoke.mjs')).verify(page, screenshot, master); }
   finally { await browser.close(); }

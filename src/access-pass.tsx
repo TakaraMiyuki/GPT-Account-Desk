@@ -5,7 +5,7 @@ import { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef
 import { ArrowUpRight, ChevronLeft, ChevronRight, Fingerprint, PictureInPicture2, Nfc, Star } from 'lucide-react';
 import { accountValue } from './account-value';
 import { QuotaMeter } from './quota-ui';
-import { desktopAccessBlock, planGroup, plans, type Account } from './domain';
+import { compareAccountNumbers, desktopAccessBlock, planGroup, plans, type Account } from './domain';
 
 /* A luminous folded surface, rendered locally at the card's native resolution. */
 export function PassLight({seed}: {seed: string}) {
@@ -49,7 +49,7 @@ export function usePassDeck(accounts: Account[], now: number, selectedId: string
     if(left!==right) return right-left;
     if(a.value.kind==='ranked' && b.value.kind==='ranked' && a.value.expiryOrder!==b.value.expiryOrder)
       return a.value.expiryOrder-b.value.expiryOrder;
-    return a.row.number.localeCompare(b.row.number,'zh-CN',{numeric:true});
+    return compareAccountNumbers(a.row.number, b.row.number);
   }),[accounts,now]);
   const index = Math.max(0, ordered.findIndex(item=>item.row.id===selectedId));
   const value = ordered[index]?.value;

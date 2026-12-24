@@ -10,6 +10,7 @@
   --accent-hover: #125496;
   --accent-soft: #e9f2fc;
   --surface-hover: #edf2f8;
+  --row-highlight: #f2f7ff;
   --chrome: #edf1f6;
   --green: var(--accent);
   --green-deep: #163d66;
@@ -67,7 +68,7 @@
 :where(:root[data-theme="fluent"]) .filter-active select, :where(:root[data-theme="fluent"]) .detailed-filters-active summary, :where(:root[data-theme="fluent"]) .bulk-bar { background: var(--accent-soft); border-color: #d6e4f6; }
 :where(:root[data-theme="fluent"]) th, :where(:root[data-theme="fluent"]) .usage-table th { background: #f3f6fa; border-color: var(--line); color: var(--muted); }
 :where(:root[data-theme="fluent"]) td { color: #364253; border-color: #edf0f4; }
-:where(:root[data-theme="fluent"]) tbody tr:hover, :where(:root[data-theme="fluent"]) .selected-row, :where(:root[data-theme="fluent"]) .value-leading { background: #f2f7ff; }
+:where(:root[data-theme="fluent"]) tbody tr:hover, :where(:root[data-theme="fluent"]) .selected-row, :where(:root[data-theme="fluent"]) .value-leading { background: var(--row-highlight); }
 :where(:root[data-theme="fluent"]) .table-heading h2 span, :where(:root[data-theme="fluent"]) .value-first { background: var(--accent-soft); color: var(--accent-hover); }
 :where(:root[data-theme="fluent"]) .table-footer, :where(:root[data-theme="fluent"]) .market-plot + .usage-chart-caption, :where(:root[data-theme="fluent"]) .usage-switch { background: #f4f6fa; }
 :where(:root[data-theme="fluent"]) .usage-switch button[aria-pressed="true"] { color: var(--accent); box-shadow: 0 1px 2px #18253814; }

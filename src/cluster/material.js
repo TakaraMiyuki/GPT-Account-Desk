@@ -25,14 +25,16 @@ function tone(a) {
     swatches.unknown
   );
 }
-function colors(a) {
-  return tone(a).flatMap((hex) =>
+const palettes = new Map(Object.values(swatches).map(pair => [
+  pair, pair.flatMap((hex) =>
     hex
       .slice(1)
       .match(/../g)
       .map((c) => parseInt(c, 16)),
-  );
-}
+  ),
+]));
+const colors = (a) => palettes.get(tone(a));
+export const tintOf = (a) => a.frozen || spent(a) ? 0.07 : 0.16;
 const remaining = (a) => (a.w < 0 ? (a.h ?? -1) : a.h == null || a.h < 0 ? a.w : Math.min(a.h, a.w)),
   sizeOf = (a) => 0.758 + (0.142 * remaining(a)) / 100;
 
@@ -63,17 +65,14 @@ function surface(size) {
   normals.set(size, table);
   return table;
 }
-function marble(canvas, a, angle = 0, glow = 0, time = 0, size = 160) {
-  if (canvas.width !== size) canvas.width = canvas.height = size;
-  const ctx = canvas.getContext('2d'),
-    buf = canvas.buf?.width === size ? canvas.buf : (canvas.buf = ctx.createImageData(size, size)),
-    data = buf.data;
+// Only the ordinal and palette affect the pattern. Worker jobs never need
+// account identifiers, tags, credentials or even the plan name.
+export function shadeSphere(buf, ordinal, color, tint, angle = 0, glow = 0, time = 0) {
+  const { width: size, data } = buf;
   const T = surface(size),
-    tint = a.frozen || spent(a) ? 0.07 : 0.16,
-    color = colors(a),
     c = Math.cos(angle),
     s = Math.sin(angle),
-    seed = a.n * 3.71;
+    seed = ordinal * 3.71;
   const cs = Math.cos(seed),
     sn = Math.sin(seed),
     ca = Math.cos(seed * 0.7);
@@ -113,14 +112,104 @@ function marble(canvas, a, angle = 0, glow = 0, time = 0, size = 160) {
     }
     light = clamp(light * (glow ? 0.88 : 0.82)) * (1 - (1 - c) * 0.26 * (1 - tex));
     shade = clamp(shade - (1 - c) * 0.14 * (1 - tex));
+    const f0 = clamp(0.055 + 0.52 * shade - 0.19 * (1 - z) - 0.11 * (1 - c) - 0.14 * (1 - tex));
+    const blend = light + (1 - light) * tint;
     for (let k = 0; k < 3; k++) {
-      const f0 = clamp(0.055 + 0.52 * shade - 0.19 * (1 - z) - 0.11 * (1 - c) - 0.14 * (1 - tex));
       const base = color[k] * (0.78 + 0.25 * z) + (color[k + 3] - color[k]) * f0;
-      data[p + k] = base + (255 - base) * (light + (1 - light) * tint);
+      data[p + k] = base + (255 - base) * blend;
     }
     data[p + 3] = clamp(z * z * size * 0.26) * 255;
   }
-  ctx.putImageData(buf, 0, 0);
+}
+function putSphere(canvas, buf) {
+  if (canvas.width !== buf.width || canvas.height !== buf.height) {
+    canvas.width = buf.width;
+    canvas.height = buf.height;
+  }
+  canvas.getContext('2d').putImageData(buf, 0, 0);
+}
+function marble(canvas, a, angle = 0, glow = 0, time = 0, size = 160) {
+  // putImageData copies the pixels synchronously. Share one scratch buffer
+  // per resolution instead of retaining a second image on every canvas.
+  let buf = scratch.get(size);
+  if (!buf) scratch.set(size, (buf = new ImageData(size, size)));
+  shadeSphere(buf, a.n, colors(a), tintOf(a), angle, glow, time);
+  putSphere(canvas, buf);
+}
+const scratch = new Map();
+
+export function prepareTextures(rows, createWorker) {
+  const pending = new Map();
+  let worker;
+  let idle;
+  function stop() {
+    worker?.terminate();
+    worker = null;
+    if (idle !== undefined) cancelIdleCallback(idle);
+  }
+  function fallback() {
+    stop();
+    const next = () => {
+      const a = pending.values().next().value;
+      if (!a) return;
+      pending.delete(a.n);
+      if (a.preview) {
+        a.preview = false;
+        marble(a.el.querySelector('canvas'), a, 0, 0, 0, 180);
+      }
+      if (pending.size) idle = requestIdleCallback(next, {timeout:100});
+    };
+    next();
+  }
+  for (const a of rows) if (a.preview) pending.set(a.n, a);
+  if (!pending.size) return stop;
+  // Keep at most 8 images (~1 MiB) in flight. Yield to the worker's event
+  // loop between batches so closing a large scene can cancel promptly.
+  const queue = pending.values();
+  function sendBatch() {
+    const jobs = [];
+    while (jobs.length < 8) {
+      const a = queue.next().value;
+      if (!a) break;
+      if (!a.preview) {
+        pending.delete(a.n);
+        continue;
+      }
+      jobs.push({n: a.n, color: colors(a), tint: tintOf(a)});
+    }
+    if (!jobs.length) return stop();
+    try {
+      worker.postMessage(jobs);
+    } catch {
+      fallback();
+    }
+  }
+  try {
+    worker = createWorker();
+    worker.onerror = worker.onmessageerror = (event) => {
+      event.preventDefault();
+      if (worker) fallback();
+    };
+    worker.onmessage = ({data: batch}) => {
+      if (!worker) return;
+      for (const {n, image} of batch) {
+        const a = pending.get(n);
+        pending.delete(n);
+        // A flip, a scan or a changed palette has already painted newer pixels.
+        if (!a?.preview) continue;
+        a.preview = false;
+        putSphere(a.el.querySelector('canvas'), image);
+      }
+      sendBatch();
+    };
+    sendBatch();
+  } catch {
+    fallback();
+  }
+  return () => {
+    stop();
+    pending.clear();
+  };
 }
 function ring(r, v, color) {
   if (v === null) return '';
@@ -145,12 +234,16 @@ function ring(r, v, color) {
   );
 }
 function turn(a, angle, power = 0, beat = 0) {
+  a.preview = false;
   a.angle = angle;
-  a.el.querySelector('.front').style.transform = 'rotateY(' + angle + 'rad)';
-  a.el.querySelector('.back').style.transform = 'rotateY(' + (angle - PI) + 'rad)';
+  const turning = angle > 0 && angle < PI;
+  const face = turning ? 'turning' : angle === PI ? 'back' : 'front';
+  if (a.el.dataset.face !== face) a.el.dataset.face = face;
+  a.el.querySelector('.front').style.transform = turning ? 'rotateY(' + angle + 'rad)' : '';
+  a.el.querySelector('.back').style.transform = turning ? 'rotateY(' + (angle - PI) + 'rad)' : '';
   a.el.querySelector('.progress').classList.toggle('lit', power > 0 && !beat);
   a.el.querySelector('.progress').style.strokeDasharray = (power && !beat ? power * 100 : 0) + ' 101';
-  marble(a.el.querySelector('canvas'), a, angle, power, beat, power || (angle > 0 && angle < PI) ? 136 : 180);
+  marble(a.el.querySelector('canvas'), a, angle, power, beat, power || turning ? 136 : 180);
 }
 
 export { clamp, PI, tone, colors, remaining, sizeOf, marble, ring, turn };

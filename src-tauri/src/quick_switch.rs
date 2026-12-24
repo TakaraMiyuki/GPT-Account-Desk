@@ -183,6 +183,46 @@ pub(crate) fn has_saved(state: &AppState, id: Uuid) -> bool {
 pub(crate) fn has_instance(state: &AppState, id: Uuid) -> bool {
     Runtime::isolated(state, id).auth().is_file()
 }
+
+// A view only needs two flags per account. Skip probes for missing entries
+// in large books. Keep the direct checks on hits and on enumeration errors.
+// The index lives for one snapshot and is never used to authorize an action.
+pub(crate) fn snapshot_flags(state: &AppState, count: usize) -> impl Fn(Uuid) -> (bool, bool) + '_ {
+    use std::collections::HashSet;
+    let ids = |dir: &Path, suffix: &str| -> Option<HashSet<Uuid>> {
+        if count < 16 {
+            return None;
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+            Err(_) => return None,
+        };
+        let mut found = HashSet::new();
+        for entry in entries {
+            let name = entry.ok()?.file_name();
+            if let Some(id) = name
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .strip_suffix(suffix)
+                .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                found.insert(id);
+            }
+        }
+        Some(found)
+    };
+    let base = root(state);
+    let saved = ids(&base, ".dpapi");
+    let instances = ids(&base.join("instances"), "");
+    move |id| {
+        (
+            saved.as_ref().is_none_or(|set| set.contains(&id)) && has_saved(state, id),
+            instances.as_ref().is_none_or(|set| set.contains(&id)) && has_instance(state, id),
+        )
+    }
+}
+
 fn root(state: &AppState) -> PathBuf {
     state.path.with_file_name("desktop-local")
 }

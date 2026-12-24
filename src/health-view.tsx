@@ -4,7 +4,7 @@ import {
   UserRound, UsersRound, type LucideIcon,
 } from 'lucide-react';
 import {Fragment, useMemo, useState, type ReactNode} from 'react';
-import type {Account} from './domain';
+import { compareAccountNumbers,type Account} from './domain';
 import {AccountAvatar} from './account-avatar';
 import {Button, Modal, Pill, SelectField} from './ui';
 import {type EventRow, type SwitchRow, useHistory} from './health-data';
@@ -102,7 +102,7 @@ function AssignmentDialog({row, accounts, close, save, candidates, hidden}: {
   const [error, setError] = useState('');
   const event = 'turn' in row;
   const source = event && accounts.find(item => item.id === row.account);
-  const options = [...accounts].sort((a, b) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true}));
+  const options = [...accounts].sort((a, b) => compareAccountNumbers(a.number, b.number));
   async function submit(next: string | null) {
     setPending(true);
     try { await save(next, applyTurn && next ? candidates : undefined); }
