@@ -105,6 +105,9 @@ enum Action {
     Instance,
     Forget,
     ForgetInstance,
+    Revoke,
+    #[serde(skip)]
+    RevokeFrozen,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,7 +140,15 @@ impl Request {
         let vault = inner.vault()?;
         let row = get_account(&vault.book.accounts, self.id)?;
         vault.check_edit_version(row, Some(&self.edit_version))?;
-        if !matches!(self.action, Action::Forget | Action::ForgetInstance) {
+        if self.action == Action::RevokeFrozen
+            && row.info.availability != crate::Availability::Frozen
+        {
+            return Err("冻结状态已变更，已停止清理。".into());
+        }
+        if !matches!(
+            self.action,
+            Action::Forget | Action::ForgetInstance | Action::Revoke | Action::RevokeFrozen
+        ) {
             row.require_stable_link()?;
             if row.archived_at.is_some() || row.is_manually_unavailable() {
                 return Err("账号已归档、冻结或停用，不能启动。".into());
@@ -282,7 +293,7 @@ pub fn desktop_authorization(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
     Ok(
-        json!({"supported":supported,"saved":path.is_file(),"valid":identity.is_some(),"current":active.is_some(),
+        json!({"supported":supported,"saved":path.is_file(),"valid":identity.is_some(),"current":active.is_some(),"defaultMatch":current.is_some(),
         "workspace":identity.and_then(|v|v.workspace_id.as_deref()),"savedAt":modified,
         "instance":instance(&state,id).join("home/auth.json").is_file()}),
     )
@@ -450,7 +461,7 @@ impl Runtime {
 
 trait Desktop {
     fn progress(&self, attempt: Uuid, stage: &str);
-    fn default_runtime(&self) -> Result<Runtime, String>;
+    fn default_runtime(&self, launch: bool) -> Result<Runtime, String>;
     async fn verify(
         &self,
         proxy: Mode,
@@ -468,9 +479,11 @@ impl Desktop for WebviewWindow {
     fn progress(&self, attempt: Uuid, stage: &str) {
         let _ = self.emit("desktop-step", json!({"attempt":attempt,"stage":stage}));
     }
-    fn default_runtime(&self) -> Result<Runtime, String> {
+    fn default_runtime(&self, launch: bool) -> Result<Runtime, String> {
         // Fail before stopping a working client or replacing its authorization.
-        desktop_alias()?;
+        if launch {
+            desktop_alias()?;
+        }
         Runtime::default()
     }
     async fn verify(
@@ -901,6 +914,97 @@ impl<D: Desktop> Job<'_, D> {
         Ok("独立实例已核验，默认窗口保持原账号。".into())
     }
 
+    async fn revoke_profile(&self, runtime: Runtime) -> Result<(), String> {
+        let default = matches!(runtime.profile, DesktopProfile::Native(_));
+        let path = runtime.auth();
+        let Some(raw) = optional_read(&path)? else {
+            return Ok(());
+        };
+        let identity = identify(&raw)?;
+        if !identity.email.eq_ignore_ascii_case(&self.target.email) {
+            return if default { Ok(()) } else { Err(CHANGED.into()) };
+        }
+        file_store(&runtime.home)?;
+        self.guard(Some(&identity))?;
+        let _writer = if default {
+            Some(exclusive(&runtime.home.join(".account-desk-switch.lock"))?)
+        } else {
+            None
+        };
+        // A synced freeze or startup sweep must never focus or quit a running client.
+        let passive = self.req.action == Action::RevokeFrozen && self.req.automatic;
+        let op = if passive { "status" } else { "inspect" };
+        let status = self.window.window(&runtime, op, None, "").await?;
+        if status == "active-task" {
+            return Err("Codex 有任务正在运行。请等任务结束后再解除授权。".into());
+        }
+        if status != "closed" {
+            if passive {
+                return Err("请退出对应的 Codex 窗口后再解除授权。".into());
+            }
+            let pid = status
+                .strip_prefix("open:")
+                .and_then(|p| p.parse().ok())
+                .ok_or(CHANGED)?;
+            self.guard(Some(&identity))?;
+            if read(&path)? != raw {
+                return Err(CHANGED.into());
+            }
+            self.step(if default {
+                "正在退出默认 Codex 窗口"
+            } else {
+                "正在退出独立 Codex 窗口"
+            });
+            if self.window.window(&runtime, "stop", Some(pid), "").await? != "closed" {
+                return Err("Codex 仍在运行，请先结束任务并退出该窗口。".into());
+            }
+        }
+        // A clean exit may refresh the file. Never remove a replacement login.
+        self.guard(Some(&identity))?;
+        file_store(&runtime.home)?;
+        let Some(latest) = optional_read(&path)? else {
+            return Ok(());
+        };
+        if latest != raw {
+            return Err(CHANGED.into());
+        }
+        remove(&path)?;
+        if default {
+            self.state.guard()?.verified_desktop = None;
+        }
+        Ok(())
+    }
+
+    async fn revoke(&self) -> Result<String, String> {
+        self.guard(None)?;
+        if !self.attempt.begin_commit() {
+            return Err(CANCEL.into());
+        }
+        // Clear each store independently, even when another profile is busy.
+        let saved = remove(&cache(self.state, self.req.id));
+        let isolated = self
+            .revoke_profile(Runtime::isolated(self.state, self.req.id))
+            .await;
+        let current = match self.window.default_runtime(false) {
+            Ok(runtime) => self.revoke_profile(runtime).await,
+            Err(reason) => Err(reason),
+        };
+        let mut failures = Vec::new();
+        for (label, result) in [
+            ("换号缓存", saved),
+            ("独立实例", isolated),
+            ("默认窗口", current),
+        ] {
+            if let Err(reason) = result {
+                failures.push(format!("{label}：{reason}"));
+            }
+        }
+        if !failures.is_empty() {
+            return Err(format!("本机授权未完全解除。{}", failures.join(" ")));
+        }
+        Ok("已解除该账号的本机桌面授权，保留会话记录。".into())
+    }
+
     fn outgoing(&self, raw: &[u8]) -> Result<Uuid, String> {
         let id = identify(raw)?;
         let mut inner = self.state.guard()?;
@@ -933,6 +1037,9 @@ impl<D: Desktop> Job<'_, D> {
             remove(&path)?;
             return Ok("已清除快速换号缓存，当前桌面登录不变。".into());
         }
+        if matches!(self.req.action, Action::Revoke | Action::RevokeFrozen) {
+            return self.revoke().await;
+        }
         if matches!(self.req.action, Action::Instance | Action::ForgetInstance) {
             return self.independent().await;
         }
@@ -949,7 +1056,7 @@ impl<D: Desktop> Job<'_, D> {
             }
             return self.finish_authorization(&path, &raw, obs);
         }
-        let runtime = self.window.default_runtime()?;
+        let runtime = self.window.default_runtime(true)?;
         // A second Account Desk data directory may be using the same desktop.
         fs::create_dir_all(&runtime.home).map_err(|_| STORE)?;
         let _writer = exclusive(&runtime.home.join(".account-desk-switch.lock"))?;
@@ -1396,7 +1503,9 @@ pub async fn quick_desktop(
     if request.action == Action::Switch {
         state.guard()?.verified_desktop = None;
     }
-    state.guard()?.vault()?.activity();
+    if request.action != Action::RevokeFrozen {
+        state.guard()?.vault()?.activity();
+    }
     let _jobs = state
         .codex_jobs
         .try_write()
@@ -1425,7 +1534,7 @@ pub async fn quick_desktop(
         })
         .flatten();
     let result = job.run().await;
-    if result.is_ok() && request.action == Action::Authorize {
+    if request.action == Action::Revoke || (result.is_ok() && request.action == Action::Authorize) {
         let _ = window.emit("personal-changed", ());
     } else if result.is_ok() {
         if let Some(obs) = job.sample.lock().ok().and_then(|mut s| s.take()) {
@@ -1441,6 +1550,61 @@ pub async fn quick_desktop(
         crate::health::finish_switch(&state, request.vault_generation, record, result.is_ok())
     }
     result
+}
+
+// Only process accounts with an actual local credential. Batch both directory
+// scans and the default identity read, including when the book has many rows.
+pub(crate) async fn revoke_frozen(
+    window: &WebviewWindow,
+    state: &State<'_, AppState>,
+    selection: Option<(&[Uuid], u64)>,
+) -> Result<(), String> {
+    let requests = {
+        let mut inner = state.guard()?;
+        let generation = inner.generation;
+        let vault = inner.vault()?;
+        if selection.is_some_and(|(_, expected)| expected != generation) {
+            return Err(crate::LOCKED.into());
+        }
+        if !vault
+            .book
+            .accounts
+            .iter()
+            .any(|row| row.info.availability == crate::Availability::Frozen)
+        {
+            return Ok(());
+        }
+        let flags = snapshot_flags(state, vault.book.accounts.len());
+        let current = crate::desktop_monitor::current_email();
+        let mut requests = Vec::new();
+        for row in &vault.book.accounts {
+            let id = row.info.id;
+            if row.info.availability != crate::Availability::Frozen
+                || selection.is_some_and(|(ids, _)| !ids.contains(&id))
+                || (flags(id) == (false, false)
+                    && !current
+                        .as_ref()
+                        .is_some_and(|email| email.eq_ignore_ascii_case(&row.info.email)))
+            {
+                continue;
+            }
+            requests.push(Request {
+                action: Action::RevokeFrozen,
+                automatic: selection.is_none(),
+                ..desktop_request(id, generation, vault.edit_version(row)?)
+            });
+        }
+        requests
+    };
+    if !requests.is_empty() {
+        for request in requests {
+            // Recheck actual files in the next snapshot. A failed cleanup must
+            // leave the freeze in place and the remaining login visible.
+            let _ = quick_desktop(window.clone(), state.clone(), request).await;
+        }
+        let _ = window.emit("personal-changed", ());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

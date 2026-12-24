@@ -159,6 +159,10 @@ if (!$target.operation) {
     }
     return $desktop
 }
+if ($target.operation -eq 'status') {
+    if ($desktop) { Send-Step 'running' } else { Send-Step 'closed' }
+    exit
+}
 if ($target.operation -eq 'probe' -or $target.operation -eq 'inspect') {
     if (!$desktop) { Send-Step 'closed'; exit }
     if ($target.profile.isolated -and $target.operation -eq 'probe') { Send-Step 'running'; exit }

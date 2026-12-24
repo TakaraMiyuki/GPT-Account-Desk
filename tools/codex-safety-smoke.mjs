@@ -1,6 +1,6 @@
 // No real profile, login URL, external model or Desktop switch is used.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -152,6 +152,50 @@ export async function verify(page,data,master) {
   assert(await button('授权 Codex',prompt).isEnabled());
   await page.screenshot({path:join(data,'prompt.png'),animations:'disabled'});
   await button('取消',prompt).click();
+  // A marker exercises removal even if an old DPAPI cache cannot be decoded.
+  // Neither a default session nor an independent window is started here.
+  const localDir=join(data,'desktop-local');
+  mkdirSync(localDir,{recursive:true});
+  const cached=join(localDir,id(4)+'.dpapi');
+  writeFileSync(cached,'mock-indicator-only');
+  await button('管理本机授权',detail).click();
+  await button('解除本机授权',prompt).click();
+  const revoke=page.getByRole('dialog',{name:'解除本机授权',exact:true});
+  await button('返回',revoke).click();
+  assert(existsSync(cached));
+  await button('解除本机授权',prompt).click();
+  await button('确认解除',revoke).click();
+  await wait(async()=>!existsSync(cached),'manual revoke must clear the cache');
+  await revoke.getByText(/已解除该账号的本机桌面授权/).waitFor();
+  await button('关闭',revoke).last().click();
+  writeFileSync(cached,'mock-indicator-only');
+  await button('冻结账号',detail).click();
+  await button('确认冻结').click();
+  await detail.getByText('冻结中',{exact:true}).waitFor();
+  await wait(async()=>!existsSync(cached),'freeze without a CLI must clear the cache');
+  assert(!(await get(4)).desktopRevokePending);
+  await button('解除冻结',detail).click();
+  await wait(async()=> (await get(4)).availability!=='frozen','thaw after revoke');
+  assert(!(await get(4)).desktopSaved);
+  // An unrecognizable file must remain intact, with the account frozen and a
+  // visible retry action. Never probe a real desktop process in this test.
+  const isolated=join(localDir,'instances',id(4),'home');
+  mkdirSync(isolated,{recursive:true});
+  const unknown=join(isolated,'auth.json');
+  writeFileSync(unknown,'unrecognized-fixture');
+  await button('冻结账号',detail).click();
+  await button('确认冻结').click();
+  await detail.getByText(/本机桌面授权待解除/).waitFor();
+  assert((await get(4)).desktopRevokePending);
+  await button('解除本机授权',detail).click();
+  await button('确认解除',revoke).click();
+  await prompt.getByText(/本机授权未完全解除/).waitFor();
+  assert.equal(readFileSync(unknown,'utf8'),'unrecognized-fixture');
+  await button('取消',prompt).click();
+  unlinkSync(unknown);
+  await button('解除冻结',detail).click();
+  await wait(async()=> (await get(4)).availability!=='frozen','thaw after pending cleanup');
+  console.log('PASS: manual revoke, cancellation, freeze without CLI and unresolved authorization retry');
   await button('标记不可用',detail).click();
   await detail.getByText('不可用',{exact:true}).waitFor();
   assert(await toggle.isDisabled());

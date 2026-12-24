@@ -115,7 +115,7 @@ struct Mock {
 }
 impl Desktop for Mock {
     fn progress(&self, _: Uuid, _: &str) {}
-    fn default_runtime(&self) -> Result<Runtime, String> {
+    fn default_runtime(&self, _launch: bool) -> Result<Runtime, String> {
         file_store(&self.home)?;
         Ok(Runtime {
             home: self.home.clone(),
@@ -148,12 +148,25 @@ impl Desktop for Mock {
         events.push(op.to_owned());
         if matches!(runtime.profile, DesktopProfile::Isolated(_)) {
             assert_ne!(runtime.home, self.home);
+            if self.mode == "isolated-open" {
+                if op == "inspect" {
+                    return Ok("open:47".into());
+                }
+                if op == "stop" {
+                    assert_eq!(pid, Some(47));
+                    return Ok("closed".into());
+                }
+            }
             assert_ne!(op, "stop");
             if op == "probe" || op == "inspect" {
                 return Ok("closed".into());
             }
         }
         match op {
+            "status" if self.mode == "running" => Ok("running".into()),
+            "status" => Ok("closed".into()),
+            "inspect" if self.mode == "busy" => Ok("active-task".into()),
+            "inspect" => Ok("open:31".into()),
             "probe" if self.mode == "ambiguous" => Err(desktop_switch::AMBIGUOUS_DESKTOP.into()),
             "probe" if self.mode == "busy" => Ok("active-task".into()),
             "probe" if self.mode == "rollback" && events.contains(&"stop".to_string()) => {
@@ -620,4 +633,115 @@ fn free_online_observation_clears_paid_dates_even_with_same_workspace() {
     let obs = row.desktop.as_ref().unwrap();
     assert_eq!(obs.subscription_until, Some(1900000000));
     assert!(obs.subscription_check.is_none());
+}
+
+#[tokio::test]
+async fn revoke_clears_only_the_selected_accounts_local_authorizations() {
+    let f = Fixture::new("isolated-open");
+    let mut r = f.request(1);
+    r.action = Action::Revoke;
+    let isolated = Runtime::isolated(&f.state, r.id);
+    vault::write_atomic(&isolated.auth(), &session("bob", "w2")).unwrap();
+    let history = isolated.home.join("history.jsonl");
+    fs::write(&history, "fixture").unwrap();
+    let other = Runtime::isolated(&f.state, f.ids[0]);
+    vault::write_atomic(&other.auth(), &session("alice", "w1")).unwrap();
+    f.job(&r).run().await.unwrap();
+    assert_eq!(*f.mock.events.lock().unwrap(), ["inspect", "stop"]);
+    assert!(!has_saved(&f.state, r.id));
+    assert!(!isolated.auth().exists());
+    assert_eq!(fs::read(history).unwrap(), b"fixture");
+    assert_eq!(f.current(), session("alice", "w1"));
+    assert_eq!(fs::read(other.auth()).unwrap(), session("alice", "w1"));
+    f.job(&r).run().await.unwrap();
+    assert_eq!(f.mock.events.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn freeze_removes_current_login_and_cache_and_thaw_cannot_restore_them() {
+    let f = Fixture::new("ok");
+    let id = f.ids[0];
+    save(&cache(&f.state, id), id, &f.current()).unwrap();
+    f.state.guard().unwrap().vault().unwrap().book.accounts[0]
+        .info
+        .availability = crate::Availability::Frozen;
+    let mut r = f.request(0);
+    assert!(r.check(&f.state, None).is_err());
+    r.action = Action::RevokeFrozen;
+    f.job(&r).run().await.unwrap();
+    assert_eq!(*f.mock.events.lock().unwrap(), ["inspect", "stop"]);
+    assert!(!f.mock.home.join("auth.json").exists());
+    assert!(!has_saved(&f.state, id));
+    assert!(has_saved(&f.state, f.ids[1]));
+    f.state.guard().unwrap().vault().unwrap().book.accounts[0]
+        .info
+        .availability = crate::Availability::Available;
+    assert!(f.job(&f.request(0)).run().await.is_err());
+    assert_eq!(f.mock.events.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn revoke_leaves_busy_changed_or_conflicting_profiles_untouched() {
+    for mode in [
+        "busy", "rotate", "mismatch", "conflict", "cancel", "thaw", "locked",
+    ] {
+        let f = Fixture::new(mode);
+        f.state.guard().unwrap().vault().unwrap().book.accounts[0]
+            .info
+            .availability = crate::Availability::Frozen;
+        let mut r = f.request(0);
+        r.action = Action::RevokeFrozen;
+        let job = f.job(&r);
+        let isolated = Runtime::isolated(&f.state, r.id);
+        match mode {
+            "mismatch" => vault::write_atomic(&isolated.auth(), &session("bob", "w2")).unwrap(),
+            "conflict" => {
+                let mut inner = f.state.guard().unwrap();
+                inner.vault().unwrap().book.accounts[0].owner = Some(ownership::Owner {
+                    user_id: "user-alice".into(),
+                    workspace_id: Some("different".into()),
+                    confirmed_at: 1,
+                });
+            }
+            "cancel" => {
+                job.attempt.cancel();
+            }
+            "thaw" => {
+                f.state.guard().unwrap().vault().unwrap().book.accounts[0]
+                    .info
+                    .availability = crate::Availability::Available
+            }
+            "locked" => f.state.guard().unwrap().lock(),
+            _ => {}
+        }
+        assert!(job.run().await.is_err(), "{mode}");
+        if mode == "mismatch" {
+            assert_eq!(fs::read(isolated.auth()).unwrap(), session("bob", "w2"));
+        } else {
+            assert_eq!(
+                f.current(),
+                session("alice", if mode == "rotate" { "newer" } else { "w1" }),
+                "{mode}"
+            );
+            if mode != "rotate" {
+                assert!(!f.mock.events.lock().unwrap().iter().any(|op| op == "stop"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn background_freeze_never_focuses_or_exits_running_windows() {
+    for mode in ["running", "closed"] {
+        let f = Fixture::new(mode);
+        f.state.guard().unwrap().vault().unwrap().book.accounts[0]
+            .info
+            .availability = crate::Availability::Frozen;
+        let mut r = f.request(0);
+        r.action = Action::RevokeFrozen;
+        r.automatic = true;
+        assert_eq!(f.job(&r).run().await.is_ok(), mode == "closed");
+        assert_eq!(f.mock.home.join("auth.json").exists(), mode == "running");
+        assert_eq!(*f.mock.events.lock().unwrap(), ["status"]);
+    }
 }
