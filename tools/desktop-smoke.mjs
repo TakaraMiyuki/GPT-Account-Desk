@@ -464,8 +464,9 @@ async function avatarTexture(scope) {
   }));
 }
 
-function checkTopmost(expected) {
+function checkTopmost(expected, windowTitle = '账号簿') {
 assert.match(appPid,/^\d+$/);
+assert(['账号簿','置顶登录凭据'].includes(windowTitle));
 const pinCheck = `
 $ProgressPreference = 'SilentlyContinue'
 Add-Type @'
@@ -487,11 +488,11 @@ public class FloatingWindowCheck {
             if (process != appProcess || !IsWindowVisible(window)) return true;
             var title = new System.Text.StringBuilder(64);
             GetWindowTextW(window, title, title.Capacity);
-            if (title.ToString() != "账号簿") return true;
+            if (title.ToString() != ${JSON.stringify(windowTitle)}) return true;
             topmost = (GetWindowLong(window, -20) & 8) != 0;
             return false;
         }, IntPtr.Zero);
-        if (!topmost.HasValue) throw new InvalidOperationException("Account Desk main window not found.");
+        if (!topmost.HasValue) throw new InvalidOperationException("Window not found: ${windowTitle}");
         return topmost.Value;
     }
 }
@@ -2676,7 +2677,8 @@ await pinned.waitForFunction(first=>document.querySelector('.code-clock')?.title
 await pinned.screenshot({path:join(output,'pinned-credentials.png')});
 const pinnedLayout = await pinned.evaluate(() => ({height:innerHeight, content:document.documentElement.scrollHeight, inner:document.querySelector('main').getBoundingClientRect().height}));
 assert(pinnedLayout.content <= pinnedLayout.height, JSON.stringify(pinnedLayout));
-checkTopmost(true);
+checkTopmost(true,'置顶登录凭据');
+checkTopmost(false);
 for (const target of skipClipboard ? [] : ['邮箱','密码','2FA 验证码']) {
   await pinned.getByRole('button',{name:'复制'+target,exact:true}).click();
   await pinned.getByRole('status').filter({hasText:'已复制'+target}).waitFor();
