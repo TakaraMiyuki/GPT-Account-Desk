@@ -54,6 +54,9 @@ cd F:\GPT-Account-Desk-example
 ./tools/desktop-smoke.ps1 -Scenario Team
 ./tools/desktop-smoke.ps1 -Scenario Editor -SkipClipboard
 ./tools/desktop-smoke.ps1 -Scenario Cluster -SkipClipboard
+./tools/desktop-smoke.ps1 -Scenario Performance -Port 19748 -SkipClipboard
+./tools/desktop-smoke.ps1 -Scenario PerformanceLarge -Port 19752 -SkipClipboard
+node --test tools/cluster-texture.test.mjs
 node tools/cluster-team-test.mjs
 ./tools/desktop-smoke.ps1 -Scenario Fingerprint
 ./tools/desktop-smoke.ps1 -Scenario Rebind
@@ -65,6 +68,8 @@ node tools/cluster-team-test.mjs
 ./tools/desktop-runtime-test.ps1
 node tools/edge-email-smoke.mjs
 ```
+
+`Performance` 用 150 个模拟账号测量卡片与表格勾选、滚动、排序保存和账号集群缩放。`PerformanceLarge` 用 450 个账号执行同样的操作。脚本会把截图和 `performance.json` 写入本次运行的 `.qa/desktop-*`。比较前后版本请在同一台机器上串行运行，保持账号数量、窗口大小和缩放一致。详见[桌面性能验证](PERFORMANCE.md)。
 
 `Cluster` 在模拟库中验证账号球的额度、视角复原、拖入冻结、批测确认范围和锁库后布局恢复。批测在发送前取消。`cluster-team-test.mjs` 使用 Edge 和三台模拟设备验证同图展示、K8 移交确认与 K6 只读范围，命令只记录在测试页面内。测试还会检查收到托盘后再次启动能否恢复同一窗口。集群规则、队列和坐标默认保存在本机加密库，团队归属继续通过现有同步命令变更。
 
