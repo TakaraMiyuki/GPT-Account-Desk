@@ -464,8 +464,9 @@ async function avatarTexture(scope) {
   }));
 }
 
-function checkTopmost(expected) {
+function checkTopmost(expected, windowTitle = '账号簿') {
 assert.match(appPid,/^\d+$/);
+assert(['账号簿','置顶登录凭据'].includes(windowTitle));
 const pinCheck = `
 $ProgressPreference = 'SilentlyContinue'
 Add-Type @'
@@ -487,11 +488,11 @@ public class FloatingWindowCheck {
             if (process != appProcess || !IsWindowVisible(window)) return true;
             var title = new System.Text.StringBuilder(64);
             GetWindowTextW(window, title, title.Capacity);
-            if (title.ToString() != "账号簿") return true;
+            if (title.ToString() != ${JSON.stringify(windowTitle)}) return true;
             topmost = (GetWindowLong(window, -20) & 8) != 0;
             return false;
         }, IntPtr.Zero);
-        if (!topmost.HasValue) throw new InvalidOperationException("Account Desk main window not found.");
+        if (!topmost.HasValue) throw new InvalidOperationException("Window not found: ${windowTitle}");
         return topmost.Value;
     }
 }
@@ -831,10 +832,17 @@ if (mode === 'fingerprint') {
     assert.equal(await chip.getAttribute('data-tone'),tone);
     assert.equal(await chip.getAttribute('aria-disabled'),String(i!==4));
   }
-  assert.equal(await calendar.innerText(),'8 天');
+  // Cards use content-visibility:auto. Their attributes can be available a
+  // frame before the subscription label participates in layout.
+  const assertDayLabel = async (chip, label) => {
+    await chip.scrollIntoViewIfNeeded();
+    await chip.getByText(label,{exact:true}).waitFor();
+    assert.equal(await chip.innerText(),label);
+  };
+  await assertDayLabel(calendar,'8 天');
   for (const [index, label] of ['7 天','2 天','1 天','-2 天'].entries()) {
     const chip=button('刷新订阅 GPT-00'+(index+1));
-    assert.equal(await chip.innerText(),label);
+    await assertDayLabel(chip,label);
     assert.match(await chip.getAttribute('title'),/预计到期/);
   }
   await calendar.scrollIntoViewIfNeeded();
@@ -847,11 +855,11 @@ if (mode === 'fingerprint') {
   assert.deepEqual(await page.evaluate(()=>window.subscriptionRequests.map(r=>r.id)),[saved.id]);
   await page.evaluate(()=>window.releaseSubscription());
   await page.locator('.quick-subscription[data-tone=expired][aria-label="刷新订阅 GPT-005"]').waitFor();
-  assert.equal(await calendar.innerText(),'-1 天');
+  await assertDayLabel(calendar,'-1 天');
   assert.match(await calendar.getAttribute('title'),/已逾期 1 天/);
   assert.deepEqual(await page.evaluate(()=>window.fingerprintRequests),[]);
   const peerCalendar=button('刷新订阅 GPT-004');
-  assert.equal(await peerCalendar.innerText(),'10 天');
+  await assertDayLabel(peerCalendar,'10 天');
   assert.equal(await peerCalendar.getAttribute('aria-disabled'),'true');
   assert.match(await peerCalendar.getAttribute('title'),/订阅到期.*团队同步自 工作电脑.*上次刷新/);
   console.log('PASS: subscription day boundaries, paired-device expiry and isolated desktop-only calendar refresh');
@@ -2669,7 +2677,8 @@ await pinned.waitForFunction(first=>document.querySelector('.code-clock')?.title
 await pinned.screenshot({path:join(output,'pinned-credentials.png')});
 const pinnedLayout = await pinned.evaluate(() => ({height:innerHeight, content:document.documentElement.scrollHeight, inner:document.querySelector('main').getBoundingClientRect().height}));
 assert(pinnedLayout.content <= pinnedLayout.height, JSON.stringify(pinnedLayout));
-checkTopmost(true);
+checkTopmost(true,'置顶登录凭据');
+checkTopmost(false);
 for (const target of skipClipboard ? [] : ['邮箱','密码','2FA 验证码']) {
   await pinned.getByRole('button',{name:'复制'+target,exact:true}).click();
   await pinned.getByRole('status').filter({hasText:'已复制'+target}).waitFor();

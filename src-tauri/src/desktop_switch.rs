@@ -1,6 +1,7 @@
 use crate::{browser, get_account, model, AppState};
 use serde::Serialize;
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tauri::{State, WebviewWindow};
@@ -14,6 +15,37 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
+
+// Windows launches the Store app by its app ID, while the package execution
+// alias otherwise gets a separate "chatgpt-desktop" single-instance lock.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DesktopProfile {
+    Native(PathBuf),
+    Isolated(PathBuf),
+}
+
+impl DesktopProfile {
+    pub(crate) fn native() -> Result<Self, String> {
+        Self::native_in(std::env::var_os("APPDATA").map(PathBuf::from))
+    }
+
+    pub(crate) fn native_in(roaming: Option<PathBuf>) -> Result<Self, String> {
+        let roaming = roaming
+            .filter(|p| p.is_absolute() && p.to_str().is_some())
+            .ok_or("无法确定 Windows 漫游应用数据目录，请检查 APPDATA 后重试。")?;
+        Ok(Self::Native(roaming.join(r"Codex\web\Codex")))
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        match self {
+            Self::Native(dir) | Self::Isolated(dir) => dir,
+        }
+    }
+}
+
+pub(crate) const AMBIGUOUS_DESKTOP: &str =
+    "检测到多个匹配的 Codex 进程。请先保存任务，完全退出重复的客户端后再重试。";
 
 fn switch_target<'a>(
     inner: &'a mut crate::Inner,
@@ -167,6 +199,10 @@ pub async fn fill_browser_login(
     if let LoginSource::Team(login) = &source {
         login.check(state)?;
     }
+    let profile = authorization_url
+        .is_none()
+        .then(DesktopProfile::native)
+        .transpose()?;
     let mut child = Command::new(powershell)
         .args([
             "-NoLogo",
@@ -179,6 +215,7 @@ pub async fn fill_browser_login(
             "ACCOUNT_DESK_SWITCH_SOURCE",
             include_str!("desktop_switch.ps1"),
         )
+        .env("ACCOUNT_DESK_RUNTIME", include_str!("desktop_runtime.ps1"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -192,6 +229,7 @@ pub async fn fill_browser_login(
     struct Request<'a> {
         email: &'a str,
         authorization_url: Option<&'a str>,
+        profile: Option<DesktopProfile>,
         browser_wait_seconds: u64,
         prefer_team: bool,
     }
@@ -199,6 +237,7 @@ pub async fn fill_browser_login(
         serde_json::to_vec(&Request {
             email,
             authorization_url,
+            profile,
             browser_wait_seconds,
             prefer_team,
         })
@@ -335,6 +374,8 @@ pub async fn fill_browser_login(
                 Some("window") => {
                     return Err("请保持一个已打开的 Codex 桌面主窗口，再重试。".into())
                 }
+                Some("ambiguous") => return Err(AMBIGUOUS_DESKTOP.into()),
+                Some("missing") => return Err("未找到 Microsoft Store 版 Codex。".into()),
                 Some("profile") => {
                     return Err(
                         "无法打开 Codex 个人资料菜单。请在 Codex 中显示左侧边栏后重试。".into(),

@@ -12,6 +12,20 @@ using System.Runtime.InteropServices;
 public static class DeskRuntime {
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,int id);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr p);
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern IntPtr CommandLineToArgvW(string cmd, out int count);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr ptr);
+    public static string[] Split(string cmd) {
+        int count;
+        IntPtr argv=CommandLineToArgvW(cmd,out count);
+        if(argv==IntPtr.Zero) throw new InvalidOperationException("unknown profile");
+        try {
+            var args=new string[count];
+            for(int i=0;i<count;i++)
+                args[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv,i*IntPtr.Size));
+            return args;
+        } finally { LocalFree(argv); }
+    }
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     static extern int GetPackageFullName(IntPtr process, ref uint length, StringBuilder name);
     public static string PackageName(int id){
@@ -71,15 +85,31 @@ function Find-DesktopRuntime {
         }
         $line = [DeskRuntime]::Args($proc.Id)
         if (!$line) { if ($proc.HasExited) {continue}; throw 'unknown profile' }
-        if ($line -match '(?:^|\s)"?--type=') {continue}
-        if (Test-DesktopProfile $line $target.data) { $proc }
+        if (Test-DesktopProfile $line $target.profile) { $proc }
     }
 }
-function Test-DesktopProfile([string]$line,[string]$data) {
-    $arg = [regex]::Match($line, '(?i)(?:^|\s)"?--user-data-dir(?:=|\s+)"?([^"]*?)(?:"(?:\s|$)|\s+--|$)')
-    if ($data) {return $arg.Success -and $arg.Groups[1].Value -eq $data}
-    if (!$arg.Success) {return $true}
-    if ($arg.Groups[1].Value -notmatch '\\desktop-local\\instances\\[0-9a-f-]{36}\\window$') {throw 'unknown profile'}
+function Test-DesktopProfile([string]$line,$profile) {
+    if (!$line -or [bool]$profile.native -eq [bool]$profile.isolated) {throw 'unknown profile'}
+    $argv = [DeskRuntime]::Split($line)
+    if ($argv -like '--type=*') {return $false}
+    $dir = $null
+    for ($i = 1; $i -lt $argv.Length; $i++) {
+        $arg = $argv[$i]
+        if ($arg -eq '--user-data-dir') {
+            $i++
+            $value = $argv[$i]
+        } elseif ($arg -like '--user-data-dir=*') {
+            $value = $arg.Substring('--user-data-dir='.Length)
+        } else {continue}
+        if ($dir -or !$value -or $value -like '--*') {throw 'unknown profile'}
+        $dir = $value
+    }
+    # Native Windows activations (including notification clicks) have no flag.
+    if (!$dir) {return [bool]$profile.native}
+    $compare = [StringComparer]::OrdinalIgnoreCase
+    if ($profile.isolated) {return $compare.Equals($dir,$profile.isolated)}
+    if ($compare.Equals($dir,$profile.native)) {return $true}
+    if ($dir -notmatch '\\desktop-local\\instances\\[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\window$') {throw 'unknown profile'}
     return $false
 }
 function Restore-DesktopWindow($proc) {
@@ -111,13 +141,27 @@ function Test-DesktopPackage($proc) {
 }
 function Get-SelectedRuntime {
     $found = @(Find-DesktopRuntime)
+    # A notification activation can briefly overlap the existing owner before
+    # it hands off. Only proceed if the next scan identifies a unique process.
+    if ($found.Count -gt 1) {
+        Start-Sleep -Milliseconds 350
+        $found = @(Find-DesktopRuntime)
+    }
     if ($found.Count -gt 1) { Send-Step 'ambiguous'; exit }
     if ($found.Count -eq 1) { $found[0] }
 }
 $desktop = Get-SelectedRuntime
+if (!$target.operation) {
+    # Browser sign-in uses the same unique default as quick switching. Never
+    # restore, exit or log out an isolated client on this path.
+    if (!$target.profile.native -or !$desktop -or $desktop.MainWindowHandle -eq [IntPtr]::Zero) {
+        Send-Step 'window'; exit
+    }
+    return $desktop
+}
 if ($target.operation -eq 'probe' -or $target.operation -eq 'inspect') {
     if (!$desktop) { Send-Step 'closed'; exit }
-    if ($target.data -and $target.operation -eq 'probe') { Send-Step 'running'; exit }
+    if ($target.profile.isolated -and $target.operation -eq 'probe') { Send-Step 'running'; exit }
     if ($desktop.MainWindowHandle -eq [IntPtr]::Zero -and !(Restore-DesktopWindow $desktop)) {Send-Step 'hidden';exit}
     Assert-NoVisibleTask
     Send-Step "open:$($desktop.Id)"

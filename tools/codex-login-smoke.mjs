@@ -69,6 +69,9 @@ const button = name => page.getByRole('button',{name,exact:true});
 const details = page.getByRole('dialog',{name:'账号详情'});
 const card = details.getByRole('region',{name:'重置卡'});
 const originalProfiles = await readdir(profileRoot);
+// The login fixture may be running a development build older than the latest release.
+const reminder = page.getByRole('dialog',{name:/^发现新版本 v/});
+await page.addLocatorHandler(reminder,()=>reminder.getByRole('button',{name:'稍后再说',exact:true}).click());
 
 await page.getByRole('heading',{name:'解锁账号库'}).waitFor();
 await page.getByLabel('主密码',{exact:true}).fill(master);

@@ -445,29 +445,18 @@ $passwordContinueName = "$continueName|$passwordSignInName"
 
 try {
     $target = [Console]::ReadLine() | ConvertFrom-Json
-    if ($target.operation) {
+    $desktop = $null
+    if ($target.operation -or !$target.authorization_url) {
         $runtime = $env:ACCOUNT_DESK_RUNTIME
         Remove-Item Env:ACCOUNT_DESK_RUNTIME
-        & ([scriptblock]::Create($runtime))
-        exit
+        $desktop = & ([scriptblock]::Create($runtime))
+        if ($target.operation) { exit }
     }
-    $desktop = $null
     $loginWindow = $null
     if ($target.authorization_url) {
         $handoff = @{ Url = $target.authorization_url }
     } else {
         Initialize-SwitchClipboard
-        $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
-        if (!$package) { Send-Step 'window'; exit }
-        $image = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
-        $windows = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | Where-Object {
-            $_.Path -eq $image -and $_.MainWindowHandle -ne 0 -and
-                $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId
-        })
-        if ($windows.Count -ne 1) { Send-Step 'window'; exit }
-        $desktop = $windows[0]
-        $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($desktop.Id)").CommandLine
-        if (!$cmd -or $cmd -match '--user-data-dir') { Send-Step 'window'; exit }
         $existing = [Collections.Generic.HashSet[string]]::new()
         foreach ($view in @(Get-AuthDocuments -IncludeAuthorizationLinks)) { [void]$existing.Add($view.Key) }
 

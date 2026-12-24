@@ -5,7 +5,7 @@ use crate::{
     codex::{self, Identity},
     codex_proxy::Mode,
     desktop_monitor::{file_identity, preflight},
-    desktop_switch::{self, LoginSource, LoginTarget},
+    desktop_switch::{self, DesktopProfile, LoginSource, LoginTarget},
     device, device_book, get_account, login, ownership, vault, AppState, PendingLogin,
 };
 use serde::Deserialize;
@@ -290,7 +290,7 @@ pub fn desktop_authorization(
 
 struct Runtime {
     home: PathBuf,
-    data: Option<PathBuf>,
+    profile: DesktopProfile,
 }
 
 const NO_ALIAS: &str = "无法使用 ChatGPT 的程序包启动入口。请检查 Windows「应用执行别名」中的 chatgpt-desktop.exe，再重试。";
@@ -335,13 +335,16 @@ impl Runtime {
     fn default() -> Result<Self, String> {
         let home = codex::local_home().ok_or(STORE)?;
         file_store(&home)?;
-        Ok(Self { home, data: None })
+        Ok(Self {
+            home,
+            profile: DesktopProfile::native()?,
+        })
     }
     fn isolated(state: &AppState, id: Uuid) -> Self {
         let base = instance(state, id);
         Self {
             home: base.join("home"),
-            data: Some(base.join("window")),
+            profile: DesktopProfile::Isolated(base.join("window")),
         }
     }
     fn auth(&self) -> PathBuf {
@@ -372,10 +375,16 @@ impl Runtime {
     fn launch_command(&self, alias: &Path, executable: &Path) -> Result<Command, String> {
         // Keep the working directory on the installed image, never the alias directory.
         let mut command = Command::new(alias);
+        let dir = self.profile.directory();
+        // The Store launcher chooses the Chromium lock before Electron applies
+        // its environment override. Both must point to the same directory.
+        let mut profile_arg = std::ffi::OsString::from("--user-data-dir=");
+        profile_arg.push(dir);
         command
             .current_dir(executable.parent().ok_or(STORE)?)
             .env("CODEX_HOME", &self.home)
-            .env_remove("CODEX_ELECTRON_USER_DATA_PATH")
+            .env("CODEX_ELECTRON_USER_DATA_PATH", dir)
+            .arg(profile_arg)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -390,11 +399,6 @@ impl Runtime {
             "NODE_OPTIONS",
         ] {
             command.env_remove(name);
-        }
-        if let Some(dir) = &self.data {
-            command
-                .env("CODEX_ELECTRON_USER_DATA_PATH", dir)
-                .arg(format!("--user-data-dir={}", dir.display()));
         }
         Ok(command)
     }
@@ -412,7 +416,7 @@ impl Runtime {
             .env("ACCOUNT_DESK_RUNTIME",include_str!("desktop_runtime.ps1"))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x08000000).kill_on_drop(true)
             .spawn().map_err(|_|"无法调用桌面客户端。")?;
-        let request = json!({"operation":operation,"home":self.home,"data":self.data,"pid":pid,"email":email});
+        let request = json!({"operation":operation,"home":self.home,"profile":self.profile,"pid":pid,"email":email});
         child
             .stdin
             .take()
@@ -436,6 +440,7 @@ impl Runtime {
             "tray" => Err("Codex 仍在后台，本次未替换授权。请从托盘退出 Codex 后重试。".into()),
             "identity" => Err("客户端已启动，尚未核对窗口邮箱。请打开侧栏并检查账号。".into()),
             "missing" => Err("未找到 Microsoft Store 版 Codex。".into()),
+            "ambiguous" => Err(desktop_switch::AMBIGUOUS_DESKTOP.into()),
             "unpackaged" => Err("当前 Codex 窗口没有正确的程序包身份，Skydive 无法启动。请先保存任务并从托盘退出该窗口，再用账号簿重新打开。".into()),
             "changed" => Err("窗口已发生变化，本次未替换授权。".into()),
             _ => Err("无法唯一确认 Codex 窗口，请检查客户端和后台进程。".into()),
