@@ -210,7 +210,7 @@ function App() {
     }
   }, [collapsedPlans]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [directDesktop,setDirectDesktop]=useState<'authorize'|'switch'|false>(false);
+  const [directDesktop,setDirectDesktop]=useState<'authorize'|'switch'|'revoke'|false>(false);
   const [desktopIssues,setDesktopIssues]=useState<Record<string,string>>({});
   const [quickSwitchId, setQuickSwitchId] = useState<string | null>(null);
   const pendingAuthorizations = useRef<string[]>([]);
@@ -936,7 +936,12 @@ function App() {
       setFreezeIds([]);
       applySnapshot(result);
       clearSelected(ids);
-      setNotice({text: '已更新 ' + ids.length + ' 条账号的人工状态。'});
+      if(status==='frozen'){
+        const pending=result.accounts.filter(row=>ids.includes(row.id)&&row.desktopRevokePending).length;
+        setNotice(pending
+          ? {text:`已冻结，仍有 ${pending} 个账号的本机授权待解除。请结束任务后在账号详情重试。`,error:true}
+          : {text:`已冻结 ${ids.length} 个账号，未检测到这些账号的本机桌面授权。`});
+      }else setNotice({text: '已更新 ' + ids.length + ' 条账号的人工状态。'});
     });
   }
 

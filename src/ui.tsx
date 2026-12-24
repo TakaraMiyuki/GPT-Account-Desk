@@ -275,7 +275,7 @@ export function FreezeDialog({targets,close,confirm,busy}:{
       <div className="modal-body">
         <strong>{targets.length===1?targets[0].number+' · '+targets[0].email:'已选择 '+targets.length+' 个账号'}</strong>
         <FreezeTime value={value} onChange={next=>{change(next);setError('')}}/>
-        <p>冻结期间暂停额度检查和自动换号，断开独立 CLI，保留桌面登录。解冻后需手动重连 CLI。</p>
+        <p>冻结将暂停额度检查和自动换号，断开独立 CLI，并解除本机桌面授权。请先保存任务，确认后将尝试退出所选账号的默认窗口和独立实例。解冻后需重新授权。</p>
         {error&&<p role="alert">{error}</p>}
       </div>
       <div className="modal-footer"><Button onClick={close}>取消</Button>
@@ -452,7 +452,8 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
             onChange={e => setEmail(e.target.value)} placeholder="name@example.com"/></label>
           <SelectField label="套餐" value={plan} options={plans} onChange={setPlan}/>
           <SelectField label="手动状态" value={availability} options={availabilityLabels} onChange={setAvailability}/>
-          {availability==='frozen'&&<FreezeTime value={freeze} onChange={setFreeze}/>}
+          {availability==='frozen'&&<><FreezeTime value={freeze} onChange={setFreeze}/>
+            <small>冻结会断开独立 CLI 并解除本机桌面授权。仍在运行的窗口需先退出。</small></>}
         </div></div>
         <div className="form-section"><h3>订阅与改绑</h3><div className="field-grid">
           <SelectField label="邮箱改绑" value={rebind} options={rebindLabels} onChange={setRebind}/>
@@ -515,7 +516,7 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
 
 export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, refreshSubscription, subscriptionQueryId, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
   {account: Account; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
-    archive: () => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
+    archive: () => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
     cancelLogin: () => void; copyLoginLink: () => void; fingerprintJob: FingerprintJob | null; fingerprintOtherBusy: boolean; fingerprintError: string;
@@ -606,7 +607,10 @@ export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, 
             <Code2 size={15}/> {desktopLogin?'打开 Codex':savedDesktop?'一键切换':'授权 Codex'}
           </Button>
           <Button disabled={busyAny} onClick={()=>switchDesktop(false)}>管理本机授权</Button>
+          {(desktopLogin || account.desktopCurrent || savedDesktop || account.desktopRevokePending) &&
+            <Button disabled={busyAny} onClick={()=>switchDesktop('revoke')}><Unlink size={15}/>解除本机授权</Button>}
         </div>
+        {account.desktopRevokePending && <p className="connection-note" role="alert">本机桌面授权待解除。请结束任务并退出对应窗口，或点「解除本机授权」重试。</p>}
         {error && <p className="form-error" role="alert">{error}</p>}
       </div>
       </section>
@@ -627,7 +631,9 @@ export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, 
           </> : <>
           <div className="connection-title"><ConnectionPill account={account}/>
             {observation && <span>{stationTime(observation.checkedAt)}</span>}</div>
-          {unavailable ? <p className="connection-note">已暂停额度检查、自动换号和独立 CLI 授权，保留桌面 Codex 登录。恢复可用后可重新连接 CLI。</p>
+          {unavailable ? <p className="connection-note">{account.availability==='frozen'
+            ? '冻结期间暂停额度检查和自动换号，断开独立 CLI 并清理本机桌面授权。解冻后需重新授权。'
+            : '已暂停额度检查和自动换号，断开独立 CLI，保留桌面 Codex 登录。'}</p>
             : !observation && <p>使用与本条记录相同的邮箱在浏览器登录 ChatGPT，授权后回到此页面。</p>}
           {observation && <dl>
             <div><dt>授权邮箱</dt><dd>{observation.email || '—'}</dd></div>

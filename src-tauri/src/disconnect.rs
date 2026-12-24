@@ -139,14 +139,23 @@ pub fn recover(vault: &mut Vault, path: &Path, profiles: &Path) -> Result<(), St
 // local edits, incoming freezes and accounts that were blocked before upgrade.
 pub async fn drain_blocked(app: AppHandle) {
     let state = app.state::<AppState>();
+    let mut previous = Vec::new();
+    let mut checked = std::time::Instant::now();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let links = state
+        let (links, frozen) = state
             .guard()
             .ok()
             .and_then(|inner| {
                 let vault = inner.current.as_ref()?;
-                Some(
+                let frozen = vault
+                    .book
+                    .accounts
+                    .iter()
+                    .filter(|r| r.info.availability == crate::Availability::Frozen)
+                    .map(|r| r.info.id)
+                    .collect::<Vec<_>>();
+                Some((
                     vault
                         .book
                         .accounts
@@ -154,9 +163,17 @@ pub async fn drain_blocked(app: AppHandle) {
                         .filter(|r| r.is_manually_unavailable() && r.pending_disconnect().is_none())
                         .filter_map(|r| Some((r.info.id, r.link.as_ref()?.profile)))
                         .collect::<Vec<_>>(),
-                )
+                    frozen,
+                ))
             })
             .unwrap_or_default();
+        if !frozen.is_empty() && (frozen != previous || checked.elapsed().as_secs() >= 30) {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = crate::quick_switch::revoke_frozen(&window, &state, None).await;
+            }
+            checked = std::time::Instant::now();
+        }
+        previous = frozen;
         for (id, profile) in links {
             let _ =
                 disconnect_codex(app.clone(), state.clone(), id, profile, None, Some(true)).await;

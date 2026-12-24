@@ -216,6 +216,13 @@ impl AppState {
                     .and_then(|v| v.account(inner.generation));
                 let devices = device_book::summary(vault, &self.path);
                 let desktop_flags = quick_switch::snapshot_flags(self, vault.book.accounts.len());
+                let frozen_login = vault
+                    .book
+                    .accounts
+                    .iter()
+                    .any(|row| row.info.availability == Availability::Frozen)
+                    .then(desktop_monitor::current_email)
+                    .flatten();
                 let accounts: Vec<Value> = vault
                     .book
                     .accounts
@@ -226,6 +233,15 @@ impl AppState {
                         let (saved, instance) = desktop_flags(account.info.id);
                         value["desktopSaved"] = Value::Bool(saved);
                         value["instanceReady"] = Value::Bool(instance);
+                        if account.info.availability == Availability::Frozen
+                            && (saved
+                                || instance
+                                || frozen_login.as_ref().is_some_and(|email| {
+                                    email.eq_ignore_ascii_case(&account.info.email)
+                                }))
+                        {
+                            value["desktopRevokePending"] = Value::Bool(true);
+                        }
                         value["desktopCurrent"] = json!(active == Some(account.info.id));
                         let desktop = account.desktop.as_ref().filter(|obs| {
                             obs.email
@@ -878,8 +894,9 @@ fn set_account_archived(
 }
 
 #[tauri::command]
-fn mark_accounts(
-    state: State<AppState>,
+async fn mark_accounts(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
     ids: Vec<Uuid>,
     availability: Availability,
     freeze_until: Option<u64>,
@@ -887,35 +904,45 @@ fn mark_accounts(
     if ids.is_empty() {
         return Err("请先选择账号。".into());
     }
-    let mut inner = state.guard()?;
-    let vault = inner.vault()?;
-    let mut book = vault.book.clone();
-    let time = now();
-    let actor = device_book::event_actors(vault, &state.path);
-    for id in &ids {
-        let row = get_account_mut(&mut book.accounts, *id)?;
-        row.info.unavailable_since = availability.unavailable_since(Some(&row.info), time);
-        row.info.freeze_until = availability.freeze_deadline(freeze_until, time)?;
-        row.info.availability = availability;
-        row.info.review_confirmed = matches!(availability, Availability::Available);
-        row.info.verified_at = if matches!(availability, Availability::Unchecked) {
-            None
-        } else {
-            Some(time)
-        };
-        row.info.updated_at = time;
-        book.append_events(
-            *id,
-            actor(*id),
-            &[account_activity::status(availability)],
-            time,
-        );
+    let generation = {
+        let mut inner = state.guard()?;
+        let vault = inner.vault()?;
+        let mut book = vault.book.clone();
+        let time = now();
+        let actor = device_book::event_actors(vault, &state.path);
+        for id in &ids {
+            let row = get_account_mut(&mut book.accounts, *id)?;
+            row.info.unavailable_since = availability.unavailable_since(Some(&row.info), time);
+            row.info.freeze_until = availability.freeze_deadline(freeze_until, time)?;
+            row.info.availability = availability;
+            row.info.review_confirmed = matches!(availability, Availability::Available);
+            row.info.verified_at = if matches!(availability, Availability::Unchecked) {
+                None
+            } else {
+                Some(time)
+            };
+            row.info.updated_at = time;
+            book.append_events(
+                *id,
+                actor(*id),
+                &[account_activity::status(availability)],
+                time,
+            );
+        }
+        vault.commit(&state.path, book)?;
+        vault.activity();
+        if availability.blocked() {
+            state.cancel_active_login(Some(&ids));
+            state.cancel_fingerprint(Some(&ids));
+        }
+        inner.generation
+    };
+    if availability == Availability::Frozen {
+        quick_switch::revoke_frozen(&window, &state, Some((&ids, generation))).await?;
     }
-    vault.commit(&state.path, book)?;
-    vault.activity();
-    if availability.blocked() {
-        state.cancel_active_login(Some(&ids));
-        state.cancel_fingerprint(Some(&ids));
+    let inner = state.guard()?;
+    if inner.generation != generation {
+        return Err(LOCKED.into());
     }
     Ok(state.view(&inner))
 }
