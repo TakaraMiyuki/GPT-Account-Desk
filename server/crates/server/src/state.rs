@@ -17,6 +17,7 @@ pub struct AppState {
     pub pepper: Arc<[u8]>,
     pub events: broadcast::Sender<(String, Change)>,
     pub rate_limit: Arc<RateLimiter>,
+    pub(crate) writes: Arc<crate::device_books::turns::Writes>,
     pub retention_days: u32,
 }
 
@@ -29,6 +30,7 @@ impl AppState {
             pepper: Arc::from(pepper.into_boxed_slice()),
             events,
             rate_limit: Arc::new(RateLimiter::default()),
+            writes: Arc::default(),
             retention_days,
         }
     }

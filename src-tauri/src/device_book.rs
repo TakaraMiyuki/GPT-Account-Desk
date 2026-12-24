@@ -32,7 +32,15 @@ const CHANGED: &str = "账号簿有新改动，将在下一轮重新合并。";
 const LOCAL_EDIT: &str = "同步期间本机共享资料发生编辑，已保留新改动。";
 const REVISION_CONFLICT: &str = "另一台设备刚完成同步，团队数据版本已更新。请重新同步。";
 const PAIR_CHECKPOINT: &str = "配对前需要合并增量记录。";
-const SYNC_RETRY_LIMIT: usize = 3;
+const BUSY: &str = "同步操作太频繁，请稍后重试。";
+const CONFLICT_LIMIT: &str = "团队版本持续变化，本轮同步未完成，本机改动已保留。";
+const PREPARE_STALE: &str = "排队期间团队数据已更新，本次尚未上传。请同步后重试。";
+// A full snapshot can take tens of seconds over the current public tunnel.
+// Three sub-second retries keep two devices synchronized on the same phase.
+const SYNC_RETRY_LIMIT: usize = 6;
+const CONFLICT_BACKOFF_BASE_MS: u64 = 2_000;
+const CONFLICT_BACKOFF_CAP_MS: u64 = 30_000;
+const CONFLICT_RETRY_WINDOW_SECS: u64 = 300;
 static REFRESHES_DURING_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn diagnostics_enabled() -> bool {
@@ -47,6 +55,9 @@ struct RoundStats {
     upload_bytes: usize,
     conflicts: usize,
     reconnects: usize,
+    conflict_wait_ms: u64,
+    queue_ms: u64,
+    rebases: usize,
     deferred: bool,
     changes: std::collections::BTreeSet<&'static str>,
 }
@@ -259,8 +270,8 @@ struct Local {
     version: i64,
     expires: Option<u64>,
     last: u64,
-    #[serde(default)]
-    last_large_push: u64,
+    #[serde(default, alias = "last_large_push")]
+    last_upload: u64,
     #[serde(default)]
     sample_count: i64,
     base: Rows,
@@ -666,16 +677,9 @@ impl Local {
     }
     fn update(&mut self, res: &Response) -> Result<()> {
         self.validate_identity(res)?;
-        self.primary = res.primary;
-        self.device_roles_v2 = res.device_roles_v2;
-        self.device_access = res.device_access;
-        self.device_color = res.device_color;
-        self.monitor_leases = res.monitor_leases;
-        self.announcements = res.announcements;
-        self.announcement = res.announcement.clone();
+        self.update_presence(res);
         self.clear_claims = res.clear_claims;
         self.protocol = res.protocol;
-        self.device_pass = res.device_pass;
         self.cluster_layouts = res.cluster_layouts;
         if !res.cluster_layouts {
             self.layouts.clear();
@@ -684,9 +688,7 @@ impl Local {
         }
         self.retain_manager = res.retain_manager;
         self.idle_manager = res.idle_manager;
-        self.primary_account_control = self.primary && res.primary_account_control;
         self.claims = res.claims.clone();
-        self.devices = res.devices.clone();
         let temporary = self.end().is_some();
         self.intents.retain(|g, intent| {
             let submitted = self.claims[g]["pending"]
@@ -697,9 +699,22 @@ impl Local {
             }
             intent.draft || submitted || intent.completed(&self.claims[g], self.device)
         });
+        Ok(())
+    }
+    // A heartbeat never acknowledges an account revision, claim or sample.
+    fn update_presence(&mut self, res: &Response) {
+        self.primary = res.primary;
+        self.device_roles_v2 = res.device_roles_v2;
+        self.device_access = res.device_access;
+        self.device_color = res.device_color;
+        self.monitor_leases = res.monitor_leases;
+        self.announcements = res.announcements;
+        self.announcement = res.announcement.clone();
+        self.device_pass = res.device_pass;
+        self.primary_account_control = self.primary && res.primary_account_control;
+        self.devices = res.devices.clone();
         normalize_names(&mut self.devices);
         self.expires = res.expires;
-        Ok(())
     }
 }
 fn device_name(name: &str) -> Result<&str> {
@@ -1023,6 +1038,8 @@ fn open(key: &Key, aad: &str, cipher: &str) -> Result<Zeroizing<Vec<u8>>> {
 }
 #[derive(Deserialize)]
 struct Response {
+    #[serde(default, rename = "writeTurns")]
+    write_turns: bool,
     #[serde(default, rename = "deltaSync")]
     delta_sync: Option<delta::Head>,
     #[serde(default, rename = "legacyManagers")]
@@ -1169,11 +1186,35 @@ async fn request_with(
     client: &reqwest::Client,
     server: &str,
     token: &str,
-    mut body: Value,
+    body: Value,
 ) -> Result<Response> {
+    exchange(client, server, token, body, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteTurn {
+    book: Uuid,
+    device: Uuid,
+    version: i64,
+    delta_count: i64,
+    write_turn: Option<Uuid>,
+}
+
+async fn exchange<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    server: &str,
+    token: &str,
+    mut body: Value,
+    turn: Option<Uuid>,
+) -> Result<T> {
     let mut req = client
         .post(format!("{server}/v1/device-books"))
+        .header("x-account-desk-turns", "1")
         .header("x-account-desk-delta", "1");
+    if let Some(t) = turn {
+        req = req.header("x-account-desk-turn", t.to_string());
+    }
     if let Some(cursor) = body
         .as_object_mut()
         .and_then(|m| m.remove("sampleCursor"))
@@ -1181,12 +1222,12 @@ async fn request_with(
     {
         req = req.header("x-account-desk-samples", cursor.to_string());
     }
-    let is_sync = body["op"] == "sync";
+    let is_sync = body["op"] == "sync" || body["op"] == "prepareSync";
     let upload = body.get("payload").is_some() || body.get("delta").is_some();
     // Even a small pull can receive an entire encrypted snapshot. Keep the
     // normal connection deadline and the shorter limits on control operations.
     if is_sync {
-        req = req.timeout(std::time::Duration::from_secs(90));
+        req = req.timeout(std::time::Duration::from_secs(180));
     }
     let mut res = req
         .bearer_auth(token)
@@ -1234,7 +1275,7 @@ async fn request_with(
         403 => return Err(forbidden_message(res.headers()).into()),
         409 => return Err(conflict_message(control_reply(res).await.as_ref()).into()),
         413 => return Err("账号簿超过同步容量。".into()),
-        429 => return Err("同步操作太频繁，请稍后重试。".into()),
+        429 => return Err(BUSY.into()),
         502..=504 if is_sync => return Err(GATEWAY_FAILED.into()),
         _ => return Err("服务未开通设备同步或请求无效，请检查地址和输入。".into()),
     }
@@ -2202,27 +2243,32 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
     loop {
         let result = sync_selection(state, g, s, &BTreeMap::new(), None, background).await;
         let local_edit = matches!(&result, Err(reason) if reason == LOCAL_EDIT);
+        let stale = matches!(&result, Err(reason) if reason == PREPARE_STALE);
         let interrupted = matches!(&result, Err(reason) if transport_error(reason));
         if interrupted {
             // A missing acknowledgement is not proof of a failed write. Pull
             // from the persisted revision on a fresh connection before merging.
-            if reconnected || retries == SYNC_RETRY_LIMIT || started.elapsed().as_secs() >= 120 {
+            if reconnected
+                || retries == SYNC_RETRY_LIMIT
+                || started.elapsed().as_secs() >= CONFLICT_RETRY_WINDOW_SECS
+            {
                 return result;
             }
             reconnected = true;
             let _ = ROUND.try_with(|r| r.borrow_mut().reconnects += 1);
+        } else if stale {
+            let _ = ROUND.try_with(|r| r.borrow_mut().rebases += 1);
         } else if !local_edit && !matches!(&result, Err(reason) if reason == REVISION_CONFLICT) {
             return result;
         } else if !local_edit {
             let _ = ROUND.try_with(|r| r.borrow_mut().conflicts += 1);
         }
-        if retries == SYNC_RETRY_LIMIT {
+        if retries >= SYNC_RETRY_LIMIT || started.elapsed().as_secs() >= CONFLICT_RETRY_WINDOW_SECS
+        {
             if local_edit {
                 return result;
             }
-            return Err(
-                "其他设备仍在更新团队数据，自动重试 3 次后仍有冲突。请稍后重新同步。".into(),
-            );
+            return Err(CONFLICT_LIMIT.into());
         }
 
         // Recalculate from the committed local baseline. A failed proposal may
@@ -2230,10 +2276,18 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
         // Never replay its encrypted payload against a newer revision.
         let delay = if interrupted {
             1000
+        } else if stale || local_edit {
+            // The other writer has already finished. Pull its new baseline now.
+            rand::random::<u64>() % 350
         } else {
-            150 * (1u64 << retries)
-        } + rand::random::<u64>() % 350;
+            let step = CONFLICT_BACKOFF_BASE_MS.saturating_mul(1u64 << retries.min(4));
+            (step + rand::random::<u64>() % step).min(CONFLICT_BACKOFF_CAP_MS)
+        };
+        if !interrupted {
+            let _ = ROUND.try_with(|r| r.borrow_mut().conflict_wait_ms += delay);
+        }
         retries += 1;
+        #[cfg(not(test))]
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         *s = unlocked(state, g, |v| {
             let current = load(v, &state.path)?.ok_or(CHANGED)?;
@@ -2387,31 +2441,32 @@ async fn sync_selection(
         disconnect(state, g, s)?;
         return Err(LEFT.into());
     }
-    let result = sync_inner(state, g, s, selected, edit, None, background).await;
+    // Drop the in-flight request on revocation. Only acknowledged state can
+    // advance the journal. Any uncertain write is reconciled on the next pull.
+    let result = tokio::select! {
+        biased;
+        _ = state.device_revoked.notified() => return Err(CHANGED.into()),
+        result = sync_inner(state, g, s, selected, edit, None, background) => result,
+    };
     expire_on_error(state, g, s, result)
 }
-async fn sync_inner(
+fn attach_report(
     state: &AppState,
     g: u64,
-    s: &mut Local,
-    selected: &BTreeMap<Uuid, String>,
-    edit: Option<IndexEdit>,
-    resolve: Option<&Resolve>,
-    background: bool,
+    s: &Local,
+    pull: &mut Value,
+    presence_only: bool,
 ) -> Result<()> {
-    let compact = matches!(&edit, Some(IndexEdit::Compact(_)));
-    let checkpoint = matches!(&edit, Some(IndexEdit::Checkpoint));
-    let mut pull = json!({"op":"sync","version":s.version,"sampleCursor":s.sample_count});
-    if s.cluster_layouts && s.parked.is_none() && !s.leave_requested {
-        let layout = unlocked(state, g, |vault| Ok(vault.book.cluster_layout.clone()))?;
-        pull["layout"] = layout::offer(s, layout.as_ref());
-    }
     if s.device_pass && s.parked.is_none() {
-        let ledger = state
-            .usage_cache
-            .lock()
-            .ok()
-            .and_then(|c| c.as_ref()?.ledger(g));
+        let ledger = if presence_only {
+            None
+        } else {
+            state
+                .usage_cache
+                .lock()
+                .ok()
+                .and_then(|c| c.as_ref()?.ledger(g))
+        };
         let last = s
             .devices
             .iter()
@@ -2441,6 +2496,26 @@ async fn sync_inner(
             )?);
         }
     }
+    Ok(())
+}
+
+async fn sync_inner(
+    state: &AppState,
+    g: u64,
+    s: &mut Local,
+    selected: &BTreeMap<Uuid, String>,
+    edit: Option<IndexEdit>,
+    resolve: Option<&Resolve>,
+    background: bool,
+) -> Result<()> {
+    let compact = matches!(&edit, Some(IndexEdit::Compact(_)));
+    let checkpoint = matches!(&edit, Some(IndexEdit::Checkpoint));
+    let mut pull = json!({"op":"sync","version":s.version,"sampleCursor":s.sample_count});
+    if s.cluster_layouts && s.parked.is_none() && !s.leave_requested {
+        let layout = unlocked(state, g, |vault| Ok(vault.book.cluster_layout.clone()))?;
+        pull["layout"] = layout::offer(s, layout.as_ref());
+    }
+    attach_report(state, g, s, &mut pull, false)?;
     let started = std::time::Instant::now();
     if s.monitor_leases {
         pull["monitor"] = monitor::offer(state, g, s)?;
@@ -2783,17 +2858,17 @@ async fn sync_inner(
     if dirty {
         describe_changes(&merged, &remote);
     }
-    let push_age = now().checked_sub(s.last_large_push).unwrap_or(u64::MAX);
+    let push_age = now().checked_sub(s.last_upload).unwrap_or(u64::MAX);
     if dirty
-        && res.delta_sync.is_none()
+        && !res.delta_sync.as_ref().is_some_and(|h| h.checkpoint)
         && background
         && ordinary
         && res.registry.is_some()
         && s.pending.is_empty()
         && s.publishing.is_empty()
         && confirmed.is_none()
-        && push_age < 180
-        && routine_samples(&merged, &remote, s.device, push_age < 90)?
+        && push_age < 300
+        && routine_samples(&merged, &remote, s.device, true)?
     {
         // Keep the committed baseline equal to the server. The source observations
         // and activity ledger remain local and are reconsidered on each pull.
@@ -2841,9 +2916,6 @@ async fn sync_inner(
             body["registry"] = json!(&index);
             0
         };
-        let large = body["payload"]
-            .as_str()
-            .is_some_and(|v| v.len() >= 128 * 1024);
         unlocked(state, g, |v| {
             check(v, s)?;
             if !selected.is_empty() {
@@ -2879,6 +2951,30 @@ async fn sync_inner(
                 }
                 unlocked(state, g, |v| check(v, s))?;
             }
+            let turn = if res.write_turns && head.is_some() {
+                let count = head.ok_or(BAD)?.count;
+                let start = std::time::Instant::now();
+                let grant: WriteTurn = exchange(
+                    &client,
+                    &s.server,
+                    &s.token,
+                    json!({"op":"prepareSync","version":res.version,"deltaCount":count}),
+                    None,
+                )
+                .await?;
+                let _ = ROUND
+                    .try_with(|r| r.borrow_mut().queue_ms += start.elapsed().as_millis() as u64);
+                if grant.book != s.book || grant.device != s.device || grant.version < res.version {
+                    return Err(BAD.into());
+                }
+                if grant.version != res.version || grant.delta_count != count {
+                    return Err(PREPARE_STALE.into());
+                }
+                unlocked(state, g, |v| check(v, s))?;
+                Some(grant.write_turn.ok_or(BAD)?)
+            } else {
+                None
+            };
             let _ = ROUND.try_with(|r| {
                 let mut stats = r.borrow_mut();
                 stats.uploads += 1;
@@ -2890,7 +2986,7 @@ async fn sync_inner(
                     stats.upload_bytes += body["payload"].as_str().map_or(0, str::len);
                 }
             });
-            request_with(&client, &s.server, &s.token, body).await
+            exchange::<Response>(&client, &s.server, &s.token, body, turn).await
         }
         .await;
         if pushed.is_err() {
@@ -2907,7 +3003,7 @@ async fn sync_inner(
         {
             return Err(BAD.into());
         }
-        s.last_large_push = if large { now() } else { 0 };
+        s.last_upload = now();
     }
     s.sample_count = res.delta_sync.as_ref().map_or(0, delta::Head::cursor);
     unlocked(state, g, |v| {
@@ -2987,6 +3083,9 @@ pub enum Action {
     },
     ChangeServer {
         server: String,
+    },
+    Heartbeat {
+        cursor: Option<(i64, i64)>,
     },
     Sync {
         #[serde(default)]
@@ -3076,6 +3175,10 @@ pub async fn device_action(
     action: Action,
     generation: u64,
 ) -> Result<Value> {
+    let automatic = matches!(
+        action,
+        Action::Sync { background: true } | Action::Heartbeat { .. }
+    );
     let voluntary = matches!(action, Action::Detach);
     let trace = (matches!(action, Action::Sync { .. }) && diagnostics_enabled())
         .then(std::time::Instant::now);
@@ -3108,7 +3211,7 @@ pub async fn device_action(
             Err(e) if e == INTERRUPTED => "interrupted",
             Err(e) if e == GATEWAY_FAILED => "gateway_unavailable",
             Err(e) if e == BAD => "validation",
-            Err(e) if e.contains("自动重试 3 次") => "revision_conflict",
+            Err(e) if e == CONFLICT_LIMIT => "revision_conflict",
             Err(_) => "other_error",
         };
         if let Ok(mut history) = HISTORY.lock() {
@@ -3120,6 +3223,7 @@ pub async fn device_action(
                 "uploads":stats.uploads,"encryptedBytes":stats.upload_bytes,"deltas":stats.deltas,"samples":stats.samples,
                 "changes":stats.changes,
                 "conflicts":stats.conflicts,"reconnects":stats.reconnects,"deferred":stats.deferred,
+                "conflictWaitMs":stats.conflict_wait_ms,"queueMs":stats.queue_ms,"rebases":stats.rebases,
                 "version":result.as_ref().ok().and_then(|r|r["version"].as_i64()),
                 "concurrentRefreshes":REFRESHES_DURING_SYNC.load(std::sync::atomic::Ordering::Relaxed),
             }));
@@ -3140,6 +3244,17 @@ pub async fn device_action(
         Ok(_) if voluntary => notify_disconnect(&app, LEFT),
         Err(reason) if ended(reason) => notify_disconnect(&app, reason),
         _ => {}
+    }
+    if let Err(reason) = &result {
+        if automatic
+            && (transport_error(reason)
+                || matches!(
+                    reason.as_str(),
+                    OFFLINE | BUSY | CONFLICT_LIMIT | LOCAL_EDIT | CHANGED
+                ))
+        {
+            return Ok(json!({"retry":reason}));
+        }
     }
     result
 }
@@ -3174,7 +3289,96 @@ fn enrollment(
     Ok((pending, file))
 }
 
+// Use dev.17's pull without publishing account data. The optional cursor is
+// private to the heartbeat loop and is never used to restore the account book.
+async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Result<Value> {
+    let read = || unlocked(state, g, |v| load(v, &state.path));
+    let Some(s) = read()? else {
+        return Ok(Value::Null);
+    };
+    if s.leaving || s.leave_requested {
+        return Ok(json!({"resume":true}));
+    }
+    let (version, samples) = cursor
+        .filter(|(v, n)| *v > s.version || (*v == s.version && *n > s.sample_count))
+        .unwrap_or((s.version, s.sample_count));
+    let mut pull = json!({"op":"sync","version":version,"sampleCursor":samples});
+    if state.devices.try_lock().is_ok() {
+        attach_report(state, g, &s, &mut pull, true)?;
+    }
+    let started = std::time::Instant::now();
+    if s.monitor_leases {
+        pull["monitor"] = monitor::offer(state, g, &s)?;
+    }
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        request(&s.server, &s.token, pull),
+    )
+    .await
+    .unwrap_or_else(|_| Err(PULL_TIMEOUT.into()));
+    let same = |current: &Local| {
+        current.device == s.device
+            && current.book == s.book
+            && current.server == s.server
+            && !current.leaving
+            && !current.leave_requested
+    };
+    let res = match response {
+        Ok(res) => res,
+        Err(reason) => {
+            if !matches!(reason.as_str(), SUSPENDED | REMOVED | EXPIRED)
+                && !s.end().is_some_and(|end| end <= now())
+            {
+                return Err(reason);
+            }
+            if !read()?.as_ref().is_some_and(same) {
+                return Ok(Value::Null);
+            }
+            state.device_revoked.notify_waiters();
+            let _guard = state.devices.lock().await;
+            let Some(mut latest) = read()?.filter(same) else {
+                return Ok(Value::Null);
+            };
+            return expire_on_error(state, g, &mut latest, Err(reason));
+        }
+    };
+    s.validate_identity(&res)?;
+    let Some(latest) = read()?.filter(same) else {
+        return Ok(Value::Null);
+    };
+    if latest.parked.is_some() {
+        return Ok(json!({"resume":true}));
+    }
+    if let Some(leases) = &res.leases {
+        monitor::accept(state, g, &latest, leases, started)?;
+    }
+    let cursor = (
+        res.version,
+        res.delta_sync.as_ref().map_or(0, delta::Head::cursor),
+    );
+    // Never replace membership data written by a concurrent sync or admin action.
+    if let Ok(_guard) = state.devices.try_lock() {
+        unlocked(state, g, |v| {
+            if let Some(mut current) = load(v, &state.path)?.filter(same) {
+                if current.parked.is_none()
+                    && current.version == s.version
+                    && current.last == s.last
+                    && digest(&current.devices)? == digest(&s.devices)?
+                {
+                    current.update_presence(&res);
+                    store(v, &state.path, &current)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(json!({"cursor":cursor}))
+}
+
 async fn process(state: &AppState, action: Action, generation: u64) -> Result<Value> {
+    if let Action::Heartbeat { cursor } = action {
+        return heartbeat(state, generation, cursor).await;
+    }
     let _guard = state.devices.lock().await;
     let current = unlocked(state, generation, |v| load(v, &state.path))?;
     let create = matches!(action, Action::Create { .. });
@@ -3266,7 +3470,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 version: 0,
                 expires: None,
                 last: 0,
-                last_large_push: 0,
+                last_upload: 0,
                 sample_count: 0,
                 base: Rows::new(),
                 private_collisions: HashSet::new(),
@@ -3881,6 +4085,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_renews_presence_without_consuming_revisions_or_waiting_for_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let mut s = test_local();
+        s.last = 123;
+        s.sample_count = 2;
+        s.claims = json!({"original":true});
+        let reply = json!({
+            "book":s.book,"device":s.device,"primary":true,"claims":{"new":true},
+            "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+            "version":4
+        });
+        let (url, worker) = retry_fixture(
+            vec![
+                (200, reply.clone()),
+                (200, reply),
+                (423, json!({"error":{"code":"suspended"}})),
+            ],
+            |_| {},
+        );
+        s.server = url;
+        let mut vault = Vault::new("qa-heartbeat").unwrap();
+        vault
+            .commit(&state.path, crate::model::Book::default())
+            .unwrap();
+        store(&vault, &state.path, &s).unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(vault);
+            inner.generation
+        };
+        let guard = state.devices.lock().await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            heartbeat(&state, g, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["cursor"], json!([4, 0]));
+        drop(guard);
+        heartbeat(&state, g, Some((4, 0))).await.unwrap();
+        let read = || {
+            unlocked(&state, g, |v| load(v, &state.path))
+                .unwrap()
+                .unwrap()
+        };
+        let after = read();
+        assert_eq!(after.devices[0].name, "QA");
+        assert_eq!((after.version, after.sample_count, after.last), (1, 2, 123));
+        assert_eq!(after.claims, s.claims);
+        assert_eq!(heartbeat(&state, g, None).await.unwrap_err(), SUSPENDED);
+        assert!(read().parked.is_some());
+        let requests = worker.join().unwrap();
+        assert_eq!(requests[0]["version"], 1);
+        assert_eq!(requests[1]["version"], 4);
+        assert!(requests
+            .iter()
+            .all(|r| r["payload"].is_null() && r["delta"].is_null() && r["registry"].is_null()));
+    }
+
+    #[tokio::test]
     async fn lost_ack_reloads_committed_snapshot_without_replaying_push() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path()).unwrap();
@@ -4161,7 +4427,7 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_sync_rebases_conflicts_and_limits_retries() {
-        for conflict_count in [1, 4, 0] {
+        for conflict_count in [1, 7, 0] {
             let dir = tempfile::tempdir().unwrap();
             let state = AppState::new(dir.path()).unwrap();
             let mut local = test_local();
@@ -4254,7 +4520,7 @@ mod tests {
                     assert_eq!(local.base[&a].info.notes, "local edit");
                     assert_eq!(local.base[&b].info.notes, "peer edit");
                 }
-                4 => assert!(result.unwrap_err().contains("自动重试 3 次")),
+                7 => assert_eq!(result.unwrap_err(), CONFLICT_LIMIT),
                 _ => assert!(result.unwrap_err().contains("团队账号编号重复")),
             }
             let persisted = unlocked(&state, generation, |v| load(v, &state.path))
@@ -4276,7 +4542,7 @@ mod tests {
                 match conflict_count {
                     0 => 2,
                     1 => 4,
-                    _ => 8,
+                    _ => conflict_count * 2,
                 }
             );
             assert_eq!(requests[1]["version"], 1);
@@ -4908,7 +5174,7 @@ mod tests {
             version: 1,
             expires: None,
             last: 0,
-            last_large_push: 0,
+            last_upload: 0,
             sample_count: 0,
             base: Rows::new(),
             private_collisions: HashSet::new(),

@@ -46,6 +46,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/device-books",
             post(crate::device_books::handle)
+                .layer::<_, Infallible>(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::device_books::turns::admit,
+                ))
                 .layer(axum::extract::DefaultBodyLimit::max(5 * 1024 * 1024)),
         )
         .layer(axum::middleware::from_fn(observe_response))

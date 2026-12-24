@@ -118,6 +118,7 @@ struct AppState {
     radar: radar::RadarStore,
     team: team::TeamSync,
     devices: tokio::sync::Mutex<()>,
+    device_revoked: tokio::sync::Notify,
     clipboard: Mutex<Clipboard>,
     _instance: File,
 }
@@ -191,6 +192,7 @@ impl AppState {
             radar: radar::RadarStore::new(directory.join("prodclub-radar.json")),
             team: team::TeamSync::new(directory),
             devices: tokio::sync::Mutex::new(()),
+            device_revoked: tokio::sync::Notify::new(),
             clipboard: Mutex::new(Clipboard::default()),
             _instance: file,
         })
