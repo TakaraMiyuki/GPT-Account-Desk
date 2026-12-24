@@ -41,14 +41,26 @@ fn package_launch_keeps_default_and_isolated_profiles_separate() {
     use std::ffi::OsStr;
     let alias = Path::new(r"C:\Fake Apps\chatgpt-desktop.exe");
     let image = Path::new(r"C:\Fake Package\app\ChatGPT.exe");
+    let roaming = PathBuf::from(r"D:\模拟 用户\AppData\Roaming");
+    let state_root = tempfile::tempdir().unwrap();
+    let state = AppState::new(state_root.path()).unwrap();
+    let id = Uuid::new_v4();
     for isolated in [false, true] {
-        let runtime = Runtime {
-            home: PathBuf::from(if isolated {
-                r"D:\mock 2\home"
-            } else {
-                r"D:\mock 1"
-            }),
-            data: isolated.then(|| PathBuf::from(r"D:\mock 2\window")),
+        let (runtime, dir) = if isolated {
+            let base = state_root
+                .path()
+                .join("desktop-local")
+                .join("instances")
+                .join(id.to_string());
+            let runtime = Runtime::isolated(&state, id);
+            assert_eq!(runtime.home, base.join("home"));
+            (runtime, base.join("window"))
+        } else {
+            let runtime = Runtime {
+                home: PathBuf::from(r"D:\custom home"),
+                profile: DesktopProfile::native_in(Some(roaming.clone())).unwrap(),
+            };
+            (runtime, roaming.join(r"Codex\web\Codex"))
         };
         let command = runtime.launch_command(alias, image).unwrap();
         let cmd = command.as_std();
@@ -61,17 +73,25 @@ fn package_launch_keeps_default_and_isolated_profiles_separate() {
         );
         assert_eq!(
             env[OsStr::new("CODEX_ELECTRON_USER_DATA_PATH")],
-            runtime.data.as_deref().map(Path::as_os_str)
+            Some(dir.as_os_str())
         );
         for key in ["OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "NODE_OPTIONS"] {
             assert_eq!(env[OsStr::new(key)], None);
         }
-        let args: Vec<_> = cmd.get_args().collect();
+        let flag = format!("--user-data-dir={}", dir.display());
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [OsStr::new(&flag)]);
         if isolated {
-            assert_eq!(args, [OsStr::new(r"--user-data-dir=D:\mock 2\window")]);
+            assert_eq!(json!(runtime.profile), json!({"isolated":dir}));
         } else {
-            assert!(args.is_empty());
+            assert_eq!(json!(runtime.profile), json!({"native":dir}));
         }
+    }
+}
+
+#[test]
+fn an_unknown_roaming_directory_must_not_fall_back_to_the_alias_profile() {
+    for path in [None, Some(PathBuf::new()), Some(PathBuf::from("relative"))] {
+        assert!(DesktopProfile::native_in(path).is_err());
     }
 }
 
@@ -99,7 +119,7 @@ impl Desktop for Mock {
         file_store(&self.home)?;
         Ok(Runtime {
             home: self.home.clone(),
-            data: None,
+            profile: DesktopProfile::native_in(Some(self.home.join("roaming")))?,
         })
     }
     async fn verify(
@@ -126,7 +146,7 @@ impl Desktop for Mock {
     ) -> Result<String, String> {
         let mut events = self.events.lock().unwrap();
         events.push(op.to_owned());
-        if runtime.data.is_some() {
+        if matches!(runtime.profile, DesktopProfile::Isolated(_)) {
             assert_ne!(runtime.home, self.home);
             assert_ne!(op, "stop");
             if op == "probe" || op == "inspect" {
@@ -134,6 +154,7 @@ impl Desktop for Mock {
             }
         }
         match op {
+            "probe" if self.mode == "ambiguous" => Err(desktop_switch::AMBIGUOUS_DESKTOP.into()),
             "probe" if self.mode == "busy" => Ok("active-task".into()),
             "probe" if self.mode == "rollback" && events.contains(&"stop".to_string()) => {
                 Ok("closed".into())
@@ -248,7 +269,14 @@ async fn switches_back_using_protected_cache() {
 #[tokio::test]
 async fn default_is_untouched_on_busy_failed_preflight_or_stale_confirmation() {
     for mode in [
-        "busy", "offline", "cancel", "locked", "stale", "keyring", "mismatch",
+        "busy",
+        "offline",
+        "cancel",
+        "locked",
+        "stale",
+        "keyring",
+        "mismatch",
+        "ambiguous",
     ] {
         let f = Fixture::new(mode);
         let r = f.request(1);

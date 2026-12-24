@@ -1,10 +1,11 @@
-# Run the task guard with synthetic controls only. Never load UI Automation or
+﻿# Run the task guard with synthetic controls only. Never load UI Automation or
 # run the script's entry point, which operates on the actual desktop window.
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path (Join-Path $PSScriptRoot '../src-tauri/src/desktop_switch.ps1')).Path
 $tokens = $null
 $parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$parseErrors)
+$text = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
 $definition = $ast.Find({ param($n)
     $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-NoVisibleTask'

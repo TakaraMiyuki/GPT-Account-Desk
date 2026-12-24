@@ -831,10 +831,17 @@ if (mode === 'fingerprint') {
     assert.equal(await chip.getAttribute('data-tone'),tone);
     assert.equal(await chip.getAttribute('aria-disabled'),String(i!==4));
   }
-  assert.equal(await calendar.innerText(),'8 天');
+  // Cards use content-visibility:auto. Their attributes can be available a
+  // frame before the subscription label participates in layout.
+  const assertDayLabel = async (chip, label) => {
+    await chip.scrollIntoViewIfNeeded();
+    await chip.getByText(label,{exact:true}).waitFor();
+    assert.equal(await chip.innerText(),label);
+  };
+  await assertDayLabel(calendar,'8 天');
   for (const [index, label] of ['7 天','2 天','1 天','-2 天'].entries()) {
     const chip=button('刷新订阅 GPT-00'+(index+1));
-    assert.equal(await chip.innerText(),label);
+    await assertDayLabel(chip,label);
     assert.match(await chip.getAttribute('title'),/预计到期/);
   }
   await calendar.scrollIntoViewIfNeeded();
@@ -847,11 +854,11 @@ if (mode === 'fingerprint') {
   assert.deepEqual(await page.evaluate(()=>window.subscriptionRequests.map(r=>r.id)),[saved.id]);
   await page.evaluate(()=>window.releaseSubscription());
   await page.locator('.quick-subscription[data-tone=expired][aria-label="刷新订阅 GPT-005"]').waitFor();
-  assert.equal(await calendar.innerText(),'-1 天');
+  await assertDayLabel(calendar,'-1 天');
   assert.match(await calendar.getAttribute('title'),/已逾期 1 天/);
   assert.deepEqual(await page.evaluate(()=>window.fingerprintRequests),[]);
   const peerCalendar=button('刷新订阅 GPT-004');
-  assert.equal(await peerCalendar.innerText(),'10 天');
+  await assertDayLabel(peerCalendar,'10 天');
   assert.equal(await peerCalendar.getAttribute('aria-disabled'),'true');
   assert.match(await peerCalendar.getAttribute('title'),/订阅到期.*团队同步自 工作电脑.*上次刷新/);
   console.log('PASS: subscription day boundaries, paired-device expiry and isolated desktop-only calendar refresh');
