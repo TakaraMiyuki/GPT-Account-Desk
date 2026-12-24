@@ -477,21 +477,28 @@ public class FloatingWindowCheck {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr window, System.Text.StringBuilder text, int limit);
     public static bool HasTopmost(uint appProcess) {
-        bool found = false;
+        // Input indicator overlays can be topmost and share the app's PID.
+        bool? topmost = null;
         EnumWindows((window, _) => {
             uint process;
             GetWindowThreadProcessId(window, out process);
-            found = process == appProcess && IsWindowVisible(window) && (GetWindowLong(window, -20) & 8) != 0;
-            return !found;
+            if (process != appProcess || !IsWindowVisible(window)) return true;
+            var title = new System.Text.StringBuilder(64);
+            GetWindowTextW(window, title, title.Capacity);
+            if (title.ToString() != "账号簿") return true;
+            topmost = (GetWindowLong(window, -20) & 8) != 0;
+            return false;
         }, IntPtr.Zero);
-        return found;
+        if (!topmost.HasValue) throw new InvalidOperationException("Account Desk main window not found.");
+        return topmost.Value;
     }
 }
 '@
 if ([FloatingWindowCheck]::HasTopmost(${appPid}) -ne $${expected}) { exit 1 }
 `;
-execFileSync('powershell.exe',['-NoProfile','-OutputFormat','Text','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')]);
+execFileSync('powershell.exe',['-NoProfile','-OutputFormat','Text','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')],{windowsHide:true});
 }
 
 if (mode === 'ranking') await page.clock.install();
@@ -1540,20 +1547,24 @@ if (mode === 'compact') {
   await checkGripCenter();
   await enter.click();
   await compactSize();
+  checkTopmost(true);
   await page.getByRole('button',{name:'返回完整工作台'}).focus();
   await page.keyboard.press('Escape');
   await button('还原窗口').click();
   await button('最大化窗口').waitFor();
   assert.deepEqual(await workspace(),bounds);
+  checkTopmost(false);
   await enter.click();
   await compactSize();
   await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('lock'));
   await page.reload();
   await panel.getByText('账号库已锁定',{exact:true}).waitFor();
   assert.equal(await panel.locator('progress').count(),0);
+  checkTopmost(true);
   await expand.click();
   await heading('解锁账号库').waitFor();
   assert.deepEqual(await workspace(),bounds);
+  checkTopmost(false);
   await checkGripCenter();
   console.log('PASS: native compact sizing and topmost, live quota refresh, account selection, normal/maximized restore, and locked vault');
   await browser.close();
