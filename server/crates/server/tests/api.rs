@@ -1477,6 +1477,116 @@ b"}),
 }
 
 #[tokio::test]
+async fn concurrent_writers_wait_before_upload_and_recheck_access() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |id: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(id.repeat(64))
+            .header("x-account-desk-delta", "1")
+            .json(&body)
+    };
+    let post = |id: &str, body| request(id, body).send();
+    let reserve = |version, count| json!({"op":"prepareSync","version":version,"deltaCount":count});
+    let push = |version| json!({"op":"sync","version":version,"deltaCount":0,"registry":{},"payload":"A".repeat(160)});
+    let ok = |r: Result<reqwest::Response, reqwest::Error>| async move {
+        r.unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let a = ok(post(
+        "1",
+        json!({"op":"create","name":"A","setup":"a".repeat(64)}),
+    )
+    .await)
+    .await;
+    assert_eq!(a["writeTurns"], true);
+    ok(post("1", push(0)).await).await;
+    ok(post("1",json!({"op":"pair","ticket":"b".repeat(64),"wrapped":"B".repeat(96),"end":account_desk_protocol::now_seconds()+3600})).await).await;
+    let b = ok(post("2", json!({"op":"join","name":"B","ticket":"b".repeat(64)})).await).await;
+    let first = ok(post("1", reserve(1, 0)).await).await;
+    let token = first["writeTurn"].as_str().unwrap();
+    let pending = tokio::spawn(post("2", reserve(1, 0)));
+    let legacy = tokio::spawn(post("2", json!({"op":"sync","layout":{},"version":1})));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!pending.is_finished() && !legacy.is_finished());
+    // A heartbeat remains available. A different device cannot spend the ticket.
+    let beat = tokio::time::timeout(
+        Duration::from_secs(2),
+        post("2", json!({"op":"sync","version":1})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok(beat).await["version"], 1);
+    assert_eq!(
+        request("2", push(1))
+            .header("x-account-desk-turn", token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        ok(request("1", push(1))
+            .header("x-account-desk-turn", token)
+            .send()
+            .await)
+        .await["version"],
+        2
+    );
+    assert_eq!(ok(legacy.await.unwrap()).await["version"], 2);
+    let stale = ok(pending.await.unwrap()).await;
+    assert_eq!(stale["version"], 2);
+    assert!(stale["writeTurn"].is_null());
+    assert_eq!(
+        request("1", push(2))
+            .header("x-account-desk-turn", token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let second = ok(post("1", reserve(2, 0)).await).await;
+    let waiting = tokio::spawn(post("2", reserve(2, 0)));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!waiting.is_finished());
+    ok(post(
+        "1",
+        json!({"op":"suspend","id":b["device"],"suspended":true}),
+    )
+    .await)
+    .await;
+    let invalid = request(
+        "1",
+        json!({"op":"sync","version":2,"payload":"bad","registry":{}}),
+    )
+    .header("x-account-desk-turn", second["writeTurn"].as_str().unwrap())
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .status(),
+        423
+    );
+    assert_eq!(
+        ok(post("1", json!({"op":"sync","version":2})).await).await["version"],
+        2
+    );
+}
+
+#[tokio::test]
 async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
     let s = spawn().await;
     let url = format!("http://{}/v1/device-books", s.addr);
@@ -1512,6 +1622,12 @@ async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
     let receipt = ok(a(patch(1, 0, true)).await).await;
     assert_eq!(receipt["version"], 1);
     assert_eq!(receipt["deltaSync"]["count"], 1);
+    // Observation patches advance only the count. A stale checkpoint
+    // must be refused before the client uploads its snapshot.
+    let stale = ok(a(json!({"op":"prepareSync","version":1,"deltaCount":0})).await).await;
+    assert_eq!(stale["version"], 1);
+    assert_eq!(stale["deltaCount"], 1);
+    assert_eq!(stale["writeTurn"], Value::Null);
     assert_eq!(a(snapshot(1, 0)).await.unwrap().status(), 409);
     let seen = ok(send("1", true, 1, pull(1)).await).await;
     assert_eq!(seen["deltaSync"]["entries"], json!([]));

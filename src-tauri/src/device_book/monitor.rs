@@ -17,6 +17,7 @@ pub(crate) struct Schedule {
     grants: BTreeMap<Uuid, (Uuid, Instant)>,
     paused: HashSet<Uuid>,
     path: Option<PathBuf>,
+    accepted: Option<Instant>,
 }
 
 impl Schedule {
@@ -140,6 +141,10 @@ pub(super) fn accept(
         return Err(LOCKED.into());
     }
     let schedule = &mut inner.monitor;
+    if schedule.device == Some(s.device) && schedule.accepted.is_some_and(|t| start < t) {
+        return Ok(());
+    }
+    schedule.accepted = Some(start);
     schedule.device = Some(s.device);
     schedule.path = Some(state.path.clone());
     schedule.grants = s

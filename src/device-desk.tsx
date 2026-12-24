@@ -1,5 +1,6 @@
 import {invoke} from '@tauri-apps/api/core';
-import {useEffect,useMemo,useRef,useState} from 'react';
+import {useEffect,useEffectEvent,useMemo,useRef,useState} from 'react';
+import {DeviceSyncSchedule} from './device-sync-schedule';
 import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox,Megaphone} from 'lucide-react';
 import {plans,formatDate,type SpaceEvent,type Account,type Machine,type DeviceState,type Unlocked} from './domain';
 import {Button,Modal} from './ui';
@@ -26,26 +27,36 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const [busy,setBusy]=useState(false);
   const [announcementId,setAnnouncementId]=useState<string>();
   const dismissed=useRef<string|undefined>(undefined);
+  const space=book?.devices;
+  const schedule=useMemo(()=>new DeviceSyncSchedule(),[generation,enabled,space?.device,space?.server]);
   const active=useRef(false);
   const epoch=useRef(generation);
   epoch.current=generation;
+  function offerAnnouncement(current?:DeviceState|null){
+    const id=current?.announcement?.id;
+    if(!current||current.suspended||!id||dismissed.current===id)return;
+    try { if(localStorage.getItem(announcementKey(current.device))===id)return; } catch {}
+    setAnnouncementId(id);
+  }
   async function run(action:Change,onError?:(message:string)=>void){
     if(active.current||generation===undefined)return;
     if(action.op!=='sync')setError('');
     active.current=true;
     setBusy(true);
+    const syncing=action.op==='sync';
+    if(syncing)schedule.start();
     try{
-      const reply=await invoke<Reply>('device_action',{generation,action});
+      const reply=await invoke<Reply|{retry:string}>('device_action',{generation,action});
       if(epoch.current!==generation)return;
+      if(reply && 'retry' in reply){
+        if(schedule.finish(Date.now(),true))setError(reply.retry+' 将自动重试。');
+        return;
+      }
+      if(syncing)schedule.finish(Date.now(),false);
       setError('');
       await refresh();
       if(epoch.current!==generation)return;
-      if(reply?.announcement && !reply.suspended){
-        const id=reply.announcement.id;
-        let seen=dismissed.current===id;
-        try { seen ||= localStorage.getItem(announcementKey(reply.device))===id; } catch {}
-        if(!seen)setAnnouncementId(id);
-      }
+      offerAnnouncement(reply);
       const previous=book?.devices;
       const linked=action.op==='resolve' && previous?.accounts[action.decision.account]?.candidate &&
         action.decision.manager!==previous.device;
@@ -54,6 +65,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       return reply;
     }catch(e){
       if(epoch.current===generation){
+        if(syncing)schedule.finish(Date.now(),true);
         if(onError)onError(String(e));
         else {setError(String(e));refresh();}
       }
@@ -62,24 +74,60 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       setBusy(false);
     }
   }
-  useEffect(()=>{setError('');setAnnouncementId(undefined);},[generation]);
+  // Observe only shared rows. Changing a private account never publishes it.
+  const signature=useMemo(()=>space?.enabled&&!space.suspended
+    ? book?.accounts.filter(a=>Object.hasOwn(space.accounts,a.id))
+        .map(a=>[a.id,a.editVersion,a.archivedAt].join('/')).sort().join('|') : undefined,
+    [book?.accounts,space]);
+  const previous=useRef({schedule,signature});
   useEffect(()=>{
+    const old=previous.current;
+    if(schedule===old.schedule && old.signature!==undefined && signature!==undefined && signature!==old.signature){
+      schedule.changed(Date.now());
+    }
+    previous.current={schedule,signature};
+  },[schedule,signature]);
+  const tick=useEffectEvent(()=>{
+    if(!active.current && navigator.onLine && schedule.due(Date.now()))void run({op:'sync',background:true});
+  });
+  const deadline=useEffectEvent(()=>space?.end);
+  const announce=useEffectEvent(()=>offerAnnouncement(space));
+  useEffect(()=>{
+    setError('');setAnnouncementId(undefined);
     if(!enabled)return;
-    const pull=()=>{if(navigator.onLine)void run({op:'sync',background:true});};
-    pull();
-    const timer=setInterval(pull,30000);
-    window.addEventListener('online',pull);
-    return ()=>{clearInterval(timer);window.removeEventListener('online',pull);};
-  },[generation,enabled]);
-  const deadline=book?.devices?.end;
-  useEffect(()=>{
-    if(!enabled||!deadline)return;
-    const tick=setInterval(()=>{
-      if(Date.now()>=deadline*1000&&!active.current){clearInterval(tick);void run({op:'sync'});}
+    let disposed=false,checking=false,checkedEnd=0;
+    let nextCheck=Date.now()+30_000;
+    let cursor:[number,number]|undefined;
+    async function heartbeat(){
+      checking=true;
+      nextCheck=Date.now()+28_000+Math.random()*4_000;
+      try{
+        const reply=await invoke<{cursor?:[number,number];resume?:boolean;retry?:string}|null>(
+          'device_action',{generation,action:{op:'heartbeat',cursor}});
+        if(disposed||!reply||reply.retry)return;
+        cursor=reply.cursor;
+        if(reply.resume){schedule.reconnect(Date.now());return;}
+        await refresh();
+        if(!disposed)announce();
+      }catch(e){
+        if(!disposed){setError(String(e));void refresh();}
+      }finally{checking=false;}
+    }
+    const online=()=>{schedule.reconnect(Date.now());nextCheck=Date.now()+30_000;};
+    tick();
+    const timer=setInterval(()=>{
+      const now=Date.now();
+      const end=deadline();
+      const expired=end && end!==checkedEnd && now>=end*1000;
+      if(!checking && (expired || (navigator.onLine && now>=nextCheck))){
+        if(expired)checkedEnd=end;
+        void heartbeat();
+      }
+      tick();
     },1000);
-    return ()=>clearInterval(tick);
-  },[generation,enabled,deadline]);
-  const space=book?.devices;
+    window.addEventListener('online',online);
+    return ()=>{disposed=true;clearInterval(timer);window.removeEventListener('online',online);};
+  },[generation,enabled,schedule]);
   const announcement=space?.enabled && !space.suspended ? space.announcement : null;
   function closeAnnouncement(){
     if(announcement && space){
@@ -901,7 +949,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
             </Button>
           </div>
           <div className="k-line"><span>最近同步</span><b>{formatDate(space.last,true)} · v{space.version}</b></div>
-          <p>解锁后每 30 秒同步一次。并发编辑时，冲突副本保存在本机。</p>
+          <p>解锁后每 3～5 分钟同步，编辑共享账号后约 30 秒同步。网络异常会自动重试，冲突副本保存在本机。</p>
           {(!space.primary||space.devices.filter(item=>item.primary).length>1)&&<>{confirm?<><p>断开后返回个人空间，仅保留本机账号。团队设备库仍保留原记录。{space.primary?'主设备需要联网确认。':'离线断开后，主设备仍需移除旧设备。'}</p>
             <div className="wb-actions"><Button onClick={()=>ask(false)}>取消</Button>
               <Button kind="danger" disabled={busy} onClick={()=>void run({op:'detach'})}>确认断开</Button></div></>:

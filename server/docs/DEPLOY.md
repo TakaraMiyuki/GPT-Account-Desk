@@ -4,7 +4,9 @@ Run build and installation commands from `server/`. The systemd example uses `/e
 
 ## Upgrade and local administration
 
-Version 0.3.0-dev.17 keeps protocol 2 and adds encrypted patches in schema 20. Back up the matching executable, configuration and database before upgrading. Preserve the two X-Account-Desk headers through reverse proxies. Verify /readyz reports dev.17 and database version 20. Run tools/team-pair-smoke.mjs with QA_DELTA_ONLY=1 against a local test build, then upgrade paired clients. Check for small encrypted uploads, successful incremental pulls and a checkpoint when pairing after a withdrawal. Devices that have not advertised delta support keep their space in compatibility mode.
+Version 0.3.0-dev.18 keeps protocol 2 and schema 20 from dev.17. Back up the matching executable, configuration and database before upgrading. Verify /readyz reports dev.18 and database version 20. Run tools/team-pair-smoke.mjs with QA_DELTA_ONLY=1 against a local test build, then upgrade paired clients. Check that concurrent edits converge with two patches and that pairing after a withdrawal produces a checkpoint. Devices that have not advertised delta support keep their space in compatibility mode.
+
+Use a single server process for the in-memory write queues. Stream request bodies to the upstream immediately and forward all four X-Account-Desk headers (Delta, Samples, Turns and Turn). Avoid logging the ticket. Buffering uploads for more than 25 seconds can cause ticket expiry. Restarting clears outstanding reservations. Clients recover by pulling again and preparing a fresh upload.
 
 Include book_deltas in every backup. The payload column alone may be older than the advertised version. To roll back, stop writes, preserve the complete upgraded database and restore the matching pre-upgrade database and executable. Restoring the earlier copy alone loses later writes. Reconcile those writes with a compatible client before switching back.
 

@@ -31,7 +31,10 @@ const origin = 'http://' + address;
 const lostReplies=process.env.QA_LOST_REPLIES==='1';
 const legacyClaims=process.env.QA_LEGACY_CLAIMS==='1';
 const deltaOnly=process.env.QA_DELTA_ONLY==='1';
+const stabilityOnly=process.env.QA_STABILITY_ONLY==='1';
+let unavailable=false,failedPulls=0,holdNext=false,release;
 const transfers=[];
+let pausePrepare=false,resumePrepare,staleTurns=0,conflictReplies=0;
 let url=origin,drop='';
 const fixture=createTestServer(async(req,res)=>{
   try{
@@ -40,14 +43,29 @@ const fixture=createTestServer(async(req,res)=>{
     for await(const chunk of req)parts.push(chunk);
     const body=Buffer.concat(parts);
     const {op,payload,delta}=JSON.parse(body);
+    if(holdNext && op==='sync'){
+      holdNext=false;
+      await new Promise(done=>{release=done;});
+      return res.writeHead(503).end();
+    }
+    if(unavailable && op==='sync'){
+      failedPulls++;
+      return res.writeHead(503).end();
+    }
+    if(pausePrepare&&op==='prepareSync'){
+      pausePrepare=false;
+      await new Promise(done=>{resumePrepare=done;});
+    }
     const extra={};
-    for(const key of ['x-account-desk-delta','x-account-desk-samples']){
+    for(const key of ['x-account-desk-delta','x-account-desk-samples','x-account-desk-turns','x-account-desk-turn']){
       if(req.headers[key])extra[key]=req.headers[key];
     }
     const result=await fetch(origin+'/v1/device-books',{method:'POST',body,
       headers:{...extra,'content-type':'application/json',authorization:req.headers.authorization},redirect:'error'});
     let answer=Buffer.from(await result.arrayBuffer());
-    if(deltaOnly&&result.ok&&op==='sync'){
+    if(result.status===409)conflictReplies++;
+    if(op==='prepareSync'&&result.ok&&!JSON.parse(answer).writeTurn)staleTurns++;
+    if((deltaOnly||stabilityOnly)&&result.ok&&op==='sync'){
       const reply=JSON.parse(answer);
       transfers.push({snapshot:payload?.length,delta:delta?.length,download:reply.payload?.length,
         received:reply.deltaSync?.entries?.length,version:reply.version});
@@ -185,7 +203,7 @@ exercise: try{
   await writeFile(config,'bind = "'+address+'"\ndatabase = '+JSON.stringify(join(dir,'pair.sqlite'))+
     '\ntoken_pepper = "'+randomBytes(32).toString('hex')+'"\ndevice_setup_hash = "'+hash+'"\n');
   await serve();
-  if(lostReplies||legacyClaims||deltaOnly){
+  if(lostReplies||legacyClaims||deltaOnly||stabilityOnly){
     fixture.listen(0,'127.0.0.1');
     await once(fixture,'listening');
     url='http://127.0.0.1:'+fixture.address().port;
@@ -270,12 +288,110 @@ exercise: try{
   const before=await snap(b);
   assert.equal(before.accounts.length,second.accounts.length+2);
   assert.equal(Object.keys(before.devices.accounts).length,2);
+  if(stabilityOnly){
+    const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
+    const row=async p=>(await snap(p)).accounts.find(r=>r.id===id);
+    await nav(a,'账号枢纽');
+    await a.locator('tr[data-row="'+id+'"] .detail-col button').click();
+    async function edit(note){
+      await click(a,'编辑账号');
+      const modal=a.getByRole('dialog',{name:'编辑账号'});
+      await modal.getByLabel('备注',{exact:true}).fill(note);
+      await click(modal,'保存账号');
+      await modal.waitFor({state:'hidden'});
+      assert.equal((await row(a)).notes,note);
+    }
+    await edit('first draft');
+    await edit('coalesced draft');
+    transfers.length=0;
+    await sleep(20000);
+    assert(!transfers.some(t=>t.delta||t.snapshot),'no early upload');
+    await until(()=>transfers.some(t=>t.delta||t.snapshot),'automatic shared edit upload');
+    await command(b,'sync');
+    assert.equal((await row(b)).notes,'coalesced draft');
+    assert.equal(transfers.filter(t=>t.delta||t.snapshot).length,1);
+    console.log('PASS: two edits sent as one automatic upload after the quiet period');
+    unavailable=true;
+    await edit('saved offline');
+    await a.evaluate(()=>window.dispatchEvent(new Event('online')));
+    await until(()=>failedPulls>=2,'interrupted background pull and retry');
+    await sleep(1000);
+    assert.equal(await a.locator('.device-alert').count(),0);
+    assert.equal((await row(a)).notes,'saved offline');
+    await stop(aProcess);
+    const reopened=await start('A',true);
+    assert.equal((await row(reopened)).notes,'saved offline');
+    await until(()=>failedPulls>=4,'restart while service is offline');
+    await sleep(1000);
+    unavailable=false;
+    await reopened.evaluate(()=>window.dispatchEvent(new Event('online')));
+    await until(async()=>{await command(b,'sync');return (await row(b)).notes==='saved offline';},'reconnect reconciles offline edits');
+    console.log('PASS: local edit survives outage, restart, and reconnect');
+    const end=Math.floor(Date.now()/1000)+600;
+    await command(reopened,'access',{id:before.devices.device,primary:false,end});
+    await command(b,'heartbeat');
+    assert.equal((await snap(b)).devices.end,end);
+    await command(reopened,'suspend',{id:before.devices.device,suspended:true});
+    // Simulate an unresponsive data request while the independent heartbeat
+    // discovers the suspension. It must not wait out the 180-second timeout.
+    holdNext=true;
+    const slow=command(b,'sync').then(()=>false,()=>true);
+    await until(()=>release,'stalled pull');
+    const timeout=setTimeout(()=>release(),10000);
+    const started=Date.now();
+    try{
+      await assert.rejects(()=>command(b,'heartbeat'),/冻结/);
+      assert(await slow);
+      assert(Date.now()-started<10000,'suspension interrupts stalled sync');
+    }finally{clearTimeout(timeout);release();}
+    assert((await snap(b)).devices.suspended);
+    await command(reopened,'suspend',{id:before.devices.device,suspended:false});
+    assert((await command(b,'heartbeat')).resume);
+    await command(b,'sync');
+    assert.equal((await row(b)).notes,'saved offline');
+    console.log('PASS: heartbeat freezes team access and detects restoration');
+    break exercise;
+  }
   if(deltaOnly){
     const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
     const initial=Math.max(...transfers.map(t=>t.snapshot??0));
     assert(initial>40,'non-empty baseline snapshot');
+    const other=original.accounts.find(r=>r.email==='haven@example.com').id;
+    await nav(a,'账号枢纽');
+    await a.locator('tr[data-row="'+id+'"] .detail-col button').click();
+    await click(a,'编辑账号');
+    const modal=a.getByRole('dialog',{name:'编辑账号'});
+    await modal.getByLabel('备注',{exact:true}).fill('concurrent edit A');
+    await click(modal,'保存账号');
+    await modal.waitFor({state:'hidden'});
     transfers.length=0;
+    pausePrepare=true;
+    const pending=command(a,'sync');
+    await until(()=>!!resumePrepare,'first client preparing its write');
+    try{
+      await command(b,'renumber',{account:other,number:'GPT-917'});
+    }finally{resumePrepare();}
+    await pending;
+    await command(b,'sync');
+    const merged=await Promise.all([snap(a),snap(b)]);
+    for(const state of merged){
+      assert.equal(state.accounts.find(r=>r.id===id).notes,'concurrent edit A');
+      assert.equal(state.accounts.find(r=>r.id===other).number,'GPT-917');
+    }
+    assert.equal(merged[0].devices.version,merged[1].devices.version);
+    assert.equal(staleTurns,1);
+    assert.equal(conflictReplies,0);
+    assert.equal(transfers.filter(t=>t.delta).length,2);
+    assert(!transfers.some(t=>t.snapshot||t.download));
+    console.log('PASS: concurrent edits converged with two deltas, one preflight rebase and no 409');
+    transfers.length=0;
+    const beforeEdit=await snap(b);
     await command(a,'renumber',{account:id,number:'GPT-918'});
+    const pulse=await command(b,'heartbeat');
+    const afterPulse=await snap(b);
+    assert(pulse.cursor[0]>beforeEdit.devices.version);
+    assert.equal(afterPulse.devices.version,beforeEdit.devices.version);
+    assert.equal(afterPulse.accounts.find(r=>r.id===id).number,beforeEdit.accounts.find(r=>r.id===id).number);
     await command(b,'sync');
     assert.equal((await snap(b)).accounts.find(r=>r.id===id).number,'GPT-918');
     const edit=transfers.find(t=>t.delta);
@@ -314,8 +430,8 @@ exercise: try{
       await writeFile(join(folder,first+'.dpapi'),'mock-indicator-only');
     }
     const account=async p=>(await snap(p)).accounts.find(r=>r.id===first);
-    await Promise.all([command(a,'sync'),command(b,'sync')]);
-    await Promise.all([command(a,'sync'),command(b,'sync')]);
+    await Promise.all([command(a,'heartbeat'),command(b,'heartbeat')]);
+    await Promise.all([command(a,'heartbeat'),command(b,'heartbeat')]);
     const current=await Promise.all([account(a),account(b)]);
     assert.equal(current.filter(r=>r.monitor.mine).length,1);
     assert.equal(current[0].monitor.device,current[1].monitor.device);
@@ -329,8 +445,8 @@ exercise: try{
     }
     console.log('PASS: simultaneous offers from two clients, single grant, peer blocks quota and subscription dispatch');
     await invoke(owner,'save_settings',{settings:{...(await snap(owner)).settings,desktopMonitor:false}});
-    await command(owner,'sync');
-    await command(peer,'sync');
+    await command(owner,'heartbeat');
+    await command(peer,'heartbeat');
     assert.equal((await account(peer)).monitor.mine,true);
     assert.equal((await account(owner)).monitor.mine,false);
     console.log('PASS: disabling monitoring transfers the grant to the other client');
@@ -342,11 +458,11 @@ exercise: try{
     await section.screenshot({path:join(dir,'monitor-settings.png'),animations:'disabled'});
     console.log('PASS: monitoring preferences enabled on a paired client');
     await invoke(owner,'save_settings',{settings:{...(await snap(owner)).settings,desktopMonitor:true}});
-    await command(owner,'sync');
+    await command(owner,'heartbeat');
     assert.equal((await account(owner)).monitor.mine,false);
     await invoke(peer,'lock');
     await until(async()=>{
-      await command(owner,'sync');
+      await command(owner,'heartbeat');
       return (await account(owner)).monitor.mine;
     },'release on lock');
     console.log('PASS: locking a client releases the grant before lease expiry');
@@ -701,7 +817,7 @@ exercise: try{
   await pull(a);
   assert.equal((await snap(a)).devices.accounts[first].canManage,true);
   await command(a,'suspend',{id:bv.devices.device,suspended:true});
-  await assert.rejects(()=>command(b,'sync'),/冻结/);
+  await assert.rejects(()=>command(b,'heartbeat'),/冻结/);
   const frozen=await snap(b);
   assert(frozen.devices.suspended);
   assert.deepEqual(frozen.devices.accounts,{});

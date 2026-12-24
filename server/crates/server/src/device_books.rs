@@ -1,5 +1,6 @@
 mod deltas;
 mod monitors;
+pub(crate) mod turns;
 use crate::{auth::hash_token, error::ApiError, state::AppState};
 use account_desk_protocol::now_seconds;
 use axum::{extract::State, http::HeaderMap, Json};
@@ -124,6 +125,11 @@ pub enum Request {
     PublishAnnouncement {
         ciphertext: String,
     },
+    PrepareSync {
+        version: i64,
+        #[serde(rename = "deltaCount")]
+        delta_count: i64,
+    },
     Sync {
         version: i64,
         payload: Option<String>,
@@ -177,18 +183,52 @@ fn device_color(color: Option<String>) -> Result<Option<String>, ApiError> {
     }
 }
 
-pub async fn handle(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(action): Json<Request>,
-) -> Result<Json<Value>, ApiError> {
+fn auth_digest(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
     let key = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .filter(|s| proof(s))
         .ok_or_else(ApiError::unauthorized)?;
-    let digest = hash_token(&state.pepper, &format!("personal-v1:{key}"));
+    Ok(hash_token(&state.pepper, &format!("personal-v1:{key}")))
+}
+
+pub async fn handle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    admitted: Option<axum::Extension<turns::Admitted>>,
+    Json(action): Json<Request>,
+) -> Result<Json<Value>, ApiError> {
+    let digest = auth_digest(&state, &headers)?;
+    let prepare = matches!(&action, Request::PrepareSync { .. });
+    if prepare && admitted.is_some() {
+        return Err(ApiError::bad_request("重复申请上传。"));
+    }
+    let write = prepare
+        || matches!(
+            &action,
+            Request::Sync {
+                payload: Some(_),
+                ..
+            } | Request::Sync { delta: Some(_), .. }
+        );
+    let mut queued = None;
+    // A legacy client's full sync pull includes a layout offer. Hold that
+    // pull behind a slow writer so it starts from the committed revision.
+    // Heartbeats and control operations never wait on the write queue.
+    let legacy_pull = !headers.contains_key("x-account-desk-turns")
+        && matches!(
+            &action,
+            Request::Sync {
+                layout: Some(_),
+                ..
+            }
+        );
+    if admitted.is_none() && (write || legacy_pull) {
+        if let Some(book) = turns::book_for(&state, &digest).await? {
+            queued = Some((book.clone(), state.writes.acquire(&book).await?));
+        }
+    }
     let now = now_seconds();
     let mut tx = crate::db::begin_immediate(&state.pool).await?;
     let current: Option<(String, String, bool)> =
@@ -334,6 +374,36 @@ pub async fn handle(
             .await?;
     }
     let mut head = deltas::Head::load(&mut tx, &book, now).await?;
+    if admitted
+        .as_ref()
+        .is_some_and(|axum::Extension(turns::Admitted(id))| id != &book)
+        || queued.as_ref().is_some_and(|(id, _)| *id != book)
+    {
+        return Err(ApiError::forbidden());
+    }
+    if let Request::PrepareSync {
+        version,
+        delta_count,
+    } = &action
+    {
+        if !capable {
+            return Err(ApiError::bad_request("请先协商增量同步。"));
+        }
+        if !state.rate_limit.allow(&device) {
+            return Err(ApiError::rate_limited());
+        }
+        if *version != head.version || *delta_count != head.count {
+            return Ok(Json(
+                json!({"book":book,"device":device,"version":head.version,"deltaCount":head.count,"writeTurn":null}),
+            ));
+        }
+        let (_, ticket) = queued.ok_or_else(deltas::conflict)?;
+        tx.commit().await?;
+        let turn = state.writes.reserve(digest, ticket)?;
+        return Ok(Json(
+            json!({"book":book,"device":device,"version":version,"deltaCount":delta_count,"writeTurn":turn}),
+        ));
+    }
     if !capable && head.has_rows() && matches!(action, Request::Sync { .. }) {
         // A downgrade or newly paired old client needs a compatible checkpoint.
         // Never give it a stale snapshot tagged with the latest version.
@@ -872,6 +942,6 @@ pub async fn handle(
     tx.commit().await?;
     Ok(Json(
         json!({"protocol":2,"clusterLayouts":true,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":true,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
-        "deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
+        "writeTurns":capable,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }
