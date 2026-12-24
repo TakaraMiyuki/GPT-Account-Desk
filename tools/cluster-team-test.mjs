@@ -67,7 +67,7 @@ function setup(mountScene, clusterModel, root) {
   const model = () => clusterModel({ accounts, space, now: 1790000000, jobs: {} });
   window.commands = [];
   let scene;
-  window.mount = (guest) => {
+  window.mount = (guest, blockWorker = false) => {
     scene?.dispose();
     space.primary = !guest;
     space.end = guest ? 9999999999 : null;
@@ -80,6 +80,7 @@ function setup(mountScene, clusterModel, root) {
       scene.update(data);
     };
     scene = mountScene(root, data, null, {
+      textureWorker: blockWorker ? () => { throw new Error('worker unavailable'); } : undefined,
       dispatch: (...args) => commands.push(args),
       save: (layout) => {
         window.savedLayout = layout;
@@ -106,7 +107,8 @@ ${setup.toString()}; setup(mountScene,clusterModel,root)`,
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
 try {
   const page = await browser.newPage({ viewport: { width: 1550, height: 940 } });
-  page.on('pageerror', console.error);
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(String(error)));
   await page.route('https://example.test/', (route) =>
     route.fulfill({ contentType: 'text/html', body: '<html></html>' }),
   );
@@ -184,6 +186,42 @@ try {
   await drag();
   assert.equal(await page.locator('dialog[open]').count(), 0);
   assert.equal(await page.evaluate(() => commands.length), 1);
+  // Exercise the real idle fallback on an engine where the worker fails to start.
+  await page.evaluate(() => mount(false, true));
+  await page.waitForFunction(() => {
+    const canvases = document.querySelector('main').shadowRoot.querySelectorAll('.orb canvas');
+    return canvases.length === 48 && [...canvases].every((c) => c.width === 180 && c.height === 180);
+  }, null, { timeout: 15000 });
+  // Once settled, the scene should schedule frames only in response to changes.
+  const probe = await page.evaluate(async () => {
+    const root = document.querySelector('main').shadowRoot;
+    const world = root.getElementById('world');
+    const board = root.getElementById('board');
+    const original = window.requestAnimationFrame;
+    let frames = 0;
+    window.requestAnimationFrame = (callback) => {
+      frames++;
+      return original.call(window, callback);
+    };
+    try {
+      const wait = () => new Promise((resolve) => setTimeout(resolve, 180));
+      await wait();
+      const idle = frames;
+      const before = world.style.transform;
+      board.dispatchEvent(new WheelEvent('wheel', { deltaY: -90, clientX: 700, clientY: 360, cancelable: true }));
+      const zoomed = before !== world.style.transform;
+      await wait();
+      const active = frames;
+      await wait();
+      return { idle, zoomed, active, settled: frames - active };
+    } finally {
+      window.requestAnimationFrame = original;
+    }
+  });
+  assert.equal(probe.idle, 0);
+  assert(probe.zoomed && probe.active > 0);
+  assert.equal(probe.settled, 0);
+  assert.deepEqual(errors, []);
   console.log('Team scene passed: 48 mock accounts, 3 devices, confirmed K8 transfer, K6 enforced.');
 } finally {
   await browser.close();

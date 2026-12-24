@@ -1,5 +1,5 @@
 import { outline } from './outline';
-import { clamp, PI, tone, colors, remaining, sizeOf, marble, ring, turn } from './material';
+import { clamp, PI, tone, tintOf, remaining, sizeOf, marble, prepareTextures, ring, turn } from './material';
 import shell from './shell.html?raw';
 import styles from './canvas.css?inline';
 
@@ -33,6 +33,7 @@ export function mountScene(root, initial, saved, actions) {
     gesture = null;
   const rowNode = (row, i) => ({ ...row, n: i + 1, angle: 0, x: 0, y: 0, queue: '', folder: '' });
   let accounts = initial.rows.map(rowNode);
+  let cancelTextures;
   const I = (n) => '<svg class="ic" aria-hidden="true"><use href="#i' + n + '"/></svg>';
   const esc = (t) =>
     String(t)
@@ -464,7 +465,10 @@ export function mountScene(root, initial, saved, actions) {
         const px = width / 2 + u * span,
           py = top + (v + 0.5) * depth;
         let score = 1.6 - (u * u + v * v) * 1.2;
-        for (const b of z.own) score = Math.min(score, ((px - b.hx) / 155) ** 2 + ((py - b.hy) / 196) ** 2);
+        for (const b of z.own) {
+          if (score <= best) break;
+          score = Math.min(score, ((px - b.hx) / 155) ** 2 + ((py - b.hy) / 196) ** 2);
+        }
         if (score > best) {
           best = score;
           x = px;
@@ -544,6 +548,7 @@ export function mountScene(root, initial, saved, actions) {
     );
   }
   function drawZones() {
+    miniView = null;
     $('zones').innerHTML = zones
       .map((z) => {
         const count = z.list.filter((a) => !a.queue).length;
@@ -671,9 +676,12 @@ export function mountScene(root, initial, saved, actions) {
     el.dataset.state = a.frozen ? 'ice' : spent(a) ? 'empty' : 'ready';
     el.style.setProperty('--color', ink);
     el.style.setProperty('--fill', fill);
-    if (a.paintTone !== ink) {
+    const tint = tintOf(a);
+    if (a.paintTone !== ink || a.paintTint !== tint) {
+      a.preview = !a.paintTone && accounts.length >= 16 && !!actions.textureWorker;
       a.paintTone = ink;
-      marble(el.querySelector('canvas'), a, a.angle);
+      a.paintTint = tint;
+      marble(el.querySelector('canvas'), a, a.angle, 0, 0, a.preview ? 56 : 180);
     }
     el.className =
       'orb' +
@@ -711,9 +719,7 @@ export function mountScene(root, initial, saved, actions) {
       '<small></small></span></button><button class="pull" aria-label="拖动 ' +
       a.n +
       '"><span></span></button><div class="values"></div><span class="flag"></span>';
-    $('orbs').append(el);
-    decorate(a);
-    turn(a, 0);
+    return el;
   }
 
   let motion = null,
@@ -768,6 +774,7 @@ export function mountScene(root, initial, saved, actions) {
     }
   }
   function redraw() {
+    miniView = null;
     for (let i = zones.length - 1; i >= 0; i--) {
       const z = zones[i];
       positionZone(z);
@@ -807,6 +814,7 @@ export function mountScene(root, initial, saved, actions) {
     recovery = null;
   }
   function transition(from, ms = 395) {
+    wake();
     const to = capture();
     for (const z of zones) z.sig = null;
     // The topmost sample can jump across a wide contour when two peaks
@@ -873,6 +881,7 @@ export function mountScene(root, initial, saved, actions) {
     }
   }
   function rebuild(reset = false, from = null, layoutState = null) {
+    wake();
     const before = from || (zones.length ? capture() : null);
     recovery = null;
     motion = null;
@@ -883,12 +892,17 @@ export function mountScene(root, initial, saved, actions) {
     connectScene();
     tree();
     undoState();
+    const added = document.createDocumentFragment();
     for (const a of accounts) {
-      if (!a.el) make(a);
+      if (!a.el) added.append(make(a));
       a.x = a.hx;
       a.y = a.hy;
       a.renderSize = null;
       decorate(a);
+    }
+    if (added.childElementCount) {
+      $('orbs').append(added);
+      cancelTextures = prepareTextures(accounts, actions.textureWorker);
     }
     loadPositions(layoutState);
     if (reset) fit();
@@ -915,14 +929,16 @@ export function mountScene(root, initial, saved, actions) {
     return { k: s, tx: r.x - (z.x + z.w / 2) * s, ty: r.y - (z.y + z.h / 2) * s };
   }
   function camera() {
+    miniMap(true);
     $('world').style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + k + ')';
     const gap = clamp(23 * k, 13, 50);
     $('dots').style.backgroundSize = gap + 'px ' + gap + 'px';
     $('dots').style.backgroundPosition = tx + 'px ' + ty + 'px';
-    $('scale').textContent = Math.round((k / fitScale) * 100) + '%';
-    miniMap();
+    const label = Math.round((k / fitScale) * 100) + '%';
+    if ($('scale').textContent !== label) $('scale').textContent = label;
   }
   function fly(v, now = false, duration = 305) {
+    wake();
     if (now) {
       view = null;
       ({ tx, ty, k } = v);
@@ -948,42 +964,59 @@ export function mountScene(root, initial, saved, actions) {
       s = clamp(src.k * f, 0.38 * fitScale, Math.max(3.5, fitScale * 4.5));
     fly({ tx: x - ((x - src.tx) * s) / src.k, ty: y - ((y - src.ty) * s) / src.k, k: s }, instant);
   }
-  function miniMap() {
-    if (!map.clientWidth) return;
-    const w = map.clientWidth,
-      h = map.clientHeight;
-    map.width = w * 2;
-    map.height = h * 2;
-    const b = sceneRect(),
-      s = Math.min((w - 12) / b.w, (h - 10) / b.h),
-      x = (w - b.w * s) / 2 - b.x * s,
-      y = (h - b.h * s) / 2 - b.y * s;
-    miniView = { s, x, y };
+  const miniBase = document.createElement('canvas');
+  function miniMap(cameraOnly = false) {
+    const w = map.clientWidth, h = map.clientHeight;
+    if (!w || !h) return;
+    const r = room();
+    if (miniBase.width !== w * 2 || miniBase.height !== h * 2 || map.width !== w * 2 || map.height !== h * 2) {
+      map.width = miniBase.width = w * 2;
+      map.height = miniBase.height = h * 2;
+      miniView = null;
+    }
+    // Pan and zoom only move the viewport rectangle. Reuse the geometry
+    // layer until layout, palette, drag state or canvas dimensions change.
+    if (!cameraOnly || !miniView || motion || recovery || gesture?.type === 'drag' || gesture?.type === 'group') {
+      const b = sceneRect(),
+        s = Math.min((w - 12) / b.w, (h - 10) / b.h),
+        x = (w - b.w * s) / 2 - b.x * s,
+        y = (h - b.h * s) / 2 - b.y * s;
+      miniView = { s, x, y };
+      const base = miniBase.getContext('2d');
+      base.resetTransform();
+      base.clearRect(0, 0, miniBase.width, miniBase.height);
+      base.setTransform(2 * s, 0, 0, 2 * s, x * 2, y * 2);
+      for (const z of zones) {
+        base.save();
+        base.translate(z.x, z.y);
+        base.fillStyle = z.c + '26';
+        base.fill(z.path);
+        base.restore();
+      }
+      base.globalAlpha = 0.7;
+      for (const a of accounts) {
+        if (a.queue) continue;
+        base.beginPath();
+        base.fillStyle = tone(a)[0];
+        base.arc(a.x, a.y, 29, 0, 2 * PI);
+        base.fill();
+      }
+      base.globalAlpha = 1;
+    }
+    const {s, x, y} = miniView;
+    mini.resetTransform();
+    mini.clearRect(0, 0, map.width, map.height);
+    mini.drawImage(miniBase, 0, 0);
     mini.setTransform(2 * s, 0, 0, 2 * s, x * 2, y * 2);
-    for (const z of zones) {
-      mini.save();
-      mini.translate(z.x, z.y);
-      mini.fillStyle = z.c + '26';
-      mini.fill(z.path);
-      mini.restore();
-    }
-    for (const a of accounts) {
-      if (a.queue) continue;
-      mini.beginPath();
-      mini.fillStyle = 'rgb(' + colors(a).slice(0, 3) + ')';
-      mini.globalAlpha = 0.7;
-      mini.arc(a.x, a.y, 29, 0, 2 * PI);
-      mini.fill();
-    }
-    mini.globalAlpha = 1;
     mini.strokeStyle = '#6276df';
     mini.lineWidth = 1.2 / s;
-    const r = room();
     mini.beginPath();
     mini.roundRect((r.x - r.w / 2 - tx) / k, (r.y - r.h / 2 - ty) / k, r.w / k, r.h / k, 5 / s);
     mini.stroke();
   }
   function jump(e) {
+    if (!miniView) miniMap();
+    if (!miniView) return;
     const { x, y, s } = miniView,
       r = map.getBoundingClientRect();
     fly(
@@ -1023,6 +1056,7 @@ export function mountScene(root, initial, saved, actions) {
     fly({ tx: r.x - a.hx * s, ty: r.y - a.hy * s, k: s }, false, 275);
   }
   function select(a) {
+    wake();
     if (chosen === a) a = null;
     const old = chosen;
     if (a && !old) returnView = { tx, ty, k };
@@ -1130,6 +1164,8 @@ export function mountScene(root, initial, saved, actions) {
       chosen = null;
       returnView = null;
       historyStack.length = 0;
+      cancelTextures?.();
+      cancelTextures = undefined;
       accounts = rows.map(rowNode);
       restoreEntries(layout.entries);
       $('orbs').replaceChildren();
@@ -1137,14 +1173,18 @@ export function mountScene(root, initial, saved, actions) {
       rebuild(true, null, layout);
       return;
     }
+    // Clock and snapshot updates often leave every displayed field unchanged.
+    const changed = [];
+    for (const [i, row] of rows.entries()) {
+      if (Object.keys(row).some((key) => row[key] !== accounts[i][key])) changed.push(i);
+    }
+    if (!changed.length) return;
+    wake();
     const before = capture(),
       auto = nearOverview();
-    let moved = false,
-      changed = false;
-    for (const [i, row] of rows.entries()) {
-      const a = accounts[i];
-      if (Object.keys(row).every((k) => row[k] === a[k])) continue;
-      changed = true;
+    let moved = false;
+    for (const i of changed) {
+      const a = accounts[i], row = rows[i];
       const queued = group(a.queue)?.type,
         previousQueue = a.queue;
       if (
@@ -1185,9 +1225,10 @@ export function mountScene(root, initial, saved, actions) {
       arrangeTransferred(before, auto, null);
       persist();
       if (chosen) centerAccount(chosen);
-    } else if (changed) {
+    } else {
       drawZones();
       connectScene();
+      miniMap();
       tray();
       tree();
       undoState();
@@ -1449,13 +1490,17 @@ export function mountScene(root, initial, saved, actions) {
       uy = ny * d * soft;
     yieldBody(a, -ux * weight, -uy * weight);
     yieldBody(b, ux * (1 - weight), uy * (1 - weight));
+    return true;
   }
   function resolve(arr, gap, iters) {
     for (let n = 0; n < iters; n++) {
+      let moved = false;
       for (let i = 0; i < arr.length; i++)
         for (let j = i + 1; j < arr.length; j++) {
-          contact(arr[i], arr[j], gap, n < 2 ? 0.78 : 1);
+          if (contact(arr[i], arr[j], gap, n < 2 ? 0.78 : 1)) moved = true;
         }
+      // A pass without any displacement is already a fixed point.
+      if (!moved) break;
     }
   }
   function solve(fixed, iters = 5) {
@@ -1660,6 +1705,7 @@ export function mountScene(root, initial, saved, actions) {
       px = g.p.x - g.gripX,
       py = g.p.y + g.gripY;
     const f = 1 - Math.exp(-1.35 * dt);
+    const damp = 1 - Math.exp(-0.34 * dt);
     a.x += (px - a.x) * f;
     a.y += (py - a.y) * f;
     // Rubber clearance while hovering. The original paths stay available for reliable drops.
@@ -1672,7 +1718,6 @@ export function mountScene(root, initial, saved, actions) {
         const reach = 78 * (b.s + a.s),
           push = clamp(1 - len / reach);
         const d = 47 * push * (2 - push);
-        const damp = 1 - Math.exp(-0.34 * dt);
         b.x += (home.x + (d * dx) / len - b.x) * damp;
         b.y += (home.y + (d * dy) / len - b.y) * damp;
       }
@@ -1864,6 +1909,7 @@ export function mountScene(root, initial, saved, actions) {
   });
   board.onpointerdown = (e) => {
     if (gesture || e.button === 2 || e.target.closest('[data-do]')) return;
+    wake();
     bounds = body.getBoundingClientRect();
     clearTimeout(hover);
     $('toast').className = '';
@@ -1954,6 +2000,7 @@ export function mountScene(root, initial, saved, actions) {
   function release(e, cancel = false) {
     const g = gesture;
     if (!g || (e && e.pointerId !== g.id)) return;
+    wake();
     clearTimeout(g.timer);
     gesture = null;
     hide();
@@ -2065,7 +2112,27 @@ export function mountScene(root, initial, saved, actions) {
       z.el.querySelectorAll('path.edge').forEach((el) => el.setAttribute('d', path));
     }
   }
+  // When the scene is still only the decorative outline needs a 50 ms timer.
+  let waveTimer;
+  function wake() {
+    clearTimeout(waveTimer);
+    if (!raf && !ended && !document.hidden) raf = requestAnimationFrame(tick);
+  }
+  function rest() {
+    if (ended || document.hidden || modal.open || reducedMotion.matches) return;
+    waveTimer = setTimeout(() => {
+      waveTimer = undefined;
+      if (!ended && !document.hidden && !modal.open) {
+        ripple(performance.now());
+        rest();
+      }
+    }, Math.max(1, 50 - (performance.now() - lastWave)));
+  }
+  listen(document, 'visibilitychange', wake);
+  listen(reducedMotion, 'change', wake);
+  listen(modal, 'close', wake);
   function tick(t) {
+    raf = 0;
     if (ended) return;
     if (pending && !gesture && !modal.open && !motion && !recovery) {
       const next = pending;
@@ -2101,13 +2168,17 @@ export function mountScene(root, initial, saved, actions) {
         $('depth').style.setProperty('--focus', pos);
       }
     }
+    let animating = false;
     for (const a of accounts) {
       let dirty = false,
         pulse = 0;
       if (a.flip) {
         const p = clamp((t - a.flip.start) / 278);
         a.angle = a.flip.from + (a.flip.to - a.flip.from) * (0.5 - 0.5 * Math.cos(p * PI));
-        if (p === 1) a.flip = null;
+        if (p === 1) {
+          a.angle = a.flip.to;
+          a.flip = null;
+        }
         dirty = true;
       }
       if (g?.type === 'hold' && g.a === a && !g.moved && !a.job && allowed(a)) {
@@ -2122,6 +2193,7 @@ export function mountScene(root, initial, saved, actions) {
         turn(a, a.angle, a.job ? 1 : pulse, a.job ? t / 1000 : 0);
         a.paint = t;
       }
+      if (a.flip || (a.job && !a.queue)) animating = true;
       const s = (a.renderSize || a.s) * (a === chosen ? 1.025 : 1);
       if (a.paintedX !== a.x || a.paintedY !== a.y || a.paintedScale !== s) {
         a.el.style.transform = 'translate(' + (a.x - 70) + 'px,' + (a.y - 70) + 'px) scale(' + s + ')';
@@ -2152,16 +2224,16 @@ export function mountScene(root, initial, saved, actions) {
         svg.lastElementChild.setAttribute('cy', g.my - board.offsetTop);
       }
     }
-    if (t - lastMap > 130 && (gesture || motion || recovery || view)) {
+    if (t - lastMap > 130 && (gesture?.type === 'drag' || gesture?.type === 'group' || motion || recovery)) {
       miniMap();
       lastMap = t;
     }
-    raf = requestAnimationFrame(tick);
+    if (animating || gesture || motion || recovery || view || (pending && !modal.open)) wake();
+    else if (!raf) rest();
   }
   body.classList.toggle('fold', innerWidth < 960);
   rebuild(true, null, saved);
   fit(true);
-  raf = requestAnimationFrame(tick);
   const resize = new ResizeObserver(() => {
     bounds = body.getBoundingClientRect();
     if (innerWidth === bounds.width && innerHeight === bounds.height) return;
@@ -2632,6 +2704,8 @@ export function mountScene(root, initial, saved, actions) {
     update: refresh,
     dispose() {
       ended = true;
+      cancelTextures?.();
+      clearTimeout(waveTimer);
       listeners.abort();
       resize.disconnect();
       clearTimeout(gesture?.timer);

@@ -28,6 +28,9 @@ const metrics = {
 const charts = {line: {label: '折线图', Icon: ChartLine}, bar: {label: '柱状图', Icon: ChartColumn}, matrix: {label: '点阵图', Icon: Grid3X3}};
 const details: Record<Detail, string> = {logs: '请求日志', accounts: '按账号', models: '按模型'};
 const integer = new Intl.NumberFormat('zh-CN');
+const requestTime = new Intl.DateTimeFormat('zh-CN', {
+  year:'numeric', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
+});
 const usd = new Intl.NumberFormat('zh-CN', {style: 'currency', currency: 'USD', maximumFractionDigits: 4});
 const percent = new Intl.NumberFormat('zh-CN', {style: 'percent', maximumFractionDigits: 1});
 const accountLabel = (account: Account) => [account.number, account.email].filter(Boolean).join(' · ');
@@ -84,12 +87,13 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
   const loading = pending && !data;
 
   const series = useMemo(() => data ? timeline(range, data.buckets, metric) : [], [range, data, metric]);
+  const labels = useMemo(() => new Map(book.accounts.map(row => [row.id, accountLabel(row)])), [book.accounts]);
   const name = (id: string | null) => {
-    const row = book.accounts.find(item => item.id === id);
-    return row ? accountLabel(row) : id ? '历史账号 · '+id.slice(0,8) : '未归属';
+    if (!id) return '未归属';
+    return labels.get(id) ?? '历史账号 · '+id.slice(0,8);
   };
-  const historical = new Set(Object.keys(data?.accounts ?? {}).filter(id => !book.accounts.some(a=>a.id===id)));
-  if(account && account!=='unassigned' && !book.accounts.some(a=>a.id===account)) historical.add(account);
+  const historical = new Set(Object.keys(data?.accounts ?? {}).filter(id => !labels.has(id)));
+  if(account && account!=='unassigned' && !labels.has(account)) historical.add(account);
   const selectAccount = (value: string) => { setAccount(value); setPage(0); };
   const selectModel = (value: string) => { setModel(value); setPage(0); };
   const accounts = Object.entries(data?.accounts ?? {}).map(([id, totals]) => ({id, label: name(id), totals}));
@@ -158,8 +162,8 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
         </div>
       </div>
       <UsageCharts key={range + ':' + chart + ':' + metric} points={series} format={value => format(value, metric)}
-        metric={metrics[metric].label} hourly={hourly} mode={chart} axisFormat={metric === 'cache' ? value => percent.format(value) :
-          metric === 'cost' ? value => usd.format(value) : undefined}/>
+        metric={metrics[metric].label} hourly={hourly} mode={chart} axisFormat={metric === 'cache' ? percent.format :
+          metric === 'cost' ? usd.format : undefined}/>
     </section>
 
     {tokenMix.length > 0 && <section className="model-mix" aria-label="模型 Token 构成">
@@ -185,7 +189,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
           {data?.logs.length ? <div className="usage-table-scroll"><table className="usage-table" aria-label="请求日志">
             <thead><tr><th>时间</th><th>账号</th><th>模型</th><th>输入</th><th>缓存读取</th><th>输出</th><th>估算成本</th></tr></thead>
             <tbody>{data.logs.map((log, index) => <tr key={index}>
-              <td>{new Date(log.time).toLocaleString('zh-CN', {hour12: false})}</td><td>{name(log.accountId)}</td><td>{log.model}</td>
+              <td>{requestTime.format(log.time)}</td><td>{name(log.accountId)}</td><td>{log.model}</td>
               <td>{format(log.input)}</td><td>{format(log.cachedInput)}</td><td>{format(log.output)}</td><td>{format(log.estimatedCost, 'cost')}</td>
             </tr>)}</tbody>
           </table></div> : <p className="usage-empty">{loading ? '正在读取请求记录…' : '所选范围暂无请求记录。'}</p>}

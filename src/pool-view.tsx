@@ -1,5 +1,5 @@
 import { ProductMark } from './product-mark';
-import { useState, type CSSProperties } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import { Activity, ArrowUpRight, Clock3, Gauge, RefreshCw, Zap } from 'lucide-react';
 import { formatDate, type Account } from './domain';
 import { accountPool, previewGlobalReset, previewQuota, shortPerWeeklyPercent } from './pool-health';
@@ -11,6 +11,8 @@ import { AccountDeck } from './access-pass';
 
 const number = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
 const money = new Intl.NumberFormat('zh-CN', {style: 'currency', currency: 'CNY'});
+const timeFormat = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit',minute:'2-digit',hour12:false});
+const dayFormat = new Intl.DateTimeFormat('zh-CN', {month:'2-digit',day:'2-digit'});
 type Pool = ReturnType<typeof accountPool>['pools'][number];
 const percent = (value: number) => number.format(value) + '%';
 const healthScore = (pool: Pool | undefined) => pool && (pool.enough || pool.urgent) ? pool.score : null;
@@ -77,7 +79,7 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
   accounts: Account[]; now: number; refreshing: boolean; refreshDisabled: boolean; onRefresh: () => void;
   passId: string; onCompact?: (id?: string) => void; switchAccount: (id:string)=>void; switchBusy:boolean; feed: PriceFeed; openPrices: () => void; openAccount: (id: string, origin: DOMRect) => void; openAccounts: () => void;
 }) {
-  const data = accountPool(accounts, now);
+  const data = useMemo(() => accountPool(accounts, now), [accounts, now]);
   const plus = data.pools.find(pool => pool.plan === 'plus');
   const health = healthScore(plus) ?? plus?.provisionalScore ?? null;
   const estimated = !!plus && (!plus.enough || plus.live.length < plus.activeCount);
@@ -106,10 +108,10 @@ export function PoolView({accounts, now, refreshing, refreshDisabled, onRefresh,
     return coverage ? windows.reduce((n, p) => n + p[channel].remaining, 0) / coverage : null;
   };
   const events = [{id:'live', at:now, level:average()}, ...batches.map(batch => ({...batch, level:average(batch.at)}))];
-  const level = average(selected?.at);
+  const level = selected ? events.find(event => event.id === selected.id)!.level : events[0].level;
   const inspected = selected ?? batches[0];
-  const localTime = (at: number) => new Date(at * 1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false});
-  const localDay = (at: number) => new Date(at * 1000).toLocaleDateString('zh-CN',{month:'2-digit',day:'2-digit'});
+  const localTime = (at: number) => timeFormat.format(at * 1000);
+  const localDay = (at: number) => dayFormat.format(at * 1000);
   const chartX = (i: number) => (i + .5) * 800 / events.length;
   const chartY = (n: number) => 94 - n * .8;
   const points = events.flatMap((event,i)=>event.level===null ? [] : [{x:chartX(i),y:chartY(event.level)}]);

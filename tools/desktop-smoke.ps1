@@ -4,7 +4,7 @@ param(
     [switch]$CheckStoreDiscovery,
     [ValidateRange(1024,65535)]
     [int]$Port = 19746,
-    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive','CodexSafety','Health','Rebind','Fingerprint','Archive','Editor','Cluster')]
+    [ValidateSet('Offline','DefaultLogs','LivePrice','LiveRadar','Ranking','Market','Update','UpdateLive','Pool','Compact','Team','TeamLive','CodexSafety','Health','Rebind','Fingerprint','Archive','Editor','Cluster','Performance','PerformanceLarge')]
     [string]$Scenario = 'Offline',
     [switch]$SkipClipboard
 )
@@ -68,6 +68,8 @@ try {
         'Ranking' { 'ranking-fixture' }
         'Pool' { 'pool-fixture' }
         'Cluster' { 'pool-fixture' }
+        'Performance' { 'pool-fixture' }
+        'PerformanceLarge' { 'pool-fixture' }
         'Market' { 'market-fixture' }
         default { 'empty-fixture' }
     }
@@ -152,6 +154,8 @@ try {
         'Ranking' { 'ranking' }
         'Pool' { 'pool' }
         'Cluster' { 'cluster' }
+        'Performance' { 'performance' }
+        'PerformanceLarge' { 'performance-large' }
         'Market' { 'market' }
         'Update' { 'update' }
         'UpdateLive' { 'update-live' }

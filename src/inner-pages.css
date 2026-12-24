@@ -38,6 +38,30 @@
 [data-page="accounts"] .table-scroller[data-cards="true"] tbody {
   display:grid;grid-template-columns:minmax(0,1fr);gap:6px;margin:0 0 6px;
 }
+/* The bulk toolbar shifts the whole table. Keep cell repainting local
+   without constraining column measurement or the fingerprint tooltip. */
+.account-hub .table-scroller[data-cards=false] {
+  contain:layout paint;
+  transform:translateZ(0);
+}
+.account-hub .table-scroller[data-cards=false] tr[data-row] {position:relative;isolation:isolate}
+.account-hub .table-scroller[data-cards=false] tr[data-row]>td:not(.fingerprint-column) {
+  contain:paint;
+  overflow-clip-margin:6px;
+}
+/* A table-row background repaints every cell as the pointer crosses rows.
+   Anchor one highlight to the row through the cell without paint containment.
+   Login and drop targets keep their own cell backgrounds. */
+@media (forced-colors:none) {
+  [data-page=accounts] .table-scroller[data-cards=false] tr[data-row]:not([data-local-login=true],[data-login-color],.drop-before,.drop-after) {
+    background:transparent;
+    & > td.fingerprint-column::before {
+      content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+      background:var(--row-highlight);opacity:0;will-change:opacity;
+    }
+    &:is(:hover,.selected-row) > td.fingerprint-column::before {opacity:1}
+  }
+}
 [data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-heading {
   display:block;margin:0;border-bottom:1px solid var(--edge);
 }
@@ -48,6 +72,12 @@
 [data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-toggle[aria-expanded=false] {background:var(--subtle);}
 [data-page="accounts"] .table-scroller[data-cards="true"] .account-plan-toggle:hover {background:var(--accent-soft);}
 [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] {
+  /* Keep the grid slot and native focus/search, but skip layout and paint
+     of distant cards. The estimate excludes the padding and border. */
+  content-visibility:auto;
+  contain-intrinsic-block-size:auto 50px;
+  overflow-clip-margin:18px;
+  transform:translateZ(0);
   grid-template-columns:minmax(160px,1.72fr) minmax(83px,.78fr) minmax(80px,.78fr) minmax(78px,.66fr) minmax(72px,.56fr) minmax(120px,1fr) 26px;
   grid-template-rows:repeat(2,minmax(21px,auto));align-items:center;align-content:center;
   gap:4px clamp(6px,1vw,18px);padding:10px 12px 10px 32px;min-height:72px;
@@ -71,6 +101,7 @@
 }
 @media(max-width:1050px){
   [data-page="accounts"] .table-scroller[data-cards="true"] tr[data-row] {
+    contain-intrinsic-block-size:auto 46px;
     grid-template-columns:minmax(0,1fr) 81px 76px 59px 52px 119px 26px;
     gap:3px 6px;padding:9px 7px 9px 28px;min-height:66px;
   }

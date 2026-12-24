@@ -378,6 +378,34 @@ export interface Unlocked {
   usageManaged: UsageSource[];
 }
 export type Snapshot = Unlocked | { phase: 'new' | 'locked'; deviceTrusted: boolean };
+
+// IPC snapshots are plain JSON. editVersion alone doesn't cover device
+// readings, active logins or history. Compare the complete account view.
+function sameSnapshotValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameSnapshotValue(item, b[i]));
+  }
+  if (Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every(key => Object.hasOwn(right, key) && sameSnapshotValue(left[key], right[key]));
+}
+
+export function reuseSnapshotAccounts(previous: Snapshot | null, next: Snapshot): Snapshot {
+  if (previous?.phase !== 'unlocked' || next.phase !== 'unlocked' ||
+      previous.vaultGeneration !== next.vaultGeneration || previous.accounts === next.accounts) return next;
+  const prior = new Map(previous.accounts.map(row => [row.id, row]));
+  const accounts = next.accounts.map(row => {
+    const old = prior.get(row.id);
+    return old && sameSnapshotValue(old, row) ? old : row;
+  });
+  const unchanged = accounts.length === previous.accounts.length && accounts.every((row, i) => row === previous.accounts[i]);
+  return {...next, accounts: unchanged ? previous.accounts : accounts};
+}
+
 export type Saved = { id: string; snapshot: Unlocked };
 export type Changed = { snapshot: Snapshot; warning: string | null };
 export type ImportOptions = {startNumber: string; endNumber: string; subscriptionPurchaseDate: string};
@@ -425,11 +453,15 @@ export function subscriptionLifetime(account: Account, now: number) {
   return {label: `${Math.ceil((expiresAt - now) / 86400)} 天`, expiresAt};
 }
 
+export const compareAccountNumbers = new Intl.Collator('zh-CN', {numeric:true}).compare;
+const clockFormat = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit', hour12:false});
+
 export const formatDate = (value: number | null | undefined, withTime = false) => {
   if (!value) return '—';
   const date = new Date(value * 1000);
+  if (!Number.isFinite(date.getTime())) return '—';
   const day = [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('.');
-  return withTime ? day + ' ' + date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : day;
+  return withTime ? day + ' ' + clockFormat.format(date) : day;
 };
 
 const additionalPlans: Record<string, {label: string; group: Plan}> = {

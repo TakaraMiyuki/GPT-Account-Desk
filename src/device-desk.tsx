@@ -1,5 +1,5 @@
 import {invoke} from '@tauri-apps/api/core';
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useMemo,useRef,useState} from 'react';
 import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox,Megaphone} from 'lucide-react';
 import {plans,formatDate,type SpaceEvent,type Account,type Machine,type DeviceState,type Unlocked} from './domain';
 import {Button,Modal} from './ui';
@@ -215,7 +215,7 @@ function shortDate(at:number){
 const claimKinds=new Set(['request','approve','reject','cancel','claim','link','merge','transfer','return']);
 function Timeline({events,name}:{events:(SpaceEvent&{email?:string})[];name:(id:string)=>string}){
   const [claimsOnly,filter]=useState(false);
-  const ordered=events.filter(e=>!claimsOnly||claimKinds.has(e.kind)).reverse().sort((a,b)=>b.at-a.at);
+  const ordered=useMemo(()=>events.filter(e=>!claimsOnly||claimKinds.has(e.kind)).reverse().sort((a,b)=>b.at-a.at),[events,claimsOnly]);
   const [limit,setLimit]=useState(8);
   const visible=ordered.slice(0,limit);
   return <section className="wb-history">
@@ -331,34 +331,58 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     const bounds=el?.getBoundingClientRect();
     if(bounds&&(bounds.top<44||opened.current&&bounds.bottom>window.innerHeight))el?.scrollIntoView({block:'start'});
   },[pane,accountId,page,deviceId]);
-  const devices=[...space.devices].sort(byGrade);
   const me=space.device;
-  const name=(id:string)=>id===IDLE_OWNER?'空闲':devices.find(d=>d.id===id)?.name??'—';
-  // The same team number can have different local UUIDs and positions on each device.
-  const team=book.accounts.filter(a=>space.accounts[a.id]).sort((a,b)=>teamOrder.compare(a.number,b.number)||a.number.localeCompare(b.number));
-  const local=book.accounts.filter(a=>!space.accounts[a.id]);
-  const groups=new Map<string,Group>();
-  for(const a of team){
-    const email=keyOf(a);
-    if(!groups.has(email))groups.set(email,{email,rows:[]});
-    groups.get(email)!.rows.push(a);
-  }
-  const tasks=[...groups.values()].filter(g=>g.rows.length>1||space.accounts[g.rows[0].id].candidate||space.accounts[g.rows[0].id].claim?.pending.length);
-  const pendingClaimCount=tasks.reduce((count,g)=>count+(space.accounts[g.rows[0].id].claim?.pending?.length??0),0);
-  const q=query.trim().toLowerCase();
-  const matches=(a:Account)=>[a.email,a.number,...a.tags,a.notes,name(space.accounts[a.id]?.manager??me),name(space.accounts[a.id]?.origin??me)].join(' ').toLowerCase().includes(q);
-  const device=devices.find(d=>d.id===deviceId);
+  // Invalidate on a new book snapshot even if its nested collections are reused.
+  const {devices,deviceById,name}=useMemo(()=>{
+    const devices=[...space.devices].sort(byGrade);
+    const deviceById=new Map(devices.map(d=>[d.id,d]));
+    const name=(id:string)=>id===IDLE_OWNER?'空闲':deviceById.get(id)?.name??'—';
+    return {devices,deviceById,name};
+  },[book,space]);
+  // Preserve duplicate team records and their sort order for claim and number-conflict checks.
+  const {team,local,groups,tasks,pendingClaimCount,idleGroups,byNumber}=useMemo(()=>{
+    const team=book.accounts.filter(a=>space.accounts[a.id]).sort((a,b)=>teamOrder.compare(a.number,b.number)||a.number.localeCompare(b.number));
+    const local=book.accounts.filter(a=>!space.accounts[a.id]);
+    const groups=new Map<string,Group>();
+    const byNumber=new Map<string,Account[]>();
+    const idle=new Set<string>();
+    for(const a of team){
+      const email=keyOf(a),number=a.number.trim().toLowerCase();
+      if(!groups.has(email))groups.set(email,{email,rows:[]});
+      groups.get(email)!.rows.push(a);
+      if(!byNumber.has(number))byNumber.set(number,[]);
+      byNumber.get(number)!.push(a);
+      if(space.accounts[a.id].manager===IDLE_OWNER)idle.add(email);
+    }
+    const tasks=[...groups.values()].filter(g=>g.rows.length>1||space.accounts[g.rows[0].id].candidate||space.accounts[g.rows[0].id].claim?.pending.length);
+    const pendingClaimCount=tasks.reduce((count,g)=>count+(space.accounts[g.rows[0].id].claim?.pending?.length??0),0);
+    return {team,local,groups,tasks,pendingClaimCount,idleGroups:idle.size,byNumber};
+  },[book,space]);
+  const device=deviceById.get(deviceId);
   const idleView=deviceId===IDLE_OWNER;
-  const idleGroups=new Set(team.filter(a=>space.accounts[a.id]?.manager===IDLE_OWNER).map(keyOf)).size;
-  const related=(a:Account,kind:Relation)=>{
-    if(idleView)return space.accounts[a.id]?.manager===IDLE_OWNER;
-    if(!device)return true;
-    const r=space.accounts[a.id];
-    const origin=r.origin===device.id,manager=r.manager===device.id,used=!!r.activity?.[device.id];
-    return kind==='all'?origin||manager||used:kind==='origin'?origin:kind==='manager'?manager:used;
-  };
-  const accounts=(pane==='sync'?local:team.filter(a=>related(a,relation))).filter(matches);
-  const machines=devices.filter(d=>devices.length<=5||[d.name,rank(d),badgeNo(d.badge)].join(' ').toLowerCase().includes(deviceQuery.trim().toLowerCase()));
+  const relations=useMemo(()=>{
+    const rows:Record<Relation,Account[]>={all:[],origin:[],manager:[],used:[]};
+    if(!device||idleView){
+      rows.all=idleView?team.filter(a=>space.accounts[a.id].manager===IDLE_OWNER):team;
+      return rows;
+    }
+    for(const a of team){
+      const r=space.accounts[a.id];
+      const origin=r.origin===device.id,manager=r.manager===device.id,used=!!r.activity?.[device.id];
+      if(origin)rows.origin.push(a);
+      if(manager)rows.manager.push(a);
+      if(used)rows.used.push(a);
+      if(origin||manager||used)rows.all.push(a);
+    }
+    return rows;
+  },[team,space.accounts,device,idleView]);
+  const source=pane==='sync'?local:relations[device?relation:'all'];
+  const q=query.trim().toLowerCase();
+  const accounts=useMemo(()=>!q?source:source.filter(a=>[
+    a.email,a.number,...a.tags,a.notes,name(space.accounts[a.id]?.manager??me),name(space.accounts[a.id]?.origin??me),
+  ].join(' ').toLowerCase().includes(q)),[source,q,name,space.accounts,me]);
+  const machineQuery=deviceQuery.trim().toLowerCase();
+  const machines=!machineQuery||devices.length<=5?devices:devices.filter(d=>[d.name,rank(d),badgeNo(d.badge)].join(' ').toLowerCase().includes(machineQuery));
   const taskCount=tasks.length;
   useEffect(()=>{
     if(!review)return;
@@ -372,16 +396,17 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const stale=selected.length!==Object.keys(selection).length||selected.some(a=>selection[a.id]!==a.editVersion);
   function numberConflict(a:Account){
     const number=a.number.trim().toLowerCase();
-    return team.find(t=>keyOf(t)!==keyOf(a)&&t.number.trim().toLowerCase()===number);
+    return byNumber.get(number)?.find(t=>keyOf(t)!==keyOf(a));
   }
-  function nextFreeNumber(){
+  const freeNumber=useMemo(()=>{
+    if(pane!=='sync')return '';
     const used=new Set(book.accounts.map(a=>a.number.trim().toLowerCase()));
     for(let n=1;n<10000;n++){
       const candidate=`GPT-${String(n).padStart(3,'0')}`;
       if(!used.has(candidate.toLowerCase()))return candidate;
     }
     return 'GPT-999';
-  }
+  },[pane,book]);
   function sameTeamData(a:Account,b:Account,entry:DeviceState['accounts'][string]){
     if(entry.candidate===a.id&&(entry.passwordDiff||entry.totpDiff))return false;
     return a.plan===b.plan&&a.notes===b.notes&&a.hasPassword===b.hasPassword&&a.hasTotp===b.hasTotp&&a.tags.join('\u0000')===b.tags.join('\u0000');
@@ -395,7 +420,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     }
   }
   async function saveLocalNumber(a:Account){
-    const number=(numberDrafts[a.id]??nextFreeNumber()).trim();
+    const number=(numberDrafts[a.id]??freeNumber).trim();
     if(!number||number===a.number)return;
     const reply=await sync.run({op:'localNumber',account:a.id,number});
     if(reply){
@@ -447,9 +472,12 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     </span>;
   }
   const presence=(d:Machine)=><span className="wb-presence" data-online={online(d)}>{d.suspended?'访问已冻结':online(d)?'近期在线':d.seen?'最近联系 '+shortDate(d.seen):'尚未联系'}</span>;
-  const history:(SpaceEvent&{email?:string})[]=device?team.flatMap(a=>events(a).filter(e=>e.actor===device.id||e.target===device.id).map(e=>({...e,email:a.email}))):[];
-  if(device?.joined)history.push({kind:'join',at:device.joined,actor:device.id});
-  const latest=history.reduce<typeof history[number]|undefined>((last,e)=>!last||e.at>=last.at?e:last,undefined);
+  const {history,latest}=useMemo(()=>{
+    const history:(SpaceEvent&{email?:string})[]=device?team.flatMap(a=>spaceEvents(space,a).filter(e=>e.actor===device.id||e.target===device.id).map(e=>({...e,email:a.email}))):[];
+    if(device?.joined)history.push({kind:'join',at:device.joined,actor:device.id});
+    const latest=history.reduce<typeof history[number]|undefined>((last,e)=>!last||e.at>=last.at?e:last,undefined);
+    return {history,latest};
+  },[device,team,space]);
   async function submit(){
     if(stale||selectedConflicts.length)return;
     if(ready.length&&!await sync.run({op:'publish',versions:Object.fromEntries(ready.map(a=>[a.id,selection[a.id]]))}))return;
@@ -528,7 +556,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         </details>
         <div className="wb-relations" role="group" aria-label="账号与设备的关系">
           {([['all','全部关联'],['origin','首次带入'],['manager','当前管理'],['used','使用过']] as const).map(([kind,label])=>
-            <button key={kind} type="button" aria-pressed={kind===relation} onClick={()=>{setRelation(kind);search('')}}>{label} <b>{team.filter(a=>related(a,kind)).length}</b></button>)}
+            <button key={kind} type="button" aria-pressed={kind===relation} onClick={()=>{setRelation(kind);search('')}}>{label} <b>{relations[kind].length}</b></button>)}
         </div>
       </section>}
       {pane==='accounts'&&idleView&&<section className="wb-context" key={IDLE_OWNER}>
@@ -552,7 +580,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
           const matchEntry=match&&space.accounts[match.rows[0].id];
           const candidate=matchEntry?.candidate;
           const conflict=!match?numberConflict(a):undefined;
-          const draft=numberDrafts[a.id]??nextFreeNumber();
+          const draft=numberDrafts[a.id]??freeNumber;
           const sameData=!!(match&&match.rows.length===1&&matchEntry&&sameTeamData(a,match.rows[0],matchEntry));
           const canQuick=!!(!space.end&&match&&match.rows.length===1&&a.editVersion&&(!candidate||candidate===a.id));
           return <div className="wb-item wb-select wb-sync-row" key={a.id}>

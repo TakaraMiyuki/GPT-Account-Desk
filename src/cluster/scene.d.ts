@@ -1,5 +1,6 @@
 import type { Dispatch, GraphData } from './model';
 export interface SceneActions {
+  textureWorker?: () => Worker;
   dispatch: Dispatch;
   save(layout: unknown): void;
   blocked(): boolean;

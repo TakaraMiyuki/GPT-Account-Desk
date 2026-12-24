@@ -2,6 +2,32 @@ use super::*;
 use std::sync::Mutex;
 
 #[test]
+fn snapshot_flags_follow_files_and_refresh_on_every_view() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AppState::new(temp.path()).unwrap();
+    let saved = Uuid::new_v4();
+    let isolated = Uuid::new_v4();
+    let missing = Uuid::new_v4();
+    assert_eq!(snapshot_flags(&state, 150)(saved), (false, false));
+    let auth = Runtime::isolated(&state, isolated).auth();
+    fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    fs::write(&auth, []).unwrap();
+    fs::write(cache(&state, saved), []).unwrap();
+    fs::create_dir_all(cache(&state, missing)).unwrap();
+    fs::create_dir_all(instance(&state, missing)).unwrap();
+    for count in [2, 150] {
+        let flags = snapshot_flags(&state, count);
+        assert_eq!(flags(saved), (true, false));
+        assert_eq!(flags(isolated), (false, true));
+        assert_eq!(flags(missing), (false, false));
+        assert_eq!(flags(Uuid::new_v4()), (false, false));
+    }
+    fs::remove_file(&auth).unwrap();
+    fs::write(cache(&state, isolated), []).unwrap();
+    assert_eq!(snapshot_flags(&state, 150)(isolated), (true, false));
+}
+
+#[test]
 fn missing_or_ordinary_executable_cannot_stand_in_for_package_alias() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("chatgpt-desktop.exe");

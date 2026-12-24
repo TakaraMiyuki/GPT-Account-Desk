@@ -9,6 +9,26 @@ export const tagBytes=(text:string)=>utf8.encode(text).length;
 export const isShortTag=(text:string)=>tagBytes(text)<=18;
 
 const standard = ['模型满载','降智中','邮箱验证','待售后','优质老号','观察期','高风险'];
+// Reading dimensions on mount forces layout even for off-screen cards.
+// ResizeObserver delivers initial sizes once rendered, then only changes.
+const measurements = new WeakMap<Element, () => void>();
+let labelObserver: ResizeObserver | undefined;
+function observeLabels(elements: Element[], measure: () => void) {
+  labelObserver ??= new ResizeObserver(entries => {
+    const pending = new Set(entries.map(entry => measurements.get(entry.target)));
+    for (const read of pending) read?.();
+  });
+  for (const element of elements) {
+    measurements.set(element, measure);
+    labelObserver.observe(element);
+  }
+  return () => {
+    for (const element of elements) {
+      measurements.delete(element);
+      labelObserver?.unobserve(element);
+    }
+  };
+}
 const compactNumber = (value:string) => value.replace(/^GPT-?(?=\d+$)/i,'');
 const tone = (tag:string) => ['高风险','降智中'].includes(tag) ? 'risk'
   : ['模型满载','待售后','观察期'].includes(tag) ? 'wait' : tag==='优质老号' ? 'good' : 'normal';
@@ -41,10 +61,7 @@ export function AccountLabels({account,owner,color,login}:{account:Account;owner
       }
       setCapacity(count);
     }
-    measure();
-    const resize=new ResizeObserver(measure);
-    for(const el of [row,number,...(usage?[usage]:[]),more,...probes])resize.observe(el);
-    return ()=>resize.disconnect();
+    return observeLabels([row,number,...(usage?[usage]:[]),more,...probes], measure);
   },[source,account.number,login?.label,labels.length,labels[0],labels[1]]);
   const anchor=useRef<HTMLButtonElement>(null);
   const panel=useRef<HTMLDivElement>(null);

@@ -239,6 +239,9 @@ header .actions{gap:10px}.actions .primary,.actions .find{min-height:35px;font-s
 .orb .back{background:none;gap:2px}
 .orb .back .ic{width:34px;height:34px;stroke-width:2;filter:none}
 .orb .back small{font-size:12px}
+/* Only a turning sphere needs two composited 3D faces. */
+.orb:not([data-face=turning]) .face{backface-visibility:visible;transform:none}
+.orb:not([data-face=turning],[data-face=back]) .back,.orb[data-face=back] .front{display:none}
 .orb .values{position:absolute;top:143px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.2}
 .orb.week-only .values{top:132px}
 .values b{font:650 18px/1.2 'Segoe UI',sans-serif;color:#235baa}

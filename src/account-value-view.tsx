@@ -1,15 +1,15 @@
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { accountValue } from './account-value';
-import { displayObservation, formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
+import { compareAccountNumbers, displayObservation, formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
 import { QuotaMeter } from './quota-ui';
 import { Button } from './ui';
-import { useContext } from 'react';
+import { useContext, useMemo } from 'react';
 import { LocalAccount } from './local-login';
 
 const labels = {usable: '当前可用额度', weekly: '周额度余量', expiry: '临近重置可消耗', cards: '用卡续航机会', cardExpiry: '卡临期价值', observation: '观察期加分'};
 type Ranked = Extract<ReturnType<typeof accountValue>, {kind: 'ranked'}>;
 const points = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
-const byAccountNumber = (a: Account, b: Account) => a.number.localeCompare(b.number, 'zh-CN', {numeric: true});
+const byAccountNumber = (a: Account, b: Account) => compareAccountNumbers(a.number, b.number);
 
 function Lifetime({account, now}: {account: Account; now: number}) {
   const progress = subscriptionObservationProgress(account, now);
@@ -23,22 +23,25 @@ export function AccountValueView({accounts, now, refreshing, refreshDisabled, on
   onRefresh: () => void; onOpen: (id: string) => void;
 }) {
   const local=useContext(LocalAccount);
-  const groups = new Map<string, {account: Account; value: Ranked}[]>();
-  const other: {account: Account; state: string; reason: string}[] = [];
-  for (const account of accounts) {
-    if (isManuallyUnavailable(account)) continue;
-    const value = accountValue(account, now);
-    if (value.kind === 'ranked') {
-      const group = groups.get(value.plan) ?? [];
-      group.push({account, value});
-      groups.set(value.plan, group);
-    } else {
-      other.push({account, state: value.kind, reason: value.reason});
+  const {groups, other} = useMemo(() => {
+    const groups = new Map<string, {account: Account; value: Ranked}[]>();
+    const other: {account: Account; state: string; reason: string}[] = [];
+    for (const account of accounts) {
+      if (isManuallyUnavailable(account)) continue;
+      const value = accountValue(account, now);
+      if (value.kind === 'ranked') {
+        const group = groups.get(value.plan) ?? [];
+        group.push({account, value});
+        groups.set(value.plan, group);
+      } else {
+        other.push({account, state: value.kind, reason: value.reason});
+      }
     }
-  }
-  for (const rows of groups.values()) {
-    rows.sort((a, b) => b.value.score - a.value.score || a.value.expiryOrder - b.value.expiryOrder || byAccountNumber(a.account, b.account));
-  }
+    for (const rows of groups.values()) {
+      rows.sort((a, b) => b.value.score - a.value.score || a.value.expiryOrder - b.value.expiryOrder || byAccountNumber(a.account, b.account));
+    }
+    return {groups, other};
+  }, [accounts, now]);
   const openButton = (account: Account) => <Button className="icon-button" aria-label={`查看 ${account.number} 详情`} onClick={() => onOpen(account.id)}>
     <ChevronRight size={16}/>
   </Button>;

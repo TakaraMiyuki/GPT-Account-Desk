@@ -213,6 +213,7 @@ impl AppState {
                     .as_ref()
                     .and_then(|v| v.account(inner.generation));
                 let devices = device_book::summary(vault, &self.path);
+                let desktop_flags = quick_switch::snapshot_flags(self, vault.book.accounts.len());
                 let accounts: Vec<Value> = vault
                     .book
                     .accounts
@@ -220,10 +221,9 @@ impl AppState {
                     .map(|account| {
                         let mut value = serde_json::to_value(account.view()).unwrap_or(Value::Null);
                         value["editVersion"] = json!(vault.edit_version(account).ok());
-                        value["desktopSaved"] =
-                            json!(quick_switch::has_saved(self, account.info.id));
-                        value["instanceReady"] =
-                            json!(quick_switch::has_instance(self, account.info.id));
+                        let (saved, instance) = desktop_flags(account.info.id);
+                        value["desktopSaved"] = Value::Bool(saved);
+                        value["instanceReady"] = Value::Bool(instance);
                         value["desktopCurrent"] = json!(active == Some(account.info.id));
                         let desktop = account.desktop.as_ref().filter(|obs| {
                             obs.email
@@ -245,13 +245,18 @@ impl AppState {
                         value
                     })
                     .collect();
-                json!({
-                    "phase": "unlocked", "vaultGeneration": inner.generation, "accounts": accounts,
+                // These two trees already contain JSON. Move them into the response
+                // instead of serializing every account and reading twice under the lock.
+                let mut snapshot = json!({
+                    "phase": "unlocked", "vaultGeneration": inner.generation,
                     "tagPresets": vault.book.tag_presets,"settings": vault.book.settings, "accountFilters": vault.book.account_filters, "codexPath": executable,
                     "proxyReport": vault.book.settings.codex_proxy.report(),
                     "usageSources": usage_commands::selected_sources(&vault.book), "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
-                    "team": self.team.view(), "devices":devices
-                })
+                    "team": self.team.view()
+                });
+                snapshot["accounts"] = Value::Array(accounts);
+                snapshot["devices"] = devices;
+                snapshot
             }
             None => json!({
                 "phase": if self.path.exists() { "locked" } else { "new" },
@@ -1008,8 +1013,22 @@ fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<Value
 }
 
 #[tauri::command]
-fn account_cluster_layout(
-    state: State<AppState>,
+async fn account_cluster_layout(
+    app: AppHandle,
+    generation: u64,
+    layout: Option<Value>,
+) -> Result<Option<Value>, String> {
+    // Auto-save runs shortly after camera movement. Keep vault serialization
+    // and the atomic file write off the native window event loop.
+    tauri::async_runtime::spawn_blocking(move || {
+        cluster_layout(&app.state::<AppState>(), generation, layout)
+    })
+    .await
+    .map_err(|_| "无法读写账号集群布局。")?
+}
+
+fn cluster_layout(
+    state: &AppState,
     generation: u64,
     layout: Option<Value>,
 ) -> Result<Option<Value>, String> {

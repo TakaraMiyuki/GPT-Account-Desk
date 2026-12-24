@@ -2,8 +2,8 @@ import { AccountLabels } from './account-labels';
 import { Archive, Check, ChevronRight, Search } from 'lucide-react';
 import {teamNumberStyle} from './owner-colors';
 import { LocalAccount, type LoginMark } from './local-login';
-import { useContext, useState } from 'react';
-import { formatDate, type Account } from './domain';
+import { memo, useContext, useState } from 'react';
+import { compareAccountNumbers, formatDate, type Account } from './domain';
 import { Button, PlanPill, FingerprintPill, Modal } from './ui';
 
 const reasons=['账号被封禁','邮箱二验','手机号二验','2FA 被修改','无使用价值'];
@@ -35,7 +35,7 @@ export function ArchivePrompt({account,busy,close,confirm}:{
   </Modal>;
 }
 
-export function ArchivedAccounts({accounts, label, color, open, logins}: {
+export const ArchivedAccounts = memo(function ArchivedAccounts({accounts, label, color, open, logins}: {
   logins:Map<string,LoginMark>;
   color:(account:Account)=>string;
   accounts: Account[];
@@ -55,7 +55,7 @@ export function ArchivedAccounts({accounts, label, color, open, logins}: {
   const needle = query.trim().toLocaleLowerCase();
   const rows = archived.filter(account => matchesReason(account) &&
     [account.email, account.number, label(account), account.archiveReason??'', ...account.tags].some(value => value.toLocaleLowerCase().includes(needle)),
-  ).sort((a, b) => b.archivedAt! - a.archivedAt! || a.number.localeCompare(b.number, 'zh-CN', {numeric: true}));
+  ).sort((a, b) => b.archivedAt! - a.archivedAt! || compareAccountNumbers(a.number, b.number));
 
   return <>
     <header className="page-header"><h1>归档账号</h1></header>
@@ -83,4 +83,4 @@ export function ArchivedAccounts({accounts, label, color, open, logins}: {
       </table></div> : <div className="empty-state"><h3>{archived.length ? '没有匹配的归档账号' : '暂无归档账号'}</h3></div>}
     </section>
   </>;
-}
+});

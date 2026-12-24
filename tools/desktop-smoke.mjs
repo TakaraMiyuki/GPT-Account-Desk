@@ -30,7 +30,9 @@ async function fixture() {
   const now = Math.floor(Date.now() / 1000);
   await mkdir(data, {recursive: true});
   const accounts = [];
-  const poolPlans = ['plus','plus','team','pro','pro','pro','pro','pro','go','prolite','business','promax',null,'free','unknown'];
+  const plans = ['plus','plus','team','pro','pro','pro','pro','pro','go','prolite','business','promax',null,'free','unknown'];
+  const performanceCount = endpoint === 'PerformanceLarge' ? 450 : endpoint === 'Performance' ? 150 : 0;
+  const poolPlans = performanceCount ? Array.from({length:performanceCount}, (_,i) => plans[i % plans.length]) : plans;
   const scenarios = mode === 'pool-fixture' ? poolPlans.map((plan, index) => ({
     email:`pool${index}@example.com`,manualPlan:plan === 'free' || plan === 'unknown' ? plan
       : plan === 'team' || !plan ? 'team' : index < 3 ? 'plus' : 'pro',manualStatus:'available',
@@ -176,7 +178,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
           [now - 2 * 3600 + 60, 0, shortReset, 95, weekReset]];
       }
     }
-    accounts.push({id:cohort?.[index]??randomUUID(),number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
+    const id = performanceCount ? '00000000-0000-4000-8000-' + String(index + 1).padStart(12, '0')
+      : cohort?.[index] ?? randomUUID();
+    accounts.push({id,number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
       previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
       rebindDate:'',renewalDate:settings.renewal === undefined ? '' : day(settings.renewal),
       ...(settings.purchase === undefined ? {} : {subscriptionPurchaseDate:day(settings.purchase)}),
@@ -252,11 +256,20 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     await mkdir(join(data,'desktop-local'),{recursive:true});
     await writeFile(join(data,'desktop-local',row.id+'.dpapi'),'mock-indicator-only');
   }
+  if (performanceCount) accounts.forEach((a, i) => {
+    a.tags = ['项目' + (i % 10), '观察期', '测试账号'];
+    if (a.link) Object.assign(a.link.observation, {
+      plan: a.plan, quota: {status:'available', windows:[300,10080].map(durationMinutes => ({
+        durationMinutes, usedPercent:i % 101, resetsAt:now + durationMinutes * 50,
+      }))},
+    });
+  });
   if (endpoint === 'Health') await (await import('./health-smoke.mjs')).seed(localHome, accounts, now);
   const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
       detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
     settings:{lockMinutes:5,reviewDays:30,autoRefreshMinutes:0,
+      ...(performanceCount ? {codexRefreshMinutes:0, desktopMonitor:false} : {}),
       // Keep the pre-join phase separate from the cohort scheduler test.
       ...(cohort && process.env.TEAM_JOIN_FIXTURE === '1' ? {codexRefreshMinutes:0} : {}),
       ...(endpoint==='CodexSafety'?{codexRefreshMinutes:5,autoRefreshAccounts:[]}: {})}}));
@@ -464,21 +477,28 @@ public class FloatingWindowCheck {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr window, System.Text.StringBuilder text, int limit);
     public static bool HasTopmost(uint appProcess) {
-        bool found = false;
+        // Input indicator overlays can be topmost and share the app's PID.
+        bool? topmost = null;
         EnumWindows((window, _) => {
             uint process;
             GetWindowThreadProcessId(window, out process);
-            found = process == appProcess && IsWindowVisible(window) && (GetWindowLong(window, -20) & 8) != 0;
-            return !found;
+            if (process != appProcess || !IsWindowVisible(window)) return true;
+            var title = new System.Text.StringBuilder(64);
+            GetWindowTextW(window, title, title.Capacity);
+            if (title.ToString() != "账号簿") return true;
+            topmost = (GetWindowLong(window, -20) & 8) != 0;
+            return false;
         }, IntPtr.Zero);
-        return found;
+        if (!topmost.HasValue) throw new InvalidOperationException("Account Desk main window not found.");
+        return topmost.Value;
     }
 }
 '@
 if ([FloatingWindowCheck]::HasTopmost(${appPid}) -ne $${expected}) { exit 1 }
 `;
-execFileSync('powershell.exe',['-NoProfile','-OutputFormat','Text','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')]);
+execFileSync('powershell.exe',['-NoProfile','-OutputFormat','Text','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')],{windowsHide:true});
 }
 
 if (mode === 'ranking') await page.clock.install();
@@ -534,6 +554,11 @@ if (mode === 'fingerprint') {
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await heading('ChatGPT 账号簿').waitFor();
+if (mode === 'performance' || mode === 'performance-large') {
+  try { await (await import('./performance-smoke.mjs')).verify(page, output, mode === 'performance' ? 150 : 450); }
+  finally { await browser.close(); }
+  process.exit(0);
+}
 if (mode === 'cluster') {
   try { await (await import('./cluster-smoke.mjs')).verify(page, screenshot, master); }
   finally { await browser.close(); }
@@ -1522,20 +1547,24 @@ if (mode === 'compact') {
   await checkGripCenter();
   await enter.click();
   await compactSize();
+  checkTopmost(true);
   await page.getByRole('button',{name:'返回完整工作台'}).focus();
   await page.keyboard.press('Escape');
   await button('还原窗口').click();
   await button('最大化窗口').waitFor();
   assert.deepEqual(await workspace(),bounds);
+  checkTopmost(false);
   await enter.click();
   await compactSize();
   await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('lock'));
   await page.reload();
   await panel.getByText('账号库已锁定',{exact:true}).waitFor();
   assert.equal(await panel.locator('progress').count(),0);
+  checkTopmost(true);
   await expand.click();
   await heading('解锁账号库').waitFor();
   assert.deepEqual(await workspace(),bounds);
+  checkTopmost(false);
   await checkGripCenter();
   console.log('PASS: native compact sizing and topmost, live quota refresh, account selection, normal/maximized restore, and locked vault');
   await browser.close();
