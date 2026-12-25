@@ -200,6 +200,12 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     candidate.notes='仅在辅助设备留存的原始备注';
     candidate.password='fixture-local-only';
   }
+  if (process.env.QA_LEGACY_CONFLICT_ONLY === '1' && process.env.TEAM_JOIN_FIXTURE === '1') {
+    const row = accounts.find(a => a.email === 'haven@example.com');
+    const personal = process.env.QA_SECOND_DEVICE === '1';
+    row.number = personal ? 'GPT-066' : 'GPT-011';
+    if (personal) row.tags.push('同步冲突');
+  }
   const linked = join(data, 'fixture-sessions-atlas');
   const mixed = join(data, 'fixture-sessions-mixed');
   for (const folder of [linked,mixed]) await mkdir(folder,{recursive:true});

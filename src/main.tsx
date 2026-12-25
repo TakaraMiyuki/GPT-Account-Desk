@@ -35,7 +35,7 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
-import { monitorPlan } from './domain';
+import { legacyConflictPeer, monitorPlan } from './domain';
 import { DeviceDesk, TeamAnnouncement, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
@@ -1713,7 +1713,7 @@ function App() {
       <strong>{accountById.get(drag.from)?.number}</strong></div>}
     {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
       ledger={ledger} connected={!!usageKey}/>}
-    {active && editing === null && !confirmation && <Detail key={active.id} account={active} syncBusy={deviceSync.busy} syncError={deviceSync.error} acceptEmail={()=>{
+    {active && editing === null && !confirmation && <Detail key={active.id} account={active} conflictPeer={legacyConflictPeer(active, current)} syncBusy={deviceSync.busy} syncError={deviceSync.error} acceptEmail={()=>{
         if(active.pendingEmail && current.devices && active.editVersion)
           void deviceSync.run({op:'acceptEmail',account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
       }} autoRefresh={!active.archivedAt && refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}

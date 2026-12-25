@@ -16,6 +16,21 @@ function load(file, deps = {}) {
   return exports;
 }
 const domain = load('domain.ts');
+{
+  const local = {id:'copy', email:'User@example.com', number:'GPT-066', tags:['同步冲突']};
+  const peer = {id:'team', email:'user@example.com', number:'GPT-011', archivedAt:17, tags:[]};
+  const book = {accounts:[local,peer],devices:{enabled:true,accounts:{team:{},other:{}}}};
+  const lookup = domain.legacyConflictPeer;
+  assert.deepEqual(lookup(local,book),{number:peer.number,archivedAt:17});
+  assert.equal(lookup({...local,tags:[]},book),null);
+  assert.equal(lookup({...local,id:'other'},book),null);
+  assert.equal(lookup({...local,email:'else@example.com'},book),null);
+  assert.equal(lookup(local,{...book,accounts:[local,peer,{...peer,id:'other'}]}),null);
+  assert.equal(lookup(local,{...book,accounts:[local,{...peer,pendingEmail:'new@example.com'}]}),null);
+  assert.equal(lookup(local,{...book,devices:null}),null);
+  assert.equal(lookup(local,{...book,devices:{...book.devices,suspended:true}}),null);
+  console.log('PASS: legacy conflict hints include archived peers, exclude ambiguous or unrelated rows');
+}
 const deps = {'./domain':domain};
 const {accountPool} = load('pool-health.ts',deps);
 const {accountValue} = load('account-value.ts',deps);
