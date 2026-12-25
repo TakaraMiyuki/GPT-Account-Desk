@@ -2234,6 +2234,15 @@ pub(crate) fn guard_desktop(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
     Ok(())
 }
 
+pub fn guard_rebind_key(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
+    if let Some(s) = load(v, path)? {
+        if s.shared(&id) && !s.can_manage(id) {
+            return Err("请先核对该账号的管理权限和团队认领状态。".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
     let Some(s) = load(v, path)? else {
         return Ok(());

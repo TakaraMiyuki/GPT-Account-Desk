@@ -192,8 +192,10 @@ export function InboxButton() {
   </>;
 }
 
-export function RebindEmail({account, close, save}: {
-  account: Account; close: () => void; save: (account: Account, email: string) => Promise<void>;
+type RebindField = 'currentEmail' | 'currentPassword' | 'totpKey' | 'mailPassword' | 'clientId' | 'refreshToken';
+
+export function RebindEmail({account, vaultGeneration, close, save}: {
+  account: Account; vaultGeneration: number; close: () => void; save: (account: Account, email: string) => Promise<void>;
 }) {
   const [source] = useState(account);
   const {options, loading, issue, load} = useLibrary(false, choose);
@@ -212,12 +214,20 @@ export function RebindEmail({account, close, save}: {
   const email = input.trim();
   const index = options.indexOf(email);
   const unchanged = email.toLowerCase() === source.email.toLowerCase();
-  const stale = account.editVersion !== source.editVersion;
+  const stale = account.id !== source.id || account.editVersion !== source.editVersion;
   const disabled = busy || stale || !email || unchanged;
   const emailLooksValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   const checkReady = mailCheck?.status === 'ok' || mailCheck?.status === 'manual';
   const manualDisabled = busy || stale || loading || (!!email && (unchanged || !emailLooksValid));
   const startDisabled = manualDisabled || (!!email && (checking || !checkReady));
+  const inLibrary = options.some(address => address.toLowerCase() === email.toLowerCase());
+  const noMailFields = disabled || loading || !inLibrary || mailCheck?.status === 'manual';
+
+  useEffect(() => {
+    if (!status) return;
+    const timer = window.setTimeout(() => setStatus(''), 25000);
+    return () => window.clearTimeout(timer);
+  }, [status]);
 
   useEffect(() => {
     setMailCheck(null);
@@ -256,6 +266,15 @@ export function RebindEmail({account, close, save}: {
       await invoke('prepare_rebind', {id: source.id, editVersion: source.editVersion, email});
       setStatus('新邮箱已复制，请在 25 秒内粘贴。过期后可再次复制。');
     });
+  }
+
+  function copyButton(field: RebindField, label: string, description: string, unavailable: boolean) {
+    return <Button aria-label={'复制' + description} disabled={unavailable} onClick={() => void run(async () => {
+      const copied = await invoke<boolean>('copy_rebind_field', {
+        id: source.id, editVersion: source.editVersion, vaultGeneration, email, field,
+      });
+      if (copied) setStatus(description + '已复制，请在 25 秒内粘贴。');
+    })}><Clipboard size={13}/>{label}</Button>;
   }
 
   async function cancelNavigation() {
@@ -367,6 +386,28 @@ export function RebindEmail({account, close, save}: {
           </div>
         )}
       </div>
+      <details className="mail-advanced">
+        <summary>高级选项<span>逐项复制凭据</span></summary>
+        <div className="mail-copy-group" role="group" aria-label="当前账号凭据">
+          <strong>当前账号</strong><span>{source.email}</span>
+          <div>
+            {copyButton('currentEmail', '邮箱', '当前账号邮箱', busy || stale)}
+            {copyButton('currentPassword', '密码', '当前账号密码', busy || stale || !source.hasPassword)}
+            {copyButton('totpKey', '2FA 密钥', '当前账号 2FA 密钥', busy || stale || !source.hasTotp)}
+          </div>
+        </div>
+        <div className="mail-copy-group" role="group" aria-label="目标新邮箱凭据">
+          <strong>目标新邮箱</strong><span>{email || '尚未选择'}</span>
+          <div>
+            <Button aria-label="复制目标新邮箱地址" disabled={disabled || loading || !emailLooksValid} onClick={copy}><Clipboard size={13}/>邮箱</Button>
+            {copyButton('mailPassword', '密码', '目标新邮箱密码', noMailFields)}
+            {copyButton('clientId', 'clientId', '目标新邮箱 clientId', noMailFields)}
+            {copyButton('refreshToken', 'refreshToken', '目标新邮箱 refreshToken', noMailFields)}
+          </div>
+          {noMailFields && !busy && !loading && <small>选择邮箱库中带四列凭据的可用地址后，可复制其余字段。</small>}
+        </div>
+        <small>2FA 密钥是验证器原始密钥。复制密钥或 refreshToken 前需确认。剪贴板将在 25 秒后清理。</small>
+      </details>
       <div className="mail-choices">
         {status && <p role="status">{status}</p>}
         <p>「打开邮箱设置」会自动填写新邮箱并发送验证邮件。有可用授权时会自动填写验证码并点击「验证」。<br/>「手动换绑」只打开编辑框，请自行填写新邮箱并验证。</p>

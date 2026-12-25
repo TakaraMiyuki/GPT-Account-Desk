@@ -1775,7 +1775,7 @@ function App() {
         <Button kind="primary" disabled={!chosenRows.length||!!fingerprintBlocked}
           onClick={()=>void startFingerprintBatch(chosenRows,batchPreview.total-previewRows.length)}>确认测试</Button></div>
     </Modal>}
-    {confirmation === 'rebind' && active && <RebindEmail key={active.id} account={active}
+    {confirmation === 'rebind' && active && <RebindEmail key={active.id} account={active} vaultGeneration={current.vaultGeneration}
       close={() => setConfirmation(null)} save={async (source, email) => {
         const result = await perform('rebind', () => invoke<Unlocked>('record_rebind', {
           id: source.id, email, editVersion: source.editVersion, vaultGeneration: current.vaultGeneration,

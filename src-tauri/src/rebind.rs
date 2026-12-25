@@ -838,6 +838,168 @@ pub fn prepare_rebind(
     Ok(())
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CopyField {
+    CurrentEmail,
+    CurrentPassword,
+    TotpKey,
+    MailPassword,
+    ClientId,
+    RefreshToken,
+}
+
+// Only accept the selected address and a single unambiguous four-column record.
+// Keep CSV quoting intact and allow separators inside the last TXT field.
+fn mailbox_field(
+    bytes: &[u8],
+    csv: bool,
+    email: &str,
+    field: CopyField,
+) -> Result<Zeroizing<String>, String> {
+    let column = match field {
+        CopyField::MailPassword => 1,
+        CopyField::ClientId => 2,
+        CopyField::RefreshToken => 3,
+        _ => return Err("请选择新邮箱字段。".into()),
+    };
+    let mut value = None;
+    let mut visit = |parts: &[&str]| -> Result<(), String> {
+        if parts.len() != 4 || !parts[0].trim().eq_ignore_ascii_case(email) {
+            return Ok(());
+        }
+        if value.is_some() {
+            return Err("邮箱库中有多条该邮箱的凭据，请先核对并去重。".into());
+        }
+        let text = if column == 1 {
+            parts[column]
+        } else {
+            parts[column].trim()
+        };
+        if text.trim().is_empty() || text.contains(['\0', '\n', '\r']) {
+            return Err("该邮箱未保存此字段或内容无效。".into());
+        }
+        value = Some(Zeroizing::new(text.to_owned()));
+        Ok(())
+    };
+    if csv {
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(bytes);
+        for row in reader.records() {
+            let row = row.map_err(|_| "无法读取邮箱库，请检查 CSV 格式。")?;
+            if row.len() == 4 {
+                visit(&[&row[0], &row[1], &row[2], &row[3]])?;
+            }
+        }
+    } else {
+        let text = std::str::from_utf8(bytes).map_err(|_| "请使用 UTF-8 邮箱库。")?;
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            if first_library_address(line).eq_ignore_ascii_case(email) {
+                visit(&line.splitn(4, "----").collect::<Vec<_>>())?;
+            }
+        }
+    }
+    value.ok_or_else(|| "邮箱库中没有此地址的四列凭据，请核对目标邮箱。".into())
+}
+
+#[tauri::command]
+pub async fn copy_rebind_field(
+    window: WebviewWindow,
+    id: Uuid,
+    edit_version: String,
+    vault_generation: u64,
+    email: String,
+    field: CopyField,
+) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("请在账号簿主窗口操作。".into());
+    }
+    let app = window.app_handle();
+    let state = app.state::<AppState>();
+    let target = matches!(
+        field,
+        CopyField::MailPassword | CopyField::ClientId | CopyField::RefreshToken
+    );
+    let check = |vault: &Vault| -> Result<(), String> {
+        let account = get_account(&vault.book.accounts, id)?;
+        vault.check_edit_version(account, Some(&edit_version))?;
+        if account.archived_at.is_some() {
+            return Err("账号已归档，请重新选择。".into());
+        }
+        if target {
+            validate_change(vault, &state.path, id, &edit_version, &email)?;
+        }
+        if matches!(field, CopyField::TotpKey) {
+            crate::device_book::guard_rebind_key(vault, &state.path, id)?;
+        }
+        Ok(())
+    };
+    let address = {
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        check(vault)?;
+        if target {
+            email.clone()
+        } else {
+            get_account(&vault.book.accounts, id)?.info.email.clone()
+        }
+    };
+    let warning = match field {
+        CopyField::TotpKey => Some("2FA 密钥可持续生成验证码。"),
+        CopyField::RefreshToken => Some("refreshToken 可用于持续访问已授权的邮箱数据。"),
+        _ => None,
+    };
+    if let Some(warning) = warning {
+        let allowed = app
+            .dialog()
+            .message(format!("{address}\n\n{warning}只粘贴到你信任的位置。"))
+            .title("确认复制敏感信息")
+            .parent(&window)
+            .kind(tauri_plugin_dialog::MessageDialogKind::Warning)
+            .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+                "复制".into(),
+                "取消".into(),
+            ))
+            .blocking_show();
+        if !allowed {
+            return Ok(false);
+        }
+    }
+    // Don't hold the vault lock during a dialog or an external file read.
+    let mail_value = if target {
+        let config = state.path.with_file_name("mail-library-path.txt");
+        let path = std::fs::read_to_string(config).map_err(|_| "请先选择邮箱库。")?;
+        let (bytes, csv) = read_library(std::path::Path::new(path.trim()))?;
+        Some(mailbox_field(&bytes, csv, &email, field)?)
+    } else {
+        None
+    };
+    let mut inner = state.guard()?;
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    check(vault)?;
+    let account = get_account(&vault.book.accounts, id)?;
+    let value = match field {
+        CopyField::CurrentEmail => account.info.email.as_str(),
+        CopyField::CurrentPassword => account.password.as_str(),
+        CopyField::TotpKey => account.totp.as_str(),
+        _ => mail_value.as_deref().ok_or("无法读取邮箱凭据。")?.as_str(),
+    };
+    if value.is_empty() {
+        return Err("当前账号未保存该字段。".into());
+    }
+    copy_and_clear(app.clone(), value)?;
+    vault.activity();
+    Ok(true)
+}
+
 fn update_book(book: &mut Book, id: Uuid, email: String) -> Result<(), String> {
     let row = get_account_mut(&mut book.accounts, id)?;
     let old = std::mem::replace(&mut row.info.email, email);
@@ -897,6 +1059,53 @@ pub fn record_rebind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_only_one_matching_mailbox_field() {
+        use CopyField::*;
+        let txt = b"other@test.org----other----other----other\r\nA@test.org----p@ss----client----refresh----tail";
+        for (field, expected) in [
+            (MailPassword, "p@ss"),
+            (ClientId, "client"),
+            (RefreshToken, "refresh----tail"),
+        ] {
+            assert_eq!(
+                mailbox_field(txt, false, "a@test.org", field)
+                    .unwrap()
+                    .as_str(),
+                expected
+            );
+        }
+        let csv = b"email,password,id,token\r\na@test.org,\"pw,---- x\",client,token";
+        assert_eq!(
+            mailbox_field(csv, true, "A@test.org", MailPassword)
+                .unwrap()
+                .as_str(),
+            "pw,---- x"
+        );
+        assert_eq!(
+            mailbox_field(csv, true, "a@test.org", ClientId)
+                .unwrap()
+                .as_str(),
+            "client"
+        );
+        assert!(mailbox_field(txt, false, "missing@test.org", ClientId).is_err());
+        assert!(mailbox_field(txt, false, "a@test.org", TotpKey).is_err());
+        assert!(mailbox_field(
+            b"a@test.org----pw----id----",
+            false,
+            "a@test.org",
+            RefreshToken
+        )
+        .is_err());
+        assert!(mailbox_field(
+            b"a@test.org,pw,id,token\nA@test.org,pw2,id,token",
+            true,
+            "a@test.org",
+            MailPassword
+        )
+        .is_err());
+    }
 
     #[test]
     fn batch_csv_preserves_password_spaces_and_rejects_ambiguous_fields() {
