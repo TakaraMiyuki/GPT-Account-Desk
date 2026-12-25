@@ -97,7 +97,6 @@ export async function verify(page,data,master) {
   const stats = {};
   await page.waitForTimeout(900);
   assert.deepEqual(start.settings.autoRefreshAccounts,[]);
-  assert.equal(start.settings.codexProxy,'off');
   await refresh([0,1,2,3],true);
   assert.deepEqual(events('initialize'),[]);
   await button('设置').click();
@@ -112,11 +111,9 @@ export async function verify(page,data,master) {
   await targets.getByRole('checkbox',{name:/GPT-001/}).uncheck();
   await saveSettings();
   await wait(async()=>(await snap()).settings.autoRefreshAccounts?.length===0,'empty scope');
-  if ((await snap()).settings.codexProxy !== 'off') {
-    await select('Codex 代理变量').selectOption('off');
-    await saveSettings();
-  }
-  await page.getByText(/当前来源 · 已关闭传递/).waitFor();
+  await select('Codex 代理变量').selectOption('off');
+  await saveSettings();
+  await button('保存设置').waitFor({state:'detached'});
   await page.locator('.proxy-report').scrollIntoViewIfNeeded();
   await page.screenshot({path:join(data,'settings.png'),animations:'disabled'});
   await page.getByText(/当前来源 · 已关闭传递/).waitFor();

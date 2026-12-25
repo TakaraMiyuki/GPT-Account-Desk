@@ -1026,10 +1026,6 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
 
 #[tauri::command]
 fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<Value, String> {
-    // Prevent an older frontend from re-enabling the legacy automatic mode.
-    if settings.codex_proxy == codex_proxy::Mode::Auto {
-        settings.codex_proxy = codex_proxy::Mode::Off;
-    }
     settings.validate()?;
     let mut inner = state.guard()?;
     let vault = inner.vault()?;

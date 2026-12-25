@@ -247,7 +247,7 @@ impl Default for Settings {
             cooperative_monitor: true,
             smart_monitor: true,
             auto_refresh_accounts: None,
-            codex_proxy: crate::codex_proxy::Mode::Off,
+            codex_proxy: Default::default(),
             browser: default_browser_setting(),
         }
     }
