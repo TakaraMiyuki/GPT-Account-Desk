@@ -186,7 +186,7 @@ function App() {
       return 'plan';
     }
   });
-  const [collapsedPlans, setCollapsedPlans] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedPlans.v1')));
+  const [tableCollapsedPlans, setCollapsedPlans] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedPlans.v1')));
   const localOwnerColors = useMemo(() => readOwnerColors(), []);
   useEffect(() => {
     try {
@@ -204,11 +204,11 @@ function App() {
   }, [cardView]);
   useEffect(() => {
     try {
-      localStorage.setItem('accountdesk.collapsedPlans.v1', JSON.stringify([...collapsedPlans]));
+      localStorage.setItem('accountdesk.collapsedPlans.v1', JSON.stringify([...tableCollapsedPlans]));
     } catch {
       // Persisting collapsed subgroups is optional.
     }
-  }, [collapsedPlans]);
+  }, [tableCollapsedPlans]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [directDesktop,setDirectDesktop]=useState<'authorize'|'switch'|'revoke'|false>(false);
   const [desktopIssues,setDesktopIssues]=useState<Record<string,string>>({});
@@ -811,6 +811,7 @@ function App() {
     return rows.sort((a, b) => compareAccountNumbers(a.number, b.number) * (descending ? -1 : 1));
   }, [current, accounts, attention, page, query, plan, availability, detailed, descending, quotaNow, origin]);
 
+  const collapsedPlans = useMemo(() => cardView ? new Set<string>() : tableCollapsedPlans, [cardView, tableCollapsedPlans]);
   const displayRows = useMemo(() => page === 'review' && lane !== 'all'
     ? matchingRows.filter(row => reviewLane(row) === lane)
     : matchingRows, [page, lane, matchingRows]);
@@ -824,8 +825,8 @@ function App() {
     })).filter(group => group.rows.length);
   }, [grouped, displayRows]);
   const visibleGroups = useMemo(() => grouped
-    ? planGroups.filter(group => cardView || !collapsedPlans.has(group.key))
-    : [{rows:displayRows}], [grouped, planGroups, collapsedPlans, displayRows, cardView]);
+    ? planGroups.filter(group => !collapsedPlans.has(group.key))
+    : [{rows:displayRows}], [grouped, planGroups, collapsedPlans, displayRows]);
   const visibleRows = useMemo(() => grouped ? visibleGroups.flatMap(group => group.rows) : displayRows,
     [grouped, visibleGroups, displayRows]);
   const visibleRowIdSet = useMemo(() => new Set(visibleRows.map(row => row.id)), [visibleRows]);
@@ -1494,7 +1495,7 @@ function App() {
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
             {page === 'accounts' && groupMode === 'plan' && planGroups.map(group => {
-              const expanded = cardView || !collapsedPlans.has(group.key);
+              const expanded = !collapsedPlans.has(group.key);
               return <tbody key={group.key} aria-label={group.label}
                 className={drag ? 'dragging-rows' : ''}>
                 <tr className="account-plan-heading">
