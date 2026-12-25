@@ -608,7 +608,13 @@ function App() {
 
   const manualRefreshing = refreshing || (!hasLinked && localLogin.checking);
   const localActiveId = localLogin.accountId && accountById.get(localLogin.accountId)?.id;
-  const savedRows = useMemo(() => accounts.filter(row=>(row.desktopSaved||row.instanceReady)&&!isManuallyUnavailable(row)&&!row.pendingDisconnect&&!row.pendingEmail&&row.id!==localActiveId&&!!row.editVersion), [accounts, localActiveId]);
+  // Only the polling queue treats a paused CLI as unavailable. Keep the actual
+  // profile on the account so reconnect and disconnect still target the same CLI.
+  const savedRows = useMemo(() => accounts
+    .filter(row => (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row)
+      && !row.pendingDisconnect && !row.pendingEmail && row.id !== localActiveId && !!row.editVersion)
+    .map(row => row.linkProfile && (row.cliNeedsLogin || row.observed?.state === 'reauth')
+      ? {...row, linkProfile: null} : row), [accounts, localActiveId]);
   const savedChecks=useRef(new Map<string,number>());
   const [sampling,setSampling]=useState(false);
   const samplePending=useRef(false);
@@ -763,7 +769,7 @@ function App() {
     const now = seconds();
     const due = (current?.accounts ?? []).filter(row => {
       if (refreshSet && !refreshSet.has(row.id)) return false;
-      if (!row.linkProfile || row.pendingDisconnect || isManuallyUnavailable(row)) return false;
+      if (!row.linkProfile || row.cliNeedsLogin || row.pendingDisconnect || isManuallyUnavailable(row)) return false;
       const observation = row.observed;
       if (!observation || observation.state === 'reauth' || observation.state === 'identityMismatch') return false;
       const age = now - observation.checkedAt;

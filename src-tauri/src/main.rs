@@ -260,8 +260,11 @@ impl AppState {
                         inner
                             .monitor
                             .annotate(&devices, account.info.id, &mut value);
-                        if active == Some(account.info.id) && value["pendingEmail"].is_null() {
-                            if let Some(sample) = account.current_desktop_after_cli_expiry() {
+                        if value["pendingEmail"].is_null() {
+                            if let Some(sample) = account.desktop_after_cli_expiry(
+                                active == Some(account.info.id),
+                                saved || instance,
+                            ) {
                                 value["observed"] = json!(sample);
                                 value["observedOnDesktop"] = Value::Bool(true);
                                 value["cliNeedsLogin"] = Value::Bool(true);
