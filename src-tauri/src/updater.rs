@@ -502,15 +502,25 @@ async fn attach_web_asset(release: &mut Release) -> Result<(), String> {
 }
 
 fn package_digest(sums: &str, name: &str) -> Result<String, String> {
-    sums.lines()
-        .find_map(|line| {
-            let mut parts = line.split_whitespace();
-            let hash = parts.next()?;
-            let file = parts.next()?.trim_start_matches('*');
-            (file == name && hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                .then(|| format!("sha256:{hash}"))
-        })
-        .ok_or_else(|| "发布校验文件缺少 Windows 安装包摘要。".to_string())
+    let mut digest = None;
+    for line in sums.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(hash), Some(file)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if file.strip_prefix('*').unwrap_or(file) != name {
+            continue;
+        }
+        if fields.next().is_some()
+            || hash.len() != 64
+            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || digest.is_some()
+        {
+            return Err("发布校验文件中的安装包摘要无效或重复。".into());
+        }
+        digest = Some(format!("sha256:{hash}"));
+    }
+    digest.ok_or_else(|| "发布校验文件缺少 Windows 安装包摘要。".to_string())
 }
 
 async fn latest() -> Result<Release, String> {
@@ -788,6 +798,13 @@ mod tests {
         );
         assert!(package_digest(&sums, "missing.zip").is_err());
         assert!(package_digest("bad app.zip", "app.zip").is_err());
+        for malformed in [
+            format!("{hash} app.zip trailing"),
+            format!("{hash} **app.zip"),
+            format!("{hash} app.zip\n{} *app.zip", "b".repeat(64)),
+        ] {
+            assert!(package_digest(&malformed, "app.zip").is_err());
+        }
     }
 
     #[tokio::test]
