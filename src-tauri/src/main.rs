@@ -1602,6 +1602,10 @@ async fn refresh_accounts(
         inner.expire();
         let exe = inner.codex_exe.clone();
         let generation = inner.generation;
+        let active = inner
+            .verified_desktop
+            .as_ref()
+            .and_then(|v| v.account(generation));
         let vault = inner.vault()?;
         if automatic && device_book::configured(vault, &state.path) {
             return Ok(state.view(&inner));
@@ -1617,6 +1621,16 @@ async fn refresh_accounts(
             .filter(|row| !row.is_manually_unavailable())
             .filter_map(|row| {
                 let link = row.link.as_ref()?;
+                // An old-email CLI cannot verify the new address. Rechecking it
+                // would turn a verified desktop rebind into IdentityMismatch.
+                if !link.email.eq_ignore_ascii_case(&row.info.email)
+                    && row.verified_rebind_sample().is_some()
+                    && (quick_switch::has_saved(&state, row.info.id)
+                        || quick_switch::has_instance(&state, row.info.id)
+                        || active == Some(row.info.id))
+                {
+                    return None;
+                }
                 if link.pending_disconnect.is_some() {
                     return None;
                 }
