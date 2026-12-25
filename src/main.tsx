@@ -180,6 +180,8 @@ function App() {
   const [accountPreset, setAccountPreset] = useState(false);
   const filterPage = page === 'review' ? 'review' : 'accounts';
   const detailed = accountPreset ? defaultDetailedFilters : savedFilters[filterPage];
+  const [collapsedOwners, setCollapsedOwners] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedOwners.v1')));
+  const [ownerOrder, setOwnerOrder] = useState<string[]>(() => readStoredStringArray('accountdesk.ownerOrder.v1'));
   const [descending, setDescending] = useState(false);
   const [groupMode, setGroupMode] = useState<'owner' | 'plan' | 'number'>(() => {
     try {
@@ -193,8 +195,6 @@ function App() {
     }
   });
   const [collapsedPlans, setCollapsedPlans] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedPlans.v1')));
-  const [collapsedOwners, setCollapsedOwners] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedOwners.v1')));
-  const [ownerOrder, setOwnerOrder] = useState<string[]>(() => readStoredStringArray('accountdesk.ownerOrder.v1'));
   const localOwnerColors = useMemo(() => readOwnerColors(), []);
   useEffect(() => {
     try {
