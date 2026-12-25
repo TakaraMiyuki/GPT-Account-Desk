@@ -5,12 +5,13 @@ $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src-tauri/src/desktop_sw
 $tokens = $null
 $parseErrors = $null
 $text = [IO.File]::ReadAllText($source, [Text.Encoding]::UTF8)
+if ($text.Replace("`r`n","`n").Replace("`n","`r`n").Length -ge 32767) { throw 'Switch source exceeds the Windows environment variable limit' }
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors.Message -join "`n") }
 
 # Load the actual selection logic without running the script or opening any apps.
 $functions = @('Get-AuthDocuments', 'Get-WindowKey', 'Test-AuthUrl', 'Test-AuthorizationLink', 'Find-Control', 'Get-SignInButton', 'Get-LoginAction', 'Get-CurrentLoginAction', 'Get-WorkspaceChoice', 'Invoke-WorkspaceChoice',
-    'Find-LoginSubmit', 'Get-LoginSubmission', 'Confirm-Target', 'Get-DesktopLoginResult',
+    'Test-PasswordPage', 'Submit-LoginPassword', 'Find-LoginSubmit', 'Get-LoginSubmission', 'Confirm-Target', 'Get-DesktopLoginResult',
     'Test-PrivateWindow', 'Test-PrivateMarker', 'Test-EmailEdit', 'Test-NewLoginView', 'Submit-LoginEmail')
 foreach ($definition in $ast.FindAll({
     param($node)
@@ -62,7 +63,12 @@ function Get-ValuePattern($control) { $control }
 function Get-LoginViews { $script:views }
 function Get-CodexPage { $script:desktopControls }
 function Open-ProfileMenu($root) { $script:menuAvailable }
-function Wait-For($seconds, $find) { & $find }
+function Wait-For($seconds, $find) {
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $result = & $find
+        if ($result) { return $result }
+    }
+}
 
 function Assert-Equal($actual, $expected, $message) {
     if ($actual -cne $expected) { throw "$message. Expected '$expected', got '$actual'." }
@@ -140,6 +146,46 @@ Assert-Equal (Get-LoginSubmission $original $current.View.Key).Submit.Current.Na
 Assert-Equal (Get-LoginSubmission $original 'old') $null 'Do not treat a same-step reload as a successful submission'
 $views[0].Window = 'other-window'
 Assert-Equal (Get-CurrentLoginAction $original) $null 'Do not move credential entry to another browser window'
+
+function New-PasswordField([int]$runtime) {
+    $field = New-Control $edit '密码' -Password
+    $field | Add-Member NoteProperty Runtime $runtime
+    $field | Add-Member ScriptMethod GetRuntimeId { if ($this.Runtime) { 42, $this.Runtime } }
+    $field | Add-Member ScriptMethod SetFocus {
+        $script:focusCount++
+        if ($this.Runtime -eq 1) { $script:views[0].Root[0] = New-PasswordField 2 }
+    }
+    $field | Add-Member ScriptMethod SetValue {
+        $script:writes++
+        $script:writtenId = $this.Runtime
+        if ($this.Runtime -eq 3) { $script:views[0].Root[0] = New-PasswordField 4 }
+        if ($this.Runtime -eq 5) { throw 'Stale write' }
+    }
+    $field
+}
+function Invoke-Control($control) { $script:clicks++; $true }
+$clicks = $writes = $focusCount = 0
+$views = @(@{ Window='auth'; Key='old'; Path='/log-in/password'; Root=@((New-PasswordField 1), $continue) })
+Assert-Equal (Submit-LoginPassword $original 'fixture') 'sent' 'A field replaced during focus must be reacquired'
+Assert-Equal $focusCount 2 'Focus the replacement edit'
+Assert-Equal $writtenId 2 'Never write the stale control'
+Assert-Equal (Test-PasswordPage 'old') $true 'Detect a stalled password form'
+Assert-Equal (Test-PasswordPage 'replacement') $false 'Do not cut short a new challenge'
+$views[0].Root[0] = New-PasswordField 0
+Assert-Equal (Submit-LoginPassword $original 'fixture') 'password-field' 'Missing runtime id must fail closed'
+$views[0].Root[0] = New-PasswordField 3
+Assert-Equal (Submit-LoginPassword $original 'fixture') 'password-submit' 'Never click after a post-write replacement'
+$views[0].Root[0] = New-PasswordField 5
+Assert-Equal (Submit-LoginPassword $original 'fixture') 'password-field' 'Do not retry an uncertain write'
+$views[0].Key = 'other'
+Assert-Equal (Submit-LoginPassword $original 'fixture') 'password-field' 'Never write to a changed document'
+$views[0].Key = 'old'
+$views[0].Window = 'other'
+Assert-Equal (Submit-LoginPassword $original 'fixture') 'password-field' 'Never write to another window'
+Assert-Equal (Submit-LoginPassword @{ Step='otp' } 'fixture') 'password-field' 'OTP must use its own path'
+Assert-Equal $writes 3 'Each identified form receives at most one write'
+Assert-Equal $clicks 1 'Only the stable form is submitted once'
+Write-Output 'PASS: password focus, replacement, identity, failed writes and single submission'
 
 [void]$submitted.Add('password')
 $code = New-Control $edit '验证码' '_r_o_-code'

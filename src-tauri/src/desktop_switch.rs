@@ -15,6 +15,11 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const LOGIN_SUBMITTED: &str = "登录流程已提交，尚未核对到目标邮箱。如果 Codex 显示欢迎页，请完成引导后在个人资料中确认当前账号。";
+pub(crate) const PASSWORD_FIELD: &str = "未能在无痕登录页识别或填写密码框。请在当前页面继续登录。";
+pub(crate) const PASSWORD_SUBMIT: &str =
+    "已找到密码框，但未能确认提交。请在无痕登录页检查密码和登录按钮。";
+pub(crate) const PASSWORD_NEXT: &str =
+    "已尝试提交密码，但未进入验证码或完成登录。请检查登录页显示的提示。";
 static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
 
 // Windows launches the Store app by its app ID, while the package execution
@@ -432,19 +437,9 @@ pub async fn fill_browser_login(
                             .into(),
                     )
                 }
-                Some("password-field") => {
-                    return Err("未能在无痕登录页识别或填写密码框。请在当前页面继续登录。".into())
-                }
-                Some("password-submit") => {
-                    return Err(
-                        "已找到密码框，但未能确认提交。请在无痕登录页检查密码和登录按钮。".into(),
-                    )
-                }
-                Some("password-next") => {
-                    return Err(
-                        "已尝试提交密码，但未进入验证码或完成登录。请检查登录页显示的提示。".into(),
-                    )
-                }
+                Some("password-field") => return Err(PASSWORD_FIELD.into()),
+                Some("password-submit") => return Err(PASSWORD_SUBMIT.into()),
+                Some("password-next") => return Err(PASSWORD_NEXT.into()),
                 Some("identity") => return Err(LOGIN_SUBMITTED.into()),
                 Some("unsupported") | None => {
                     return Err("自动换号提前结束，请查看 Codex 当前的登录状态。".into())

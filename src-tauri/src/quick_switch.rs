@@ -806,8 +806,12 @@ impl<D: Desktop> Job<'_, D> {
                         LoginTarget::Staging(&url, &self.req.edit_version),
                     )
                     .await;
-                    if filled.is_err() {
-                        self.step("请在浏览器手动完成授权，未打开可复制授权链接");
+                    if let Err(reason) = filled {
+                        use desktop_switch::{PASSWORD_FIELD, PASSWORD_NEXT, PASSWORD_SUBMIT};
+                        self.step(match reason.as_str() {
+                            PASSWORD_FIELD | PASSWORD_SUBMIT | PASSWORD_NEXT => &reason,
+                            _ => "请在浏览器手动完成授权，未打开可复制授权链接",
+                        });
                     }
                 },
             ),
