@@ -61,6 +61,8 @@ export function ConnectionPill({account}: {account: Account}) {
   if (account.pendingEmail) return <Pill tone="warm">换绑待核对</Pill>;
   if (account.pendingDisconnect) return <Pill tone="warm">断开待核对</Pill>;
   const status = connectionState(account);
+  if (account.cliNeedsLogin && account.desktopCurrent && status === 'connected')
+    return <span className="plain-indicator text-good" title="本机桌面登录已核验，独立 CLI 需重新登录"><i/>本机登录中</span>;
   if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm">身份待核对</Pill>;
   if(!local && (account.desktopSaved || account.instanceReady) && !isManuallyUnavailable(account)){
     if(account.desktopIssue)return <span className="plain-indicator text-warm" title={account.desktopIssue}><i/>额度待核验</span>;
@@ -655,6 +657,7 @@ export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, 
           <summary>高级 · 独立 CLI 连接</summary>
           {account.verifiedRebind && <p className="connection-note">独立 CLI 仍关联改绑前的邮箱，需重新连接。当前状态和额度来自已核验的桌面授权。</p>}
           <p className="connection-note">仅在需要单独管理 CLI 登录时连接。桌面授权已支持指纹测试、额度查询和换号。</p>
+          {account.cliNeedsLogin && <p className="connection-note">当前状态和额度来自最近一次桌面核验。独立 CLI 已暂停，如需使用请重新连接。</p>}
           {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
             用无痕窗口打开授权

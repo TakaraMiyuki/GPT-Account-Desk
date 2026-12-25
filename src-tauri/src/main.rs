@@ -269,6 +269,16 @@ impl AppState {
                         inner
                             .monitor
                             .annotate(&devices, account.info.id, &mut value);
+                        if value["pendingEmail"].is_null() {
+                            if let Some(sample) = account.desktop_after_cli_expiry(
+                                active == Some(account.info.id),
+                                saved || instance,
+                            ) {
+                                value["observed"] = json!(sample);
+                                value["observedOnDesktop"] = Value::Bool(true);
+                                value["cliNeedsLogin"] = Value::Bool(true);
+                            }
+                        }
                         value
                     })
                     .collect();
@@ -420,10 +430,14 @@ fn desktop_account<'a>(
         || row.pending_disconnect().is_some()
         || row.link.as_ref().is_some_and(|link| {
             !link.email.eq_ignore_ascii_case(&id.email)
-                || matches!(
-                    link.observation.state,
-                    ConnectionState::IdentityMismatch | ConnectionState::Reauth
-                )
+                || matches!(link.observation.state, ConnectionState::IdentityMismatch)
+                // validate() above checks the pinned user and workspace. Never
+                // use email alone to recover from an expired managed session.
+                || (matches!(link.observation.state, ConnectionState::Reauth)
+                    && !row.owner.as_ref().is_some_and(|owner| {
+                        !owner.user_id.is_empty()
+                            && owner.workspace_id.as_deref().is_some_and(|w| !w.is_empty())
+                    }))
         })
     {
         return Err("台账中的授权待核对，请先检查账号详情。");

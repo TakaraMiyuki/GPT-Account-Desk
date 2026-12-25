@@ -298,6 +298,7 @@ export interface Account {
   observedOnDesktop?: boolean;
   verifiedRebind?: boolean;
   desktopCurrent?:boolean;
+  cliNeedsLogin?: boolean;
   desktopRevokePending?:boolean;
   subscriptionCheckedAt?:number;
   subscriptionDevice?:string;
