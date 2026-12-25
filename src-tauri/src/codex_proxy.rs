@@ -231,6 +231,16 @@ impl Mode {
         self.apply(command)
     }
 
+    pub(crate) fn uses_system_proxy(self) -> bool {
+        self == Mode::Auto
+            && source(
+                self,
+                &KEYS.map(std::env::var_os),
+                user_group().as_ref(),
+                system_group().as_ref(),
+            ) == Source::System
+    }
+
     pub fn report(self) -> Value {
         let process = KEYS.map(std::env::var_os);
         let user = user_group();
