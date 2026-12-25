@@ -492,6 +492,33 @@ impl Account {
         }
     }
 
+    // An expired managed CLI does not invalidate an independently verified
+    // desktop. Keep the CLI paused and use the desktop only for presentation.
+    pub fn current_desktop_after_cli_expiry(&self) -> Option<&Observation> {
+        let link = self.link.as_ref()?;
+        let local = self.desktop.as_ref()?;
+        let owner = self.owner.as_ref()?;
+        if self.is_manually_unavailable()
+            || self.pending_disconnect().is_some()
+            || !matches!(link.observation.state, ConnectionState::Reauth)
+            || !link.email.eq_ignore_ascii_case(&self.info.email)
+            || !matches!(local.state, ConnectionState::Connected)
+            || local.identity_unverified
+            || local.online_verified_at? <= link.observation.checked_at
+            || !local
+                .email
+                .as_deref()?
+                .eq_ignore_ascii_case(&self.info.email)
+            || owner.user_id.is_empty()
+            || local.user_id.as_ref()? != &owner.user_id
+            || owner.workspace_id.as_deref()?.is_empty()
+            || local.workspace_id != owner.workspace_id
+        {
+            return None;
+        }
+        Some(local)
+    }
+
     pub fn track_observation(&mut self, observation: &Observation) {
         if let Some(sample) = crate::quota::usage_sample(observation) {
             let mut tracked = self.tracked_quota().unwrap_or_default();
@@ -1075,6 +1102,62 @@ mod tests {
             Availability::Unavailable.unavailable_since(Some(info), 60),
             Some(60)
         );
+    }
+
+    #[test]
+    fn expired_cli_allows_verified_current_desktop_only() {
+        let mut row =
+            crate::import::plan("new@example.com----example----", &[], &Default::default())
+                .unwrap()
+                .0
+                .remove(0);
+        let mut local = crate::codex::initial_observation(&crate::codex::Identity {
+            email: row.info.email.clone(),
+            user_id: Some("verified".into()),
+            workspace_id: Some("personal".into()),
+            plan: None,
+        });
+        local.online_verified_at = Some(20);
+        local.checked_at = 20;
+        let mut old = local.clone();
+        old.checked_at = 10;
+        old.online_verified_at = None;
+        old.email = Some(row.info.email.clone());
+        old.state = ConnectionState::Reauth;
+        row.link = Some(Link {
+            profile: Uuid::new_v4(),
+            email: row.info.email.clone(),
+            pending_disconnect: None,
+            observation: old,
+            usage: None,
+            quota_history: vec![],
+        });
+        row.desktop = Some(local.clone());
+        assert!(row.current_desktop_after_cli_expiry().is_none());
+        crate::ownership::pin(&mut row, &local);
+        assert_eq!(
+            row.current_desktop_after_cli_expiry().unwrap().checked_at,
+            20
+        );
+        assert_eq!(row.observation().unwrap().checked_at, 10);
+        let id = crate::codex::Identity {
+            email: row.info.email.clone(),
+            user_id: local.user_id.clone(),
+            workspace_id: local.workspace_id.clone(),
+            plan: None,
+        };
+        let rows = std::slice::from_ref(&row);
+        assert!(crate::desktop_account(rows, &id).unwrap().is_some());
+        let mut wrong = id;
+        wrong.workspace_id = Some("other".into());
+        assert!(crate::desktop_account(rows, &wrong).is_err());
+        wrong.workspace_id = local.workspace_id.clone();
+        wrong.user_id = None;
+        assert!(crate::desktop_account(rows, &wrong).is_err());
+        wrong.user_id = local.user_id.clone();
+        row.link.as_mut().unwrap().observation.state = ConnectionState::IdentityMismatch;
+        assert!(crate::desktop_account(std::slice::from_ref(&row), &wrong).is_err());
+        assert!(row.current_desktop_after_cli_expiry().is_none());
     }
 
     #[test]

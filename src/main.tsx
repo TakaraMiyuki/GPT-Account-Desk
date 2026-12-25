@@ -690,7 +690,7 @@ function App() {
   function refreshOne(id:string) {
     const local=savedRows.find(row=>row.id===id);
     if(local){void sampleSaved([local],true);return;}
-    if (localLogin.accountId === id && !allAccounts.find(a=>a.id===id)?.linkProfile) {
+    if (localLogin.accountId === id && (!accountById.get(id)?.linkProfile || accountById.get(id)?.cliNeedsLogin)) {
       localLogin.refresh(id);
     } else if (installReady) void refresh([id]);
   }
@@ -719,6 +719,9 @@ function App() {
              updated.email!==row.email || isManuallyUnavailable(row))return row;
           if(updated.observed && row.observed && row.observed.checkedAt>updated.observed.checkedAt &&
             updated.observed.state!=='reauth')return row;
+          if (row.cliNeedsLogin !== updated.cliNeedsLogin) {
+            row = {...row, cliNeedsLogin:updated.cliNeedsLogin};
+          }
           const original = originals.get(row.id);
           const planUpdate = original && row.editVersion===original.editVersion
             ? {plan:updated.plan,updatedAt:updated.updatedAt,editVersion:updated.editVersion} : {};
