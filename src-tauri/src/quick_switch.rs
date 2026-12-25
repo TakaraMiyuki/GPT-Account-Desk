@@ -1646,15 +1646,18 @@ pub(crate) async fn fingerprint_home(
     version: String,
 ) -> Result<FingerprintHome, String> {
     let req = desktop_request(id, generation, version);
-    let target = req.check(state, None)?;
+    req.check(state, None)?;
     let raw = desktop_snapshot(state, id, generation)?;
     let expected = identify(&raw)?;
     req.check(state, Some(&expected))?;
-    let (verified, _) = preflight(target.proxy, &raw).await?;
-    if !same(&verified, &expected) || desktop_snapshot(state, id, generation)? != raw {
+    // A fingerprint run uses the already-authorized local session as an input
+    // to the isolated CLI. It must not require a second quota request first.
+    // Network availability is reported by the fingerprint CLI itself and must
+    // not decide whether a valid local login can be tested.
+    if desktop_snapshot(state, id, generation)? != raw {
         return Err(CHANGED.into());
     }
-    req.check(state, Some(&verified))?;
+    req.check(state, Some(&expected))?;
     FingerprintHome::create(&raw, &root(state).join("fingerprint-tests"))
 }
 
