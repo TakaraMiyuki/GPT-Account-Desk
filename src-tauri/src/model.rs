@@ -601,7 +601,7 @@ impl Account {
         Some(total)
     }
 
-    // A failed CLI for the previous email must not override a later, verified
+    // A CLI record for the previous email must not override a later, verified
     // desktop sample. Only affect presentation, never authorize the old CLI.
     pub fn verified_rebind_sample(&self) -> Option<&Observation> {
         let link = self.link.as_ref()?;
@@ -609,7 +609,17 @@ impl Account {
         let owner = self.owner.as_ref()?;
         if self.is_manually_unavailable()
             || self.pending_disconnect().is_some()
-            || !matches!(link.observation.state, ConnectionState::Reauth)
+            || !match link.observation.state {
+                ConnectionState::Reauth => true,
+                ConnectionState::Connected => {
+                    let cli = &link.observation;
+                    !cli.identity_unverified
+                        && cli.email.as_deref()?.eq_ignore_ascii_case(&link.email)
+                        && cli.user_id.as_ref()? == &owner.user_id
+                        && cli.workspace_id == owner.workspace_id
+                }
+                _ => false,
+            }
             || !link.email.eq_ignore_ascii_case(&self.info.previous_email)
             || link.email.eq_ignore_ascii_case(&self.info.email)
             || !matches!(local.state, ConnectionState::Connected)
@@ -1045,6 +1055,28 @@ mod tests {
         crate::ownership::pin(&mut row, &local);
         assert_eq!(row.verified_rebind_sample().unwrap().checked_at, 20);
         assert_eq!(row.observation().unwrap().checked_at, 10);
+        let mut connected = row.clone();
+        let old = &mut connected.link.as_mut().unwrap().observation;
+        old.state = ConnectionState::Connected;
+        old.online_verified_at = Some(10);
+        assert_eq!(connected.verified_rebind_sample().unwrap().checked_at, 20);
+        for case in 0..7 {
+            let mut bad = connected.clone();
+            let cli = &mut bad.link.as_mut().unwrap().observation;
+            match case {
+                0 => cli.email = Some("different@example.com".into()),
+                1 => cli.user_id = Some("other".into()),
+                2 => cli.workspace_id = Some("other".into()),
+                3 => cli.identity_unverified = true,
+                4 => cli.checked_at = 20,
+                5 => cli.state = ConnectionState::IdentityMismatch,
+                _ => cli.state = ConnectionState::Unreachable,
+            }
+            assert!(
+                bad.verified_rebind_sample().is_none(),
+                "connected case {case}"
+            );
+        }
         for case in 0..9 {
             let mut bad = row.clone();
             let obs = bad.desktop.as_mut().unwrap();
