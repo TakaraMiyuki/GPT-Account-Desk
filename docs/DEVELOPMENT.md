@@ -2,7 +2,7 @@
 
 ## 在本机开始
 
-主工作目录为 `F:\GPT-Account-Desk`，初始分支为 `main`。项目用 React、TypeScript 和 Vite 构建界面，通过 Tauri 2 调用 Rust 后端。
+本机主工作目录为 `F:\GPT-Account-Desk`。开始前用 `git worktree list` 核对任务所在目录和分支。项目用 React、TypeScript 和 Vite 构建界面，通过 Tauri 2 调用 Rust 后端。
 
 Windows x64 验证环境为 Node.js 24.20.0、Rust 1.100.0、MinGW-w64 与 Edge WebView2 Runtime。Node 的 `argon2Sync` 用于生成测试库。主工作目录已有独立的 `.toolchain`，同一 Git 仓库的 worktree 会自动找到它。在另一台机器上可安装 Rust、rustfmt、Windows C++ 构建工具和 WebView2 Runtime，或者将 `ACCOUNT_DESK_TOOLCHAIN` 指向已有的便携工具链。这个目录应包含 `cargo\bin`、`rustup`、`mingw64\bin`。Node、Git 和 PowerShell 需可在终端中调用。
 
@@ -16,15 +16,29 @@ cd F:\GPT-Account-Desk
 
 ## 并行工作
 
-为不同任务建立独立 worktree，用不同端口启动。示例目录和分支名可按任务修改。
+本机所有附加工作树统一放在 `F:\GPT-Account-Desk\.worktrees\<任务名>`。发布、修复、评审和临时验证都遵守此规则。即使当前位于其他工作树，也要回到主仓库创建，避免在子工作树内再建一层 `.worktrees`。不要在盘符根目录或其他盘另建工作树。
+
+先查看已有工作树、目标分支和 F 盘可用空间。已有对应工作树时，确认无人占用后直接复用。空间不足时先告知用户，未经同意不要改用其他位置或清理已有工作树。
 
 ```powershell
-git worktree add -b feature/example F:\GPT-Account-Desk-example main
-cd F:\GPT-Account-Desk-example
+Set-Location -LiteralPath 'F:\GPT-Account-Desk'
+git worktree list
+Get-PSDrive -Name F
+git check-ignore -v -- .worktrees/example
+```
+
+确认目标目录受 Git 忽略后再创建。以下示例从本地记录的 `origin/main` 创建新分支。按任务替换短目录名、分支名、基准提交和端口。
+
+```powershell
+git worktree add --no-track -b feature/example .worktrees/example origin/main
+Set-Location -LiteralPath '.worktrees\example'
+git status --short --branch
+git log -1 --oneline
+./tools/dev.ps1 -Task Setup
 ./tools/dev.ps1 -Task Dev -Port 1421
 ```
 
-每个工作目录各自保存 `node_modules`、构建结果和测试数据。对同一个 worktree 修改代码前，先确认其他 Agent 是否正在使用它。
+并行任务各用独立的工作树和 Vite 端口。依赖、构建产物和 `.qa` 测试数据保留在各自的工作树内。主仓库中的 `.worktrees` 包含独立的 Git 工作树，清理构建缓存时不要删除该目录。
 
 ## 运行验证
 
