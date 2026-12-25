@@ -91,7 +91,7 @@ pub struct FingerprintSaveResult {
 struct ProfileConfigGuard {
     path: PathBuf,
     original: Option<Vec<u8>>,
-    changed: bool,
+    written: Option<String>,
 }
 
 impl ProfileConfigGuard {
@@ -126,22 +126,26 @@ impl ProfileConfigGuard {
             return Ok(Self {
                 path,
                 original,
-                changed,
+                written: None,
             });
         }
         let content = toml::to_string(&config).map_err(|_| invalid())?;
-        std::fs::write(&path, content).map_err(|_| "无法准备 Codex profile 配置。".to_string())?;
+        std::fs::write(&path, &content).map_err(|_| "无法准备 Codex profile 配置。".to_string())?;
         Ok(Self {
             path,
             original,
-            changed: true,
+            written: Some(content),
         })
     }
 }
 
 impl Drop for ProfileConfigGuard {
     fn drop(&mut self) {
-        if !self.changed {
+        let Some(written) = self.written.as_ref() else {
+            return;
+        };
+        // Preserve edits made by another process while the test was running.
+        if std::fs::read(&self.path).as_deref().ok() != Some(written.as_bytes()) {
             return;
         }
         match &self.original {
@@ -688,6 +692,21 @@ mod tests {
                 }
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
             }
+        }
+    }
+
+    #[test]
+    fn guard_keeps_external_edits_even_if_the_profile_started_empty() {
+        for original in [None, Some("model='before'")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            if let Some(text) = original {
+                std::fs::write(&path, text).unwrap();
+            }
+            let guard = ProfileConfigGuard::apply(dir.path(), true).unwrap();
+            std::fs::write(&path, "model='after'").unwrap();
+            drop(guard);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "model='after'");
         }
     }
 
