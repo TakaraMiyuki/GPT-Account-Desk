@@ -257,6 +257,28 @@ mod tests {
     }
 
     #[test]
+    fn quick_import_reuses_a_deleted_number_without_renumbering_survivors() {
+        let input = (1..=59)
+            .map(|i| format!("user{i}@example.com----fixture----"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let options = BatchOptions::default();
+        let (mut rows, issues) = plan(&input, &[], &options).unwrap();
+        assert!(issues.is_empty());
+        assert_eq!(rows.remove(57).info.number, "GPT-058");
+        let (next, issues) = plan(
+            "next@example.com----fixture----\nextra@example.com----fixture----",
+            &rows,
+            &options,
+        )
+        .unwrap();
+        assert!(issues.is_empty());
+        assert_eq!(next[0].info.number, "GPT-058");
+        assert_eq!(rows[57].info.number, "GPT-059");
+        assert_eq!(next[1].info.number, "GPT-060");
+    }
+
+    #[test]
     fn applies_batch_settings_in_import_order_and_preserves_other_accounts() {
         let defaults = BatchOptions::default();
         let (mut accounts, _) = plan("old@example.com----old----", &[], &defaults).unwrap();
