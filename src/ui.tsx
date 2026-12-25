@@ -63,7 +63,7 @@ export function ConnectionPill({account}: {account: Account}) {
   const status = connectionState(account);
   if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm">身份待核对</Pill>;
   if(!local && (account.desktopSaved || account.instanceReady) && !isManuallyUnavailable(account)){
-    if(account.desktopIssue)return <span className="plain-indicator text-warm" title={account.desktopIssue}><i/>{account.desktopIssue.includes('重新授权')?'授权待更新':'待核验'}</span>;
+    if(account.desktopIssue)return <span className="plain-indicator text-warm" title={account.desktopIssue}><i/>额度待核验</span>;
     return <span className="plain-indicator text-good" title={`本机已保存授权 · 上次核验 ${formatDate(account.observed?.onlineVerifiedAt,true)}`}><i/>{account.observed?.onlineVerifiedAt?'已授权':'已保存'}</span>;
   }
   if (!account.linkProfile) {

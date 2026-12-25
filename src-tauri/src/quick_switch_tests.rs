@@ -131,6 +131,9 @@ impl Desktop for Mock {
         if self.mode == "offline" {
             return Err("offline".into());
         }
+        if self.mode == "quota-denied" {
+            return Err(crate::desktop_monitor::REAUTH.into());
+        }
         let id = identify(data)?;
         let mut obs = codex::initial_observation(&id);
         obs.online_verified_at = Some(obs.checked_at);
@@ -544,6 +547,89 @@ fn verified_for(raw: &[u8], plan: &str) -> crate::model::Observation {
     obs.online_verified_at = Some(obs.checked_at);
     obs.plan = Some(plan.into());
     obs
+}
+
+#[tokio::test]
+async fn unchanged_renewal_requires_a_second_online_check_before_switching() {
+    for mode in ["ok", "quota-denied", "offline"] {
+        let f = Fixture::new(mode);
+        let req = f.request(1);
+        let path = cache(&f.state, req.id);
+        let prior = load(&path, req.id).unwrap();
+        let job = f.job(&req);
+        let result = job
+            .verify_renewal(&prior, Ok(prior.clone()), Some(&path))
+            .await;
+        match mode {
+            "ok" => assert_eq!(result.unwrap().1.email, "bob@example.com"),
+            "quota-denied" => assert!(result.err().unwrap().contains("401")),
+            _ => assert_eq!(result.err().unwrap(), "offline"),
+        }
+        assert_eq!(*f.mock.events.lock().unwrap(), ["check"]);
+        assert_eq!(f.current(), session("alice", "w1"));
+        assert!(load(&path, req.id).unwrap() == prior);
+    }
+}
+
+#[tokio::test]
+async fn failed_renewal_or_wrong_workspace_never_replaces_saved_session() {
+    let f = Fixture::new("ok");
+    let req = f.request(1);
+    let path = cache(&f.state, req.id);
+    let prior = load(&path, req.id).unwrap();
+    let job = f.job(&req);
+    for staged in [
+        Err(codex::Failure::Auth.message().into()),
+        Err(codex::Failure::SignedOut.message().into()),
+        Ok(Zeroizing::new(session("bob", "other"))),
+    ] {
+        assert!(job
+            .verify_renewal(&prior, staged, Some(&path))
+            .await
+            .is_err());
+        assert!(load(&path, req.id).unwrap() == prior);
+    }
+    assert!(f.mock.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stale_401_after_explicit_login_cannot_pause_the_new_session() {
+    let f = Fixture::new("ok");
+    let original = f.request(1);
+    let path = cache(&f.state, original.id);
+    let prior = load(&path, original.id).unwrap();
+    let mut login = f.request(1);
+    login.action = Action::Authorize;
+    let mut doc: Value = serde_json::from_slice(&prior).unwrap();
+    doc["tokens"]["id_token"] = json!(doc["tokens"]["id_token"]
+        .as_str()
+        .unwrap()
+        .replace(".mock", ".new"));
+    let new = serde_json::to_vec(&doc).unwrap();
+    f.job(&login)
+        .finish_authorization(&path, &new, verified_for(&new, "plus"))
+        .unwrap();
+
+    let paused = || {
+        let mut flags = json!({});
+        f.state
+            .guard()
+            .unwrap()
+            .monitor
+            .annotate(&Value::Null, original.id, &mut flags);
+        flags["monitorPaused"] == true
+    };
+    let denied = || Err(crate::desktop_monitor::REAUTH.to_owned());
+    assert!(!finish_saved_sample(&f.state, &original, &prior, denied()).unwrap());
+    assert!(!paused());
+    let current = f.request(1);
+    assert!(finish_saved_sample(&f.state, &current, &new, denied())
+        .unwrap_err()
+        .contains("401"));
+    assert!(paused());
+    let success = Ok((identify(&new).unwrap(), verified_for(&new, "plus")));
+    assert!(finish_saved_sample(&f.state, &current, &new, success).unwrap());
+    assert!(!paused());
 }
 
 #[test]

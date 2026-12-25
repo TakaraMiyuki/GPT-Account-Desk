@@ -475,17 +475,8 @@ pub async fn monitor_desktop(
     }
     // Do not make a foreground switch wait behind network polling.
     drop(_desktop);
-    let v = usage_response(proxy, &auth).await.map_err(|err| {
-        crate::device_book::monitor::on_error(&state, generation, target, &err);
-        if err == REAUTH {
-            REAUTH
-        } else {
-            FAILED
-        }
-    })?;
+    let result = usage_response(proxy, &auth).await;
     let _desktop = state.desktop_job.try_lock().map_err(|_| CHANGED)?;
-    let time = now();
-    let quota = measurement(&v, &id, time)?;
     if !session().is_some_and(|s| {
         s.account_id == auth.account_id
             && s.access_token == auth.access_token
@@ -504,6 +495,16 @@ pub async fn monitor_desktop(
     {
         return Ok(None);
     }
+    let v = match result {
+        Ok(value) => value,
+        Err(e) if e == REAUTH => {
+            inner.monitor.pause(target);
+            return Err(e);
+        }
+        Err(_) => return Err(FAILED.into()),
+    };
+    let time = now();
+    let quota = measurement(&v, &id, time)?;
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, target)?;
     if row.observation().is_some_and(|old| old.checked_at > time) {

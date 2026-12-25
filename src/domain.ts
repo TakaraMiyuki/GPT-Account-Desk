@@ -535,7 +535,7 @@ export function monitorPlan(row:Account, book:Unlocked, now:number, foreground=f
   const due=settings.smartMonitor && resets.length
     ? Math.max(last+60,Math.min(...resets)-60) : last+delay;
   const status=shared && active ? '监控设备　'+(grant?.name??'团队设备')+(grant?.mine?'（本机）':'')
-    : row.monitorPaused ? '授权已失效，后台监控暂停'
+    : row.monitorPaused ? '授权核验未通过，后台监控暂停'
     : shared ? '等待团队分配监控设备'
     : enabled && (local || row.desktopSaved || row.instanceReady) ? '监控设备　本机' : '';
   const next=canPoll && (local||row.desktopSaved||row.instanceReady)
