@@ -14,6 +14,12 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+const LOGIN_SUBMITTED: &str = "登录流程已提交，尚未核对到目标邮箱。如果 Codex 显示欢迎页，请完成引导后在个人资料中确认当前账号。";
+pub(crate) const PASSWORD_FIELD: &str = "未能在无痕登录页识别或填写密码框。请在当前页面继续登录。";
+pub(crate) const PASSWORD_SUBMIT: &str =
+    "已找到密码框，但未能确认提交。请在无痕登录页检查密码和登录按钮。";
+pub(crate) const PASSWORD_NEXT: &str =
+    "已尝试提交密码，但未进入验证码或完成登录。请检查登录页显示的提示。";
 static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
 
 // Windows launches the Store app by its app ID, while the package execution
@@ -90,7 +96,7 @@ pub async fn switch_desktop_account(
     vault_generation: Option<u64>,
     edit_version: Option<String>,
     tasks_confirmed: Option<bool>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if window.label() != "main" {
         return Err("请在账号详情中发起换号。".into());
     }
@@ -101,7 +107,8 @@ pub async fn switch_desktop_account(
             .info
             .email
             .clone();
-        crate::device_book::guard_desktop(inner.vault()?, &state.path, id)?;
+        crate::device_book::guard_desktop(inner.vault()?, &state.path, id)
+            .map_err(|e| format!("目标账号：{e}"))?;
         if tasks_confirmed != Some(true) {
             return Err("无法确认全部任务状态。请先检查 Codex 中的任务，再确认换号。".into());
         }
@@ -120,8 +127,15 @@ pub async fn switch_desktop_account(
         LoginTarget::Desktop(version),
     )
     .await;
+    if result
+        .as_ref()
+        .is_err_and(|message| message == LOGIN_SUBMITTED)
+    {
+        crate::health::finish_switch_as(&state, generation, record, "submitted");
+        return Ok(Some(LOGIN_SUBMITTED.into()));
+    }
     crate::health::finish_switch(&state, generation, record, result.is_ok());
-    result
+    result.map(|_| None)
 }
 
 pub(crate) enum LoginSource<'a> {
@@ -149,7 +163,8 @@ pub async fn fill_browser_login(
         let mut inner = state.guard()?;
         if let LoginTarget::Desktop(version) | LoginTarget::Staging(_, version) = target {
             switch_target(&mut inner, id, Some(generation), Some(version))?;
-            crate::device_book::guard_desktop(inner.vault()?, &state.path, id)?;
+            crate::device_book::guard_desktop(inner.vault()?, &state.path, id)
+                .map_err(|e| format!("目标账号：{e}"))?;
         } else {
             if inner.generation != generation {
                 return Err(crate::LOCKED.into());
@@ -334,7 +349,9 @@ pub async fn fill_browser_login(
                                 return Err("账号库已锁定，自动登录已停止。".into());
                             }
                             let account = get_account(&inner.vault()?.book.accounts, *id)?;
-                            if account.is_manually_unavailable() || !account.info.email.eq_ignore_ascii_case(email) {
+                            if account.is_manually_unavailable()
+                                || !account.info.email.eq_ignore_ascii_case(email)
+                            {
                                 return Err("账号邮箱已更改，自动登录已停止。".into());
                             }
                             if is_password {
@@ -345,7 +362,7 @@ pub async fn fill_browser_login(
                             } else {
                                 if account.totp.is_empty() {
                                     return Err(
-                                        "目标账号未保存验证器密钥，请在登录页完成二次验证。".into()
+                                        "目标账号未保存验证器密钥，请在登录页完成二次验证。".into(),
                                     );
                                 }
                                 Zeroizing::new(model::totp_code(&account.totp, model::now())?)
@@ -366,7 +383,12 @@ pub async fn fill_browser_login(
                 }
                 // Workspace selection is not consent. The CLI callback and identity
                 // check in codex::authorize remain the only way to finish linking.
-                Some("await-callback") if authorization_url.is_some() && (otp_sent || (prefer_team && password_sent)) => return Ok(()),
+                Some("await-callback")
+                    if authorization_url.is_some()
+                        && (otp_sent || (prefer_team && password_sent)) =>
+                {
+                    return Ok(())
+                }
                 Some("ok") => return Ok(()),
                 Some("active-task") => {
                     return Err("检测到 Codex 正在运行任务，已停止换号。请等待任务结束。".into())
@@ -398,28 +420,27 @@ pub async fn fill_browser_login(
                 Some("challenge") => {
                     return Err("登录页需要额外验证或未识别到输入框，请查看登录页。".into())
                 }
-                Some("email-field") => return Err("邮箱输入框未稳定或填写未生效，请在无痕窗口继续登录。".into()),
-                Some("email-conflict") => return Err("登录页已有其他邮箱，已停止自动填写。请核对无痕窗口中的账号。".into()),
-                Some("email-submit") => return Err("邮箱已填写，未找到可用的继续按钮。请在无痕窗口继续登录。".into()),
-                Some("email-next") => return Err("已尝试提交邮箱，尚未识别到密码页。请在无痕窗口检查登录提示或完成验证。".into()),
-                Some("password-field") => {
-                    return Err("未能在无痕登录页识别或填写密码框。请在当前页面继续登录。".into())
+                Some("email-field") => {
+                    return Err("邮箱输入框未稳定或填写未生效，请在无痕窗口继续登录。".into())
                 }
-                Some("password-submit") => {
+                Some("email-conflict") => {
                     return Err(
-                        "已找到密码框，但未能确认提交。请在无痕登录页检查密码和登录按钮。".into(),
+                        "登录页已有其他邮箱，已停止自动填写。请核对无痕窗口中的账号。".into(),
                     )
                 }
-                Some("password-next") => {
+                Some("email-submit") => {
+                    return Err("邮箱已填写，未找到可用的继续按钮。请在无痕窗口继续登录。".into())
+                }
+                Some("email-next") => {
                     return Err(
-                        "已尝试提交密码，但未进入验证码或完成登录。请检查登录页显示的提示。".into(),
+                        "已尝试提交邮箱，尚未识别到密码页。请在无痕窗口检查登录提示或完成验证。"
+                            .into(),
                     )
                 }
-                Some("identity") => {
-                    return Err(
-                        "登录流程已提交，尚未核对到目标邮箱。如果 Codex 显示欢迎页，请完成引导后在个人资料中确认当前账号。".into(),
-                    )
-                }
+                Some("password-field") => return Err(PASSWORD_FIELD.into()),
+                Some("password-submit") => return Err(PASSWORD_SUBMIT.into()),
+                Some("password-next") => return Err(PASSWORD_NEXT.into()),
+                Some("identity") => return Err(LOGIN_SUBMITTED.into()),
                 Some("unsupported") | None => {
                     return Err("自动换号提前结束，请查看 Codex 当前的登录状态。".into())
                 }

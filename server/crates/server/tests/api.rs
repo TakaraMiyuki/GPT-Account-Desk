@@ -2839,7 +2839,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 20);
+            assert_eq!(body["databaseVersion"], 22);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }
@@ -3910,4 +3910,190 @@ async fn graded_caps_and_irreversible_archive() {
     assert_eq!(after["resources"][0]["holder"], id);
     assert_eq!(after["resources"][0]["unavailable"], true);
     assert_eq!(s.roster(&token).await["me"]["held"], 4);
+}
+
+#[tokio::test]
+async fn k2_only_receives_granted_rows_and_cannot_write_the_book() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let req = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(d.repeat(64))
+            .header("x-account-desk-distribution", "1")
+            .header("x-account-desk-delta", "1")
+            .json(&body)
+            .send()
+    };
+    let ok = |reply: Result<reqwest::Response, reqwest::Error>| async move {
+        reply
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let owner = ok(req(
+        "1",
+        json!({"op":"create","name":"owner","setup":"a".repeat(64)}),
+    )
+    .await)
+    .await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let hidden = uuid::Uuid::new_v4().to_string();
+    let payload = "A".repeat(160);
+    let registry = json!({(id.clone()):["a".repeat(64),"b".repeat(64)],(hidden.clone()):["c".repeat(64),"d".repeat(64)]});
+    ok(req("1",json!({"op":"sync","version":0,"payload":payload,"registry":registry,"performance":"L".repeat(96),"badgeOnly":"M".repeat(96),"layout":{"publish":"C".repeat(96)}})).await).await;
+    let end = account_desk_protocol::now_seconds() + 1200;
+    let mut peers = vec![];
+    for key in ["2", "3", "4", "5"] {
+        let ext = matches!(key, "3" | "4");
+        let ticket = key.repeat(64);
+        ok(req("1",json!({"op":"pair","ticket":ticket,"wrapped":"B".repeat(96),"external":ext,"end":(key!="2").then_some(end)})).await).await;
+        let joined = ok(req(key, json!({"op":"join","name":key,"ticket":ticket})).await).await;
+        assert_eq!(joined["externalDevices"], true);
+        if ext {
+            assert!(joined["payload"].is_null() && joined["deltaSync"].is_null());
+            assert_eq!(joined["devices"][0]["performance"], "M".repeat(96));
+            assert!(!joined.to_string().contains(&"L".repeat(96)));
+            assert_eq!(joined["deliveries"], json!({}));
+            assert_eq!(joined["registry"], json!({}));
+            assert!(!joined.to_string().contains(&hidden));
+        } else {
+            assert_eq!(joined["payload"], payload);
+        }
+        peers.push(joined["device"].clone());
+    }
+    let pull = json!({"op":"sync","version":-1,"layout":{}});
+    let cipher = "D".repeat(128);
+    let grant = |d: &Value| {
+        json!({"op":"distribute","version":1,"sampleCount":0,"id":d,"expected":[],
+        "copies":{(id.clone()):["f".repeat(64),cipher]}})
+    };
+    assert_eq!(req("1", grant(&peers[3])).await.unwrap().status(), 403);
+    assert_eq!(req("5", grant(&peers[1])).await.unwrap().status(), 403);
+    assert_eq!(
+        req(
+            "5",
+            json!({"op":"refreshCopies","version":1,"sampleCount":0,"copies":{}})
+        )
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+    assert_eq!(
+        req("1", json!({"op":"access","id":peers[2],"external":true}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        req("1", json!({"op":"access","id":peers[2]}))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for op in [
+        grant(&peers[2]),
+        json!({"op":"sync","version":1,"payload":payload,"registry":registry}),
+        json!({"op":"sync","version":1,"delta":"D".repeat(128)}),
+        json!({"op":"prepareSync","version":1,"deltaCount":0}),
+        json!({"op":"refreshCopies","version":1,"sampleCount":0,"copies":{}}),
+        json!({"op":"claim","group":"b".repeat(64)}),
+    ] {
+        assert_eq!(req("3", op).await.unwrap().status(), 403);
+    }
+    assert_eq!(
+        req("1", grant(&owner["device"])).await.unwrap().status(),
+        403
+    );
+    assert_eq!(req("1", grant(&peers[0])).await.unwrap().status(), 403);
+    let mut invalid = grant(&peers[1]);
+    invalid["copies"][uuid::Uuid::new_v4().to_string()] = json!(["e".repeat(64), cipher]);
+    assert_eq!(req("2", invalid).await.unwrap().status(), 400);
+    let g = ok(req("2", grant(&peers[1])).await).await;
+    assert_eq!(g["grants"][peers[1].as_str().unwrap()], json!([id]));
+    assert_eq!(req("1", grant(&peers[1])).await.unwrap().status(), 409);
+    assert_eq!(
+        ok(req("4", pull.clone()).await).await["deliveries"],
+        json!({})
+    );
+    ok(req("1", grant(&peers[2])).await).await;
+    ok(req(
+        "1",
+        json!({"op":"sync","version":1,"delta":"E".repeat(128),"deltaCount":0}),
+    )
+    .await)
+    .await;
+    for action in [
+        pull.clone(),
+        json!({"op":"rename","name":"guest"}),
+        json!({"op":"join","ticket":"3".repeat(64),"name":"3"}),
+    ] {
+        let r = ok(req("3", action).await).await;
+        assert!(
+            r["payload"].is_null()
+                && r["deltaSync"].is_null()
+                && r["layouts"].is_null()
+                && r["grants"].is_null()
+        );
+        assert_eq!(r["deliveries"], json!({(id.clone()):cipher}));
+        assert_eq!(r["registry"].as_object().unwrap().len(), 1);
+        assert!(!r.to_string().contains(&hidden) && !r.to_string().contains(&"d".repeat(64)));
+    }
+    let legacy = client()
+        .post(&url)
+        .bearer_auth("3".repeat(64))
+        .json(&pull)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), 423);
+    let cursor = ok(req("3", pull.clone()).await).await["deliveryCursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let beat = || {
+        client()
+            .post(&url)
+            .bearer_auth("3".repeat(64))
+            .header("x-account-desk-distribution", "1")
+            .header("x-account-desk-delivery", &cursor)
+            .json(&pull)
+            .send()
+    };
+    let same = ok(beat().await).await;
+    assert_eq!(same["deliveryCursor"], cursor);
+    assert!(same["deliveries"].is_null());
+    let revoke = json!({"op":"distribute","id":peers[1],"version":2,"sampleCount":0,"expected":[id],"copies":{}});
+    ok(req("1", revoke).await).await;
+    let cleared = ok(beat().await).await;
+    assert_ne!(cleared["deliveryCursor"], cursor);
+    assert_eq!(cleared["deliveries"], json!({}));
+    assert_eq!(
+        ok(req("3", pull.clone()).await).await["deliveries"],
+        json!({})
+    );
+    assert_eq!(
+        ok(req("4", pull.clone()).await).await["deliveries"][&id],
+        cipher
+    );
+    ok(req(
+        "1",
+        json!({"op":"access","id":peers[2],"external":false,"end":end}),
+    )
+    .await)
+    .await;
+    assert!(ok(req("4", pull.clone()).await).await["payload"].is_string());
+    ok(req(
+        "1",
+        json!({"op":"access","id":peers[2],"external":true,"end":end}),
+    )
+    .await)
+    .await;
+    assert_eq!(ok(req("4", pull).await).await["deliveries"], json!({}));
 }

@@ -189,7 +189,7 @@ export interface DevicePerformance {
   micros:number;priced:number;unpriced:number;
   days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
 }
-export interface Machine {login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
+export interface Machine {external?:boolean;login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
   clusterLayouts?: boolean;
@@ -208,6 +208,10 @@ export interface DeviceState {
   protocol?:number;
   primaryAccountControl?:boolean;
   deviceRolesV2?:boolean;
+  external?:boolean;
+  externalDevices?:boolean;
+  distribution?:boolean;
+  grants?:Record<string,string[]>;
   retainManager?:boolean;
   devicePass?:boolean;
   end?:number|null;
@@ -221,6 +225,7 @@ export interface DeviceState {
   last:number;
   devices:Machine[];
   accounts:Record<string,{
+    alternative?:{updatedAt:number;number:string;email:string;tags:string[];notes:string;credentialsDiffer:boolean}|null;
     origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
     candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
     activity?:Record<string,number>;
@@ -259,6 +264,7 @@ export interface Account {
   pendingEmail?:string;
   numberLocked?:boolean;
   deleteLocked?:boolean;
+  distributedReadOnly?:boolean;
   deviceName?:string;
   deviceReading?:Reading & {name:string};
   monitor?:{device:string|null;mine:boolean;name:string|null;until:number|null};

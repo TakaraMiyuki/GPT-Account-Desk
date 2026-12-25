@@ -24,6 +24,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 type Bytes = Zeroizing<Vec<u8>>;
+const WINDOW_LATE: &str = "尚未检测到目标窗口。";
+const WINDOW_HIDDEN: &str = "暂时无法确认窗口状态，请打开对应的 Codex 窗口核对。";
+const WINDOW_TIMEOUT: &str = "桌面响应超时，请核对当前窗口。";
 const CHANGED: &str = "身份或工作区不匹配，已停止切换。请核对目标账号。";
 const STORE: &str = "快速切换需要 Codex 文件授权。当前存储方式不兼容，请使用浏览器登录。";
 const BUSY: &str = "检测到 Codex 正在处理任务。可等待任务结束，或取消换号。";
@@ -132,6 +135,14 @@ struct Target {
 impl Request {
     fn check(&self, state: &AppState, identity: Option<&Identity>) -> Result<Target, String> {
         let mut inner = state.guard()?;
+        self.check_locked(&mut inner, &state.path, identity)
+    }
+    fn check_locked(
+        &self,
+        inner: &mut crate::Inner,
+        path: &Path,
+        identity: Option<&Identity>,
+    ) -> Result<Target, String> {
         inner.expire();
         if inner.generation != self.vault_generation {
             return Err(crate::LOCKED.into());
@@ -153,7 +164,8 @@ impl Request {
             if row.archived_at.is_some() || row.is_manually_unavailable() {
                 return Err("账号已归档、冻结或停用，不能启动。".into());
             }
-            device_book::guard_desktop(vault, &state.path, self.id)?;
+            device_book::guard_desktop(vault, path, self.id)
+                .map_err(|e| format!("目标账号：{e}"))?;
         }
         if let Some(id) = identity {
             if !row.info.email.eq_ignore_ascii_case(&id.email)
@@ -244,6 +256,138 @@ fn instance(state: &AppState, id: Uuid) -> PathBuf {
     root(state).join("instances").join(id.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Outgoing {
+    id: Uuid,
+    stale_email: bool,
+}
+
+// A desktop session can outlive an email change. Only a previously verified
+// user AND workspace can substitute for the address when saving it on exit.
+// This does not permit using an old address to authorize a target or write quota.
+fn resolve_outgoing(rows: &[crate::model::Account], id: &Identity) -> Result<Outgoing, String> {
+    let mut direct = rows
+        .iter()
+        .filter(|row| row.info.email.eq_ignore_ascii_case(&id.email));
+    let exact = direct.next();
+    if direct.next().is_some() {
+        return Err("默认 Codex 登录的邮箱对应多条记录，请先核对重复账号。".into());
+    }
+    let row = if let Some(row) = exact {
+        row
+    } else {
+        let mut known = rows.iter().filter(|r| {
+            r.owner.as_ref().is_some_and(|o| {
+                !o.user_id.is_empty() && Some(o.user_id.as_str()) == id.user_id.as_deref()
+            })
+        });
+        let Some(row) = known.next() else {
+            return Err(if rows.iter().any(|r|r.info.previous_email.eq_ignore_ascii_case(&id.email)) {
+                "默认 Codex 仍用换绑前的邮箱，缺少可核对的身份和工作区。请核对原账号，无需重复添加目标账号。"
+            } else {
+                "默认 Codex 的登录与当前账号簿无法匹配。请核对切出账号或打开独立实例，目标账号无需重复添加。"
+            }.into());
+        };
+        if known.next().is_some()
+            || rows.iter().any(|r| {
+                r.info.id != row.info.id
+                    && (r.info.email.eq_ignore_ascii_case(&row.info.email)
+                        || r.info.previous_email.eq_ignore_ascii_case(&id.email))
+            })
+        {
+            return Err(ownership::DUPLICATE.into());
+        }
+        if !row
+            .owner
+            .as_ref()
+            .and_then(|o| o.workspace_id.as_deref())
+            .is_some_and(|workspace| {
+                !workspace.is_empty() && Some(workspace) == id.workspace_id.as_deref()
+            })
+        {
+            return Err(
+                "已找到默认 Codex 对应的账号，但工作区无法核对。请先检查原账号的工作区。".into(),
+            );
+        }
+        row
+    };
+    if row.is_manually_unavailable() || row.archived_at.is_some() {
+        return Err("默认 Codex 登录的账号已归档、冻结或停用，请先核对原账号。".into());
+    }
+    row.require_stable_link()?;
+    ownership::validate(
+        rows,
+        row.info.id,
+        id.user_id.as_deref(),
+        id.workspace_id.as_deref(),
+    )?;
+    Ok(Outgoing {
+        id: row.info.id,
+        stale_email: exact.is_none(),
+    })
+}
+
+pub(crate) fn default_file_identity() -> Option<Identity> {
+    let home = codex::local_home()?;
+    file_store(&home).ok()?;
+    identify(&read(&home.join("auth.json")).ok()?).ok()
+}
+
+pub(crate) fn matched_desktop(rows: &[crate::model::Account], identity: &Identity) -> Option<Uuid> {
+    resolve_outgoing(rows, identity).ok().map(|m| m.id)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SwitchSource {
+    Known(Outgoing),
+    Withdrawn,
+}
+
+fn switch_source(
+    vault: &crate::Vault,
+    path: &Path,
+    identity: &Identity,
+) -> Result<SwitchSource, String> {
+    let rows = &vault.book.accounts;
+    match resolve_outgoing(rows, identity) {
+        Ok(source) => {
+            device_book::guard_desktop(vault, path, source.id)
+                .map_err(|e| format!("切出账号：{e}"))?;
+            Ok(SwitchSource::Known(source))
+        }
+        Err(reason) => {
+            // A current record (including a conflicting owner or an old email)
+            // must always go through normal ownership and availability checks.
+            if rows.iter().any(|r| {
+                r.info.email.eq_ignore_ascii_case(&identity.email)
+                    || r.info.previous_email.eq_ignore_ascii_case(&identity.email)
+                    || r.owner
+                        .as_ref()
+                        .is_some_and(|o| Some(o.user_id.as_str()) == identity.user_id.as_deref())
+            }) || !device_book::was_withdrawn(vault, path, identity)?
+            {
+                return Err(reason);
+            }
+            Ok(SwitchSource::Withdrawn)
+        }
+    }
+}
+
+fn outgoing_view(vault: &crate::Vault, path: &Path, identity: &Identity) -> Value {
+    let rows = &vault.book.accounts;
+    let masked = identity
+        .email
+        .split_once('@')
+        .map(|(user, domain)| format!("{}***@{domain}", user.chars().take(2).collect::<String>()));
+    match switch_source(vault, path, identity) {
+        Ok(SwitchSource::Withdrawn) => json!({"email":masked,"withdrawn":true}),
+        Ok(SwitchSource::Known(m)) => {
+            json!({"email":masked,"number":rows.iter().find(|r|r.info.id==m.id).map(|r|&r.info.number),"staleEmail":m.stale_email})
+        }
+        Err(reason) => json!({"email":masked,"issue":reason}),
+    }
+}
+
 #[tauri::command]
 pub fn desktop_authorization(
     window: WebviewWindow,
@@ -263,11 +407,14 @@ pub fn desktop_authorization(
         .filter(|a| a.email.eq_ignore_ascii_case(&row.info.email));
     let home = codex::local_home().ok_or(STORE)?;
     let supported = file_store(&home).is_ok();
-    let current = supported
+    let desktop = supported
         .then(|| read(&home.join("auth.json")).ok())
         .flatten()
-        .and_then(|d| identify(&d).ok())
-        .filter(|a| a.email.eq_ignore_ascii_case(&row.info.email));
+        .and_then(|d| identify(&d).ok());
+    let outgoing = desktop
+        .as_ref()
+        .map(|a| outgoing_view(vault, &state.path, a));
+    let current = desktop.filter(|a| a.email.eq_ignore_ascii_case(&row.info.email));
     let isolated = read(&Runtime::isolated(&state, id).auth())
         .ok()
         .and_then(|d| identify(&d).ok())
@@ -293,7 +440,7 @@ pub fn desktop_authorization(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
     Ok(
-        json!({"supported":supported,"saved":path.is_file(),"valid":identity.is_some(),"current":active.is_some(),"defaultMatch":current.is_some(),
+        json!({"outgoing":outgoing,"supported":supported,"saved":path.is_file(),"valid":identity.is_some(),"current":active.is_some(),"defaultMatch":current.is_some(),
         "workspace":identity.and_then(|v|v.workspace_id.as_deref()),"savedAt":modified,
         "instance":instance(&state,id).join("home/auth.json").is_file()}),
     )
@@ -440,15 +587,16 @@ impl Runtime {
             child.wait_with_output(),
         )
         .await
-        .map_err(|_| "桌面响应超时，请核对当前窗口。")?
+        .map_err(|_| WINDOW_TIMEOUT)?
         .map_err(|_| "无法确认窗口状态。")?;
         let line = std::str::from_utf8(&out.stdout).unwrap_or("").trim();
         match line {
-            "hidden" | "window" => Err("无法确认后台窗口状态。请从托盘打开 Codex 后重试。".into()),
-            "launch" => Err("尚未检测到目标窗口。授权已保留，可直接重试。".into()),
+            "hidden" | "window" => Err(WINDOW_HIDDEN.into()),
+            "launch" => Err(WINDOW_LATE.into()),
             "closed" | "opened" | "running" | "active-task" => Ok(line.to_owned()),
             _ if line.starts_with("open:") || line.starts_with("start:") => Ok(line.to_owned()),
-            "tray" => Err("Codex 仍在后台，本次未替换授权。请从托盘退出 Codex 后重试。".into()),
+            "still-running" => Err("复查后对应的 Codex 窗口进程仍在运行，未替换授权。请保存任务并正常退出该窗口。".into()),
+            "unknown" => Err("无法确认对应的 Codex 进程是否已退出，未替换授权。请核对当前窗口。".into()),
             "identity" => Err("客户端已启动，尚未核对窗口邮箱。请打开侧栏并检查账号。".into()),
             "missing" => Err("未找到 Microsoft Store 版 Codex。".into()),
             "ambiguous" => Err(desktop_switch::AMBIGUOUS_DESKTOP.into()),
@@ -504,6 +652,29 @@ impl Desktop for WebviewWindow {
     }
 }
 
+// Record the actual write boundary, independent of error wording. Even a
+// failure while checking rollback eligibility must preserve the committed state.
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+enum SwitchPhase {
+    #[default]
+    Unchanged,
+    Submitted,
+    Restored,
+    Verified,
+}
+
+impl SwitchPhase {
+    fn outcome(self, result: &Result<String, String>) -> &'static str {
+        match self {
+            Self::Submitted => "submitted",
+            Self::Restored => "restored",
+            Self::Verified if result.is_err() => "cleanup",
+            _ if result.is_ok() => "success",
+            _ => "failed",
+        }
+    }
+}
+
 struct Job<'a, D> {
     state: &'a AppState,
     window: &'a D,
@@ -514,7 +685,17 @@ struct Job<'a, D> {
 }
 impl<D: Desktop> Job<'_, D> {
     async fn verify(&self, raw: &[u8]) -> Result<Identity, String> {
-        let (id, obs) = self.window.verify(self.target.proxy, raw).await?;
+        let initial = self.window.verify(self.target.proxy, raw).await;
+        let (id, obs) = match initial {
+            // One read-only retry, never a login, token renewal, or HTTP denial.
+            Err(e) if e == crate::desktop_monitor::CONNECTION_LOST => {
+                self.step("连接中断，正在重新核对身份");
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                self.guard(Some(&identify(raw)?))?;
+                self.window.verify(self.target.proxy, raw).await?
+            }
+            other => other?,
+        };
         if !same(&id, &identify(raw)?) {
             return Err(CHANGED.into());
         }
@@ -526,10 +707,14 @@ impl<D: Desktop> Job<'_, D> {
         self.window.progress(self.req.attempt, stage);
     }
     fn guard(&self, id: Option<&Identity>) -> Result<(), String> {
+        let mut inner = self.state.guard()?;
+        self.guard_locked(&mut inner, id)
+    }
+    fn guard_locked(&self, inner: &mut crate::Inner, id: Option<&Identity>) -> Result<(), String> {
         if self.attempt.stage() == login::Stage::Cancelling {
             return Err(CANCEL.into());
         }
-        let current = self.req.check(self.state, id)?;
+        let current = self.req.check_locked(inner, &self.state.path, id)?;
         if current.exe != self.target.exe
             || current.proxy != self.target.proxy
             || current.browser != self.target.browser
@@ -621,8 +806,12 @@ impl<D: Desktop> Job<'_, D> {
                         LoginTarget::Staging(&url, &self.req.edit_version),
                     )
                     .await;
-                    if filled.is_err() {
-                        self.step("请在浏览器手动完成授权，未打开可复制授权链接");
+                    if let Err(reason) = filled {
+                        use desktop_switch::{PASSWORD_FIELD, PASSWORD_NEXT, PASSWORD_SUBMIT};
+                        self.step(match reason.as_str() {
+                            PASSWORD_FIELD | PASSWORD_SUBMIT | PASSWORD_NEXT => &reason,
+                            _ => "请在浏览器手动完成授权，未打开可复制授权链接",
+                        });
                     }
                 },
             ),
@@ -863,10 +1052,21 @@ impl<D: Desktop> Job<'_, D> {
 
     async fn launch(&self, runtime: &Runtime, id: &Identity) -> Result<(), String> {
         self.step("启动并核对客户端");
-        let status = self
-            .window
-            .window(runtime, "launch", None, &id.email)
-            .await?;
+        let first = self.window.window(runtime, "launch", None, &id.email).await;
+        let status = match first {
+            Err(e) if matches!(e.as_str(), WINDOW_LATE | WINDOW_HIDDEN | WINDOW_TIMEOUT) => {
+                // Recheck only. Never launch a second instance or replace a rotated session.
+                self.guard(Some(id))?;
+                if !same(id, &identify(&read(&runtime.auth())?)?) {
+                    return Err(CHANGED.into());
+                }
+                self.step("等待窗口就绪，正在复核");
+                self.window
+                    .window(runtime, "ready", None, &id.email)
+                    .await?
+            }
+            other => other?,
+        };
         if status != "opened" || !same(id, &identify(&read(&runtime.auth())?)?) {
             return Err("客户端登录结果待核对，请在窗口中检查邮箱与工作区。".into());
         }
@@ -1021,33 +1221,19 @@ impl<D: Desktop> Job<'_, D> {
         Ok("已解除该账号的本机桌面授权，保留会话记录。".into())
     }
 
-    fn outgoing(&self, raw: &[u8]) -> Result<Uuid, String> {
+    fn outgoing(&self, raw: &[u8]) -> Result<SwitchSource, String> {
         let id = identify(raw)?;
         let mut inner = self.state.guard()?;
         let vault = inner.vault()?;
-        let mut accounts = vault
-            .book
-            .accounts
-            .iter()
-            .filter(|r| r.info.email.eq_ignore_ascii_case(&id.email));
-        let row = accounts
-            .next()
-            .ok_or("当前账号未收录，请先加入账号簿或手动退出。")?;
-        if accounts.next().is_some() || row.is_manually_unavailable() || row.archived_at.is_some() {
-            return Err("当前账号不可托管，请先在 Codex 手动退出。".into());
-        }
-        row.require_stable_link()?;
-        device_book::guard_desktop(vault, &self.state.path, row.info.id)?;
-        ownership::validate(
-            &vault.book.accounts,
-            row.info.id,
-            id.user_id.as_deref(),
-            id.workspace_id.as_deref(),
-        )?;
-        Ok(row.info.id)
+        switch_source(vault, &self.state.path, &id)
     }
 
+    #[cfg(test)]
     async fn run(&self) -> Result<String, String> {
+        self.run_tracked(&mut SwitchPhase::default()).await
+    }
+
+    async fn run_tracked(&self, phase: &mut SwitchPhase) -> Result<String, String> {
         let path = cache(self.state, self.req.id);
         if self.req.action == Action::Forget {
             remove(&path)?;
@@ -1079,7 +1265,8 @@ impl<D: Desktop> Job<'_, D> {
         let auth = runtime.auth();
         let before = optional_read(&auth)?;
         let previous = before.as_deref().map(|d| self.outgoing(d)).transpose()?;
-        if previous == Some(self.req.id) {
+        let already_active = matches!(previous,Some(SwitchSource::Known(m)) if m.id == self.req.id && !m.stale_email);
+        if already_active {
             let current = before.as_deref().ok_or(CHANGED)?;
             match self.verify(current).await {
                 Ok(id) => {
@@ -1092,15 +1279,11 @@ impl<D: Desktop> Job<'_, D> {
                 Err(e) => return Err(e),
             }
         }
-        if previous == Some(self.req.id)
-            && !path.is_file()
-            && !has_instance(self.state, self.req.id)
-        {
+        if already_active && !path.is_file() && !has_instance(self.state, self.req.id) {
             return Err(crate::desktop_monitor::REAUTH.into());
         }
         let (raw, id) = self.prepare(&path).await?;
-        if previous == Some(self.req.id) && !same(&id, &identify(before.as_ref().ok_or(CHANGED)?)?)
-        {
+        if already_active && !same(&id, &identify(before.as_ref().ok_or(CHANGED)?)?) {
             return Err(CHANGED.into());
         }
         self.step("检查桌面运行中的任务");
@@ -1114,7 +1297,7 @@ impl<D: Desktop> Job<'_, D> {
         }
         self.guard(Some(&id))?;
         if let Some(old) = before.as_ref() {
-            if self.outgoing(old)? != previous.unwrap_or_default() {
+            if Some(self.outgoing(old)?) != previous {
                 return Err(CHANGED.into());
             }
         }
@@ -1142,7 +1325,7 @@ impl<D: Desktop> Job<'_, D> {
             let old = before.as_ref().ok_or(CHANGED)?;
             let new = latest.as_ref().ok_or(CHANGED)?;
             if pid.is_none()
-                || previous == Some(self.req.id)
+                || already_active
                 || !same(&identify(old)?, &identify(new)?)
                 || self.outgoing(new)? != previous.ok_or(CHANGED)?
             {
@@ -1153,11 +1336,23 @@ impl<D: Desktop> Job<'_, D> {
         self.step("保存原账号并切换授权");
         let result = (|| -> Result<(), String> {
             file_store(&runtime.home)?;
-            self.guard(Some(&id))?;
+            // A delivery must not revoke the target or purge the outgoing cache
+            // between these last checks and the local file replacement.
+            let mut inner = self.state.guard()?;
+            self.guard_locked(&mut inner, Some(&id))?;
             if let Some(old) = before.as_ref() {
-                let old_id = self.outgoing(old)?;
-                if old_id != self.req.id {
-                    save(&cache(self.state, old_id), old_id, old)?;
+                let source = switch_source(inner.vault()?, &self.state.path, &identify(old)?)?;
+                if Some(source) != previous {
+                    return Err(CHANGED.into());
+                }
+                if let SwitchSource::Known(source) = source {
+                    if source.id != self.req.id {
+                        let saved = cache(self.state, source.id);
+                        // Never overwrite a newer login made under the new address.
+                        if !source.stale_email || !saved.try_exists().map_err(|_| STORE)? {
+                            save(&saved, source.id, old)?;
+                        }
+                    }
                 }
             }
             persist_if_unchanged(&auth, before.as_deref().map(Vec::as_slice), &raw)
@@ -1175,6 +1370,7 @@ impl<D: Desktop> Job<'_, D> {
             }
             return Err(format!("未替换桌面授权。{e}"));
         }
+        *phase = SwitchPhase::Submitted;
         let cleanup = remove(&path);
         if let Err(e) = self.launch(&runtime, &id).await {
             // Never silently change auth under a live process, even for rollback.
@@ -1190,6 +1386,7 @@ impl<D: Desktop> Job<'_, D> {
                 if let Some(old) = before.as_ref() {
                     let prior = identify(old)?;
                     persist_if_unchanged(&auth, Some(&raw), old)?;
+                    *phase = SwitchPhase::Restored;
                     let _ = self
                         .window
                         .window(&runtime, "launch", None, &prior.email)
@@ -1197,11 +1394,10 @@ impl<D: Desktop> Job<'_, D> {
                     return Err(format!("启动未完成，已恢复原授权。{e}"));
                 }
             }
-            return Err(format!(
-                "已提交目标授权，窗口核验未完成。{e} 可从原账号选择快速切换恢复。"
-            ));
+            return Err(e);
         }
-        cleanup.map_err(|_| "已核验目标桌面，但未能清除重复缓存，请在本机授权中清除。")?;
+        *phase = SwitchPhase::Verified;
+        cleanup.map_err(|_| "已成功切换。重复缓存未清除，请在本机授权中核对。")?;
         Ok("已启动目标窗口，已核对本机授权和工作区。".into())
     }
 }
@@ -1510,7 +1706,7 @@ pub async fn quick_desktop(
     window: WebviewWindow,
     state: State<'_, AppState>,
     request: Request,
-) -> Result<String, String> {
+) -> Result<Value, String> {
     if window.label() != "main" {
         return Err(crate::LOCKED.into());
     }
@@ -1550,10 +1746,12 @@ pub async fn quick_desktop(
             crate::health::start_switch(&state, request.vault_generation, Some(request.id), None)
         })
         .flatten();
-    let result = job.run().await;
+    let mut phase = SwitchPhase::default();
+    let result = job.run_tracked(&mut phase).await;
+    let outcome = phase.outcome(&result);
     if request.action == Action::Revoke || (result.is_ok() && request.action == Action::Authorize) {
         let _ = window.emit("personal-changed", ());
-    } else if result.is_ok() {
+    } else if result.is_ok() || phase == SwitchPhase::Verified {
         if let Some(obs) = job.sample.lock().ok().and_then(|mut s| s.take()) {
             if store_sample(&state, &request, obs).is_ok() {
                 let _ = window.emit("personal-changed", ());
@@ -1564,9 +1762,16 @@ pub async fn quick_desktop(
         *slot = None
     }
     if record.is_some() {
-        crate::health::finish_switch(&state, request.vault_generation, record, result.is_ok())
+        crate::health::finish_switch_as(&state, request.vault_generation, record, outcome)
     }
-    result
+    match result {
+        Ok(message) => Ok(json!(message)),
+        Err(message) if phase != SwitchPhase::Unchanged => {
+            let _ = window.emit("personal-changed", ());
+            Ok(json!({"outcome":outcome,"message":message}))
+        }
+        Err(message) => Err(message),
+    }
 }
 
 // Only process accounts with an actual local credential. Batch both directory

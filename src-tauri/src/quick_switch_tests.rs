@@ -95,13 +95,13 @@ fn an_unknown_roaming_directory_must_not_fall_back_to_the_alias_profile() {
     }
 }
 
+fn jwt(v: Value) -> String {
+    format!(
+        "fixture.{}.mock",
+        data_encoding::BASE64URL_NOPAD.encode(v.to_string().as_bytes())
+    )
+}
 fn session(name: &str, space: &str) -> Vec<u8> {
-    let jwt = |v: Value| {
-        format!(
-            "fixture.{}.mock",
-            data_encoding::BASE64URL_NOPAD.encode(v.to_string().as_bytes())
-        )
-    };
     json!({"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{
         "id_token":jwt(json!({"email":format!("{name}@example.com")})),
         "access_token":jwt(json!({"https://api.openai.com/auth":{"chatgpt_user_id":format!("user-{name}"),"chatgpt_account_id":space}})),
@@ -127,7 +127,13 @@ impl Desktop for Mock {
         _: Mode,
         data: &[u8],
     ) -> Result<(Identity, crate::model::Observation), String> {
-        self.events.lock().unwrap().push("check".into());
+        let mut events = self.events.lock().unwrap();
+        events.push("check".into());
+        if self.mode == "connection-lost"
+            && events.iter().filter(|s| s.as_str() == "check").count() == 1
+        {
+            return Err(crate::desktop_monitor::CONNECTION_LOST.into());
+        }
         if self.mode == "offline" {
             return Err("offline".into());
         }
@@ -187,6 +193,11 @@ impl Desktop for Mock {
                     fs::write(runtime.auth(), session("alice", "newer")).unwrap()
                 }
                 Ok("closed".into())
+            }
+            "ready" if self.mode == "slow-window" => Ok("opened".into()),
+            "ready" if self.mode == "unconfirmed" => Err(WINDOW_LATE.into()),
+            "launch" if matches!(self.mode, "slow-window" | "unconfirmed") => {
+                Err(WINDOW_LATE.into())
             }
             "launch" => {
                 assert_eq!(identify(&read(&runtime.auth())?).unwrap().email, email);
@@ -265,6 +276,144 @@ impl Fixture {
     }
 }
 
+fn rebind_alice(f: &Fixture) {
+    let mut inner = f.state.guard().unwrap();
+    let row = &mut inner.vault().unwrap().book.accounts[0];
+    row.info.previous_email = std::mem::replace(&mut row.info.email, "new@example.com".into());
+    row.owner = Some(ownership::Owner {
+        user_id: "user-alice".into(),
+        workspace_id: Some("w1".into()),
+        confirmed_at: 100,
+    });
+}
+
+#[tokio::test]
+async fn outgoing_rebind_matches_pinned_identity_and_preserves_newer_cache() {
+    for saved in [false, true] {
+        let f = Fixture::new("ok");
+        rebind_alice(&f);
+        let path = cache(&f.state, f.ids[0]);
+        let mut updated: Value = serde_json::from_slice(&f.current()).unwrap();
+        updated["tokens"]["id_token"] = json!(jwt(json!({"email":"new@example.com"})));
+        let fresh = updated.to_string().into_bytes();
+        if saved {
+            save(&path, f.ids[0], &fresh).unwrap()
+        }
+        let preview = outgoing_view(
+            f.state.guard().unwrap().vault().unwrap(),
+            &f.state.path,
+            &identify(&f.current()).unwrap(),
+        );
+        assert_eq!(preview["staleEmail"], true);
+        assert_eq!(preview["email"], "al***@example.com");
+        f.job(&f.request(1)).run().await.unwrap();
+        assert_eq!(f.current(), session("bob", "w2"));
+        assert_eq!(
+            *load(&path, f.ids[0]).unwrap(),
+            if saved { fresh } else { session("alice", "w1") }
+        );
+        if saved {
+            f.job(&f.request(0)).run().await.unwrap();
+            assert_eq!(identify(&f.current()).unwrap().email, "new@example.com");
+        }
+    }
+}
+
+#[tokio::test]
+async fn outgoing_does_not_guess_by_previous_address_or_partial_identity() {
+    for mode in [
+        "unknown",
+        "previous",
+        "duplicate",
+        "workspace",
+        "partial",
+        "frozen",
+        "archived",
+        "different",
+    ] {
+        let f = Fixture::new("ok");
+        rebind_alice(&f);
+        {
+            let mut inner = f.state.guard().unwrap();
+            let rows = &mut inner.vault().unwrap().book.accounts;
+            match mode {
+                "unknown" => {
+                    rows[0].owner = None;
+                    rows[0].info.previous_email.clear();
+                }
+                "previous" => rows[0].owner = None,
+                "duplicate" => rows[1].owner = rows[0].owner.clone(),
+                "workspace" => rows[0].owner.as_mut().unwrap().workspace_id = Some("other".into()),
+                "partial" => rows[0].owner.as_mut().unwrap().workspace_id = None,
+                "frozen" => rows[0].info.availability = crate::Availability::Frozen,
+                "archived" => rows[0].archived_at = Some(100),
+                _ => rows[0].owner.as_mut().unwrap().user_id = "different".into(),
+            }
+        }
+        let error = f.job(&f.request(1)).run().await.unwrap_err();
+        assert!(
+            !error.contains("未收录") && !error.contains("@example.com"),
+            "{mode}"
+        );
+        assert!(f.mock.events.lock().unwrap().is_empty(), "{mode}");
+        assert_eq!(f.current(), session("alice", "w1"));
+        assert!(!cache(&f.state, f.ids[0]).exists());
+    }
+}
+
+#[tokio::test]
+async fn k2_withdrawn_desktop_can_only_switch_out_without_caching() {
+    for mode in [
+        "ok",
+        "rotate",
+        "rollback",
+        "wrong-user",
+        "wrong-workspace",
+        "incomplete",
+        "unknown",
+    ] {
+        let f = Fixture::new(mode);
+        let stale = f.request(0);
+        let target = f.request(1);
+        let mut identity = identify(&f.current()).unwrap();
+        match mode {
+            "wrong-user" => identity.user_id = Some("different".into()),
+            "wrong-workspace" => identity.workspace_id = Some("different".into()),
+            "incomplete" => identity.workspace_id = None,
+            "unknown" => identity.email = "unknown@example.com".into(),
+            _ => (),
+        }
+        {
+            let mut inner = f.state.guard().unwrap();
+            let v = inner.vault().unwrap();
+            device_book::tests::withdraw_active_fixture(v, &f.state.path, f.ids[0], &identity);
+            let preview = outgoing_view(v, &f.state.path, &identify(&f.current()).unwrap());
+            if matches!(mode, "ok" | "rotate" | "rollback") {
+                assert_eq!(preview["withdrawn"], true);
+                assert!(preview.get("issue").is_none());
+            } else {
+                assert!(preview["issue"].is_string());
+            }
+        }
+        assert!(stale.check(&f.state, None).is_err());
+        let result = f.job(&target).run().await;
+        if mode == "ok" {
+            result.unwrap();
+            assert_eq!(f.current(), session("bob", "w2"));
+        } else {
+            assert!(result.is_err(), "{mode}");
+            assert_eq!(
+                f.current(),
+                session("alice", if mode == "rotate" { "newer" } else { "w1" })
+            );
+            if !matches!(mode, "rotate" | "rollback") {
+                assert!(f.mock.events.lock().unwrap().is_empty());
+            }
+        }
+        assert!(!cache(&f.state, f.ids[0]).exists());
+    }
+}
+
 #[tokio::test]
 async fn switches_back_using_protected_cache() {
     let f = Fixture::new("ok");
@@ -326,6 +475,42 @@ async fn default_is_untouched_on_busy_failed_preflight_or_stale_confirmation() {
         assert_eq!(f.current(), session("alice", "w1"))
     }
 }
+#[tokio::test]
+async fn transient_verification_retries_only_the_read_before_exit() {
+    let f = Fixture::new("connection-lost");
+    f.job(&f.request(1)).run().await.unwrap();
+    let events = f.mock.events.lock().unwrap();
+    assert_eq!(&events[..2], &["check", "check"]);
+    assert_eq!(events.iter().filter(|op| op.as_str() == "stop").count(), 1);
+    assert_eq!(f.current(), session("bob", "w2"));
+}
+
+#[tokio::test]
+async fn late_window_rechecks_once_without_relaunching_or_replacing_auth() {
+    for (mode, expected) in [
+        ("slow-window", "success"),
+        ("unconfirmed", "submitted"),
+        ("rollback", "restored"),
+        ("busy", "failed"),
+    ] {
+        let f = Fixture::new(mode);
+        let mut phase = SwitchPhase::default();
+        let result = f.job(&f.request(1)).run_tracked(&mut phase).await;
+        assert_eq!(phase.outcome(&result), expected);
+        if matches!(mode, "slow-window" | "unconfirmed") {
+            let events = f.mock.events.lock().unwrap();
+            for op in ["stop", "launch", "ready"] {
+                assert_eq!(events.iter().filter(|e| e.as_str() == op).count(), 1);
+            }
+            assert_eq!(f.current(), session("bob", "w2"));
+        }
+    }
+    assert_eq!(
+        SwitchPhase::Verified.outcome(&Err("cleanup error".into())),
+        "cleanup"
+    );
+}
+
 #[tokio::test]
 async fn preserves_external_rotation_and_restores_after_failed_launch() {
     for mode in ["rotate", "rollback"] {

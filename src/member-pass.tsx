@@ -98,7 +98,7 @@ export function MemberPass({member:m,name,team}:{member?:Member;name:string;team
             <span className="pass-owner">
               <span>设备名称</span>
               <strong title={name} style={{fontSize:name.length>12?'15px':name.length>7?'18px':undefined}}>{name}</strong>
-              <span>{m?m.grade===8?'主设备':m.grade===7?'辅助设备':'临时设备':'尚未签发'}</span>
+              <span>{m?m.grade===8?'主设备':m.grade===7?'辅助设备':m.grade===2?'外部设备':'临时设备':'尚未签发'}</span>
             </span>
             <b className="pass-grade">{m?'K'+m.grade:'K–'}</b>
           </span>

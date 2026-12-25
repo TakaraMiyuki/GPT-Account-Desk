@@ -335,6 +335,46 @@ function Get-CurrentLoginAction($action, [string]$documentKey) {
     if ($candidate -and $candidate.Step -eq $action.Step -and $candidate.View.Window -eq $action.View.Window -and
         (!$documentKey -or $candidate.View.Key -ceq $documentKey)) { $candidate }
 }
+function Test-PasswordPage($key) {
+    $views = @(Get-LoginViews)
+    $views.Count -eq 1 -and $views[0].Key -ceq $key -and
+        (Find-Controls $views[0].Root $edit | Where-Object { $_.Current.IsPassword })
+}
+# The page can replace the edit on focus. Only discovery is retryable.
+function Submit-LoginPassword($action, [string]$value) {
+    if ($action.Step -ne 'password' -or !$value) { return 'password-field' }
+    $key = $action.View.Key
+    $ready = Wait-For 12 {
+        $current = Get-CurrentLoginAction $action $key
+        if (!$current) { return }
+        $field = $current.Fields[0]
+        $id = $field.GetRuntimeId() -join '.'
+        if (!$id) { return }
+        try { $field.SetFocus() } catch [InvalidOperationException] { return }
+        Start-Sleep -Milliseconds 250
+        $stable = Get-CurrentLoginAction $action $key
+        if ($stable -and ($stable.Fields[0].GetRuntimeId() -join '.') -ceq $id) {
+            @{ Id = $id; Pattern = $stable.Values[0] }
+        }
+    }
+    if (!$ready) { return 'password-field' }
+    try { $ready.Pattern.SetValue($value) } catch { return 'password-field' }
+    $value = $null
+    $next = Wait-For 8 {
+        $candidate = Get-LoginSubmission $action $key
+        if ($candidate.Advanced) { return $candidate }
+        if (!$candidate.Submit) { return }
+        $current = Get-CurrentLoginAction $action $key
+        if ($current -and ($current.Fields[0].GetRuntimeId() -join '.') -ceq $ready.Id) {
+            return $candidate
+        }
+    }
+    if ($next.Advanced) { return 'sent' }
+    try {
+        if ($next.Submit -and (Invoke-Control $next.Submit)) { return 'sent' }
+    } catch {}
+    return 'password-submit'
+}
 function Find-LoginSubmit($root, [string]$step) {
     $names = if ($step -eq 'password') { $passwordContinueName } else { $continueName }
     if ($step -eq 'email') {
@@ -498,6 +538,7 @@ try {
     $selectedOther = $false
     $workspaceDone = $false
     $lastStep = ''
+    $unwritableSince = $null
     $deadline = (Get-Date).AddSeconds($target.browser_wait_seconds)
     $pause = 100
     while ((Get-Date) -lt $deadline) {
@@ -530,11 +571,17 @@ try {
                     }
                     Send-Step $action.Step
                     $value = [Console]::ReadLine() | ConvertFrom-Json
-                    $current = Wait-For 15 { Get-CurrentLoginAction $action }
-                    if (!$current) {
-                        if ($lastStep -eq 'password') { Send-Step 'password-field' } else { Send-Step 'page' }
-                        exit
+                    if ($action.Step -eq 'password') {
+                        try { $result = Submit-LoginPassword $action $value } finally { $value = $null }
+                        if ($result -ne 'sent') { Send-Step $result; exit }
+                        [void]$submitted.Add('password')
+                        $passwordDocument = $action.View.Key
+                        $passwordSubmittedAt = Get-Date
+                        $pause = 100
+                        continue
                     }
+                    $current = Wait-For 15 { Get-CurrentLoginAction $action }
+                    if (!$current) { Send-Step 'page'; exit }
                     $documentKey = $current.View.Key
                     if ($current.Values.Count -eq 6) {
                         if ($value -notmatch '^\d{6}$') { Send-Step 'challenge'; exit }
@@ -550,10 +597,7 @@ try {
                     }
                     $value = $null
                     $next = Wait-For 8 { Get-LoginSubmission $action $documentKey }
-                    if (($next.Submit -and !(Invoke-Control $next.Submit)) -or (!$next -and $action.Step -ne 'otp')) {
-                        if ($lastStep -eq 'password') { Send-Step 'password-submit' } else { Send-Step 'challenge' }
-                        exit
-                    }
+                    if ($next.Submit -and !(Invoke-Control $next.Submit)) { Send-Step 'challenge'; exit }
                     [void]$submitted.Add($action.Step)
                     if (!$desktop -and !$target.prefer_team -and $action.Step -eq 'otp') { Send-Step 'await-callback'; exit }
                     $pause = 100
@@ -562,10 +606,19 @@ try {
                 ((Get-Date) - $emailSubmittedAt).TotalSeconds -ge 15) {
                 # Don't cut short an intervening verification page, or resubmit.
                 $visible = @(Get-LoginViews)
+                if ($visible.Count -eq 1 -and
+                    (Find-Controls $visible[0].Root $edit | Where-Object { $_.Current.IsPassword })) {
+                    if (!$unwritableSince) { $unwritableSince = Get-Date }
+                    if (((Get-Date) - $unwritableSince).TotalSeconds -ge 5) { Send-Step 'password-field'; exit }
+                } else { $unwritableSince = $null }
                 if ($visible.Count -eq 1 -and $visible[0].Key -ceq $emailDocument -and
                     (Find-Controls $visible[0].Root $edit | Where-Object { Test-EmailEdit $_.Current })) {
                     Send-Step 'email-next'; exit
                 }
+            } elseif ($lastStep -eq 'password' -and $submitted.Contains('password') -and
+                ((Get-Date) - $passwordSubmittedAt).TotalSeconds -ge 15 -and
+                (Test-PasswordPage $passwordDocument)) {
+                Send-Step 'password-next'; exit
             } elseif ($desktop -and $submitted.Contains('password')) {
                 $result = Get-DesktopLoginResult
                 if ($result) { Send-Step $result; exit }

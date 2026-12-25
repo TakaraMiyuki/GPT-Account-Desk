@@ -76,7 +76,7 @@ public static class DeskRuntime {
 }
 "@
 function Find-DesktopRuntime {
-    foreach ($proc in (Get-Process -Name ChatGPT -ErrorAction SilentlyContinue)) {
+    foreach ($proc in ([Diagnostics.Process]::GetProcessesByName('ChatGPT'))) {
         if ($proc.SessionId -ne $session -or $proc.HasExited) {continue}
         if (!$proc.Path) {if ($proc.HasExited) {continue}; throw 'unknown process'}
         if ($proc.Path -ne $image) {
@@ -175,10 +175,23 @@ if ($target.operation -eq 'stop') {
     if (!$desktop) { Send-Step 'closed'; exit }
     if ($desktop.Id -ne $target.pid) { Send-Step 'changed'; exit }
     Assert-NoVisibleTask
-    if (!(Request-DesktopExit $desktop) -or (Get-SelectedRuntime)) {
-        Send-Step 'tray'; exit
+    # A window can disappear between Restore, WM_CLOSE and WaitForExit.
+    # Request exit only once. Trust two clean scans, never a return code.
+    try { [void](Request-DesktopExit $desktop) } catch { }
+    $empty = 0
+    for ($poll=0; $poll -le 8; $poll++) {
+        if ($poll) { Start-Sleep -Milliseconds 150 }
+        try { $owner = Get-SelectedRuntime } catch { Send-Step 'unknown'; exit }
+        if (!$owner) {
+            $empty++
+            if ($empty -ge 2) { Send-Step 'closed'; exit }
+        } else {
+            if ($owner.Id -ne $target.pid) { Send-Step 'changed'; exit }
+            $empty = 0
+        }
     }
-    Send-Step 'closed'; exit
+    if ($owner) { Send-Step 'still-running' } else { Send-Step 'unknown' }
+    exit
 }
 if ($target.operation -eq 'launch' -or $target.operation -eq 'ready') {
     if (!$desktop -and $target.operation -eq 'launch') {

@@ -14,19 +14,42 @@ const home = await mkdtemp(resolve('.qa/edge-email-'));
 const title = 'Desk QA ' + randomUUID();
 const email = 'fixture@example.test';
 const visits = [];
+let submittedEmail;
+let passwordRequests = 0;
 let complete;
 const result = new Promise(resolveResult => {complete=resolveResult;});
 const server = createServer((req,res)=>{
   const url = new URL(req.url,'http://127.0.0.1');
   res.setHeader('Content-Type','text/html; charset=utf-8');
   if(url.pathname==='/received'){
-    complete({which:url.searchParams.get('which'),email:url.searchParams.get('email')});
+    complete({which:url.searchParams.get('which'),email:submittedEmail,matched:url.searchParams.get('matched')});
     return res.end('done');
+  }
+  if(url.pathname==='/log-in/password'){
+    return res.end(`<title>${title}</title><form>
+      <label for="password">密码</label><input type="password" id="password" required>
+      <button id="submit-login" disabled>登录</button></form>
+      <script>
+        const field=document.querySelector('#password');
+        field.addEventListener('focus',()=>field.replaceWith(field.cloneNode()),{once:true});
+        document.addEventListener('input',()=>document.querySelector('#submit-login').disabled=false);
+        document.querySelector('form').onsubmit=event=>{
+          event.preventDefault();
+          const matched=document.querySelector('#password').value===' QA-fixture! ';
+          location.href='/received?which=new&matched='+matched;
+        };
+      </script>`);
+  }
+  if(url.pathname==='/email'){
+    submittedEmail=url.searchParams.get('email');
+    if(url.searchParams.get('which')!=='new') return res.end('unexpected window');
+    res.writeHead(303,{Location:'/log-in/password'});
+    return res.end();
   }
   if(url.pathname!=='/log-in') return res.end();
   const which=url.searchParams.get('which')==='old'?'old':'new';
   visits.push(which);
-  res.end('<title>'+title+'</title><form action="/received">'+
+  res.end('<title>'+title+'</title><form action="/email">'+
     '<input type="hidden" name="which" value="'+which+'">'+
     '<label for="_R_35H1_-email">电子邮件地址</label><input id="_R_35H1_-email" name="email" type="email" required>'+
     '<button id="next" disabled>继续</button></form><script>'+
@@ -48,7 +71,7 @@ try {
   for(let i=0;i<50 && !visits.includes('old');i++) await delay(200);
   assert(visits.includes('old'),'First QA window did not load');
   await delay(1200);
-  const script = await readFile('src-tauri/src/desktop_switch.ps1','utf8');
+  const script = (await readFile('src-tauri/src/desktop_switch.ps1','utf8')).replaceAll('\r\n','\n');
   const entry=script.lastIndexOf('\ntry {');
   assert(entry>0);
   // Restrict the test copy to this new process and its two local fixtures.
@@ -57,17 +80,21 @@ try {
     '  $top=[System.Windows.Automation.AutomationElement]::RootElement\n'+
     '  $windows=$top.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)\n'+
     '  $windows | Where-Object { $_.Current.ProcessId -eq '+edge.pid+' -and $_.Current.Name -like "'+title+'*" }\n}\n'+
-    'function Test-AuthUrl([string]$value) { $value -in @("'+url('old')+'","'+url('new')+'") }\n'+script.slice(entry);
+    'function Test-AuthUrl([string]$value) { $value -in @("'+url('old')+'","'+url('new')+'","'+origin+'/log-in/password") }\n'+script.slice(entry);
   const bootstrap='$source=$env:ACCOUNT_DESK_SWITCH_SOURCE; Remove-Item Env:ACCOUNT_DESK_SWITCH_SOURCE; & ([scriptblock]::Create($source))';
   const started = performance.now();
   let ready;
   helper=spawn('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(bootstrap,'utf16le').toString('base64')],
     {env:{...process.env,ACCOUNT_DESK_SWITCH_SOURCE:fixture},windowsHide:true,stdio:['pipe','pipe','ignore']});
   const failed=new Promise((_,reject)=>{
-    timer=setTimeout(()=>reject(new Error('Timed out waiting for the synthetic email')),35000);
+    timer=setTimeout(()=>reject(new Error('Timed out waiting for the synthetic login')),35000);
     helper.on('error',reject);
     helper.once('exit',code=>reject(new Error('Helper stopped before submission: '+code)));
     createInterface({input:helper.stdout}).on('line',line=>{
+      if(line==='password'&&++passwordRequests===1){
+        helper.stdin.write(JSON.stringify(' QA-fixture! ')+'\n');
+        return;
+      }
       if(line!=='authorize '+url('new')) return reject(new Error('Unexpected login stage: '+line));
       ready = performance.now();
       const second=launch('new');
@@ -76,9 +103,10 @@ try {
     });
   });
   helper.stdin.write(JSON.stringify({email,authorization_url:url('new'),browser_wait_seconds:20})+'\n');
-  assert.deepEqual(await Promise.race([result,failed]),{which:'new',email});
+  assert.deepEqual(await Promise.race([result,failed]),{which:'new',email,matched:'true'});
+  assert.equal(passwordRequests,1);
   console.log('Timing (ms):', JSON.stringify({handoff: Math.round(ready-started), form: Math.round(performance.now()-ready), total: Math.round(performance.now()-started)}));
-  console.log('PASS: second Edge InPrivate window, replaced email edit, exact submission to the new fixture');
+  console.log('PASS: second Edge InPrivate window, replaced email and password edits, exact submission to the new fixture');
 } finally {
   clearTimeout(timer);
   helper?.kill();

@@ -158,7 +158,8 @@ async function start(name,resume=false) {
     WEBVIEW2_USER_DATA_FOLDER:join(data,'webview'),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-address=127.0.0.1 --remote-debugging-port='+debugPort};
   if(!resume)execFileSync(process.execPath,['tools/desktop-smoke.mjs',name==='A'?'fixture':'team-live-fixture',data],{windowsHide:true,
-    env:{...env,QA_TEAM_ACCOUNT_IDS:'',TEAM_JOIN_FIXTURE:'1',QA_SECOND_DEVICE:name==='B'?'1':''}});
+    env:{...env,QA_TEAM_ACCOUNT_IDS:'',TEAM_JOIN_FIXTURE:'1',QA_SECOND_DEVICE:name==='B'?'1':'',
+      QA_DISTINCT_PERSONAL:name==='C'&&process.env.QA_DISTRIBUTION_ONLY==='1'?'1':''}});
   launch(desktop,['--data-dir',data],env);
   await until(async()=> {
     const response=await fetch(endpoint+'/json/list').catch(()=>null);
@@ -288,6 +289,132 @@ exercise: try{
   const before=await snap(b);
   assert.equal(before.accounts.length,second.accounts.length+2);
   assert.equal(Object.keys(before.devices.accounts).length,2);
+  if(process.env.QA_CONFLICT_ONLY==='1'){
+    const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
+    const initial=await Promise.all([snap(a),snap(b)]);
+    const ids=state=>state.accounts.map(r=>r.id).sort();
+    async function changeNote(page,note){
+      await nav(page,'账号枢纽');
+      await page.locator('tr[data-row="'+id+'"] .detail-col button').click();
+      await click(page,'编辑账号');
+      const modal=page.getByRole('dialog',{name:'编辑账号'});
+      await modal.getByLabel('备注',{exact:true}).fill(note);
+      await click(modal,'保存账号');
+      await modal.waitFor({state:'hidden'});
+      assert.equal((await snap(page)).accounts.find(r=>r.id===id).notes,note);
+    }
+    await changeNote(a,'QA note A');
+    await changeNote(b,'QA note B');
+    await command(a,'sync');
+    await command(b,'sync');
+    await command(a,'sync');
+    await command(b,'sync');
+    for(const [index,page] of [a,b].entries()){
+      const state=await snap(page);
+      assert.deepEqual(ids(state),ids(initial[index]));
+      assert.equal(state.accounts.find(r=>r.id===id).notes,'QA note B');
+      const alt=state.devices.accounts[id].alternative;
+      if(page===b)assert.equal(alt.notes,'QA note A');
+      else assert.equal(alt,null);
+    }
+    await b.reload();
+    await b.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
+    await desk(b);
+    await b.locator('.wb-target').filter({hasText:'atlas@example.com'}).click();
+    await b.getByText('查看最近一次同步冲突的另一版资料').click();
+    await b.locator('.wb-profile details').getByText('QA note A',{exact:false}).waitFor();
+    console.log('PASS: concurrent notes, no extra identities on either device, local-only team conflict details after resync');
+    break exercise;
+  }
+  if(process.env.QA_DISTRIBUTION_ONLY==='1'){
+    const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
+    await command(a,'access',{id:before.devices.device,external:true,end:Math.floor(Date.now()/1000)+3600});
+    await command(b,'heartbeat');
+    assert.equal((await snap(b)).accounts.length,second.accounts.length);
+    await checkDistribution(a,b,id,'atlas@example.com','随身电脑');
+    await command(a,'access',{id:before.devices.device,external:false,end:Math.floor(Date.now()/1000)+3600});
+    await pull(b);
+    const k6=(await snap(b)).devices;
+    assert(k6.end&&!k6.external);
+    assert.equal(Object.keys(k6.accounts).length,2);
+    await command(a,'access',{id:before.devices.device,end:null});
+    await pull(b);
+    assert.equal(Object.keys((await snap(b)).devices.accounts).length,2);
+    assert.equal((await snap(b)).accounts.length,second.accounts.length+2);
+    console.log('PASS: promotion reloads the complete book at unchanged version');
+    const c=await start('C');
+    await desk(a);
+    await click(a,'配对新设备');
+    await a.locator('.wb-options button').filter({hasText:'K2'}).click();
+    await click(a,'生成配对码');
+    const guestCode=await a.getByLabel('配对码',{exact:true}).inputValue();
+    await click(a.locator('.wb-dialog'),'关闭');
+    await enroll(c,'临时电脑',guestCode,true);
+    const joined=(await snap(c)).devices;
+    assert.equal(joined.external,true);
+    assert.deepEqual(joined.accounts,{});
+    await pull(b);
+    await machine(b,'临时电脑').click();
+    await b.getByRole('button',{name:/^分发账号/}).click();
+    const panel=b.locator('.wb-dialog');
+    for(const email of ['atlas@example.com','haven@example.com']){
+      await panel.getByLabel('搜索分发账号').fill(email);
+      await panel.getByRole('checkbox').check();
+    }
+    await click(panel,'核对分发');
+    await click(panel,'确认保存');
+    await panel.waitFor({state:'hidden'});
+    await command(a,'heartbeat');
+    assert.equal((await snap(a)).devices.grants[joined.device].length,2);
+    await command(a,'access',{id:joined.device,external:true,end:Math.floor(Date.now()/1000)+7200});
+    await command(c,'heartbeat');
+    await command(c,'heartbeat');
+    assert.equal(Object.keys((await snap(c)).devices.accounts).length,2);
+    // Put only synthetic identity data in C's isolated CODEX_HOME. Never
+    // start or stop the real Codex desktop from this multi-device smoke.
+    const full=await snap(c);
+    const active=full.accounts.find(r=>r.email==='haven@example.com');
+    const remaining=full.accounts.find(r=>r.email==='atlas@example.com');
+    assert(active&&remaining);
+    const jwt=claims=>'fixture.'+Buffer.from(JSON.stringify(claims)).toString('base64url')+'.mock';
+    const desktopAuth=join(dir,'C','default-codex','auth.json');
+    const session=space=>JSON.stringify({auth_mode:'chatgpt',tokens:{account_id:space,
+      id_token:jwt({email:active.email}),access_token:jwt({'https://api.openai.com/auth':{chatgpt_user_id:'user-haven',chatgpt_account_id:space}})}});
+    await writeFile(desktopAuth,session('qa-space-b'));
+    const preview=()=>invoke(c,'desktop_authorization',{id:remaining.id});
+    assert.equal((await preview()).outgoing.number,active.number);
+    await command(b,'heartbeat');
+    const prior=(await snap(b)).devices;
+    await command(b,'distribute',{id:joined.device,expected:prior.grants[joined.device],accounts:[id],version:prior.version});
+    await command(c,'heartbeat');
+    const partial=await snap(c);
+    assert.deepEqual(Object.keys(partial.devices.accounts),[remaining.id]);
+    assert(!partial.accounts.some(r=>r.id===active.id));
+    assert(partial.accounts.some(r=>r.email==='k2-haven@example.com'));
+    const source=(await preview()).outgoing;
+    assert.equal(source.withdrawn,true);
+    assert(!source.issue);
+    await writeFile(desktopAuth,session('wrong-workspace'));
+    assert((await preview()).outgoing.issue);
+    await writeFile(desktopAuth,session('qa-space-b'));
+    assert.equal((await preview()).outgoing.withdrawn,true);
+    await assert.rejects(()=>invoke(c,'quick_desktop',{request:{action:'switch',id:active.id,attempt:randomUUID(),
+      editVersion:active.editVersion,vaultGeneration:partial.vaultGeneration,automatic:false,waitForIdle:false}}),/已不存在/);
+    console.log('PASS: partial revocation, switch-out preview, workspace mismatch and stale target denial');
+    await command(b,'suspend',{id:joined.device,suspended:true});
+    await assert.rejects(()=>command(c,'heartbeat'),/冻结/);
+    const admin=(await snap(b)).devices;
+    await command(b,'distribute',{id:joined.device,expected:admin.grants[joined.device],accounts:[],version:admin.version});
+    await command(a,'heartbeat');
+    assert.deepEqual((await snap(a)).devices.grants[joined.device]??[],[]);
+    await command(b,'suspend',{id:joined.device,suspended:false});
+    await command(c,'sync');
+    assert.deepEqual((await snap(c)).devices.accounts,{});
+    assert(!(await snap(c)).accounts.some(r=>r.id===remaining.id||r.id===active.id));
+    assert((await snap(c)).accounts.some(r=>r.email==='k2-atlas@example.com'));
+    console.log('PASS: new K2 joins empty, K7 multi-select, cached heartbeat, revocation while suspended');
+    break exercise;
+  }
   if(stabilityOnly){
     const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
     const row=async p=>(await snap(p)).accounts.find(r=>r.id===id);
@@ -910,7 +1037,7 @@ exercise: try{
   await assert.rejects(()=>command(b,'remove',{id:leader}));
   await machine(b,'书房电脑').click();
   await click(b,'管理权限');
-  assert.deepEqual(await b.locator('.wb-options b').allTextContents(),['K8 主设备','K7 辅助设备','K6 临时设备']);
+  assert.deepEqual(await b.locator('.wb-options b').allTextContents(),['K8 主设备','K7 辅助设备','K6 临时设备','K2 外部设备']);
   await b.locator('.wb-options button').filter({hasText:'K7'}).click();
   await click(b,'保存权限');
   await b.locator('.wb-dialog').waitFor({state:'hidden'});
@@ -1005,4 +1132,49 @@ exercise: try{
   fixture.close();
   for (const browser of browsers)await browser.close();
   for (const child of children.reverse())await stop(child);
+}
+
+async function checkDistribution(a,b,id,email,name){
+  await pull(b);
+  const guest=(await snap(b)).devices;
+  assert.deepEqual(guest.accounts,{});
+  assert.equal(await b.getByRole('button',{name:'同步本地账号'}).count(),0);
+  await assert.rejects(()=>command(b,'distribute',{id:guest.device,accounts:[id],expected:[],version:guest.version}),/K2/);
+  await assert.rejects(()=>command(b,'publish',{versions:{[id]:'test'}}),/K2/);
+  const assign=async checked=>{
+    await pull(a);
+    await machine(a,name).click();
+    await a.getByRole('button',{name:/^分发账号/}).click();
+    const modal=a.locator('.wb-dialog');
+    await modal.getByLabel('搜索分发账号').fill(email);
+    await modal.getByRole('checkbox').setChecked(checked);
+    if(checked){
+      await modal.getByLabel('搜索分发账号').clear();
+      await a.locator('.toast').first().waitFor({state:'hidden'});
+      await a.screenshot({path:join(dir,'k2-distribution.png')});
+    }
+    await click(modal,'核对分发');
+    await click(modal,'确认保存');
+    await modal.waitFor({state:'hidden'});
+    assert.deepEqual((await snap(a)).devices.grants[guest.device]??[],checked?[id]:[]);
+  };
+  await assign(true);
+  await pull(b);
+  const after=await snap(b);
+  assert.deepEqual(Object.keys(after.devices.accounts),[id]);
+  assert.equal(after.devices.accounts[id].canManage,false);
+  assert.equal(after.devices.accounts[id].manager,(await snap(a)).devices.device);
+  await assert.rejects(()=>command(b,'withdraw',{account:id}),/K2/);
+  await assert.rejects(()=>command(b,'renumber',{account:id,number:'GPT-998'}),/K2/);
+  await command(a,'renumber',{account:id,number:'GPT-981'});
+  await pull(b);
+  assert.equal((await snap(b)).accounts.find(a=>a.id===id).number,'GPT-981');
+  await assign(false);
+  await command(b,'heartbeat');
+  assert.deepEqual((await snap(b)).devices.accounts,{});
+  assert(!(await snap(b)).accounts.some(a=>a.id===id));
+  await assign(true);
+  await pull(b);
+  assert.deepEqual(Object.keys((await snap(b)).devices.accounts),[id]);
+  console.log('PASS: K2 defaults to empty, explicit UI grant, encrypted refresh, heartbeat revocation and re-grant');
 }

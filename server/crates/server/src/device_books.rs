@@ -1,4 +1,5 @@
 mod deltas;
+mod distribution;
 mod monitors;
 pub(crate) mod turns;
 use crate::{auth::hash_token, error::ApiError, state::AppState};
@@ -83,6 +84,7 @@ pub enum Request {
         wrapped: String,
         #[serde(default)]
         primary: bool,
+        external: Option<bool>,
         end: Option<i64>,
     },
     Cancel,
@@ -95,6 +97,7 @@ pub enum Request {
         id: String,
         #[serde(default)]
         primary: bool,
+        external: Option<bool>,
         end: Option<i64>,
     },
     Claim {
@@ -125,6 +128,20 @@ pub enum Request {
     PublishAnnouncement {
         ciphertext: String,
     },
+    Distribute {
+        id: String,
+        version: i64,
+        #[serde(rename = "sampleCount")]
+        sample_count: i64,
+        expected: BTreeSet<String>,
+        copies: distribution::Copies,
+    },
+    RefreshCopies {
+        version: i64,
+        #[serde(rename = "sampleCount")]
+        sample_count: i64,
+        copies: distribution::Copies,
+    },
     PrepareSync {
         version: i64,
         #[serde(rename = "deltaCount")]
@@ -143,6 +160,8 @@ pub enum Request {
         legacy_managers: Option<BTreeMap<String, String>>,
         resolve: Option<Box<Resolution>>,
         performance: Option<String>,
+        #[serde(rename = "badgeOnly")]
+        badge_only: Option<String>,
         layout: Option<LayoutSync>,
         monitor: Option<monitors::Offer>,
     },
@@ -279,7 +298,7 @@ pub async fn handle(
             return Err(ApiError::rate_limited());
         }
         let device = Uuid::new_v4().to_string();
-        let (book, name, primary, deadline) = match &action {
+        let (book, name, primary, deadline, external) = match &action {
             Request::Create { setup, name } => {
                 let hash = hex::encode(Sha256::digest(setup.as_bytes()));
                 if !proof(setup) || state.enrollment_hash.as_ref() != Some(&hash) {
@@ -297,19 +316,19 @@ pub async fn handle(
                 if created.rows_affected() == 0 {
                     return Err(ApiError::conflict("该开通码已使用。"));
                 }
-                (id, label(name)?, true, None)
+                (id, label(name)?, true, None, false)
             }
             Request::Join { ticket, name } if proof(ticket) => {
                 let hash = hash_token(&state.pepper, ticket);
-                let (id, box_,end,primary): (String,String,Option<i64>,bool)=sqlx::query_as(
-                    "SELECT d.book,i.wrapped,i.deadline,i.principal FROM book_invitations i JOIN book_devices d ON d.id=i.issuer WHERE d.principal=1 AND i.ticket=? AND i.expires>? AND (i.deadline IS NULL OR i.deadline>?)"
+                let (id, box_,end,primary,external): (String,String,Option<i64>,bool,bool)=sqlx::query_as(
+                    "SELECT d.book,i.wrapped,i.deadline,i.principal,i.external FROM book_invitations i JOIN book_devices d ON d.id=i.issuer WHERE d.principal=1 AND i.ticket=? AND i.expires>? AND (i.deadline IS NULL OR i.deadline>?)"
                 ).bind(&hash).bind(now).bind(now).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::forbidden)?;
                 sqlx::query("DELETE FROM book_invitations WHERE ticket=?")
                     .bind(hash)
                     .execute(&mut *tx)
                     .await?;
                 wrapped = Some(box_);
-                (id, label(name)?, primary, end)
+                (id, label(name)?, primary, end, external)
             }
             _ => return Err(ApiError::unauthorized()),
         };
@@ -322,8 +341,8 @@ pub async fn handle(
         .bind(&book)
         .fetch_one(&mut *tx)
         .await?;
-        let added=sqlx::query("INSERT OR IGNORE INTO book_devices(id,book,auth,label,principal,seen,deadline,joined,badge) VALUES(?,?,?,?,?,?,?,?,?)")
-            .bind(&device).bind(&book).bind(&digest).bind(name).bind(primary).bind(now).bind(deadline).bind(now).bind(badge).execute(&mut *tx).await?;
+        let added=sqlx::query("INSERT OR IGNORE INTO book_devices(id,book,auth,label,principal,seen,deadline,joined,badge,external) VALUES(?,?,?,?,?,?,?,?,?,?)")
+            .bind(&device).bind(&book).bind(&digest).bind(name).bind(primary).bind(now).bind(deadline).bind(now).bind(badge).bind(external).execute(&mut *tx).await?;
         if added.rows_affected() == 0 {
             return Err(ApiError::conflict("设备名称已存在。"));
         }
@@ -340,8 +359,8 @@ pub async fn handle(
         }
         (device, book, primary)
     };
-    let (deadline, suspended): (Option<i64>, bool) =
-        sqlx::query_as("SELECT deadline,suspended FROM book_devices WHERE id=?")
+    let (deadline, suspended, restricted): (Option<i64>, bool, bool) =
+        sqlx::query_as("SELECT deadline,suspended,external FROM book_devices WHERE id=?")
             .bind(&device)
             .fetch_one(&mut *tx)
             .await?;
@@ -349,7 +368,7 @@ pub async fn handle(
         return Err(ApiError::new(
             axum::http::StatusCode::GONE,
             "expired",
-            "临时设备合同已到期。",
+            "设备合同已到期。",
         ));
     }
     if suspended && !matches!(action, Request::Leave) {
@@ -358,6 +377,51 @@ pub async fn handle(
             "suspended",
             "团队库访问已冻结。",
         ));
+    }
+    // Authorization follows the authenticated membership on every operation,
+    // including join retries, heartbeats, and requests with a forged cursor.
+    // dev.19 used a deadline alone to create restricted invitations.
+    // Do not silently grant full access if that client still requests one.
+    let external_flag = |end: Option<i64>, external: Option<bool>| -> Result<bool, ApiError> {
+        if external == Some(true) && end.is_none()
+            || end.is_some()
+                && external.is_none()
+                && headers.contains_key("x-account-desk-distribution")
+        {
+            return Err(ApiError::bad_request(
+                "请升级客户端并确认 K6 或 K2 权限和合同。",
+            ));
+        }
+        Ok(external.unwrap_or(false))
+    };
+    if restricted {
+        match &action {
+            Request::Join { .. }
+            | Request::Leave
+            | Request::Rename { .. }
+            | Request::Color { .. } => {}
+            Request::Sync {
+                payload: None,
+                delta: None,
+                registry: None,
+                resolve: None,
+                legacy_managers: None,
+                ..
+            } => {}
+            _ => return Err(ApiError::forbidden()),
+        }
+        if matches!(action, Request::Sync { .. } | Request::Join { .. })
+            && !headers
+                .get("x-account-desk-distribution")
+                .is_some_and(|v| v == "1")
+        {
+            // Older clients understand suspension and park their full cached vault.
+            return Err(ApiError::new(
+                axum::http::StatusCode::LOCKED,
+                "suspended",
+                "请升级客户端以接收分发账号。",
+            ));
+        }
     }
     let capable = headers
         .get("x-account-desk-delta")
@@ -404,7 +468,7 @@ pub async fn handle(
             json!({"book":book,"device":device,"version":version,"deltaCount":delta_count,"writeTurn":turn}),
         ));
     }
-    if !capable && head.has_rows() && matches!(action, Request::Sync { .. }) {
+    if !restricted && !capable && head.has_rows() && matches!(action, Request::Sync { .. }) {
         // A downgrade or newly paired old client needs a compatible checkpoint.
         // Never give it a stale snapshot tagged with the latest version.
         tx.commit().await?;
@@ -430,7 +494,34 @@ pub async fn handle(
         .map_err(ApiError::internal)?;
     let mut monitor = None;
     let mut read_layouts = false;
+    let sample_cursor = if head.has_rows() { 0 } else { head.count };
     match action {
+        Request::Distribute {
+            id,
+            version,
+            sample_count,
+            expected,
+            copies,
+        } if deadline.is_none() => {
+            if version != head.version || sample_count != sample_cursor {
+                return Err(deltas::conflict());
+            }
+            distribution::replace(&mut tx, &book, &id, now, expected, &copies).await?;
+            distribution::refresh(&mut tx, &book, registry.as_ref(), copies).await?;
+            known = version;
+        }
+        Request::RefreshCopies {
+            version,
+            sample_count,
+            copies,
+        } if deadline.is_none() => {
+            if version != head.version || sample_count != sample_cursor {
+                return Err(deltas::conflict());
+            }
+            distribution::refresh(&mut tx, &book, registry.as_ref(), copies).await?;
+            tx.commit().await?;
+            return Ok(Json(json!({"refreshed":true})));
+        }
         Request::PublishAnnouncement { ciphertext } if principal => {
             envelope(&ciphertext, 12 * 1024)?;
             let latest = json!({
@@ -451,14 +542,16 @@ pub async fn handle(
             wrapped,
             end,
             primary,
+            external,
         } if principal && proof(&ticket) && !(primary && end.is_some()) => {
             check_end(end, now)?;
+            let external = external_flag(end, external)?;
             envelope(&wrapped, 512)?;
             if head.has_rows() {
                 return Err(ApiError::conflict("配对前需要合并增量记录。"));
             }
-            sqlx::query("INSERT INTO book_invitations(issuer,ticket,wrapped,expires,deadline,principal) VALUES(?,?,?,?,?,?) ON CONFLICT(issuer) DO UPDATE SET ticket=excluded.ticket,wrapped=excluded.wrapped,expires=excluded.expires,deadline=excluded.deadline,principal=excluded.principal")
-                .bind(&device).bind(hash_token(&state.pepper,&ticket)).bind(wrapped).bind(now+300).bind(end).bind(primary)
+            sqlx::query("INSERT INTO book_invitations(issuer,ticket,wrapped,expires,deadline,principal,external) VALUES(?,?,?,?,?,?,?) ON CONFLICT(issuer) DO UPDATE SET ticket=excluded.ticket,wrapped=excluded.wrapped,expires=excluded.expires,deadline=excluded.deadline,principal=excluded.principal,external=excluded.external")
+                .bind(&device).bind(hash_token(&state.pepper,&ticket)).bind(wrapped).bind(now+300).bind(end).bind(primary).bind(external)
                 .execute(&mut *tx).await?;
         }
         Request::Cancel if principal => {
@@ -473,6 +566,7 @@ pub async fn handle(
             if deleted.rows_affected() != 1 {
                 return Err(ApiError::forbidden());
             }
+            distribution::remove_orphans(&mut tx, &book).await?;
             sqlx::query("INSERT OR REPLACE INTO book_leave_receipts(auth,expires) VALUES(?,?)")
                 .bind(&digest)
                 .bind(now + 86400)
@@ -498,6 +592,7 @@ pub async fn handle(
             if deleted.rows_affected() != 1 {
                 return Err(ApiError::forbidden());
             }
+            distribution::remove_orphans(&mut tx, &book).await?;
         }
         Request::Rename { name } => {
             if sqlx::query("UPDATE OR IGNORE book_devices SET label=? WHERE id=?")
@@ -523,14 +618,31 @@ pub async fn handle(
                 return Err(ApiError::forbidden());
             }
         }
-        Request::Access { id, end, primary }
-            if principal && id != device && !(primary && end.is_some()) =>
-        {
+        Request::Access {
+            id,
+            end,
+            primary,
+            external,
+        } if principal && id != device && !(primary && end.is_some()) => {
             check_end(end, now)?;
-            let changed=sqlx::query("UPDATE book_devices SET deadline=?,principal=? WHERE book=? AND id=? AND suspended=0 AND (deadline IS NULL OR deadline>?)")
-            .bind(end).bind(primary).bind(&book).bind(&id).bind(now).execute(&mut *tx).await?;
+            let explicit = external.is_some();
+            let external = external_flag(end, external)?;
+            let changed=sqlx::query("UPDATE book_devices SET deadline=?,principal=?,external=? WHERE book=? AND id=? AND suspended=0 AND (deadline IS NULL OR deadline>?) AND (external=0 OR ?)")
+            .bind(end).bind(primary).bind(external).bind(&book).bind(&id).bind(now).bind(explicit).execute(&mut *tx).await?;
             if changed.rows_affected() != 1 {
                 return Err(ApiError::forbidden());
+            }
+            if !external {
+                sqlx::query("DELETE FROM book_grants WHERE device=?")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                distribution::remove_orphans(&mut tx, &book).await?;
+            } else {
+                sqlx::query("UPDATE book_devices SET cluster_layout=NULL WHERE id=?")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
             }
             // A demoted issuer must not retain an outstanding pairing ticket.
             if !primary {
@@ -595,10 +707,13 @@ pub async fn handle(
             legacy_managers,
             resolve,
             performance,
+            badge_only,
             layout,
             monitor: offer,
         } => {
-            monitor = offer;
+            if !restricted {
+                monitor = offer;
+            }
             known = version;
             if samples && delta.is_none()
                 || delta.is_some()
@@ -635,7 +750,7 @@ pub async fn handle(
                 }
                 backfill = legacy_managers;
             }
-            if let Some(layout) = layout {
+            if let Some(layout) = layout.filter(|_| !restricted) {
                 read_layouts = true;
                 if let Some(ref cipher) = layout.publish {
                     envelope(cipher, 48 * 1024)?;
@@ -651,12 +766,18 @@ pub async fn handle(
             }
             if let Some(cipher) = performance {
                 envelope(&cipher, 2048)?;
-                sqlx::query("UPDATE book_devices SET performance=? WHERE book=? AND id=?")
-                    .bind(cipher)
-                    .bind(&book)
-                    .bind(&device)
-                    .execute(&mut *tx)
-                    .await?;
+                if let Some(value) = &badge_only {
+                    envelope(value, 2048)?;
+                }
+                sqlx::query(
+                    "UPDATE book_devices SET performance=?,badge_only=? WHERE book=? AND id=?",
+                )
+                .bind(cipher)
+                .bind(badge_only)
+                .bind(&book)
+                .bind(&device)
+                .execute(&mut *tx)
+                .await?;
             }
             if payload.is_some() || (delta.is_some() && !samples) {
                 if let Some(cipher) = &payload {
@@ -761,7 +882,7 @@ pub async fn handle(
                     // Idle is a valid manager sentinel: the account belongs to no device.
                     let idle = manager == IDLE_MANAGER;
                     let active: bool = idle
-                        || sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_devices WHERE book=? AND id=? AND (deadline IS NULL OR deadline>?))")
+                        || sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_devices WHERE book=? AND id=? AND external=0 AND (deadline IS NULL OR deadline>?))")
                             .bind(&book)
                             .bind(&manager)
                             .bind(now)
@@ -829,6 +950,7 @@ pub async fn handle(
                         c.approved.clear();
                     }
                 }
+                distribution::prune(&mut tx, &book, old, &next).await?;
                 let encoded = serde_json::to_string(&next).map_err(ApiError::internal)?;
                 registry = Some(next);
                 if payload.is_some() && capable && head.count > 0 {
@@ -855,8 +977,8 @@ pub async fn handle(
         .execute(&mut *tx)
         .await?;
     let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN ? AND version>0 THEN payload END,changed,(SELECT expires FROM book_invitations WHERE issuer=?) FROM device_books WHERE id=?")
-        .bind((known < head.snapshot() || known > head.version) && (!head.has_rows() || capable)).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
-    let delta_sync = if capable {
+        .bind(!restricted && (known < head.snapshot() || known > head.version) && (!head.has_rows() || capable)).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
+    let delta_sync = if capable && !restricted {
         let cursor = headers
             .get("x-account-desk-samples")
             .and_then(|v| v.to_str().ok())
@@ -866,9 +988,13 @@ pub async fn handle(
     } else {
         None
     };
-    let devices=sqlx::query("SELECT id,label,principal,seen,deadline,joined,badge,performance,suspended,color FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,deadline IS NOT NULL,badge")
-        .bind(&book).bind(now).fetch_all(&mut *tx).await?.iter().map(|r|json!({"suspended":r.get::<bool,_>("suspended"),"performance":r.get::<Option<String>,_>("performance"),"end":r.get::<Option<i64>,_>("deadline"),"badge":r.get::<i64,_>("badge"),"joined":r.get::<i64,_>("joined"),"id":r.get::<String,_>("id"),"name":r.get::<String,_>("label"),"primary":r.get::<bool,_>("principal"),"seen":r.get::<i64,_>("seen"),"color":r.get::<Option<String>,_>("color")})).collect::<Vec<_>>();
-    let active = |id: &str| devices.iter().any(|d| d["id"] == id);
+    let devices=sqlx::query("SELECT id,label,principal,external,seen,deadline,joined,badge,CASE WHEN ? AND id<>? THEN badge_only ELSE performance END AS performance,suspended,color FROM book_devices WHERE book=? AND (deadline IS NULL OR deadline>?) ORDER BY principal DESC,deadline IS NOT NULL,external,badge")
+        .bind(restricted).bind(&device).bind(&book).bind(now).fetch_all(&mut *tx).await?.iter().map(|r|json!({"external":r.get::<bool,_>("external"),"suspended":r.get::<bool,_>("suspended"),"performance":r.get::<Option<String>,_>("performance"),"end":r.get::<Option<i64>,_>("deadline"),"badge":r.get::<i64,_>("badge"),"joined":r.get::<i64,_>("joined"),"id":r.get::<String,_>("id"),"name":r.get::<String,_>("label"),"primary":r.get::<bool,_>("principal"),"seen":r.get::<i64,_>("seen"),"color":r.get::<Option<String>,_>("color")})).collect::<Vec<_>>();
+    let eligible = |id: &str| {
+        devices
+            .iter()
+            .any(|d| d["id"] == id && d["external"] != true)
+    };
     let primary_id = devices
         .iter()
         .find(|d| d["primary"] == true)
@@ -890,7 +1016,7 @@ pub async fn handle(
             let Some([_, tag]) = index.get(&id) else {
                 continue;
             };
-            if duplicates.contains(tag) || !active(&manager) {
+            if duplicates.contains(tag) || !eligible(&manager) {
                 continue;
             }
             let claim = claims.entry(tag.clone()).or_default();
@@ -900,11 +1026,11 @@ pub async fn handle(
         }
     }
     claims.retain(|tag, c| {
-        c.pending.retain(|id| active(id));
+        c.pending.retain(|id| eligible(id));
         c.approved.retain(|id| c.pending.contains(id));
         if c.steward
             .as_deref()
-            .is_some_and(|id| id != IDLE_MANAGER && !active(id))
+            .is_some_and(|id| id != IDLE_MANAGER && !eligible(id))
         {
             c.log(
                 now,
@@ -939,9 +1065,45 @@ pub async fn handle(
     } else {
         None
     };
+    let mut delivery_cursor = None;
+    let (grants, tags, deliveries) = if restricted {
+        let rows = distribution::receive(&mut tx, &book, &device).await?;
+        let index = registry.get_or_insert_with(Registry::new);
+        index.retain(|id, _| rows.contains_key(id));
+        claims.retain(|tag, _| contains(index, tag));
+        for claim in claims.values_mut() {
+            claim.merged.clear();
+            claim.pending.clear();
+            claim.approved.clear();
+        }
+        // A heartbeat may reuse its verified subset. Grant changes do not
+        // advance the global book version, so compare the actual envelopes.
+        let mut hash = Sha256::new();
+        for (id, cipher) in &rows {
+            hash.update(id.as_bytes());
+            hash.update(cipher.as_bytes());
+        }
+        let cursor = hex::encode(hash.finalize());
+        let same = headers
+            .get("x-account-desk-delivery")
+            .is_some_and(|h| h == cursor.as_str());
+        delivery_cursor = Some(cursor);
+        (
+            Value::Null,
+            Value::Null,
+            if same { Value::Null } else { json!(rows) },
+        )
+    } else if deadline.is_some() {
+        // K6 participates in full book sync but cannot inspect or edit K2 grants.
+        (Value::Null, Value::Null, Value::Null)
+    } else {
+        let (grants, tags) = distribution::manager_view(&mut tx, &book, now).await?;
+        (grants, tags, Value::Null)
+    };
     tx.commit().await?;
     Ok(Json(
-        json!({"protocol":2,"clusterLayouts":true,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":true,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
-        "writeTurns":capable,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
+        json!({"externalDevices":true,"distribution":true,"deliveryCursor":delivery_cursor,"grants":grants,"copyTags":tags,"deliveries":deliveries,
+        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        "writeTurns":capable && !restricted,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }

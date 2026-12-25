@@ -72,6 +72,11 @@ $fixture={
     function Test-DesktopPackage($proc) {return $proc.Id -eq 123 -and $mode -notlike '*legacy'}
     function Find-DesktopRuntime {
         $global:scan++
+        if ($global:scan -gt 1) {
+            if ($mode -eq 'scan-error') { throw 'inaccessible' }
+            if ($mode -eq 'handover' -and $global:scan -gt 2) {return [pscustomobject]@{Id=456}}
+            if ($mode -eq 'slow-exit' -and $global:scan -ge 4) {$global:isVisible=$false}
+        }
         if ($global:isVisible) {
             $item=[pscustomobject]@{Id=123;MainWindowHandle=[IntPtr]123;HasExited=$false}
             if ($mode -eq 'hidden') {$item.MainWindowHandle=[IntPtr]::Zero}
@@ -81,7 +86,11 @@ $fixture={
         }
     }
     function Restore-DesktopWindow($proc) {return $false}
-    function Request-DesktopExit($proc) {$global:isVisible=($mode -eq 'tray');return !$global:isVisible}
+    function Request-DesktopExit($proc) {
+        $global:isVisible=($mode -in 'tray','slow-exit','stuck')
+        if ($mode -eq 'exit-race') { throw 'already gone' }
+        return $mode -notin 'tray','slow-exit','late-exit'
+    }
     function Send-Step([string]$step) { Write-Output $step }
     function Assert-NoVisibleTask { if ($mode -eq 'busy') { Send-Step 'active-task'; exit } }
     function Wait-For($seconds,$action) { & $action }
@@ -103,7 +112,13 @@ Assert-Scenario normal probe 'open:123'
 Assert-Scenario busy stop active-task
 Assert-Scenario normal stop changed 321
 Assert-Scenario normal stop closed
-Assert-Scenario tray stop tray
+Assert-Scenario tray stop still-running
+Assert-Scenario stuck stop still-running
+Assert-Scenario late-exit stop closed
+Assert-Scenario slow-exit stop closed
+Assert-Scenario exit-race stop closed
+Assert-Scenario scan-error stop unknown
+Assert-Scenario handover stop changed
 Assert-Scenario instance launch opened
 Assert-Scenario empty launch 'start:C:\fake\ChatGPT.exe'
 Assert-Scenario instance probe running

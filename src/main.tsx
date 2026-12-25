@@ -1,3 +1,4 @@
+import {appendStatus,reasonFor,reasons,type Entry,type RecordStatus} from './operation-status';
 import { SwitchPrompt } from './desktop-access';
 import { Network } from 'lucide-react';
 import { clusterModel, type Dispatch as ClusterDispatch } from './cluster/model';
@@ -239,10 +240,15 @@ function App() {
   const fingerprintToastTimers = useRef(new Map<string, number>());
   const busyRef = useRef('');
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [activity,setActivity]=useState<Entry[]>([]);
+  const epoch = useRef(0);
+  const activityEpoch=epoch.current;
+  const recordStatus:RecordStatus=(source,stage,code)=>{
+    if(activityEpoch===epoch.current)setActivity(rows=>appendStatus(rows,source,stage,code));
+  };
   const [gateError, setGateError] = useState('');
   const search = useRef<HTMLInputElement>(null);
   const selectAll = useRef<HTMLInputElement>(null);
-  const epoch = useRef(0);
   const filterWrites = useRef(Promise.resolve());
   const pendingFilters = useRef<typeof defaultSavedFilters | null>(null);
   const currentPhase = useRef<Snapshot['phase'] | null>(null);
@@ -312,7 +318,7 @@ function App() {
     setCollapsedPlans(new Set());
     setReceiptId(null);
     setSavedFilters(defaultSavedFilters); pendingFilters.current = null;
-    setEditing(null); setImportOpen(false); setConfirmation(null); setBackupPassword(''); setNotice(null); setGateError('');
+    setEditing(null); setImportOpen(false); setConfirmation(null); setBackupPassword(''); setNotice(null); setGateError(''); setActivity([]);
     clearFingerprintToasts();
     setFingerprintErrors({});
   }
@@ -455,6 +461,7 @@ function App() {
       if (result !== undefined) success(result);
     } catch (reason) {
       if (startedAt !== epoch.current) return;
+      recordStatus(key==='switch-desktop'?'桌面换号':'账号簿','待核对',reasonFor(errText(reason)));
       if (!quiet) setNotice({text: errText(reason), error: true});
       if (String(reason).includes('已锁定')) {
         invoke<Snapshot>('snapshot').then(applySnapshot).catch(() => {});
@@ -530,7 +537,7 @@ function App() {
   const accounts = useMemo(() => allAccounts.filter(account => !account.archivedAt), [allAccounts]);
   const accountById = useMemo(() => new Map(accounts.map(row => [row.id, row])), [accounts]);
   const [origin,setOrigin]=useState('all');
-  const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}));
+  const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}),recordStatus);
   const {deviceLabels, originOf, labelOf, numberColor, ownerColor} = useMemo(() => {
     const space = current?.devices;
     const deviceLabels = new Map(space?.devices?.map(d => [d.id, d.name]));
@@ -632,6 +639,7 @@ function App() {
           if(start!==epoch.current)return;
           failure=errText(e);
           const issue = failure;
+          recordStatus('额度检查','待核对',reasonFor(issue));
           if(!busyRef.current)setDesktopIssues(prev=>({...prev,[row.id]:issue}));
           savedChecks.current.set(row.id,seconds()+900);
         }
@@ -655,6 +663,7 @@ function App() {
       if(start===epoch.current)await refreshSnapshot();
       if(manual && start===epoch.current)setNotice({text:'已更新该工作区的订阅信息。'});
     }catch(e){
+      if(start===epoch.current)recordStatus('订阅检查','待核对',reasonFor(errText(e)));
       if(manual && start===epoch.current)setNotice({text:errText(e),error:true});
     }finally{
       subscriptionBusy.current=false;
@@ -748,6 +757,7 @@ function App() {
         setNotice({text: summary+'。'+detail,error:failed+review>0});
       }
     } catch (reason) {
+      if (started === epoch.current) recordStatus('额度检查','待核对',reasonFor(errText(reason)));
       if (!automatic && started === epoch.current) setNotice({text: errText(reason), error: true});
     } finally {
       refreshingRef.current = false;
@@ -1226,9 +1236,14 @@ function App() {
       const blocked = desktopSwitchBlock(account);
       if (blocked) { setNotice({text: blocked, error: true}); return; }
       setNotice(null);
-      void run('switch-desktop', () => invoke('switch_desktop_account', {
+      void run('switch-desktop', () => invoke<string|null>('switch_desktop_account', {
         id: account.id, vaultGeneration: data.vaultGeneration, editVersion: account.editVersion, tasksConfirmed,
-      }), () => {
+      }), pending => {
+        if(pending){
+          recordStatus('桌面换号','待核对','submitted');
+          setNotice({text:pending,error:true});
+          return;
+        }
         localLogin.markSwitched();
         setNotice({text: '桌面邮箱已核对。工作区授权待手动检测，旧会话能否继续尚未确认。'});
       });
@@ -1385,7 +1400,7 @@ function App() {
               title={fingerprintBlocked || (selected.size ? '确认后测试已选账号' : '确认后测试所有已授权且可用的账号')}>
               <Fingerprint size={16}/>{fingerprintBatch ? '测试中 '+fingerprintBatch.done+'/'+fingerprintBatch.total : selected.size ? '测试已选（'+selected.size+'）' : '一键测试'}
             </Button>
-            {current.devices?.enabled&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
+            {current.devices?.enabled&&!current.devices.external&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
           <section aria-label="账号概览" className="stats-grid">
           {stats.map(({label, count, icon: Icon, tone, action}) => {
             const contents = <><div className={`stat-icon stat-${tone}`}><Icon size={18} strokeWidth={1.9}/></div>
@@ -1417,7 +1432,14 @@ function App() {
         : page === 'team' || page==='teamSettings' ? <DeviceDesk key={current.vaultGeneration+'-'+page} book={current} settings={page==='teamSettings'}
           sync={deviceSync} open={next=>go(next)} publishLocal={publishLocal}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
-          quickPreferences={<QuickPreferences value={quickDefaults} change={setQuickDefaults}/>}
+          quickPreferences={<><QuickPreferences value={quickDefaults} change={setQuickDefaults}/>
+            <section className="settings-card" aria-label="操作记录">
+              <details className="settings-help"><summary>操作记录 · 本次解锁期间 {activity.length} 条</summary>
+                <p>显示最近 30 条异常与恢复记录，连续相同原因合并。锁定后清空。</p>
+                {activity.map((row,i)=><p key={i}><time>{new Date(row.at).toLocaleTimeString('zh-CN',{hour12:false})}</time>
+                  {' · '}{row.source} · {row.stage}　{reasons[row.code]}{row.count>1?' × '+row.count:''}</p>)}
+              </details>
+            </section></>}
           updateCard={<AppUpdateCard update={update} busy={!!busy || refreshing}/>}
           theme={theme} setTheme={setTheme}
           onSave={settings => run<Unlocked>('settings', () => invoke('save_settings', {settings}),
@@ -1625,7 +1647,7 @@ function App() {
     </Modal>}
     {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id} direct={directDesktop} updated={()=>{savedChecks.current.delete(switchTarget.id);subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
-      perform={perform} switched={(message,changed)=>{
+      recordStatus={recordStatus} perform={perform} switched={(message,changed)=>{
         if(!changed&&directDesktop==='authorize'&&pendingAuthorizations.current.length){
           const rows=clusterModel({accounts,space:current.devices,now:quotaNow,currentId:localLogin.accountId,jobs:fingerprintJobs}).rows;
           while(pendingAuthorizations.current.length){
@@ -1634,7 +1656,7 @@ function App() {
             if(next?.manage&&!next.auth&&!next.accessBlock){setQuickSwitchId(id);return;}
           }
         }
-        dismissSwitch();if(changed)localLogin.markSwitched();setNotice({text:message});
+        dismissSwitch();if(changed)localLogin.markSwitched();if(message)setNotice({text:message});
       }}/>}
     {restoreModal}{alert}{fingerprintToastNode}{update.installing && <UpdateInProgress/>}
     {current.devices && deviceSync.announcement && !update.installing &&

@@ -55,7 +55,7 @@ export function clusterModel({ accounts, space, now, currentId, jobs, authorizin
     const idle = key === IDLE_OWNER;
     const layout =
       team && !mine && !space.suspended && space.clusterLayouts ? space.layouts?.[key] : undefined;
-    const rank = d ? (d.primary ? 'K8' : d.end ? 'K6' : 'K7') : '';
+    const rank = d ? (d.external ? 'K2' : d.primary ? 'K8' : d.end ? 'K6' : 'K7') : '';
     return {
       key,
       name: personal ? '本地账号' : idle ? '空闲' : d?.name || (mine ? '本机' : '未连接设备'),
@@ -68,7 +68,7 @@ export function clusterModel({ accounts, space, now, currentId, jobs, authorizin
       target:
         !!team &&
         !space?.suspended &&
-        (idle ? !!space?.idleManager : !!d && !d.suspended && (!d.end || d.end > now)),
+        (idle ? !!space?.idleManager : !!d && !d.external && !d.suspended && (!d.end || d.end > now)),
     };
   });
   const index = new Map(hosts.map((d, i) => [d.key, i]));

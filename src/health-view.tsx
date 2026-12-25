@@ -153,6 +153,9 @@ function ChangeLine({row, accounts, edit}: {row: Change; accounts: Map<string, A
     <div className="hd-result">
       {row.result === 'success' ? <Pill tone="good"><Check size={13}/>邮箱已确认</Pill>
         : row.result === 'verified' ? <Pill tone="blue" dot>手动核验</Pill>
+        : row.result === 'submitted' ? <Pill tone="warm" dot>已提交，待核验</Pill>
+        : row.result === 'restored' ? <Pill tone="neutral" dot>已恢复原授权</Pill>
+        : row.result === 'cleanup' ? <Pill tone="good" dot>已切换，待清理</Pill>
         : row.result === 'failed' ? <Pill tone="warm" dot>未完成</Pill>
         : <Pill tone="neutral" dot>未记录结果</Pill>}
     </div>
@@ -268,7 +271,7 @@ export default function HistoryView({accounts, generation}: {accounts: Account[]
     let last: SwitchRow | undefined;
     const changes = data.switches.map(s => {
       const previous = last;
-      last = s.result === 'success' || s.result === 'verified' ? s : undefined;
+      last = s.result === 'success' || s.result === 'verified' || s.result === 'cleanup' ? s : undefined;
       return {...s, previous};
     }).filter(s => s.at >= cutoff && (!account || (account === 'team' ? s.team : s.target === account)));
     return changes.reverse();

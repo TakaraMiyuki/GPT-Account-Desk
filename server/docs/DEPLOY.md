@@ -4,9 +4,11 @@ Run build and installation commands from `server/`. The systemd example uses `/e
 
 ## Upgrade and local administration
 
+Version 0.3.0-dev.20 keeps protocol 2 and requires schema 22. Back up the executable, configuration and entire SQLite database before the migration. Upgrade the server first, verify `/readyz`, then update all clients. Forward `X-Account-Desk-Distribution` and `X-Account-Desk-Delivery` as well as the existing delta and turn headers. Include book_grants, book_copies and book_devices.badge_only in backups. Upgrades from schema 20 or earlier retain full K6 sync. Schema 21 contract devices and invitations become K2 with grants preserved. New K2 grants are empty. Run `tools/team-pair-smoke.mjs` with `QA_DISTRIBUTION_ONLY=1` using local fixtures. A rollback to an earlier server can expose the full book to K2. Suspend external memberships before any such rollback.
+
 Version 0.3.0-dev.18 keeps protocol 2 and schema 20 from dev.17. Back up the matching executable, configuration and database before upgrading. Verify /readyz reports dev.18 and database version 20. Run tools/team-pair-smoke.mjs with QA_DELTA_ONLY=1 against a local test build, then upgrade paired clients. Check that concurrent edits converge with two patches and that pairing after a withdrawal produces a checkpoint. Devices that have not advertised delta support keep their space in compatibility mode.
 
-Use a single server process for the in-memory write queues. Stream request bodies to the upstream immediately and forward all four X-Account-Desk headers (Delta, Samples, Turns and Turn). Avoid logging the ticket. Buffering uploads for more than 25 seconds can cause ticket expiry. Restarting clears outstanding reservations. Clients recover by pulling again and preparing a fresh upload.
+Use a single server process for the in-memory write queues. Stream request bodies to the upstream immediately and forward the four original X-Account-Desk headers (Delta, Samples, Turns and Turn). Avoid logging the ticket. Buffering uploads for more than 25 seconds can cause ticket expiry. Restarting clears outstanding reservations. Clients recover by pulling again and preparing a fresh upload.
 
 Include book_deltas in every backup. The payload column alone may be older than the advertised version. To roll back, stop writes, preserve the complete upgraded database and restore the matching pre-upgrade database and executable. Restoring the earlier copy alone loses later writes. Reconcile those writes with a compatible client before switching back.
 
