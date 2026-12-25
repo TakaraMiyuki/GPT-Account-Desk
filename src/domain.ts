@@ -296,7 +296,6 @@ export interface Account {
   hasTotp: boolean;
   observed: Observation | null;
   observedOnDesktop?: boolean;
-  verifiedRebind?: boolean;
   desktopCurrent?:boolean;
   cliNeedsLogin?: boolean;
   desktopRevokePending?:boolean;
@@ -486,7 +485,7 @@ const additionalPlans: Record<string, {label: string; group: Plan}> = {
 
 export function connectionState(account: Account): ConnectionState | undefined {
   if (!account.observed) return;
-  if (account.verifiedRebind && account.observedOnDesktop && account.observed.state === 'connected'
+  if (account.cliNeedsLogin && account.observedOnDesktop && account.observed.state === 'connected'
     && account.observed.email?.toLowerCase() === account.email.toLowerCase()) return 'connected';
   return account.linkedEmail && account.email.toLowerCase() !== account.linkedEmail.toLowerCase()
     ? 'identityMismatch' : account.observed.state;

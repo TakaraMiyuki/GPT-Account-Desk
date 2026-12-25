@@ -257,15 +257,6 @@ impl AppState {
                                 json!(desktop.and_then(|obs| obs.subscription_until));
                         }
                         device_book::annotate(&devices, account, &mut value);
-                        if (saved || instance || active == Some(account.info.id))
-                            && value["pendingEmail"].is_null()
-                        {
-                            if let Some(sample) = account.verified_rebind_sample() {
-                                value["observed"] = json!(sample);
-                                value["observedOnDesktop"] = Value::Bool(true);
-                                value["verifiedRebind"] = Value::Bool(true);
-                            }
-                        }
                         inner
                             .monitor
                             .annotate(&devices, account.info.id, &mut value);
@@ -429,15 +420,12 @@ fn desktop_account<'a>(
     if row.is_manually_unavailable()
         || row.pending_disconnect().is_some()
         || row.link.as_ref().is_some_and(|link| {
-            !link.email.eq_ignore_ascii_case(&id.email)
-                || matches!(link.observation.state, ConnectionState::IdentityMismatch)
-                // validate() above checks the pinned user and workspace. Never
-                // use email alone to recover from an expired managed session.
-                || (matches!(link.observation.state, ConnectionState::Reauth)
-                    && !row.owner.as_ref().is_some_and(|owner| {
-                        !owner.user_id.is_empty()
-                            && owner.workspace_id.as_deref().is_some_and(|w| !w.is_empty())
-                    }))
+            match link.observation.state {
+                ConnectionState::IdentityMismatch => true,
+                // ownership::validate above checks the actual user and workspace.
+                ConnectionState::Reauth => !row.pinned_expired_cli(),
+                _ => !link.email.eq_ignore_ascii_case(&id.email),
+            }
         })
     {
         return Err("台账中的授权待核对，请先检查账号详情。");

@@ -492,6 +492,23 @@ impl Account {
         }
     }
 
+    // Only a rejected CLI known to belong to this record may be ignored.
+    // Desktop identity and workspace still require independent validation.
+    pub fn pinned_expired_cli(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| {
+            matches!(link.observation.state, ConnectionState::Reauth)
+                && !link.email.trim().is_empty()
+                && (link.email.eq_ignore_ascii_case(&self.info.email)
+                    || link.email.eq_ignore_ascii_case(&self.info.previous_email))
+        }) && self.owner.as_ref().is_some_and(|owner| {
+            !owner.user_id.trim().is_empty()
+                && owner
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(|w| !w.trim().is_empty())
+        })
+    }
+
     // An expired managed CLI does not invalidate an independently verified
     // desktop. Keep the CLI paused and use the desktop only for presentation.
     pub fn desktop_after_cli_expiry(&self, current: bool, saved: bool) -> Option<&Observation> {
@@ -503,8 +520,7 @@ impl Account {
         let owner = self.owner.as_ref()?;
         if self.is_manually_unavailable()
             || self.pending_disconnect().is_some()
-            || !matches!(link.observation.state, ConnectionState::Reauth)
-            || !link.email.eq_ignore_ascii_case(&self.info.email)
+            || !self.pinned_expired_cli()
             || !matches!(local.state, ConnectionState::Connected)
             || local.identity_unverified
             || local.online_verified_at? <= link.observation.checked_at
@@ -512,9 +528,7 @@ impl Account {
                 .email
                 .as_deref()?
                 .eq_ignore_ascii_case(&self.info.email)
-            || owner.user_id.is_empty()
             || local.user_id.as_ref()? != &owner.user_id
-            || owner.workspace_id.as_deref()?.is_empty()
             || local.workspace_id != owner.workspace_id
         {
             return None;
@@ -629,34 +643,6 @@ impl Account {
             total.fill_missing(sample);
         }
         Some(total)
-    }
-
-    // A failed CLI for the previous email must not override a later, verified
-    // desktop sample. Only affect presentation, never authorize the old CLI.
-    pub fn verified_rebind_sample(&self) -> Option<&Observation> {
-        let link = self.link.as_ref()?;
-        let local = self.desktop.as_ref()?;
-        let owner = self.owner.as_ref()?;
-        if self.is_manually_unavailable()
-            || self.pending_disconnect().is_some()
-            || !matches!(link.observation.state, ConnectionState::Reauth)
-            || !link.email.eq_ignore_ascii_case(&self.info.previous_email)
-            || link.email.eq_ignore_ascii_case(&self.info.email)
-            || !matches!(local.state, ConnectionState::Connected)
-            || local.identity_unverified
-            || local.online_verified_at? <= link.observation.checked_at
-            || !local
-                .email
-                .as_deref()?
-                .eq_ignore_ascii_case(&self.info.email)
-            || owner.user_id.is_empty()
-            || local.user_id.as_ref()? != &owner.user_id
-            || owner.workspace_id.as_deref()?.is_empty()
-            || local.workspace_id != owner.workspace_id
-        {
-            return None;
-        }
-        Some(local)
     }
 
     pub fn view(&self) -> AccountView<'_> {
@@ -1071,11 +1057,30 @@ mod tests {
             quota_history: vec![],
         });
         row.desktop = Some(local.clone());
-        assert!(row.verified_rebind_sample().is_none());
+        assert!(row.desktop_after_cli_expiry(false, true).is_none());
         crate::ownership::pin(&mut row, &local);
-        assert_eq!(row.verified_rebind_sample().unwrap().checked_at, 20);
+        assert_eq!(
+            row.desktop_after_cli_expiry(false, true)
+                .unwrap()
+                .checked_at,
+            20
+        );
+        let identity = crate::codex::Identity {
+            email: row.info.email.clone(),
+            user_id: local.user_id.clone(),
+            workspace_id: local.workspace_id.clone(),
+            plan: None,
+        };
+        assert!(
+            crate::desktop_account(std::slice::from_ref(&row), &identity)
+                .unwrap()
+                .is_some()
+        );
+        let mut stranger = row.clone();
+        stranger.link.as_mut().unwrap().email = "unrelated@example.com".into();
+        assert!(crate::desktop_account(std::slice::from_ref(&stranger), &identity).is_err());
         assert_eq!(row.observation().unwrap().checked_at, 10);
-        for case in 0..9 {
+        for case in 0..11 {
             let mut bad = row.clone();
             let obs = bad.desktop.as_mut().unwrap();
             let cli = bad.link.as_mut().unwrap();
@@ -1085,12 +1090,17 @@ mod tests {
                 2 => obs.workspace_id = Some("other".into()),
                 3 => obs.online_verified_at = Some(9),
                 4 => obs.identity_unverified = true,
-                5 => cli.email = bad.info.email.clone(),
+                5 => cli.email = "unrelated@example.com".into(),
                 6 => cli.pending_disconnect = Some(Uuid::new_v4()),
                 7 => cli.observation.state = ConnectionState::IdentityMismatch,
+                8 => obs.online_verified_at = Some(cli.observation.checked_at),
+                9 => cli.email.clear(),
                 _ => obs.state = ConnectionState::Reauth,
             }
-            assert!(bad.verified_rebind_sample().is_none(), "case {case}");
+            assert!(
+                bad.desktop_after_cli_expiry(false, true).is_none(),
+                "case {case}"
+            );
         }
     }
 

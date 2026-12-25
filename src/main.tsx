@@ -135,6 +135,10 @@ function readStoredStringArray(key: string): string[] {
   }
 }
 
+function cliPaused(row: Account) {
+  return row.cliNeedsLogin || row.observed?.state === 'reauth';
+}
+
 function App() {
   const [book, setBook] = useState<Snapshot | null>(null);
   const [theme, setTheme] = useTheme();
@@ -618,7 +622,7 @@ function App() {
   const [editorRevision,reviseEditor]=useState(0);
   const editingAccount = allAccounts.find(account => account.id === editing) ?? null;
   const attention = useMemo(() => accounts.filter(needsAttention), [accounts]);
-  const hasLinked = useMemo(() => accounts.some(row => row.linkProfile && row.observed && row.observed.state !== 'reauth' && !isManuallyUnavailable(row)), [accounts]);
+  const hasLinked = useMemo(() => accounts.some(row => row.linkProfile && row.observed && !cliPaused(row) && !row.pendingDisconnect && !isManuallyUnavailable(row)), [accounts]);
   const [report,setReport] = useState<RefreshReport|null>(null);
   const [showReport,setShowReport] = useState(false);
   const logins = useMemo(() => loginMarks(current?.devices, localLogin.accountId, quotaNow, ownerColor),
@@ -645,15 +649,15 @@ function App() {
   const tags = useMemo(() => Array.from(new Set([...accounts.flatMap(row => row.tags.filter(isShortTag)), ...(savedTags ?? []).filter(Boolean)]))
     .sort((a, b) => a.localeCompare(b, 'zh-CN')), [accounts, savedTags]);
 
-  const manualRefreshing = refreshing || (!hasLinked && localLogin.checking);
   const localActiveId = localLogin.accountId && accountById.get(localLogin.accountId)?.id;
-  // Only the polling queue treats a paused CLI as unavailable. Keep the actual
-  // profile on the account so reconnect and disconnect still target the same CLI.
-  const savedRows = useMemo(() => accounts
-    .filter(row => (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row)
-      && !row.pendingDisconnect && !row.pendingEmail && row.id !== localActiveId && !!row.editVersion)
-    .map(row => row.linkProfile && (row.cliNeedsLogin || row.observed?.state === 'reauth')
-      ? {...row, linkProfile: null} : row), [accounts, localActiveId]);
+  const activeRow = localActiveId ? accountById.get(localActiveId) : undefined;
+  const refreshDesktop = activeRow && !activeRow.pendingEmail && !activeRow.pendingDisconnect
+    && !isManuallyUnavailable(activeRow) && (!activeRow.linkProfile || cliPaused(activeRow));
+  const manualRefreshing = refreshing || (!!refreshDesktop && localLogin.checking);
+  const savedRows = useMemo(() => accounts.filter(row =>
+    (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row)
+    && !row.pendingDisconnect && !row.pendingEmail && row.id !== localActiveId && !!row.editVersion
+  ), [accounts, localActiveId]);
   const savedChecks=useRef(new Map<string,number>());
   const [sampling,setSampling]=useState(false);
   const samplePending=useRef(false);
@@ -728,17 +732,17 @@ function App() {
     const timer=setInterval(()=>checkSaved.current(),5000);
     return ()=>clearInterval(timer);
   },[current?.vaultGeneration,current?.settings.desktopMonitor]);
-  const manualDisabled = sampling || (!hasLinked && !localActiveId && !savedRows.length) || !!busy || manualRefreshing;
+  const manualDisabled = sampling || (!hasLinked && !refreshDesktop && !savedRows.length) || !!busy || manualRefreshing;
   function refreshManual() {
-    if (!hasLinked && localActiveId) localLogin.refresh(localActiveId);
+    if (refreshDesktop && localActiveId) localLogin.refresh(localActiveId);
     if(hasLinked)void refresh();
-    void sampleSaved(savedRows.filter(row=>!row.linkProfile || row.verifiedRebind),true);
+    void sampleSaved(savedRows.filter(row=>!row.linkProfile || cliPaused(row)),true);
   }
 
   function refreshOne(id:string) {
     const local=savedRows.find(row=>row.id===id);
     if(local){void sampleSaved([local],true);return;}
-    if (localLogin.accountId === id && (!accountById.get(id)?.linkProfile || accountById.get(id)?.cliNeedsLogin)) {
+    if (localActiveId === id && refreshDesktop) {
       localLogin.refresh(id);
     } else if (installReady) void refresh([id]);
   }
@@ -767,13 +771,10 @@ function App() {
              updated.email!==row.email || isManuallyUnavailable(row))return row;
           if(updated.observed && row.observed && row.observed.checkedAt>updated.observed.checkedAt &&
             updated.observed.state!=='reauth')return row;
-          if (row.cliNeedsLogin !== updated.cliNeedsLogin) {
-            row = {...row, cliNeedsLogin:updated.cliNeedsLogin};
-          }
           const original = originals.get(row.id);
           const planUpdate = original && row.editVersion===original.editVersion
             ? {plan:updated.plan,updatedAt:updated.updatedAt,editVersion:updated.editVersion} : {};
-          return {...row,...planUpdate, observed:updated.observed, observedOnDesktop:updated.observedOnDesktop, verifiedRebind:updated.verifiedRebind, reviewConfirmed:updated.reviewConfirmed,
+          return {...row,...planUpdate, observed:updated.observed, observedOnDesktop:updated.observedOnDesktop, cliNeedsLogin:updated.cliNeedsLogin, reviewConfirmed:updated.reviewConfirmed,
             quotaHistory:updated.quotaHistory,quotaConsumption:updated.quotaConsumption};
         })});
       const now=seconds();
