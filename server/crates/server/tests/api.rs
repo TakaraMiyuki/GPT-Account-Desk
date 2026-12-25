@@ -4097,3 +4097,37 @@ async fn k2_only_receives_granted_rows_and_cannot_write_the_book() {
     .await;
     assert_eq!(ok(req("4", pull).await).await["deliveries"], json!({}));
 }
+
+#[tokio::test]
+async fn retention_drops_expired_k2_grants_but_preserves_other_recipients_and_books() {
+    let s = spawn().await;
+    sqlx::raw_sql(
+        "INSERT INTO device_books(id,enrollment,changed) VALUES('a','a',0),('b','b',0);
+         INSERT INTO book_devices(id,book,label,auth,principal,seen,badge,deadline,external,suspended)
+         VALUES ('old','a','old','old',0,0,1,1,1,0),
+                ('paused','a','paused','paused',0,0,2,4102444800,1,1),
+                ('other','b','other','other',0,0,1,4102444800,1,0);
+         INSERT INTO book_grants(device,account) VALUES
+            ('old','last'),('old','shared'),('paused','shared'),('other','last');
+         INSERT INTO book_copies(book,account,tag,ciphertext) VALUES
+            ('a','last','t','x'),('a','shared','t','y'),('b','last','t','z');",
+    )
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        db::retention(&s.pool, 7).await.unwrap();
+        let grants: Vec<String> =
+            sqlx::query_scalar("SELECT device FROM book_grants ORDER BY device")
+                .fetch_all(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(grants, ["other", "paused"]);
+        let copies: Vec<String> =
+            sqlx::query_scalar("SELECT ciphertext FROM book_copies ORDER BY book")
+                .fetch_all(&s.pool)
+                .await
+                .unwrap();
+        assert_eq!(copies, ["y", "z"]);
+    }
+}

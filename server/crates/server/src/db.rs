@@ -1164,6 +1164,24 @@ pub async fn retention(pool: &SqlitePool, retention_days: u32) -> Result<(), sql
     .execute(pool)
     .await?;
     let mut tx = begin_immediate(pool).await?;
+    // Expired K2 devices remain as membership records, but must no longer
+    // pin encrypted copies against the book's distribution capacity. A paused
+    // device with an active contract still has its grants.
+    let expired = sqlx::query(
+        "DELETE FROM book_grants WHERE device IN
+         (SELECT id FROM book_devices WHERE external=1 AND deadline<=?)",
+    )
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    if expired.rows_affected() > 0 {
+        sqlx::query(
+            "DELETE FROM book_copies WHERE (book,account) NOT IN
+             (SELECT d.book,g.account FROM book_grants g JOIN book_devices d ON d.id=g.device)",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "UPDATE teams SET event_floor=MAX(event_floor,COALESCE(
         (SELECT MAX(id) FROM events WHERE events.team_id=teams.id AND created_at < ?1),0))",
