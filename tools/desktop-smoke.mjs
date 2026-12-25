@@ -550,10 +550,24 @@ if (mode === 'compact') {
 }
 await heading('解锁账号库').waitFor();
 if (mode === 'fingerprint') {
-  await page.evaluate(()=>localStorage.setItem('accountdesk.accountGrouping','owner'));
-  await page.reload();
-  await heading('解锁账号库').waitFor();
-  await page.waitForFunction(()=>localStorage.getItem('accountdesk.accountGrouping')==='plan');
+  // An older client writes only the legacy key. Migrate its saved preference
+  // on first use, then keep the owner-aware preference across downgrades.
+  for (const [legacy, saved, expected] of [
+    ['number', null, 'number'],
+    ['plan', null, 'plan'],
+    ['plan', 'owner', 'owner'],
+  ]) {
+    await page.evaluate(({legacy, saved}) => {
+      localStorage.setItem('accountdesk.accountGrouping', legacy);
+      if (saved) localStorage.setItem('accountdesk.ownerAwareGrouping.v1', saved);
+      else localStorage.removeItem('accountdesk.ownerAwareGrouping.v1');
+    }, {legacy, saved});
+    await page.reload();
+    await heading('解锁账号库').waitFor();
+    await page.waitForFunction(value =>
+      localStorage.getItem('accountdesk.accountGrouping') === value &&
+      localStorage.getItem('accountdesk.ownerAwareGrouping.v1') === value, expected);
+  }
 }
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
