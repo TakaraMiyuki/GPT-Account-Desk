@@ -22,8 +22,14 @@ export type ClusterCommand =
   | 'transfer'
   | 'scan'
   | 'batch'
-  | 'auth';
-export type Dispatch = (command: ClusterCommand, ids: string[], target?: string) => void;
+  | 'auth'
+  | 'refresh';
+export type Dispatch = (
+  command: ClusterCommand,
+  ids: string[],
+  target?: string,
+  version?: number,
+) => void | Promise<boolean>;
 export interface ClusterSource {
   accounts: Account[];
   space?: DeviceState | null;
@@ -31,8 +37,27 @@ export interface ClusterSource {
   currentId?: string | null;
   jobs: Record<string, FingerprintJob>;
   authorizing?: string | null;
+  tasks?: Record<string, TaskResult>;
+  syncError?: string;
+  syncing?: boolean;
 }
-export function clusterModel({ accounts, space, now, currentId, jobs, authorizing }: ClusterSource) {
+export interface TaskResult {
+  id: number;
+  kind: 'scan' | 'auth';
+  state: 'failed' | 'success' | 'cancelled' | 'skipped' | 'pending';
+  reason: string;
+}
+export function clusterModel({
+  accounts,
+  space,
+  now,
+  currentId,
+  jobs,
+  authorizing,
+  tasks,
+  syncError,
+  syncing,
+}: ClusterSource) {
   const self = space?.device || 'local';
   const team = space?.enabled;
   const elevated = !!(space?.primary || (space?.deviceRolesV2 && !space.end));
@@ -60,6 +85,7 @@ export function clusterModel({ accounts, space, now, currentId, jobs, authorizin
       key,
       name: personal ? '本地账号' : idle ? '空闲' : d?.name || (mine ? '本机' : '未连接设备'),
       personal,
+      idle,
       rank,
       mine,
       layout,
@@ -101,12 +127,19 @@ export function clusterModel({ accounts, space, now, currentId, jobs, authorizin
       (plan === 'free' || windows.some((w) => w.durationMinutes === 10080))
         ? null
         : remaining(300);
+    const lifetime = subscriptionLifetime(a, now);
     const fp = fingerprintFilterKey(a.fingerprint);
     const auth = !!(a.desktopSaved || a.instanceReady || a.desktopCurrent || a.id === currentId);
     return {
       uid: a.id,
       id: a.number,
       email: a.email,
+      tags: a.tags,
+      verifiedAt: observation?.onlineVerifiedAt ?? null,
+      resetH: windows.find((v) => v.durationMinutes === 300)?.resetsAt ?? null,
+      resetW: windows.find((v) => v.durationMinutes === 10080)?.resetsAt ?? null,
+      days: lifetime.expiresAt == null ? null : Math.ceil((lifetime.expiresAt - now) / 86400),
+      result: tasks?.[a.id],
       tag: a.tags[0] || '',
       owner,
       plan,
@@ -117,7 +150,7 @@ export function clusterModel({ accounts, space, now, currentId, jobs, authorizin
       empty: status.kind === 'limitReached',
       frozen: a.availability === 'frozen',
       disabled: a.availability === 'unavailable',
-      expiry: subscriptionLifetime(a, now).label,
+      expiry: lifetime.label,
       fp,
       fpName:
         a.fingerprint?.status === 'ok'
@@ -128,7 +161,11 @@ export function clusterModel({ accounts, space, now, currentId, jobs, authorizin
       current: a.id === currentId || !!a.desktopCurrent,
       auth,
       manage,
-      scanBlock: fingerprintBlock(a),
+      scanBlock:
+        fingerprintBlock(a) ||
+        (status.kind === 'limitReached' || h === 0 || remaining(10080) === 0
+          ? '额度耗尽，请刷新额度后再试'
+          : ''),
       accessBlock: desktopAccessBlock(a) || '',
       transferBlock: !entry
         ? '本地账号需先在团队空间完成同步'
@@ -141,6 +178,13 @@ export function clusterModel({ accounts, space, now, currentId, jobs, authorizin
       stamp: a.fingerprint?.detectedAt ?? 0,
     };
   });
-  return { hosts, rows };
+  return {
+    hosts,
+    rows,
+    version: space?.version,
+    syncError: syncError || space?.error,
+    syncing,
+    layoutState: space?.layoutState,
+  };
 }
 export type GraphData = ReturnType<typeof clusterModel>;

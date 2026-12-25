@@ -108,6 +108,22 @@ pub(super) fn offer(s: &Local, layout: Option<&Value>) -> Value {
     }
 }
 
+// Report acknowledgement only for the exact projection echoed by the server.
+pub(super) fn status(s: &Local, layout: Option<&Value>) -> &'static str {
+    let Some(v) = layout.filter(|v| v["shareWith"] == json!(s.device)) else {
+        return if s.layouts.contains_key(&s.device) {
+            "clearing"
+        } else {
+            "local"
+        };
+    };
+    match project(s, v) {
+        Some(map) if read(s, s.device).as_ref() == Some(&map) => "synced",
+        Some(map) if map.groups.len() <= 150 => "pending",
+        _ => "invalid",
+    }
+}
+
 pub(super) fn views(s: &Local) -> Value {
     let mut result = json!({});
     for d in &s.devices {

@@ -1,7 +1,7 @@
 import {appendStatus,reasonFor,reasons,type Entry,type RecordStatus} from './operation-status';
 import { SwitchPrompt } from './desktop-access';
 import { Network } from 'lucide-react';
-import { clusterModel, type Dispatch as ClusterDispatch } from './cluster/model';
+import { clusterModel, type Dispatch as ClusterDispatch, type TaskResult } from './cluster/model';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -248,13 +248,20 @@ function App() {
   const [editing, setEditing] = useState<string | null>(null);
   const [showReminders,setShowReminders] = useState(false);
   const [freezeIds,setFreezeIds] = useState<string[]>([]);
-  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | {ids:Set<string>; checked:Set<string>; manual:Set<string>; total:number} | null>(null);
+  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | {ids:Set<string>; checked:Set<string>; manual:Set<string>; total:number; cluster?:Map<string,string>} | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
   const [privateWindow, setPrivateWindow] = useState(true);
   const [login, setLogin] = useState<PendingLogin | null>(null);
+  const [clusterTasks,setClusterTasks]=useState<Record<string, TaskResult>>({});
+  const resultSerial=useRef(Date.now());
+  function taskResult(uid:string,kind:TaskResult['kind'],state:TaskResult['state'],reason:string) {
+    const task={id:++resultSerial.current,kind,state,reason};
+    setClusterTasks(prev=>({...prev,[uid]:task}));
+  }
+  const clusterAuth=useRef('');
   const [fingerprintJobs, setFingerprintJobs] = useState<Record<string, FingerprintJob>>({});
   const fingerprintJobsRef = useRef<Set<string>>(new Set());
   const [fingerprintBatch, setFingerprintBatch] = useState<FingerprintBatch | null>(null);
@@ -347,7 +354,7 @@ function App() {
     setSavedFilters(defaultSavedFilters); pendingFilters.current = null;
     setEditing(null); setImportOpen(false); setConfirmation(null); setBackupPassword(''); setNotice(null); setGateError(''); setActivity([]);
     clearFingerprintToasts();
-    setFingerprintErrors({});
+    setFingerprintErrors({});setClusterTasks({});clusterAuth.current="";
   }
 
   function applySnapshot(snapshot: Snapshot) {
@@ -564,6 +571,8 @@ function App() {
   const accounts = useMemo(() => allAccounts.filter(account => !account.archivedAt), [allAccounts]);
   const accountById = useMemo(() => new Map(accounts.map(row => [row.id, row])), [accounts]);
   const [origin,setOrigin]=useState('all');
+  const currentAccounts=useRef({accounts,space:current?.devices,now:quotaNow});
+  currentAccounts.current={accounts,space:current?.devices,now:quotaNow};
   const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}),recordStatus);
   const {deviceLabels, originOf, labelOf, numberColor, ownerColor} = useMemo(() => {
     const space = current?.devices;
@@ -1133,7 +1142,7 @@ function App() {
     return !vaultLocking.current && session.epoch === epoch.current && session.generation === vaultGeneration.current;
   }
 
-  async function runFingerprintAccount(account: Account, model: string, effort: string, session: {epoch: number; generation: number}) {
+  async function runFingerprintAccount(account: Account, model: string, effort: string, session: {epoch: number; generation: number}, fromCluster=false) {
     if (fingerprintJobsRef.current.has(account.id)) {
       return 'failed';
     }
@@ -1150,7 +1159,7 @@ function App() {
         'run_fingerprint_test', {id: account.id, model, effort, generation: session.generation},
       );
       if (!fingerprintSessionActive(session)) return 'stale';
-      if (!result) return 'cancelled';
+      if (!result) {if(fromCluster)taskResult(account.id,'scan','cancelled','已取消测试');return 'cancelled';}
       const {fingerprint, fingerprintHistory} = result;
       setBook(latest => {
         if (!fingerprintSessionActive(session) || latest?.phase !== 'unlocked' || latest.vaultGeneration !== session.generation) return latest;
@@ -1159,10 +1168,14 @@ function App() {
           (row.fingerprint?.detectedAt ?? 0) <= fingerprint.detectedAt ? {...row, fingerprint, fingerprintHistory} : row,
         )};
       });
+      if(fromCluster)taskResult(account.id,'scan',fingerprint.status==='ok'?'success':'failed',
+        fingerprint.status==='ok'?fingerprint.predictionName||fingerprint.prediction||'测试完成':
+        fingerprint.status==='timeout'?'请求超时':fingerprint.status==='overloaded'?'服务过载':'测试未完成，请查看详情');
       pushFingerprintToast(account, fingerprint);
       return fingerprint.status === 'ok' ? 'ok' : 'recordedFailure';
     } catch (reason) {
       if (!fingerprintSessionActive(session)) return 'stale';
+      if(fromCluster)taskResult(account.id,'scan','failed','执行失败，请查看账号详情');
       setFingerprintErrors(errors => ({...errors, [account.id]: errText(reason)}));
       return 'failed';
     } finally {
@@ -1176,11 +1189,11 @@ function App() {
     }
   }
 
-  async function startFingerprint(account: Account, model: string, effort: string) {
+  async function startFingerprint(account: Account, model: string, effort: string, fromCluster=false) {
     if (!current || fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
     const session = {epoch: epoch.current, generation: current.vaultGeneration};
     if (!fingerprintSessionActive(session)) return;
-    const outcome = await runFingerprintAccount(account, model, effort, session);
+    const outcome = await runFingerprintAccount(account, model, effort, session, fromCluster);
     if (!fingerprintSessionActive(session)) return;
     if (outcome === 'ok' || outcome === 'recordedFailure') {
       setNotice({text: outcome === 'ok' ? '指纹测试完成，结果已保存。' : '指纹测试未成功，结果已保存。', error: outcome !== 'ok'});
@@ -1203,12 +1216,13 @@ function App() {
     if(ids.size)setConfirmation({ids,checked,manual:selected,total:accounts.length});
   }
 
-  async function startFingerprintBatch(eligible:Account[],skipped:number) {
+  async function startFingerprintBatch(eligible:Account[],skipped:number,scope?:Map<string,string>) {
     if (!current || !eligible.length || fingerprintJobsRef.current.size || fingerprintBatchRef.current) return;
     const session = {epoch: epoch.current, generation: current.vaultGeneration};
     if (!fingerprintSessionActive(session)) return;
     setConfirmation(null);
     fingerprintBatchRef.current = {stop: false};
+    if(scope) for(const row of eligible)taskResult(row.id,'scan','pending','等待执行');
     const concurrency = Math.min(FINGERPRINT_WORKERS, eligible.length);
     let succeeded = 0;
     let failed = 0;
@@ -1225,10 +1239,18 @@ function App() {
         while (fingerprintSessionActive(session) && !fingerprintBatchRef.current?.stop) {
           const account = eligible[next++];
           if (!account) return;
+          if(scope){
+            const latest=currentAccounts.current;
+            const item=clusterModel({...latest,jobs:{}}).rows.find(r=>r.uid===account.id);
+            if(!item?.manage||item.scanBlock||scope.get(account.id)!==scopeKey(item)){
+              taskResult(account.id,'scan','skipped',item?.scanBlock||'账号或权限已变化，请重新核对');
+              skipped++;done++;updateBatch();continue;
+            }
+          }
           running.add(account.number);
           updateBatch();
           try {
-            const outcome = await runFingerprintAccount(account, quickDefaults.model, quickDefaults.effort, session);
+            const outcome = await runFingerprintAccount(account, quickDefaults.model, quickDefaults.effort, session, !!scope);
             if (outcome === 'ok') {
               succeeded += 1;
             } else if (outcome === 'cancelled') {
@@ -1246,6 +1268,8 @@ function App() {
       await Promise.all(workers);
     } finally {
       const stopped = fingerprintBatchRef.current?.stop ?? false;
+      if(scope&&stopped&&fingerprintSessionActive(session))for(const row of eligible.slice(next))
+        taskResult(row.id,'scan','cancelled','尚未执行，已保留在队列');
       fingerprintBatchRef.current = null;
       setFingerprintBatch(null);
       if (fingerprintSessionActive(session)) setNotice({
@@ -1309,7 +1333,13 @@ function App() {
   }
 
   const switchTarget = quickSwitchId ? accountById.get(quickSwitchId) : active;
-  function dismissSwitch() {pendingAuthorizations.current=[];setQuickSwitchId(null);setConfirmation(null);}
+  function dismissSwitch() {
+    if(clusterAuth.current) {
+      const uid=clusterAuth.current;
+      if(clusterTasks[uid]?.state!=='failed')taskResult(uid,'auth','cancelled','已停止，未处理项留在队列');
+      clusterAuth.current='';
+    }
+    pendingAuthorizations.current=[];setQuickSwitchId(null);setConfirmation(null);}
   function confirmAction(tasksConfirmed = false) {
     const action = confirmation;
     const account = action === 'switch-desktop' ? switchTarget : active;
@@ -1414,12 +1444,21 @@ function App() {
     (busy || fingerprintBatch || Object.keys(fingerprintJobs).length) ? '请等待当前操作完成' : '';
   const batchDisabled = !!fingerprintBlocked || !accounts.some(row=>canBatchTest(row,selected.has(row.id)));
   const batchPreview=confirmation && typeof confirmation==='object' ? confirmation : null;
-  const previewRows=batchPreview ? accounts.filter(row=>batchPreview.ids.has(row.id)&&canBatchTest(row,batchPreview.manual.has(row.id))) : [];
+  const scopeKey=(r:ReturnType<typeof clusterModel>['rows'][number])=>JSON.stringify([r.uid,r.owner,r.email,r.id,r.plan,r.manage,r.scanBlock]);
+  const queueRows = batchPreview?.cluster ? new Map(
+    clusterModel({accounts, space:current.devices, now:quotaNow, jobs:fingerprintJobs}).rows.map(row => [row.uid, row])
+  ) : null;
+  const queueIssues=new Map<string,string>();
+  if(batchPreview?.cluster)for(const [id,key] of batchPreview.cluster) {
+    const row = queueRows?.get(id);
+    if(!row?.manage||row.scanBlock||key!==scopeKey(row))queueIssues.set(id,row?.scanBlock||'归属或资料已变化，请重新核对');
+  }
+  const previewRows=batchPreview?.cluster ? Array.from(batchPreview.ids, id => accountById.get(id)).filter((r):r is NonNullable<typeof r>=>!!r&&!queueIssues.has(r.id)) : batchPreview ? accounts.filter(row=>batchPreview.ids.has(row.id)&&canBatchTest(row,batchPreview.manual.has(row.id))) : [];
   const chosenRows=previewRows.filter(row=>batchPreview?.checked.has(row.id));
   const hasFreeCandidate=previewRows.some(row=>planGroup(row)==='free');
   const batchAllChecked=chosenRows.length>0 && chosenRows.length===previewRows.length;
   const clusterBlocked=!!(busy||confirmation||editing||activeId||freezeIds.length||showReminders||deviceSync.announcement);
-  const clusterDispatch:ClusterDispatch=(command, ids, target)=>{
+  const clusterDispatch:ClusterDispatch=(command, ids, target, version)=>{
     const reject=(text:string)=>setNotice({text,error:true});
     if(clusterBlocked||!ids.length)return;
     const source=clusterModel({accounts,space:current.devices,now:quotaNow,currentId:localLogin.accountId,jobs:fingerprintJobs});
@@ -1430,6 +1469,7 @@ function App() {
     if(ids.some(id=>!rows.get(id)?.manage))return reject('账号已变化或设备没有管理权限，请重新核对。');
     const row=rows.get(account.id)!;
     switch(command){
+      case 'refresh':refreshOne(account.id);break;
       case 'freeze':mark(ids,'frozen');break;
       case 'thaw':if(row.frozen)mark(ids,'available');break;
       case 'edit':setEditing(account.id);break;
@@ -1437,23 +1477,27 @@ function App() {
         const space=current.devices;
         if(!space||!target||deviceSync.busy||!source.hosts.some(h=>h.key===target&&h.target))return reject('目标设备不可用或同步正在进行，请稍后再试。');
         if(row.transferBlock)return reject(row.transferBlock);
-        void deviceSync.run({op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}},reject);
+        if(version!==space.version)return reject('团队数据已更新，请重新确认移交。');
+        return deviceSync.run({op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}},reject).then(Boolean);
         break;
       }
       case 'scan':
         if(fingerprintBlocked||row.scanBlock)return reject(fingerprintBlocked||row.scanBlock);
-        void startFingerprint(account,quickDefaults.model,quickDefaults.effort);
+        void startFingerprint(account,quickDefaults.model,quickDefaults.effort,true);
         break;
       case 'batch':{
         if(fingerprintBlocked)return reject(fingerprintBlocked);
-        const checked=new Set(ids.filter(id=>!rows.get(id)?.scanBlock));
-        if(!checked.size)return reject('集群内没有可测试的账号，请先授权或解除冻结。');
-        setConfirmation({ids:checked,checked,manual:checked,total:ids.length});
+        const scope=new Map(ids.map(id=>[id,scopeKey(rows.get(id)!)]));
+        const checked=new Set(ids.filter(id=>!rows.get(id)?.scanBlock&&rows.get(id)?.plan!=='free'));
+        setConfirmation({ids:new Set(ids),checked,manual:new Set(ids),total:ids.length,cluster:scope});
         break;
       }
       case 'auth':{
         const eligible=ids.filter(id=>!rows.get(id)?.auth&&!rows.get(id)?.accessBlock);
         if(!eligible.length)return reject(row.accessBlock||'账号已有授权或暂时无法授权。');
+        if(eligible.length!==ids.length)return reject('授权范围已变化，请重新核对队列。');
+        clusterAuth.current=eligible[0];
+        taskResult(eligible[0],'auth','pending','正在授权');
         pendingAuthorizations.current=eligible.slice(1);
         setQuickSwitchId(eligible[0]);setDirectDesktop('authorize');setConfirmation('switch-desktop');
         break;
@@ -1513,6 +1557,7 @@ function App() {
           change={next => {setLane(next); setSelected(new Set());}} open={setActiveId}/>}
         {page === 'cluster' ? <Suspense fallback={<p>正在加载账号集群…</p>}><ClusterPage key={current.vaultGeneration}
           generation={current.vaultGeneration} accounts={accounts} space={current.devices} now={quotaNow} currentId={localLogin.accountId}
+          tasks={clusterTasks} syncing={deviceSync.busy} syncError={deviceSync.error}
           jobs={fingerprintJobs} authorizing={directDesktop==='authorize'?quickSwitchId:null}
           blocked={clusterBlocked} dispatch={clusterDispatch}/></Suspense>
         : page === 'archive' ? <ArchivedAccounts logins={logins} accounts={allAccounts} color={numberColor} label={labelOf} open={setActiveId}/>
@@ -1768,12 +1813,15 @@ function App() {
             }}/>
             <b>{labelOf(row)} {row.number}</b><span>{row.email}</span>{planGroup(row)==='free'&&<small>Free</small>}</label>
         </li>)}</ul>
-        <p>仅测试上方勾选的账号，确认后会消耗对应额度。全选包含筛选外的账号{hasFreeCandidate?'和 Free 账号':''}。
-          {batchPreview.total>previewRows.length&&'已排除 '+(batchPreview.total-previewRows.length)+' 个不符合条件的账号。'}</p>
+        {batchPreview.cluster ? <>
+          {Array.from(queueIssues,([id,reason])=><p key={id} role="alert">{accountById.get(id)?.number||'账号'} · {reason}</p>)}
+          <p>仅测试此队列中勾选的 {chosenRows.length} 个账号，会消耗对应额度。未选项留在队列。{queueIssues.size>0?'范围已变化，请关闭后重新核对。':''}</p>
+        </> : <p>仅测试上方勾选的账号，确认后会消耗对应额度。全选包含筛选外的账号{hasFreeCandidate?'和 Free 账号':''}。
+          {batchPreview.total>previewRows.length&&'已排除 '+(batchPreview.total-previewRows.length)+' 个不符合条件的账号。'}</p>}
       </div>
       <div className="modal-footer"><Button onClick={()=>setConfirmation(null)}>取消</Button>
-        <Button kind="primary" disabled={!chosenRows.length||!!fingerprintBlocked}
-          onClick={()=>void startFingerprintBatch(chosenRows,batchPreview.total-previewRows.length)}>确认测试</Button></div>
+        <Button kind="primary" disabled={!chosenRows.length||!!fingerprintBlocked||!!queueIssues.size}
+          onClick={()=>void startFingerprintBatch(chosenRows,batchPreview.total-previewRows.length,batchPreview.cluster)}>{batchPreview.cluster?`测试 ${chosenRows.length} 个账号`:"确认测试"}</Button></div>
     </Modal>}
     {confirmation === 'rebind' && active && <RebindEmail key={active.id} account={active} vaultGeneration={current.vaultGeneration}
       close={() => setConfirmation(null)} save={async (source, email) => {
@@ -1799,14 +1847,20 @@ function App() {
         <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : active.pendingDisconnect ? '仅清理本地关联' : '断开连接'}</Button></div>
     </Modal>}
     {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id} direct={directDesktop} updated={()=>{savedChecks.current.delete(switchTarget.id);subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
+      failed={()=>{if(clusterAuth.current===switchTarget.id)taskResult(switchTarget.id,'auth','failed','授权未完成，请查看登录提示');}}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
       recordStatus={recordStatus} perform={perform} switched={(message,changed)=>{
+        if(!changed&&clusterAuth.current===switchTarget.id){
+          taskResult(switchTarget.id,'auth','success','已完成本机授权');
+          clusterAuth.current='';
+        }
         if(!changed&&directDesktop==='authorize'&&pendingAuthorizations.current.length){
           const rows=clusterModel({accounts,space:current.devices,now:quotaNow,currentId:localLogin.accountId,jobs:fingerprintJobs}).rows;
           while(pendingAuthorizations.current.length){
             const id=pendingAuthorizations.current.shift()!;
             const next=rows.find(r=>r.uid===id);
-            if(next?.manage&&!next.auth&&!next.accessBlock){setQuickSwitchId(id);return;}
+            if(next?.manage&&!next.auth&&!next.accessBlock){clusterAuth.current=id;taskResult(id,'auth','pending','正在授权');setQuickSwitchId(id);return;}
+            taskResult(id,"auth","skipped",next?.auth?"已有授权":"账号状态或管理权已变化");
           }
         }
         dismissSwitch();if(changed)localLogin.markSwitched();if(message)setNotice({text:message});

@@ -13,12 +13,12 @@ type Props = ClusterSource & {
 // Serialize layout saves across navigation so returning immediately cannot read an older layout.
 let pendingWrite: Promise<unknown> = Promise.resolve();
 export default function ClusterPage(props: Props) {
-  const { accounts, space, now, currentId, jobs, authorizing, generation } = props;
+  const { accounts, space, now, currentId, jobs, authorizing, tasks, syncError, syncing, generation } = props;
   const data = useMemo(
-    () => clusterModel({ accounts, space, now, currentId, jobs, authorizing }),
-    [accounts, space, now, currentId, jobs, authorizing],
+    () => clusterModel({ accounts, space, now, currentId, jobs, authorizing, tasks, syncError, syncing }),
+    [accounts, space, now, currentId, jobs, authorizing, tasks, syncError, syncing],
   );
-  const devices = JSON.stringify(data.hosts);
+  const devices = JSON.stringify(data.hosts.map((h) => h.key));
   const latest = useRef({ props, data });
   latest.current = { props, data };
   const host = useRef<HTMLDivElement>(null);
