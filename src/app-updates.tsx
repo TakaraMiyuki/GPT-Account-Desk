@@ -5,7 +5,8 @@ import { version } from '../package.json';
 import { Button, Modal } from './ui';
 
 type UpdateInfo = {currentVersion: string; available: {version: string; notes: string; canInstall: boolean} | null};
-const checkInterval = 4 * 60 * 60 * 1000;
+const checkInterval = 60 * 60 * 1000;
+const focusCheckInterval = 15 * 60 * 1000;
 const dismissedUpdateKey = 'account-desk.update-reminder-v2';
 const betaKey = 'account-desk.update-beta';
 function readBetaPreference() {
@@ -33,9 +34,11 @@ export function useAppUpdates(enabled: boolean) {
     try { return JSON.parse(localStorage.getItem(dismissedUpdateKey) ?? 'null') ?? undefined; } catch { return undefined; }
   });
   const operation = useRef(false);
+  const lastCheckAt = useRef(0);
   const check = useCallback(async () => {
     if (operation.current) return;
     operation.current = true;
+    lastCheckAt.current = Date.now();
     setChecking(true);
     setError('');
     try {
@@ -65,7 +68,15 @@ export function useAppUpdates(enabled: boolean) {
     if (!enabled) return;
     const start = window.setTimeout(() => void check(), 1400);
     const timer = window.setInterval(() => void check(), checkInterval);
-    return () => { window.clearTimeout(start); window.clearInterval(timer); };
+    const onFocus = () => {
+      if (Date.now() - lastCheckAt.current >= focusCheckInterval) void check();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearTimeout(start);
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
   }, [enabled, check]);
 
   const install = async () => {
@@ -128,7 +139,7 @@ export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppU
         <small>{update.checking ? '正在通过 GitHub CLI 检查更新…'
           : update.info ? '已通过 GitHub CLI 检查发布版本。'
           : update.error ? <>请确认已登录 GitHub CLI。登录命令为 <code>gh auth login --hostname github.com</code></>
-          : '解锁后每 4 小时自动检查一次。'}</small>
+          : '解锁后每小时自动检查一次，窗口重新获得焦点且超过 15 分钟未检查时会补查。'}</small>
       </span>
       <Button disabled={busy || update.checking || update.installing} onClick={() => void update.check()}>
         <RefreshCw size={15} className={update.checking ? 'spin' : ''}/> 检查更新
