@@ -943,11 +943,10 @@ export function SettingsView({quickPreferences, book, onSave, choose, discover, 
         </select><ChevronDown size={14}/></span></label>
       <label className="settings-row">
         <span className="path-info"><strong>Codex 代理变量</strong>
-          <small>下次启动 CLI 时生效。自动模式依次检查启动环境、用户环境和 Windows 系统代理。</small>
+          <small>下次启动 CLI 时生效。当前默认不传递代理变量，额度检查也会禁用环境代理。</small>
         </span>
         <span className="select-wrap"><select aria-label="Codex 代理变量" value={settings.codexProxy} disabled={!!busy}
           onChange={event => setSettings({...settings, codexProxy: event.target.value as Settings['codexProxy']})}>
-          <option value="auto">自动补齐</option>
           <option value="process">仅启动环境</option>
           <option value="user">仅用户环境</option>
           <option value="off">不传代理变量</option>

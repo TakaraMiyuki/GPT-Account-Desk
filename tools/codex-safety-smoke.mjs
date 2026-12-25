@@ -84,29 +84,42 @@ export async function verify(page,data,master) {
     await button('锁定账号库').click();
     await page.getByLabel('主密码',{exact:true}).waitFor();
   };
+  const saveSettings = async () => {
+    for (let attempt = 0; attempt < 80; attempt++) {
+      const save = button('保存设置');
+      if (await save.count() && await save.isEnabled()) {
+        try { await save.click({timeout: 500}); return; } catch {}
+      }
+      await page.waitForTimeout(100);
+    }
+    throw Error('settings save button did not become clickable');
+  };
   const stats = {};
   await page.waitForTimeout(900);
   assert.deepEqual(start.settings.autoRefreshAccounts,[]);
+  assert.equal(start.settings.codexProxy,'off');
   await refresh([0,1,2,3],true);
   assert.deepEqual(events('initialize'),[]);
   await button('设置').click();
   await page.getByText(/未选择账号，后台检查为零/).waitFor();
   const targets = page.getByRole('group',{name:'指定后台检查账号'});
   await targets.getByRole('checkbox',{name:/GPT-001/}).check();
-  await button('保存设置').click();
+  await saveSettings();
   await wait(async()=> (await get(0)).observed.state==='connected','only selected target should refresh');
   assert.deepEqual(events('initialize'),[0]);
   await refresh([0,1,2,3],true);
   assert.deepEqual(events('initialize'),[0]);
   await targets.getByRole('checkbox',{name:/GPT-001/}).uncheck();
-  await button('保存设置').click();
+  await saveSettings();
   await wait(async()=>(await snap()).settings.autoRefreshAccounts?.length===0,'empty scope');
-  await select('Codex 代理变量').selectOption('off');
-  await button('保存设置').click();
+  if ((await snap()).settings.codexProxy !== 'off') {
+    await select('Codex 代理变量').selectOption('off');
+    await saveSettings();
+  }
   await page.getByText(/当前来源 · 已关闭传递/).waitFor();
   await page.locator('.proxy-report').scrollIntoViewIfNeeded();
   await page.screenshot({path:join(data,'settings.png'),animations:'disabled'});
-  await button('保存设置').waitFor({state:'detached'});
+  await page.getByText(/当前来源 · 已关闭传递/).waitFor();
   await lock();await unlock();
   assert.deepEqual((await snap()).settings.autoRefreshAccounts,[]);
   assert.equal((await snap()).settings.codexProxy,'off');

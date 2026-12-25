@@ -252,6 +252,11 @@ impl Vault {
                 Ledger::default(),
             )
         };
+        // Older vaults used automatic proxy inheritance as their default.
+        // Migrate that legacy value before any CLI or quota task can start.
+        if book.settings.codex_proxy == crate::codex_proxy::Mode::Auto {
+            book.settings.codex_proxy = crate::codex_proxy::Mode::Off;
+        }
         book.settings.validate()?;
         for account in &mut book.accounts {
             crate::ownership::migrate(account);
@@ -596,6 +601,18 @@ mod tests {
                 assert_eq!(settings.codex_proxy, crate::codex_proxy::Mode::Off);
             }
         }
+    }
+
+    #[test]
+    fn legacy_auto_proxy_is_migrated_to_off_before_opening_the_vault() {
+        let mut vault = Vault::new("Legacy proxy migration test").unwrap();
+        vault.book.settings.codex_proxy = crate::codex_proxy::Mode::Auto;
+        let bytes = vault.encrypt(&vault.book).unwrap();
+        let reopened = Vault::decrypt(&bytes, vault.key.clone()).unwrap();
+        assert_eq!(
+            reopened.book.settings.codex_proxy,
+            crate::codex_proxy::Mode::Off
+        );
     }
 
     #[test]
