@@ -824,8 +824,8 @@ function App() {
     })).filter(group => group.rows.length);
   }, [grouped, displayRows]);
   const visibleGroups = useMemo(() => grouped
-    ? planGroups.filter(group => !collapsedPlans.has(group.key))
-    : [{rows:displayRows}], [grouped, planGroups, collapsedPlans, displayRows]);
+    ? planGroups.filter(group => cardView || !collapsedPlans.has(group.key))
+    : [{rows:displayRows}], [grouped, planGroups, collapsedPlans, displayRows, cardView]);
   const visibleRows = useMemo(() => grouped ? visibleGroups.flatMap(group => group.rows) : displayRows,
     [grouped, visibleGroups, displayRows]);
   const visibleRowIdSet = useMemo(() => new Set(visibleRows.map(row => row.id)), [visibleRows]);
@@ -1494,17 +1494,21 @@ function App() {
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
             {page === 'accounts' && groupMode === 'plan' && planGroups.map(group => {
-              const expanded = !collapsedPlans.has(group.key);
+              const expanded = cardView || !collapsedPlans.has(group.key);
               return <tbody key={group.key} aria-label={group.label}
                 className={drag ? 'dragging-rows' : ''}>
                 <tr className="account-plan-heading">
                   <th scope="rowgroup" colSpan={10}>
+                    {cardView ? <div className="account-plan-summary">
+                      <span className={`pill ${group.pillClass}`}>{group.label}</span>
+                      <span className="account-plan-count">{group.rows.length} 个账号</span>
+                    </div> :
                     <button type="button" className="account-plan-toggle" aria-expanded={expanded}
                       onClick={() => togglePlanGroup(group.key, group.rows, expanded)}>
                       <span className={`pill ${group.pillClass}`}>{group.label}</span>
                       <span className="account-plan-count">{group.rows.length} 个账号</span>
                       <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
-                    </button>
+                    </button>}
                   </th>
                 </tr>
                 {expanded && group.rows.map((row, index) => renderAccountRow(row, group.rows, index))}

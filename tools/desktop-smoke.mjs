@@ -1244,11 +1244,20 @@ if (mode === 'team') {
     await page.screenshot({path:join(output,'account-cards-'+width+'.png'),animations:'disabled'});
     if(width===960||width===840){
       const toggles=page.locator('.account-plan-toggle');
+      assert.equal(await toggles.count(),0);
+      assert.equal(await listRows.count(),localRows.length);
+      await button('表格视图').click();
+      assert(await toggles.count()>0);
       for(const toggle of await toggles.all())await toggle.click();
       assert.equal(await listRows.count(),0);
       assert(await page.locator('.account-plan-heading').evaluateAll(rows=>rows.every(r=>r.getBoundingClientRect().height<=40)));
       await page.screenshot({path:join(output,'collapsed-'+width+'.png'),animations:'disabled'});
+      await button('卡片视图').click();
+      assert.equal(await listRows.count(),localRows.length);
+      await button('表格视图').click();
+      assert.equal(await listRows.count(),0);
       for(const toggle of await toggles.all())await toggle.click();
+      await button('卡片视图').click();
     }
   }
   await page.setViewportSize(initialSize);
