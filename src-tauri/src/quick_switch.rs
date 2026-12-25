@@ -653,17 +653,39 @@ impl<D: Desktop> Job<'_, D> {
         Ok(data)
     }
 
-    async fn renew(&self, raw: &[u8]) -> Result<Bytes, String> {
-        match self.stage(Some(raw)).await {
-            Ok(data) if data.as_slice() == raw => Err(crate::desktop_monitor::REAUTH.into()),
-            Err(e)
-                if e == codex::Failure::Auth.message()
-                    || e == codex::Failure::SignedOut.message() =>
-            {
-                Err(crate::desktop_monitor::REAUTH.into())
+    async fn verify_renewal(
+        &self,
+        prior: &[u8],
+        staged: Result<Bytes, String>,
+        saved: Option<&Path>,
+    ) -> Result<(Bytes, Identity), String> {
+        let raw = match staged {
+            Err(e) if e == codex::Failure::Auth.message() => {
+                Err("Codex 拒绝续期，请重新授权。".into())
+            }
+            Err(e) if e == codex::Failure::SignedOut.message() => {
+                Err("Codex 未检测到登录，请重新授权。".into())
             }
             other => other,
+        }?;
+        if !same(&identify(prior)?, &identify(&raw)?) {
+            return Err(CHANGED.into());
         }
+        if let Some(path) = saved.filter(|_| raw.as_slice() != prior) {
+            // Keep a rotated credential even if the next network request fails.
+            save(path, self.req.id, &raw)?;
+        }
+        // A successful account/read may leave the credential unchanged.
+        // Only an online identity check can authorize the switch.
+        self.step("重新核对账号和工作区");
+        let id = self.verify(&raw).await.map_err(|e| {
+            if e == crate::desktop_monitor::REAUTH {
+                "再次查询额度仍返回 HTTP 401，未切换账号。请核对工作区后重试。".to_owned()
+            } else {
+                e
+            }
+        })?;
+        Ok((raw, id))
     }
     async fn recover_instance(&self, path: &Path) -> Result<(Bytes, Identity), String> {
         let runtime = Runtime::isolated(self.state, self.req.id);
@@ -799,14 +821,10 @@ impl<D: Desktop> Job<'_, D> {
         let id = match self.verify(&raw).await {
             Ok(id) => id,
             Err(e) if e == crate::desktop_monitor::REAUTH && path.is_file() => {
-                let prior = identify(&raw)?;
-                raw = self.renew(&raw).await?;
-                if !same(&prior, &identify(&raw)?) {
-                    return Err(CHANGED.into());
-                }
-                save(path, self.req.id, &raw)?;
-                self.step("复核更新后的授权");
-                self.verify(&raw).await?
+                let staged = self.stage(Some(&raw)).await;
+                let (updated, id) = self.verify_renewal(&raw, staged, Some(path)).await?;
+                raw = updated;
+                id
             }
             Err(e) => return Err(e),
         };
@@ -891,12 +909,10 @@ impl<D: Desktop> Job<'_, D> {
         self.step("核对独立实例的账号和工作区");
         let id = match self.verify(&raw).await {
             Err(e) if e == crate::desktop_monitor::REAUTH && !running && prior.is_some() => {
-                let expected = identify(&raw)?;
-                raw = self.renew(&raw).await?;
-                if !same(&expected, &identify(&raw)?) {
-                    return Err(CHANGED.into());
-                }
-                self.verify(&raw).await?
+                let staged = self.stage(Some(&raw)).await;
+                let (updated, id) = self.verify_renewal(&raw, staged, None).await?;
+                raw = updated;
+                id
             }
             result => result?,
         };
@@ -1331,14 +1347,14 @@ pub async fn refresh_subscription(
             return Err("请先刷新本机额度以核对账号。".into());
         }
     }
-    let check = crate::desktop_monitor::query_subscription(target.proxy, &raw)
-        .await
-        .inspect_err(|e| device_book::monitor::on_error(&state, vault_generation, id, e))?;
+    let check = crate::desktop_monitor::query_subscription(target.proxy, &raw).await;
     let _guard = state.desktop_job.try_lock().map_err(|_| CHANGED)?;
     if desktop_snapshot(&state, id, vault_generation)? != raw {
         return Err(CHANGED.into());
     }
     req.check(&state, Some(&identity))?;
+    let check =
+        check.inspect_err(|e| device_book::monitor::on_error(&state, vault_generation, id, e))?;
     let mut inner = state.guard()?;
     if inner.generation != vault_generation {
         return Err(crate::LOCKED.into());
@@ -1446,46 +1462,47 @@ pub async fn refresh_saved_desktop(
     edit_version: String,
     automatic: Option<bool>,
     vault_generation: u64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if window.label() != "main" {
         return Err(crate::LOCKED.into());
     }
     if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
         return Err("监控分配已变化，等待下一轮同步。".into());
     }
-    let req = Request {
-        id,
-        edit_version,
-        vault_generation,
-        attempt: Uuid::new_v4(),
-        action: Action::Switch,
-        wait_for_idle: false,
-        automatic: false,
+    let req = desktop_request(id, vault_generation, edit_version);
+    req.check(&state, None)?;
+    let data = desktop_snapshot(&state, id, vault_generation)?;
+    let target = req.check(&state, Some(&identify(&data)?))?;
+    let result = preflight(target.proxy, &data).await;
+    finish_saved_sample(&state, &req, &data, result)
+}
+
+// A late 401 belongs to the sampled credential, not to a replacement login.
+// Return false when superseded so the UI neither reports success nor backs off.
+fn finish_saved_sample(
+    state: &AppState,
+    req: &Request,
+    data: &[u8],
+    result: Result<(Identity, crate::model::Observation), String>,
+) -> Result<bool, String> {
+    let Ok(_guard) = state.desktop_job.try_lock() else {
+        return Ok(false);
     };
-    let target = req.check(&state, None)?;
-    let path = cache(&state, id);
-    let local = Runtime::isolated(&state, id);
-    let snapshot = || {
-        if path.try_exists().map_err(|_| STORE)? {
-            load(&path, id)
-        } else {
-            read(&local.auth())
-        }
-    };
-    let data = snapshot()?;
-    req.check(&state, Some(&identify(&data)?))?;
-    let (verified, obs) = preflight(target.proxy, &data)
-        .await
-        .inspect_err(|e| device_book::monitor::on_error(&state, vault_generation, id, e))?;
-    let _guard = state
-        .desktop_job
-        .try_lock()
-        .map_err(|_| "桌面正在换号，请稍后刷新。")?;
-    req.check(&state, Some(&verified))?;
-    if snapshot()? != data {
-        return Err(CHANGED.into());
+    if desktop_snapshot(state, req.id, req.vault_generation)?.as_slice() != data {
+        return Ok(false);
     }
-    store_sample(&state, &req, obs)
+    req.check(state, Some(&identify(data)?))?;
+    let (verified, obs) = result.map_err(|error| {
+        if error == crate::desktop_monitor::REAUTH {
+            device_book::monitor::on_error(state, req.vault_generation, req.id, &error);
+            "额度查询被拒绝（HTTP 401），已暂停自动监控。请先手动刷新额度，若仍被拒绝，再核对本机授权。".to_owned()
+        } else {
+            error
+        }
+    })?;
+    req.check(state, Some(&verified))?;
+    store_sample(state, req, obs)?;
+    Ok(true)
 }
 
 #[tauri::command]

@@ -622,8 +622,9 @@ function App() {
       for(const row of rows){
         if(start!==epoch.current || busyRef.current)break;
         try{
-          await invoke('refresh_saved_desktop',{automatic:!manual,id:row.id,editVersion:row.editVersion,vaultGeneration:current.vaultGeneration});
+          const applied = await invoke<boolean>('refresh_saved_desktop',{automatic:!manual,id:row.id,editVersion:row.editVersion,vaultGeneration:current.vaultGeneration});
           if(start!==epoch.current)return;
+          if(!applied)continue;
           setDesktopIssues(prev=>prev[row.id]?{...prev,[row.id]:''}:prev);
           savedChecks.current.set(row.id,seconds()+60);
           done++;
@@ -637,7 +638,7 @@ function App() {
       }
       if(start!==epoch.current)return;
       if(done || failure)await refreshSnapshot();
-      if(manual && start===epoch.current)setNotice({text:failure || `已更新 ${done} 个本机授权账号。`,error:!!failure});
+      if(manual && start===epoch.current)setNotice({text:failure || (done ? `已更新 ${done} 个本机授权账号。` : '本机授权正在使用或已变化，请稍后刷新。'),error:!!failure});
     }finally{samplePending.current=false;if(manual)setSampling(false);}
   }
   const subscriptionAttempts=useRef(new Map<string,number>());
@@ -1622,7 +1623,7 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : active.pendingDisconnect ? '仅清理本地关联' : '断开连接'}</Button></div>
     </Modal>}
-    {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id} direct={directDesktop} updated={()=>{subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
+    {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id} direct={directDesktop} updated={()=>{savedChecks.current.delete(switchTarget.id);subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
       perform={perform} switched={(message,changed)=>{
         if(!changed&&directDesktop==='authorize'&&pendingAuthorizations.current.length){
