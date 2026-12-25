@@ -1119,16 +1119,14 @@ fn client_builder() -> reqwest::ClientBuilder {
         "x-account-desk-aliases",
         reqwest::header::HeaderValue::from_static("1"),
     );
-    #[allow(unused_mut)]
-    let mut builder = reqwest::Client::builder()
+    // Team sync must stay independent from the desktop process environment
+    // and Windows proxy settings used by Codex CLI and quota checks.
+    let builder = reqwest::Client::builder()
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .user_agent(format!("AccountDesk/{}", env!("CARGO_PKG_VERSION")));
-    #[cfg(test)]
-    {
-        builder = builder.no_proxy();
-    }
+        .user_agent(format!("AccountDesk/{}", env!("CARGO_PKG_VERSION")))
+        .no_proxy();
     builder
 }
 
