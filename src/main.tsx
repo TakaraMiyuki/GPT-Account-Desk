@@ -684,7 +684,7 @@ function App() {
   function refreshManual() {
     if (!hasLinked && localActiveId) localLogin.refresh(localActiveId);
     if(hasLinked)void refresh();
-    void sampleSaved(savedRows.filter(row=>!row.linkProfile),true);
+    void sampleSaved(savedRows.filter(row=>!row.linkProfile || row.verifiedRebind),true);
   }
 
   function refreshOne(id:string) {
@@ -722,7 +722,7 @@ function App() {
           const original = originals.get(row.id);
           const planUpdate = original && row.editVersion===original.editVersion
             ? {plan:updated.plan,updatedAt:updated.updatedAt,editVersion:updated.editVersion} : {};
-          return {...row,...planUpdate, observed:updated.observed, observedOnDesktop:updated.observedOnDesktop, reviewConfirmed:updated.reviewConfirmed,
+          return {...row,...planUpdate, observed:updated.observed, observedOnDesktop:updated.observedOnDesktop, verifiedRebind:updated.verifiedRebind, reviewConfirmed:updated.reviewConfirmed,
             quotaHistory:updated.quotaHistory,quotaConsumption:updated.quotaConsumption};
         })});
       const now=seconds();

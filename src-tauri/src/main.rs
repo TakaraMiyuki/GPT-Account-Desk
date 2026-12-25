@@ -257,6 +257,15 @@ impl AppState {
                                 json!(desktop.and_then(|obs| obs.subscription_until));
                         }
                         device_book::annotate(&devices, account, &mut value);
+                        if (saved || instance || active == Some(account.info.id))
+                            && value["pendingEmail"].is_null()
+                        {
+                            if let Some(sample) = account.verified_rebind_sample() {
+                                value["observed"] = json!(sample);
+                                value["observedOnDesktop"] = Value::Bool(true);
+                                value["verifiedRebind"] = Value::Bool(true);
+                            }
+                        }
                         inner
                             .monitor
                             .annotate(&devices, account.info.id, &mut value);

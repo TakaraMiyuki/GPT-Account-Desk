@@ -653,6 +653,7 @@ export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, 
           </div>}
           <details className="cli-options" open={cliOpen || signingIn} onToggle={event=>setCliOpen(event.currentTarget.open)}>
           <summary>高级 · 独立 CLI 连接</summary>
+          {account.verifiedRebind && <p className="connection-note">独立 CLI 仍关联改绑前的邮箱，需重新连接。当前状态和额度来自已核验的桌面授权。</p>}
           <p className="connection-note">仅在需要单独管理 CLI 登录时连接。桌面授权已支持指纹测试、额度查询和换号。</p>
           {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>

@@ -601,6 +601,34 @@ impl Account {
         Some(total)
     }
 
+    // A failed CLI for the previous email must not override a later, verified
+    // desktop sample. Only affect presentation, never authorize the old CLI.
+    pub fn verified_rebind_sample(&self) -> Option<&Observation> {
+        let link = self.link.as_ref()?;
+        let local = self.desktop.as_ref()?;
+        let owner = self.owner.as_ref()?;
+        if self.is_manually_unavailable()
+            || self.pending_disconnect().is_some()
+            || !matches!(link.observation.state, ConnectionState::Reauth)
+            || !link.email.eq_ignore_ascii_case(&self.info.previous_email)
+            || link.email.eq_ignore_ascii_case(&self.info.email)
+            || !matches!(local.state, ConnectionState::Connected)
+            || local.identity_unverified
+            || local.online_verified_at? <= link.observation.checked_at
+            || !local
+                .email
+                .as_deref()?
+                .eq_ignore_ascii_case(&self.info.email)
+            || owner.user_id.is_empty()
+            || local.user_id.as_ref()? != &owner.user_id
+            || owner.workspace_id.as_deref()?.is_empty()
+            || local.workspace_id != owner.workspace_id
+        {
+            return None;
+        }
+        Some(local)
+    }
+
     pub fn view(&self) -> AccountView<'_> {
         AccountView {
             info: &self.info,
@@ -981,6 +1009,59 @@ mod tests {
         let saved: Account = serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
         assert!(saved.is_manually_unavailable());
         assert_eq!(saved.info.freeze_until, Some(21));
+    }
+
+    #[test]
+    fn old_cli_after_rebind_requires_a_new_verified_desktop_identity() {
+        let mut row =
+            crate::import::plan("new@example.com----example----", &[], &Default::default())
+                .unwrap()
+                .0
+                .remove(0);
+        row.info.previous_email = "old@example.com".into();
+        let mut local = crate::codex::initial_observation(&crate::codex::Identity {
+            email: row.info.email.clone(),
+            user_id: Some("verified".into()),
+            workspace_id: Some("personal".into()),
+            plan: None,
+        });
+        local.online_verified_at = Some(20);
+        local.checked_at = 20;
+        let mut old = local.clone();
+        old.checked_at = 10;
+        old.online_verified_at = None;
+        old.email = Some(row.info.previous_email.clone());
+        old.state = ConnectionState::Reauth;
+        row.link = Some(Link {
+            profile: Uuid::new_v4(),
+            email: row.info.previous_email.clone(),
+            pending_disconnect: None,
+            observation: old,
+            usage: None,
+            quota_history: vec![],
+        });
+        row.desktop = Some(local.clone());
+        assert!(row.verified_rebind_sample().is_none());
+        crate::ownership::pin(&mut row, &local);
+        assert_eq!(row.verified_rebind_sample().unwrap().checked_at, 20);
+        assert_eq!(row.observation().unwrap().checked_at, 10);
+        for case in 0..9 {
+            let mut bad = row.clone();
+            let obs = bad.desktop.as_mut().unwrap();
+            let cli = bad.link.as_mut().unwrap();
+            match case {
+                0 => obs.email = Some("other@example.com".into()),
+                1 => obs.user_id = None,
+                2 => obs.workspace_id = Some("other".into()),
+                3 => obs.online_verified_at = Some(9),
+                4 => obs.identity_unverified = true,
+                5 => cli.email = bad.info.email.clone(),
+                6 => cli.pending_disconnect = Some(Uuid::new_v4()),
+                7 => cli.observation.state = ConnectionState::IdentityMismatch,
+                _ => obs.state = ConnectionState::Reauth,
+            }
+            assert!(bad.verified_rebind_sample().is_none(), "case {case}");
+        }
     }
 
     #[test]
