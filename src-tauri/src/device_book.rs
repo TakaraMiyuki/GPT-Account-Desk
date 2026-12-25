@@ -2,6 +2,7 @@
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
 mod announcement;
 mod delta;
+mod distribution;
 mod layout;
 pub(crate) mod monitor;
 use crate::account_activity::{combine, Event};
@@ -196,6 +197,8 @@ struct DesktopLogin {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Machine {
+    #[serde(default)]
+    external: bool,
     id: Uuid,
     name: String,
     primary: bool,
@@ -225,6 +228,17 @@ struct Intent {
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Local {
+    #[serde(default)]
+    external_devices: bool,
+    #[serde(default)]
+    distribution: bool,
+    #[serde(default)]
+    delivery_cursor: Option<String>,
+    #[serde(default)]
+    grants: distribution::Grants,
+    // Local only. This cannot restore a session or grant access to a target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withdrawn_desktop: Option<(Uuid, [u8; 32])>,
     // Only local IDs enter the vault and its usage ledger. Translate at the wire boundary.
     #[serde(default)]
     wire: BTreeMap<Uuid, Uuid>,
@@ -304,13 +318,25 @@ type Registry = BTreeMap<Uuid, [String; 2]>;
 const IDLE_MANAGER: &str = "idle";
 const REMOVED: &str = "本机已被移除，已返回个人空间。";
 const LEFT: &str = "已断开团队空间，仅保留本机账号。";
-const EXPIRED: &str = "临时设备合同已到期，配对已清除，本地账号已保留。";
+const EXPIRED: &str = "设备合同已到期，配对已清除，本地账号已保留。";
 const OFFLINE: &str = "无法连接设备同步服务，本机账号簿仍可使用。";
 const CONNECT_FAILED: &str = "同步连接建立失败，请检查网络或代理。本机账号簿仍可使用。";
 const PULL_TIMEOUT: &str = "拉取团队数据超时，已保留本地记录。";
 const PUSH_TIMEOUT: &str = "等待上传确认超时，下次同步会先核对服务器版本。";
 const INTERRUPTED: &str = "同步响应传输中断，下次同步会先核对服务器版本。";
 const GATEWAY_FAILED: &str = "同步网关暂时不可用，已保留本地记录。";
+
+// Only ordinary sync and read-only presence can enter the automatic queue.
+// A denied action, invalid snapshot or stale reviewed selection needs attention.
+fn retry_kind(reason: &str) -> Option<&'static str> {
+    match reason {
+        PUSH_TIMEOUT | INTERRUPTED => Some("receipt"),
+        OFFLINE | CONNECT_FAILED | PULL_TIMEOUT | GATEWAY_FAILED => Some("network"),
+        BUSY => Some("throttled"),
+        LOCAL_EDIT | CHANGED | CONFLICT_LIMIT => Some("rebase"),
+        _ => None,
+    }
+}
 
 fn transport_error(reason: &str) -> bool {
     matches!(
@@ -362,7 +388,31 @@ fn newest_subscription<'a>(
         .max_by_key(|s| subscription_rank(s))
 }
 
+// Schema 21 advertised distribution but had only one (restricted) contract role.
+fn is_external(d: &Machine, distribution: bool, external_devices: bool) -> bool {
+    d.external || (distribution && !external_devices && d.end.is_some())
+}
+impl Response {
+    fn external(&self) -> bool {
+        self.devices.iter().any(|d| {
+            d.id == self.device && is_external(d, self.distribution, self.external_devices)
+        })
+    }
+}
 impl Local {
+    fn external(&self) -> bool {
+        self.devices.iter().any(|d| {
+            d.id == self.device && is_external(d, self.distribution, self.external_devices)
+        })
+    }
+    fn set_external(&self, body: &mut Value, end: Option<u64>, external: bool) -> Result<()> {
+        if self.external_devices {
+            body["external"] = json!(external);
+        } else if external || (self.distribution && end.is_some()) {
+            return Err("请先升级团队同步服务，再设置设备档位。".into());
+        }
+        Ok(())
+    }
     fn subscription_scope(&self, email: &str, workspace: &str) -> String {
         self.tag("subscription/", &format!("{email}\n{workspace}"))
     }
@@ -529,6 +579,9 @@ impl Local {
         assignments
     }
     fn role_allows_account(&self, r: &Portable) -> bool {
+        if self.external() {
+            return false;
+        }
         if self.device_roles_v2 {
             return self.end().is_none()
                 || self.claims[&self.group(r)]["steward"] == json!(self.device);
@@ -623,14 +676,15 @@ impl Local {
     }
     fn view(&self) -> Value {
         if self.parked.is_some() {
-            let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"primary":false,"suspended":true,"color":d.color})).collect();
-            return json!({"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"idleManager":self.idle_manager,"accounts":{}});
+            let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"external":self.external(),"primary":false,"suspended":true,"color":d.color})).collect();
+            return json!({"external":self.external(),"externalDevices":self.external_devices,"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"idleManager":self.idle_manager,"accounts":{}});
         }
         let devices: Vec<_> = self
             .devices
             .iter()
             .map(|d| {
                 let mut view = json!(d);
+                view["external"] = json!(is_external(d, self.distribution, self.external_devices));
                 let report = self.performance(d).unwrap_or_default();
                 view["login"] = json!(report
                     .login
@@ -656,7 +710,7 @@ impl Local {
                 "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
-        json!({"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
+        json!({"external":self.external(),"externalDevices":self.external_devices,"distribution":self.distribution,"grants":distribution::view(self),"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
         "clusterLayouts":self.cluster_layouts, "layouts":layout::views(self),
         "announcements": self.announcements, "announcement":self.announcement.as_ref().and_then(|a| a.view(self)),
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
@@ -678,6 +732,9 @@ impl Local {
     fn update(&mut self, res: &Response) -> Result<()> {
         self.validate_identity(res)?;
         self.update_presence(res);
+        if !self.external() {
+            self.delivery_cursor = None;
+        }
         self.clear_claims = res.clear_claims;
         self.protocol = res.protocol;
         self.cluster_layouts = res.cluster_layouts;
@@ -703,6 +760,10 @@ impl Local {
     }
     // A heartbeat never acknowledges an account revision, claim or sample.
     fn update_presence(&mut self, res: &Response) {
+        self.external_devices = res.external_devices;
+        self.distribution = res.distribution;
+        // Grants have no book revision. Another K7/K8 can change them between syncs.
+        self.grants = res.grants.clone().unwrap_or_default();
         self.primary = res.primary;
         self.device_roles_v2 = res.device_roles_v2;
         self.device_access = res.device_access;
@@ -785,6 +846,9 @@ fn store(vault: &Vault, path: &Path, local: &Local) -> Result<()> {
     key.write(&file, local)
 }
 fn wire_rows(local: &Local, reply: &Response) -> Result<Rows> {
+    if reply.external() {
+        return distribution::decode(local, reply);
+    }
     let rows = if let Some(head) = &reply.delta_sync {
         head.restore(local, reply)?
     } else if reply.version == local.version {
@@ -873,6 +937,9 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
             .and_then(|ds| ds.iter().find(|d| d["id"] == *id))
             .map_or(json!("—"), |d| d["name"].clone())
     };
+    if !entry.is_null() && devices["external"] == true {
+        out["distributedReadOnly"] = json!(true);
+    }
     if let Some(email) = entry["pendingEmail"].as_str() {
         out["pendingEmail"] = json!(email);
         out["numberLocked"] = json!(true);
@@ -882,7 +949,7 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
     if !entry.is_null() {
         out["deviceName"] = label(&entry["manager"]);
     }
-    if !entry.is_null() && entry["manager"] != devices["device"] {
+    if !entry.is_null() && (devices["external"] == true || entry["manager"] != devices["device"]) {
         out["deleteLocked"] = json!(true);
     }
     if !entry.is_null() && entry["canManage"] != true {
@@ -1038,6 +1105,16 @@ fn open(key: &Key, aad: &str, cipher: &str) -> Result<Zeroizing<Vec<u8>>> {
 }
 #[derive(Deserialize)]
 struct Response {
+    #[serde(default, rename = "externalDevices")]
+    external_devices: bool,
+    #[serde(default)]
+    distribution: bool,
+    #[serde(rename = "deliveryCursor")]
+    delivery_cursor: Option<String>,
+    grants: Option<distribution::Grants>,
+    #[serde(rename = "copyTags")]
+    copy_tags: Option<BTreeMap<Uuid, Option<String>>>,
+    deliveries: Option<BTreeMap<Uuid, String>>,
     #[serde(default, rename = "writeTurns")]
     write_turns: bool,
     #[serde(default, rename = "deltaSync")]
@@ -1167,14 +1244,18 @@ async fn verify_replacement_server(local: &Local, server: &str) -> Result<i64> {
     Ok(reply.version)
 }
 
-fn forbidden_message(headers: &reqwest::header::HeaderMap) -> &'static str {
+fn forbidden_message(headers: &reqwest::header::HeaderMap, op: Option<&str>) -> &'static str {
     if headers
         .get("ngrok-error-code")
         .is_some_and(|value| value == "ERR_NGROK_725")
     {
         "同步入口本月流量已用尽。请在「同步管理 → 服务器连接」更换可用地址，无需重新配对。"
     } else {
-        "请检查开通码、配对码有效期或设备权限。"
+        match op {
+            Some("create") => "创建团队被拒绝，请核对开通码和服务地址。",
+            Some("join") => "加入团队被拒绝，请核对配对码是否有效及服务地址。",
+            _ => "服务拒绝此操作，请核对设备权限和服务入口（HTTP 403）。",
+        }
     }
 }
 
@@ -1210,8 +1291,15 @@ async fn exchange<T: serde::de::DeserializeOwned>(
 ) -> Result<T> {
     let mut req = client
         .post(format!("{server}/v1/device-books"))
+        .header("x-account-desk-distribution", "1")
         .header("x-account-desk-turns", "1")
         .header("x-account-desk-delta", "1");
+    if let Some(Value::String(cursor)) = body
+        .as_object_mut()
+        .and_then(|b| b.remove("deliveryCursor"))
+    {
+        req = req.header("x-account-desk-delivery", cursor);
+    }
     if let Some(t) = turn {
         req = req.header("x-account-desk-turn", t.to_string());
     }
@@ -1222,7 +1310,10 @@ async fn exchange<T: serde::de::DeserializeOwned>(
     {
         req = req.header("x-account-desk-samples", cursor.to_string());
     }
-    let is_sync = body["op"] == "sync" || body["op"] == "prepareSync";
+    let is_sync = matches!(
+        body["op"].as_str(),
+        Some("sync" | "prepareSync" | "distribute" | "refreshCopies")
+    );
     let upload = body.get("payload").is_some() || body.get("delta").is_some();
     // Even a small pull can receive an entire encrypted snapshot. Keep the
     // normal connection deadline and the shorter limits on control operations.
@@ -1254,11 +1345,18 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         200 => {}
         410 => return Err(EXPIRED.into()),
         423 => {
-            if control_reply(res)
+            if let Some(reply) = control_reply(res)
                 .await
-                .is_some_and(|v| v["error"]["code"] == "suspended")
+                .filter(|v| v["error"]["code"] == "suspended")
             {
-                return Err(SUSPENDED.into());
+                return Err(
+                    if reply["error"]["message"] == "请升级客户端以接收分发账号。" {
+                        DISTRIBUTION_REQUIRED
+                    } else {
+                        SUSPENDED
+                    }
+                    .into(),
+                );
             }
             return Err(OFFLINE.into());
         }
@@ -1272,7 +1370,7 @@ async fn exchange<T: serde::de::DeserializeOwned>(
             }
             return Err("服务端身份校验失败，未更改本机数据。".into());
         }
-        403 => return Err(forbidden_message(res.headers()).into()),
+        403 => return Err(forbidden_message(res.headers(), body["op"].as_str()).into()),
         409 => return Err(conflict_message(control_reply(res).await.as_ref()).into()),
         413 => return Err("账号簿超过同步容量。".into()),
         429 => return Err(BUSY.into()),
@@ -1852,6 +1950,19 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
     let mut book = v.book.clone();
     let mut changed = false;
     let mut cancel = vec![];
+    if s.external() {
+        if let Some(parked) = s.parked.take() {
+            // Restore authorized bindings and personal records atomically with
+            // the new scope. Revoked team rows are removed below, before commit.
+            book.accounts.extend(parked);
+            changed = true;
+        }
+    }
+    if s.withdrawn_desktop
+        .is_some_and(|(id, _)| merged.contains_key(&id))
+    {
+        s.withdrawn_desktop = None;
+    }
     book.accounts.retain_mut(|a| {
         let id = a.info.id;
         if hidden.contains(&id) {
@@ -1977,23 +2088,78 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
     if !cancel.is_empty() {
         state.cancel_active_login(Some(&cancel));
     }
-    store(v, &state.path, s)
+    store(v, &state.path, s)?;
+    if s.external() {
+        for id in hidden {
+            // Never let a locked file hold up applying a server revocation.
+            let _ = crate::quick_switch::discard_cache(state, id);
+        }
+    }
+    Ok(())
 }
+
+fn desktop_digest(identity: &crate::codex::Identity) -> Option<[u8; 32]> {
+    let user = identity.user_id.as_deref().filter(|s| !s.is_empty())?;
+    let workspace = identity.workspace_id.as_deref().filter(|s| !s.is_empty())?;
+    digest(&(identity.email.to_ascii_lowercase(), user, workspace)).ok()
+}
+
+fn remember_withdrawal(
+    s: &mut Local,
+    rows: &[Account],
+    hidden: &HashSet<Uuid>,
+    identity: &crate::codex::Identity,
+) {
+    let Some(id) = crate::quick_switch::matched_desktop(rows, identity) else {
+        return;
+    };
+    if hidden.contains(&id) && s.shared(&id) && !s.held.contains(&id) {
+        s.withdrawn_desktop = desktop_digest(identity).map(|hash| (id, hash));
+    }
+}
+
+pub(crate) fn was_withdrawn(
+    v: &Vault,
+    path: &Path,
+    identity: &crate::codex::Identity,
+) -> Result<bool> {
+    let Some(s) = load(v, path)? else {
+        return Ok(false);
+    };
+    Ok(s.withdrawn_desktop.is_some_and(|(id, hash)| {
+        !s.base.contains_key(&id) && desktop_digest(identity) == Some(hash)
+    }))
+}
+
+// Local.expires describes a pairing invitation issued by this device.
+// Only the device contract (Local.end) limits existing desktop access.
+fn check_shared_access(s: &Local, id: Uuid, email: &str, now: u64) -> Result<()> {
+    if !s.shared(&id) {
+        return Ok(());
+    }
+    let reason = if s.parked.is_some() {
+        "团队库访问已暂停，请在同步管理核对设备访问状态。"
+    } else if s.leaving {
+        "正在断开团队连接，请等待断开完成。"
+    } else if s.leave_requested {
+        "退出团队的请求待确认，请保持联网等待处理。"
+    } else if s.end().is_some_and(|end| end <= now) {
+        "本机设备合同已到期，请联系管理设备核对期限。"
+    } else if s.held.contains(&id) {
+        "团队邮箱换绑待确认，请在账号详情核对原邮箱与新邮箱。"
+    } else if !s.base[&id].info.email.eq_ignore_ascii_case(email) {
+        "本机邮箱与团队记录不一致，请同步后在账号详情核对。"
+    } else {
+        return Ok(());
+    };
+    Err(reason.into())
+}
+
 pub(crate) fn guard_desktop(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
     if let Some(s) = load(v, path)? {
-        if s.shared(&id)
-            && (s.parked.is_some()
-                || s.held.contains(&id)
-                || s.leaving
-                || s.leave_requested
-                || s.end().is_some_and(|end| end <= crate::model::now())
-                || s.expires.is_some_and(|end| end <= crate::model::now())
-                || !s.base[&id]
-                    .info
-                    .email
-                    .eq_ignore_ascii_case(&crate::get_account(&v.book.accounts, id)?.info.email))
-        {
-            return Err("团队授权已变化，请同步设备并核对邮箱后再切换。".into());
+        if s.shared(&id) {
+            let row = crate::get_account(&v.book.accounts, id)?;
+            check_shared_access(&s, id, &row.info.email, crate::model::now())?;
         }
     }
     Ok(())
@@ -2008,6 +2174,9 @@ pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
     }
     if s.held.contains(&a.info.id) {
         return Err("请先在详情中核对团队换绑。".into());
+    }
+    if s.external() {
+        return Err(distribution::LIMITED.into());
     }
     let previous = &s.base[&a.info.id];
     let manager = s.manager(previous);
@@ -2038,7 +2207,7 @@ pub fn guard_number(v: &Vault, path: &Path, id: Uuid, number: Option<&str>) -> R
                 .get(&id)
                 .is_some_and(|a| Some(a.info.number.as_str()) != number)
         {
-            return Err("请先处理认领或核对管理设备权限。K6 只能管理本机名下的账号。".into());
+            return Err("请先处理认领或核对管理设备权限。K2 仅可使用已分发的账号。".into());
         }
     }
     if let Some(number) = number {
@@ -2172,6 +2341,8 @@ pub fn notify_disconnect(app: &tauri::AppHandle, message: &str) {
 pub fn ended(message: &str) -> bool {
     matches!(message, EXPIRED | REMOVED | LEFT)
 }
+const DISTRIBUTION_REQUIRED: &str =
+    "服务未确认 K2 分发能力，已暂停团队访问。请核对客户端版本和同步入口的分发请求头。";
 const SUSPENDED: &str = "团队库访问已冻结，配对仍然保留。";
 fn park(state: &AppState, g: u64, s: &mut Local, suspend: bool) -> Result<()> {
     if suspend == s.parked.is_some() {
@@ -2216,7 +2387,7 @@ fn park(state: &AppState, g: u64, s: &mut Local, suspend: bool) -> Result<()> {
 }
 fn expire_on_error<T>(state: &AppState, g: u64, s: &mut Local, result: Result<T>) -> Result<T> {
     if let Err(reason) = &result {
-        if reason == SUSPENDED {
+        if matches!(reason.as_str(), SUSPENDED | DISTRIBUTION_REQUIRED) {
             // Use the committed membership, even if a push raced a suspension.
             let mut current = unlocked(state, g, |v| load(v, &state.path))?.ok_or(BAD)?;
             park(state, g, &mut current, true)?;
@@ -2256,11 +2427,11 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
             }
             reconnected = true;
             let _ = ROUND.try_with(|r| r.borrow_mut().reconnects += 1);
-        } else if stale {
+        } else if stale || local_edit {
             let _ = ROUND.try_with(|r| r.borrow_mut().rebases += 1);
-        } else if !local_edit && !matches!(&result, Err(reason) if reason == REVISION_CONFLICT) {
+        } else if !matches!(&result, Err(reason) if reason == REVISION_CONFLICT) {
             return result;
-        } else if !local_edit {
+        } else {
             let _ = ROUND.try_with(|r| r.borrow_mut().conflicts += 1);
         }
         if retries >= SYNC_RETRY_LIMIT || started.elapsed().as_secs() >= CONFLICT_RETRY_WINDOW_SECS
@@ -2313,7 +2484,7 @@ enum IndexEdit {
 
 fn checked_index_row(s: &Local, remote: &Rows, id: Uuid) -> Result<()> {
     if !s.can_manage(id) {
-        return Err("请先处理认领或核对管理设备权限。K6 只能管理本机名下的账号。".into());
+        return Err("请先处理认领或核对管理设备权限。K2 仅可使用已分发的账号。".into());
     }
     if !remote.get(&id).is_some_and(|r| r.same(&s.base[&id])) {
         return Err(CHANGED.into());
@@ -2487,8 +2658,15 @@ fn attach_report(
             .map(|l| l.badge_usage(chrono::Local::now()))
             .or_else(|| last.usage.clone());
         let report = DeviceReport { usage, login };
-        if report != last {
+        if report != last || (s.distribution && !presence_only) {
             let aad = format!("pass/1/{}/{}", s.book, s.device);
+            if s.distribution {
+                pull["badgeOnly"] = json!(seal(
+                    &s.key,
+                    &aad,
+                    &serde_json::to_vec(&report.usage).map_err(|_| BAD)?
+                )?);
+            }
             pull["performance"] = json!(seal(
                 &s.key,
                 &aad,
@@ -2510,7 +2688,8 @@ async fn sync_inner(
 ) -> Result<()> {
     let compact = matches!(&edit, Some(IndexEdit::Compact(_)));
     let checkpoint = matches!(&edit, Some(IndexEdit::Checkpoint));
-    let mut pull = json!({"op":"sync","version":s.version,"sampleCursor":s.sample_count});
+    // A promoted K2 has a subset, never a usable full-book delta baseline.
+    let mut pull = json!({"op":"sync","version":if s.external(){-1}else{s.version},"sampleCursor":s.sample_count});
     if s.cluster_layouts && s.parked.is_none() && !s.leave_requested {
         let layout = unlocked(state, g, |vault| Ok(vault.book.cluster_layout.clone()))?;
         pull["layout"] = layout::offer(s, layout.as_ref());
@@ -2525,6 +2704,13 @@ async fn sync_inner(
     let client = crate::team::http_client()?;
     let mut res = request_with(&client, &s.server, &s.token, pull).await?;
     s.update(&res)?;
+    if s.external() {
+        distribution::receive(state, g, s, &res)?;
+        if edit.is_some() || resolve.is_some() || !selected.is_empty() {
+            return Err(distribution::LIMITED.into());
+        }
+        return Ok(());
+    }
     if let Some(leases) = &res.leases {
         monitor::accept(state, g, s, leases, started)?;
     }
@@ -2855,7 +3041,7 @@ async fn sync_inner(
     }
     let mut dirty =
         resolution.is_some() || res.registry.is_none() || digest(&merged)? != digest(&remote)?;
-    if dirty {
+    if dirty && diagnostics_enabled() {
         describe_changes(&merged, &remote);
     }
     let push_age = now().checked_sub(s.last_upload).unwrap_or(u64::MAX);
@@ -3028,7 +3214,8 @@ async fn sync_inner(
                 conflicts,
             },
         )
-    })
+    })?;
+    distribution::refresh(&client, s, &res, &s.base).await
 }
 
 pub async fn report(state: &AppState, g: u64, id: Uuid, quota: Quota) -> Result<bool> {
@@ -3037,7 +3224,7 @@ pub async fn report(state: &AppState, g: u64, id: Uuid, quota: Quota) -> Result<
         let Some(mut s) = load(v, &state.path)? else {
             return Ok(None);
         };
-        if s.leave_requested || !s.shared(&id) || s.held.contains(&id) {
+        if s.external() || s.leave_requested || !s.shared(&id) || s.held.contains(&id) {
             return Ok(None);
         }
         let row = crate::get_account(&v.book.accounts, id)?;
@@ -3091,6 +3278,12 @@ pub enum Action {
         #[serde(default)]
         background: bool,
     },
+    Distribute {
+        id: Uuid,
+        version: i64,
+        expected: Vec<Uuid>,
+        accounts: Vec<Uuid>,
+    },
     Publish {
         versions: BTreeMap<Uuid, String>,
     },
@@ -3098,6 +3291,8 @@ pub enum Action {
         account: Uuid,
     },
     Pair {
+        #[serde(default)]
+        external: bool,
         #[serde(default)]
         primary: bool,
         end: Option<u64>,
@@ -3107,6 +3302,8 @@ pub enum Action {
         suspended: bool,
     },
     Access {
+        #[serde(default)]
+        external: bool,
         #[serde(default)]
         primary: bool,
         id: Uuid,
@@ -3174,15 +3371,16 @@ pub async fn device_action(
     state: State<'_, AppState>,
     action: Action,
     generation: u64,
+    scheduled_retry: Option<bool>,
 ) -> Result<Value> {
+    let syncing = matches!(action, Action::Sync { .. });
     let automatic = matches!(
         action,
         Action::Sync { background: true } | Action::Heartbeat { .. }
-    );
+    ) || (syncing && scheduled_retry == Some(true));
     let voluntary = matches!(action, Action::Detach);
-    let trace = (matches!(action, Action::Sync { .. }) && diagnostics_enabled())
-        .then(std::time::Instant::now);
-    let (result, stats) = if trace.is_some() {
+    let trace = (syncing && diagnostics_enabled()).then(std::time::Instant::now);
+    let (mut result, stats) = if syncing {
         ROUND
             .scope(Default::default(), async {
                 let result = process(&state, action, generation).await;
@@ -3235,7 +3433,11 @@ pub async fn device_action(
             }
         }
     }
-    if result.as_ref().is_err_and(|e| e == SUSPENDED) {
+    crate::credential_window::close_missing(&app);
+    if result
+        .as_ref()
+        .is_err_and(|e| matches!(e.as_str(), SUSPENDED | DISTRIBUTION_REQUIRED))
+    {
         crate::credential_window::close_all(&app);
         use tauri::Emitter;
         let _ = app.emit("personal-changed", ());
@@ -3246,14 +3448,21 @@ pub async fn device_action(
         _ => {}
     }
     if let Err(reason) = &result {
-        if automatic
-            && (transport_error(reason)
-                || matches!(
-                    reason.as_str(),
-                    OFFLINE | BUSY | CONFLICT_LIMIT | LOCAL_EDIT | CHANGED
-                ))
-        {
-            return Ok(json!({"retry":reason}));
+        if automatic {
+            if let Some(kind) = retry_kind(reason) {
+                return Ok(json!({"retry":reason, "kind":kind}));
+            }
+        }
+    } else if syncing {
+        if let Ok(Value::Object(view)) = &mut result {
+            if stats.conflicts + stats.rebases > 0 || stats.reconnects > 0 {
+                view.insert(
+                    "recovery".into(),
+                    json!({
+                        "rebases":stats.conflicts + stats.rebases, "reconnects":stats.reconnects
+                    }),
+                );
+            }
         }
     }
     result
@@ -3303,6 +3512,9 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
         .filter(|(v, n)| *v > s.version || (*v == s.version && *n > s.sample_count))
         .unwrap_or((s.version, s.sample_count));
     let mut pull = json!({"op":"sync","version":version,"sampleCursor":samples});
+    if s.parked.is_none() && s.external() {
+        pull["deliveryCursor"] = json!(s.delivery_cursor);
+    }
     if state.devices.try_lock().is_ok() {
         attach_report(state, g, &s, &mut pull, true)?;
     }
@@ -3326,8 +3538,10 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
     let res = match response {
         Ok(res) => res,
         Err(reason) => {
-            if !matches!(reason.as_str(), SUSPENDED | REMOVED | EXPIRED)
-                && !s.end().is_some_and(|end| end <= now())
+            if !matches!(
+                reason.as_str(),
+                SUSPENDED | DISTRIBUTION_REQUIRED | REMOVED | EXPIRED
+            ) && !s.end().is_some_and(|end| end <= now())
             {
                 return Err(reason);
             }
@@ -3346,7 +3560,35 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
     let Some(latest) = read()?.filter(same) else {
         return Ok(Value::Null);
     };
-    if latest.parked.is_some() {
+    if res.external() {
+        let Ok(_guard) = state.devices.try_lock() else {
+            return Ok(json!({"resume":true}));
+        };
+        let Some(mut current) = read()?.filter(same) else {
+            return Ok(Value::Null);
+        };
+        if current.last != s.last
+            || current.version != s.version
+            || current.delivery_cursor != s.delivery_cursor
+        {
+            return Ok(json!({"resume":true}));
+        }
+        current.update(&res)?;
+        if current.parked.is_none()
+            && res.distribution
+            && res.delivery_cursor.is_some()
+            && res.delivery_cursor == current.delivery_cursor
+            && res.deliveries.is_none()
+            && res.registry.as_ref() == Some(&current.registry(&current.on_wire(&current.base)?))
+        {
+            current.version = res.version;
+            unlocked(state, g, |v| store(v, &state.path, &current))?;
+        } else {
+            distribution::receive(state, g, &mut current, &res)?;
+        }
+        return Ok(json!({"cursor":[res.version,0]}));
+    }
+    if latest.external() || latest.parked.is_some() {
         return Ok(json!({"resume":true}));
     }
     if let Some(leases) = &res.leases {
@@ -3460,6 +3702,11 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 Zeroizing::new(bytes.as_slice().try_into().map_err(|_| BAD)?)
             };
             let s = Local {
+                distribution: res.distribution,
+                external_devices: res.external_devices,
+                delivery_cursor: None,
+                withdrawn_desktop: None,
+                grants: res.grants.unwrap_or_default(),
                 server,
                 token,
                 key,
@@ -3562,7 +3809,27 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
             if s.parked.is_some() && !matches!(other, Action::Sync { .. }) {
                 return Err(SUSPENDED.into());
             }
+            if s.external()
+                && !matches!(
+                    other,
+                    Action::Sync { .. }
+                        | Action::Color { .. }
+                        | Action::Rename { .. }
+                        | Action::LocalNumber { .. }
+                        | Action::AcceptEmail { .. }
+                )
+            {
+                return Err(distribution::LIMITED.into());
+            }
             let body = match other {
+                Action::Distribute {
+                    id,
+                    version,
+                    expected,
+                    accounts,
+                } => Some(distribution::distribute(
+                    &s, id, version, expected, accounts,
+                )?),
                 Action::AcceptEmail {
                     account,
                     email,
@@ -3746,21 +4013,30 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     .await?;
                     return Ok(s.view());
                 }
-                Action::Pair { end, primary } if s.primary && (!primary || s.device_access) => {
+                Action::Pair {
+                    end,
+                    primary,
+                    external,
+                } if s.primary && (!primary || s.device_access) => {
                     let code = Zeroizing::new(B64.encode(&*random()));
                     let wrapped = seal(&wrap_key(&code), &format!("pair/1/{}", s.book), &*s.key)?;
                     let mut body =
                         json!({"op":"pair","end":end,"ticket":ticket(&code),"wrapped":wrapped});
+                    s.set_external(&mut body, end, external)?;
                     if primary {
                         body["primary"] = json!(true);
                     }
                     issued = Some(code);
                     Some(body)
                 }
-                Action::Access { id, end, primary }
-                    if s.primary && id != s.device && (!primary || s.device_access) =>
-                {
+                Action::Access {
+                    id,
+                    end,
+                    primary,
+                    external,
+                } if s.primary && id != s.device && (!primary || s.device_access) => {
                     let mut body = json!({"op":"access","id":id,"end":end});
+                    s.set_external(&mut body, end, external)?;
                     if primary {
                         body["primary"] = json!(true);
                     }
@@ -3920,8 +4196,17 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     response = request(&s.server, &s.token, body).await;
                 }
                 let res = expire_on_error(state, generation, &mut s, response)?;
+                let was_guest = s.external();
                 s.update(&res)?;
-                unlocked(state, generation, |v| store(v, &state.path, &s))?;
+                if s.external() {
+                    distribution::receive(state, generation, &mut s, &res)?;
+                } else if was_guest {
+                    // Re-pull from the committed subset to force a full checkpoint.
+                    s = unlocked(state, generation, |v| load(v, &state.path))?.ok_or(CHANGED)?;
+                    sync(state, generation, &mut s).await?;
+                } else {
+                    unlocked(state, generation, |v| store(v, &state.path, &s))?;
+                }
                 let mut view = s.view();
                 if let Some(code) = issued {
                     view["code"] = json!(&*code)
@@ -3936,17 +4221,39 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn retry_reasons_exclude_permission_and_data_errors() {
+        for reason in [
+            BAD,
+            EXPIRED,
+            SUSPENDED,
+            DISTRIBUTION_REQUIRED,
+            REMOVED,
+            LOCKED,
+            "unknown",
+        ] {
+            assert_eq!(retry_kind(reason), None);
+        }
+        assert_eq!(retry_kind(PUSH_TIMEOUT), Some("receipt"));
+        assert_eq!(retry_kind(CONFLICT_LIMIT), Some("rebase"));
+        assert_eq!(retry_kind(BUSY), Some("throttled"));
+        assert_eq!(retry_kind(CONNECT_FAILED), Some("network"));
+    }
 
     #[test]
     fn distinguishes_bandwidth_exhaustion_from_permission_denial() {
         let mut headers = reqwest::header::HeaderMap::new();
-        assert!(forbidden_message(&headers).contains("设备权限"));
+        assert!(forbidden_message(&headers, Some("create")).contains("开通码"));
+        assert!(forbidden_message(&headers, Some("join")).contains("配对码"));
+        assert!(!forbidden_message(&headers, Some("distribute")).contains("配对码"));
+        assert!(forbidden_message(&headers, Some("sync")).contains("设备权限"));
         headers.insert("ngrok-error-code", "ERR_NGROK_725".parse().unwrap());
-        assert!(forbidden_message(&headers).contains("流量已用尽"));
+        assert!(forbidden_message(&headers, Some("sync")).contains("流量已用尽"));
         headers.insert("ngrok-error-code", "ERR_NGROK_999".parse().unwrap());
-        assert!(forbidden_message(&headers).contains("设备权限"));
+        assert!(forbidden_message(&headers, Some("sync")).contains("设备权限"));
     }
 
     #[test]
@@ -5162,8 +5469,34 @@ mod tests {
         }
         assert!(open(&random(), "book/1/a/2", &payload).is_err());
     }
+    pub(crate) fn withdraw_active_fixture(
+        v: &mut Vault,
+        path: &Path,
+        id: Uuid,
+        identity: &crate::codex::Identity,
+    ) {
+        let mut s = test_local();
+        s.primary = false;
+        s.distribution = true;
+        s.external_devices = true;
+        s.devices=serde_json::from_value(json!([{"id":s.device,"name":"QA","primary":false,"external":true,"seen":1,"end":now()+3600}])).unwrap();
+        for row in &v.book.accounts {
+            s.base
+                .insert(row.info.id, Portable::local(row, s.device, None));
+        }
+        remember_withdrawal(&mut s, &v.book.accounts, &HashSet::from([id]), identity);
+        s.base.remove(&id);
+        v.book.accounts.retain(|r| r.info.id != id);
+        store(v, path, &s).unwrap();
+    }
+
     fn test_local() -> Local {
         Local {
+            distribution: false,
+            external_devices: false,
+            delivery_cursor: None,
+            withdrawn_desktop: None,
+            grants: Default::default(),
             server: String::new(),
             token: Secret::default(),
             key: random(),
@@ -5207,6 +5540,73 @@ mod tests {
             pending: BTreeMap::new(),
         }
     }
+    #[test]
+    fn invitation_expiry_never_revokes_access_but_real_guards_still_block() {
+        let mut s = test_local();
+        let row = crate::import::plan("a@example.com----fixture----", &[], &Default::default())
+            .unwrap()
+            .0
+            .remove(0);
+        let id = row.info.id;
+        let email = &row.info.email;
+        s.base.insert(id, Portable::local(&row, s.device, None));
+        s.expires = Some(300);
+        for now in [299, 300, 301] {
+            check_shared_access(&s, id, email, now).unwrap();
+        }
+        let blocked = |s: &Local, text: &str| {
+            assert!(check_shared_access(s, id, email, 301)
+                .unwrap_err()
+                .contains(text))
+        };
+        assert!(check_shared_access(&s, id, "other@example.com", 301)
+            .unwrap_err()
+            .contains("不一致"));
+        s.held.insert(id);
+        blocked(&s, "换绑");
+        s.held.clear();
+        s.leaving = true;
+        blocked(&s, "断开");
+        s.leaving = false;
+        s.leave_requested = true;
+        blocked(&s, "请求待确认");
+        s.leave_requested = false;
+        s.parked = Some(Default::default());
+        blocked(&s, "暂停");
+        s.parked = None;
+        s.devices = serde_json::from_value(
+            json!([{"id":s.device,"name":"QA","primary":false,"seen":1,"end":301}]),
+        )
+        .unwrap();
+        check_shared_access(&s, id, email, 300).unwrap();
+        blocked(&s, "合同");
+        check_shared_access(&s, Uuid::new_v4(), email, 301).unwrap();
+    }
+
+    #[test]
+    fn contract_role_is_independent_of_expiry_and_preserves_older_vaults() {
+        let mut s = test_local();
+        s.primary = false;
+        s.devices = serde_json::from_value(
+            json!([{"id":s.device,"name":"QA","primary":false,"seen":1,"end":1234567890}]),
+        )
+        .unwrap();
+        assert!(!s.external());
+        assert!(s
+            .set_external(&mut json!({}), Some(1234567890), true)
+            .is_err());
+        s.distribution = true;
+        assert!(s.external());
+        s.external_devices = true;
+        assert!(!s.external());
+        s.devices[0].external = true;
+        assert!(s.external());
+        let mut change = json!({});
+        s.set_external(&mut change, Some(1234567890), false)
+            .unwrap();
+        assert_eq!(change["external"], false);
+    }
+
     #[test]
     fn cluster_layout_shares_only_owned_team_geometry() {
         let mut s = test_local();

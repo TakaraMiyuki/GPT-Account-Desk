@@ -2,7 +2,8 @@
 .desktop-access .modal-body {display:grid;gap:15px;font-size:13px;color:var(--ink);line-height:1.55}
 .desktop-access p {margin:0;color:var(--muted)}
 .da-target,.da-title,.da-row,.da-row strong,.da-actions,.da-progress {display:flex;align-items:center;gap:8px}
-.da-target strong {font-size:16px}
+.da-target strong {font-size:16px;min-width:0;overflow-wrap:anywhere}
+.da-target>span {flex:none;color:var(--muted)}
 .da-target svg,.da-progress svg {flex:none}
 .da-card {padding:14px;border:1px solid var(--line);background:var(--canvas);border-radius:12px;display:grid;gap:6px}
 .da-title {font-size:14px;font-weight:650}

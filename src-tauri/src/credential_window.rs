@@ -176,6 +176,14 @@ pub async fn close_pinned_credential(window: WebviewWindow) -> Result<(), String
     window.destroy().map_err(|error| error.to_string())
 }
 
+pub fn close_missing(app: &AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with(PREFIX) && with_pinned_account(&window, false, |_| Ok(())).is_err() {
+            let _ = window.destroy();
+        }
+    }
+}
+
 pub fn close_all(app: &AppHandle) {
     for (label, window) in app.webview_windows() {
         if label.starts_with(PREFIX) {

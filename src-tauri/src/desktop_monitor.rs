@@ -44,7 +44,8 @@ impl VerifiedDesktop {
 }
 
 pub(crate) const REAUTH: &str = "桌面授权被拒绝，请重新授权。";
-const FAILED: &str = "本机额度暂时无法核验，稍后自动重试。";
+const FAILED: &str = "本机额度暂时无法核验，已保留原记录。";
+pub(crate) const CONNECTION_LOST: &str = "在线核对连接中断，尚未确认登录身份。";
 const CHANGED: &str = "登录身份或工作区变化，已忽略此次额度。";
 
 #[derive(Deserialize)]
@@ -272,7 +273,13 @@ async fn read_account(
         .header("ChatGPT-Account-Id", &auth.account_id)
         .send()
         .await
-        .map_err(|_| FAILED)?;
+        .map_err(|e| {
+            if e.is_connect() || e.is_timeout() {
+                CONNECTION_LOST
+            } else {
+                FAILED
+            }
+        })?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(REAUTH.into());
     }

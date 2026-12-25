@@ -121,11 +121,24 @@ pub(crate) fn start_switch(
     .ok()
 }
 pub(crate) fn finish_switch(state: &AppState, generation: u64, id: Option<Uuid>, success: bool) {
+    finish_switch_as(
+        state,
+        generation,
+        id,
+        if success { "success" } else { "failed" },
+    );
+}
+pub(crate) fn finish_switch_as(
+    state: &AppState,
+    generation: u64,
+    id: Option<Uuid>,
+    outcome: &'static str,
+) {
     let Some(id) = id else { return };
     let _ = change_log(state, generation, |j| {
         if let Some(row) = j.switches.iter_mut().find(|r| r.id == id) {
             row.end = Some(now());
-            row.result = if success { "success" } else { "failed" }.into();
+            row.result = outcome.into();
         }
     });
 }
@@ -170,7 +183,10 @@ impl Journal {
             HistoryTarget::Previous(id) => {
                 let i = self.switches.iter().position(|s| s.id == id).ok_or(GONE)?;
                 if i > 0
-                    && matches!(self.switches[i - 1].result.as_str(), "success" | "verified")
+                    && matches!(
+                        self.switches[i - 1].result.as_str(),
+                        "success" | "verified" | "cleanup"
+                    )
                     && account.is_some()
                 {
                     return Err("上次账号已有确认记录。".into());

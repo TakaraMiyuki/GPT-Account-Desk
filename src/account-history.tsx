@@ -145,7 +145,7 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
       {allowed&&entry.canManage&&<button type="button" disabled={blocked||!number.trim()||number.trim()===account.number||!!confirm} onClick={()=>ask('number')}>改号</button>}</div>
     <label>管理设备</label><div>
       <select aria-label="管理设备" value={target} onChange={e=>setTarget(e.target.value)} disabled={!transfer||!!confirm||dirty||editingNumber}>
-        {space.devices.filter(d=>d.id===entry.manager||(!d.suspended&&(!d.end||d.end>Date.now()/1000))).map(d=>
+        {space.devices.filter(d=>d.id===entry.manager||(!d.external&&!d.suspended&&(!d.end||d.end>Date.now()/1000))).map(d=>
           <option key={d.id} value={d.id}>{d.name}{d.id===space.device?'（本机）':''}</option>)}
         {(space.idleManager||entry.manager===IDLE_OWNER)&&<option value={IDLE_OWNER}>空闲</option>}
       </select>

@@ -1,3 +1,4 @@
+import {reasonFor,type DesktopReply,type RecordStatus} from './operation-status';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { LoaderCircle, Monitor, ShieldCheck, PanelsTopLeft } from 'lucide-react';
@@ -7,15 +8,17 @@ import { Button, Modal } from './ui';
 import './desktop-access.css';
 
 type Access = {
+  outgoing?: { email:string; number?:string; staleEmail?:boolean; withdrawn?:boolean; issue?:string } | null;
   supported: boolean; current: boolean; defaultMatch?: boolean; saved: boolean; valid: boolean;
   workspace: string | null; savedAt: number | null; instance: boolean;
 };
 type Action = 'authorize' | 'switch' | 'instance' | 'forget' | 'forgetInstance' | 'revoke';
 type Step = {attempt:string; stage:string};
 
-export function SwitchPrompt({target, generation, dismiss, confirm, perform, switched, direct, updated}: {
+export function SwitchPrompt({target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus}: {
   target: Account; generation:number; dismiss: () => void; confirm: (acknowledged: boolean) => void;
-  perform: (key:string, action:()=>Promise<string>)=>Promise<string|undefined>;
+  recordStatus:RecordStatus;
+  perform: (key:string, action:()=>Promise<DesktopReply>)=>Promise<DesktopReply|undefined>;
   direct:'switch'|'authorize'|'revoke'|false; updated:()=>void; switched: (message:string,changed:boolean)=>void;
 }) {
   const [access,setAccess] = useState<Access>();
@@ -26,6 +29,7 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
   const [message,setMessage] = useState('');
   const [error,setError] = useState('');
   const [forget,setForget] = useState<'forget'|'forgetInstance'|'revoke'|undefined>(direct==='revoke'?'revoke':undefined);
+  const [submitted,setSubmitted]=useState(false);
   const [working,setWorking] = useState(false);
   const [revoked,setRevoked] = useState(false);
   const started=useRef(false);
@@ -55,28 +59,49 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
     setProgress(cancelled ? '正在取消…' : '正在完成切换，请稍候…');
   }
   async function start(action:Action) {
-    if (attempt.current) return;
+    if (attempt.current || submitted) return;
     const id=crypto.randomUUID();
     attempt.current=id;
     setSteps([]);setWorking(true); setProgress('检查账号与设备权限'); setError(''); setMessage(''); setForget(undefined);
     let unlisten: (()=>void)|undefined;
     try {
+      let rechecked=false,reconnected=false;
       unlisten=await listen<Step>('desktop-step',({payload})=>{if(payload.attempt===id){
+        if(payload.stage==='等待窗口就绪，正在复核')rechecked=true;
+        if(payload.stage==='连接中断，正在重新核对身份')reconnected=true;
         setProgress(payload.stage);
         setSteps(old=>old.at(-1)===payload.stage?old:[...old,payload.stage]);
       }});
       if (!mounted.current) return;
-      const result=await perform('switch-desktop',()=>invoke<string>('quick_desktop',{request:{
+      const result=await perform('switch-desktop',()=>invoke<DesktopReply>('quick_desktop',{request:{
         action, id:target.id, editVersion:target.editVersion, vaultGeneration:generation,
         waitForIdle:wait, automatic, attempt:id
       }}));
       if (result && mounted.current) {
         updated();
+        if(typeof result!=='string'){
+          const {outcome,message}=result;
+          recordStatus('桌面换号',outcome==='cleanup'?'已完成':outcome==='restored'?'已恢复':'待核对',outcome);
+          if(outcome==='submitted'){
+            setSubmitted(true);
+            setMessage('目标授权已提交，窗口核验未完成。请核对默认窗口的邮箱和工作区，先不要重复切换。'+message);
+          }else if(outcome==='restored'){
+            setMessage(message);
+          }else switched(message,true);
+          return;
+        }
+        if(reconnected)recordStatus(action==='switch'?'桌面换号':'本机授权','已恢复','online');
+        if(rechecked)recordStatus(action==='switch'?'桌面换号':'本机授权','已恢复','verified');
         if(action==='revoke') setRevoked(true);
         if(action==='switch'||action==='authorize') switched(result,action==='switch');
         else setMessage(result);
       }
-    }catch(e){setError(String(e));}
+    }catch(e){
+      if(mounted.current){
+        recordStatus(action==='switch'?'桌面换号':'本机授权','已停止',reasonFor(String(e)));
+        setError(String(e));
+      }
+    }
     finally{
       unlisten?.(); attempt.current='';
       if(mounted.current){setWorking(false); setProgress(''); void reload();}
@@ -88,15 +113,30 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
   const incompatible = access && !access.supported;
   const canRevoke=!!(access?.current || access?.defaultMatch || access?.saved || access?.instance);
   const revoking=forget==='revoke';
+  const source=access?.outgoing;
+  const sourceIssue=!revoking&&!needsAuth&&source?.issue;
   const switching=!!(access?.supported && !needsAuth && !access.current);
-  return <Modal title={revoking||revoked?'解除本机授权':switching?'确认切换 Codex 账号':'自动切换 Codex 账号'} variant="desktop-access" close={()=>void cancel()}
+  return <Modal title={submitted?'切换结果待核对':revoking||revoked?'解除本机授权':switching?'确认切换 Codex 账号':'自动切换 Codex 账号'} variant="desktop-access" close={()=>void cancel()}
     onPresent={dialog=>{dialog.querySelector<HTMLButtonElement>('[data-cancel]')?.focus(); return undefined;}}>
     <div className="modal-body">
-      <div className="da-target"><Monitor size={18}/><strong className="confirm-email">{target.email}</strong></div>
-      {!working && !revoked && <><section className="da-card">
+      <div className="da-target"><Monitor size={18}/>{!revoking&&!revoked&&<span>目标账号</span>}<strong className="confirm-email">{target.email}</strong></div>
+      {!working && !revoked && !submitted && <>
+      {!revoking && source && !access?.current && <section className="da-card da-source">
+        <div className="da-title">当前默认 Codex <span>{source.number}</span></div>
+        <p className="da-scope">{source.email}</p>
+        {source.withdrawn && <p>上级设备已收回当前账号。你仍可切换到目标账号，本机不会保存当前登录。</p>}
+        {source.staleEmail && <p>登录邮箱与记录不同，已按原账号的身份 ID 和工作区匹配。</p>}
+        {sourceIssue && <><p role="alert" className="form-error">{sourceIssue}</p>
+          <div className="da-actions">
+            <Button disabled={!!blocked} onClick={()=>start('instance')}>{access?.instance?'打开独立实例':'授权并打开独立实例'}</Button>
+            <Button kind="ghost" onClick={()=>void reload()}>重新检测</Button>
+          </div>
+          <p>独立实例不会退出默认窗口。</p></>}
+      </section>}
+      <section className="da-card">
         <div className="da-title"><ShieldCheck size={16}/> 本机桌面授权 <span>{!access?'读取中…':ready?state:canRevoke?'待核对':state}</span></div>
         {incompatible && <p>当前存储方式不支持快速切换。如使用系统钥匙串，请在 Codex 客户端退出登录。</p>}
-        {!revoking && !incompatible && <p>{needsAuth?'在无痕窗口完成一次授权，临时登录进程会自动退出。当前桌面不变。':
+        {!revoking && !incompatible && !sourceIssue && <p>{needsAuth?'在无痕窗口完成一次授权，临时登录进程会自动退出。当前桌面不变。':
           access?.current?'已在默认客户端登录。可直接打开并核对账号。':
           '切换会重启默认客户端。请先确认其他窗口和后台任务可以中断。'}</p>}
         {!revoking && access?.instance && !access.saved && !access.current && <p>切换会关闭此独立实例，并将其授权转到默认窗口。</p>}
@@ -152,8 +192,8 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
       {error && <p className="form-error" role="alert">{error}</p>}
     </div>
     <div className="modal-footer">
-      <Button data-cancel="true" onClick={()=>void cancel()}>{working?'取消操作':revoked?'关闭':'取消'}</Button>
-      {!working && !revoked && !revoking && <Button kind="primary" disabled={!!blocked||!access?.supported||!!forget} onClick={()=>start(needsAuth?'authorize':'switch')}>
+      <Button data-cancel="true" onClick={()=>void cancel()}>{working?'取消操作':revoked||submitted?'关闭':'取消'}</Button>
+      {!working && !revoked && !revoking && !submitted && <Button kind="primary" disabled={!!blocked||!access?.supported||!!forget||!!sourceIssue} onClick={()=>start(needsAuth?'authorize':'switch')}>
         {!access?'读取中…':needsAuth?(access.saved||access.current||access.instance?'重新授权':'授权 Codex'):access.current?'打开 Codex':'确认切换'}
       </Button>}
     </div>

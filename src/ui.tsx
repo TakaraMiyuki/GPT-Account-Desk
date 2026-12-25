@@ -583,7 +583,7 @@ export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, 
       <section className="dossier-cover"><div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
         <Button onClick={() => {setError(''); void pin().catch(reason => setError(String(reason)));}}><Pin size={15}/> 置顶登录凭据</Button></div>
         <div className="credential-item"><div><span>邮箱</span><strong>{account.email}</strong></div><div className="icon-group">
-          <Button disabled={busyAny} onClick={rebind}><MailCheck size={15}/>换绑</Button>
+          <Button disabled={busyAny||account.distributedReadOnly} onClick={rebind}><MailCheck size={15}/>换绑</Button>
           <Button className="icon-button" aria-label="复制邮箱" onClick={() => copy('email')}><Clipboard size={15}/></Button></div></div>
         <div className="credential-item"><div><span>密码</span><strong className={password ? 'revealed' : ''}>{account.hasPassword ? password || '••••••••••' : '未保存'}</strong></div>
           {account.hasPassword && <div className="icon-group"><Button aria-label={password ? '隐藏密码' : '显示密码'} className="icon-button" onClick={() => {
@@ -773,7 +773,7 @@ export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, 
     </div>
     <div className="modal-footer detail-footer">
       <Button kind="ghost" className="icon-button delete-button" aria-label="删除账号" disabled={busyAny||account.numberLocked||account.deleteLocked} title={account.deleteLocked?"请在设备工作台从团队移除，保留各设备的本地账号":undefined} onClick={remove}><Trash2 size={17}/></Button>
-      <Button kind="primary" onClick={edit}>编辑账号 <ArrowRight size={16}/></Button>
+      {account.distributedReadOnly?<small>分发账号 · 仅可使用</small>:<Button kind="primary" onClick={edit}>编辑账号 <ArrowRight size={16}/></Button>}
     </div>
   </Modal>;
 }

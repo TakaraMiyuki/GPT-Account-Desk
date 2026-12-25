@@ -94,6 +94,9 @@ async function fixture() {
     });
     scenarios.push({email:'unlinked@example.com',manualPlan:'free',manualStatus:'available'});
   }
+  if(mode==='team-live-fixture'&&process.env.QA_DISTINCT_PERSONAL==='1'){
+    for(const item of scenarios)item.email='k2-'+item.email;
+  }
   const cohort = mode==='team-live-fixture' && process.env.QA_TEAM_ACCOUNT_IDS ? JSON.parse(process.env.QA_TEAM_ACCOUNT_IDS) : null;
   if(cohort){
     scenarios[4].plan='plus';
@@ -780,7 +783,7 @@ if (mode === 'fingerprint') {
     window.switchRequests=[];
     window.fetch = async (url, options) => {
       const reply=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
-      if(String(url).endsWith('/desktop_authorization'))return reply({supported:true,saved:true,valid:true,current:false,instance:false});
+      if(String(url).endsWith('/desktop_authorization'))return reply({supported:true,saved:true,valid:true,current:false,instance:false,outgoing:window.qaOutgoing??{email:'ol***@example.com',number:'GPT-009',staleEmail:true}});
       if(String(url).endsWith('/refresh_subscription')){
         window.subscriptionRequests.push(JSON.parse(options.body));
         await new Promise(resolve=>{window.releaseSubscription=resolve;});
@@ -872,10 +875,18 @@ if (mode === 'fingerprint') {
   await button('一键切换').click();
   await switchDialog.getByText(/重启默认客户端/).waitFor();
   assert.deepEqual(await page.evaluate(()=>window.switchRequests),[]);
+  await switchDialog.getByText(/已按原账号的身份 ID 和工作区匹配/).waitFor();
+  await switchDialog.getByText('ol***@example.com').waitFor();
   await switchDialog.screenshot({path:join(output,'confirm-switch.png'),animations:'disabled'});
   await switchDialog.getByRole('button',{name:'取消',exact:true}).click();
   assert.deepEqual(await page.evaluate(()=>window.switchRequests),[]);
+  await page.evaluate(()=>{window.qaOutgoing={email:'zz***@example.com',issue:'默认 Codex 的登录与当前账号簿无法匹配。'}});
   await button('一键切换').click();
+  await switchDialog.getByText(/当前账号簿无法匹配/).waitFor();
+  assert(await switchDialog.getByRole('button',{name:'确认切换',exact:true}).isDisabled());
+  assert(await switchDialog.getByRole('button',{name:'授权并打开独立实例'}).isEnabled());
+  await page.evaluate(()=>{delete window.qaOutgoing});
+  await switchDialog.getByRole('button',{name:'重新检测'}).click();
   await switchDialog.getByRole('button',{name:'确认切换',exact:true}).click();
   await detail.waitFor();
   assert.deepEqual(await page.evaluate(()=>window.switchRequests),['switch']);
