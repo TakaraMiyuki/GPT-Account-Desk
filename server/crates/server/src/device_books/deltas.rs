@@ -23,8 +23,8 @@ impl Head {
     pub async fn load(db: &mut SqliteConnection, book: &str, now: i64) -> Result<Self, ApiError> {
         let (version, mixed): (i64, bool) = sqlx::query_as(
             "SELECT version, EXISTS(SELECT 1 FROM book_devices d WHERE d.book=device_books.id
-               AND (deadline IS NULL OR deadline>?1)
-               AND (delta_v1=0 OR EXISTS(SELECT 1 FROM book_invitations WHERE issuer=d.id AND expires>?1)))
+               AND external=0 AND (deadline IS NULL OR deadline>?1)
+               AND (delta_v1=0 OR EXISTS(SELECT 1 FROM book_invitations WHERE issuer=d.id AND external=0 AND expires>?1)))
              FROM device_books WHERE id=?2"
         ).bind(now).bind(book).fetch_one(&mut *db).await?;
         let (count, bytes, samples, oldest): (i64, i64, bool, Option<i64>) = sqlx::query_as(

@@ -89,6 +89,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0018_announcement.sql"),
     include_str!("../../../migrations/0019_cluster_layout.sql"),
     include_str!("../../../migrations/0020_book_deltas.sql"),
+    include_str!("../../../migrations/0021_device_distribution.sql"),
+    include_str!("../../../migrations/0022_external_devices.sql"),
 ];
 
 pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
@@ -1266,6 +1268,36 @@ mod upgrade_tests {
     }
 
     #[tokio::test]
+    async fn only_schema_21_deadlines_migrate_to_external() {
+        for version in [20, 21] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = Config {
+                device_setup_hash: None,
+                bind: "127.0.0.1:0".into(),
+                database: dir.path().join("team.sqlite"),
+                token_pepper: "cd".repeat(32),
+                retention_days: 7,
+            };
+            let pool = connect(&config).await.unwrap();
+            for migration in &MIGRATIONS[..version] {
+                sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+            }
+            sqlx::raw_sql(&format!("INSERT INTO device_books(id,enrollment,changed) VALUES('b','b',0);
+              INSERT INTO book_devices(id,book,label,auth,principal,seen,badge,deadline) VALUES('d','b','qa','x',0,0,1,1234567890);
+              INSERT INTO book_invitations(issuer,ticket,wrapped,expires,deadline,principal) VALUES('d','t','w',1,1234567890,0);
+              PRAGMA user_version={version};")).execute(&pool).await.unwrap();
+            migrate(&pool).await.unwrap();
+            for table in ["book_devices", "book_invitations"] {
+                let external: bool = sqlx::query_scalar(&format!("SELECT external FROM {table}"))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(external, version == 21);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn both_v14_layouts_upgrade_without_losing_their_data() {
         for upstream in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -1299,7 +1331,7 @@ mod upgrade_tests {
             }
             migrate(&pool).await.unwrap();
             migrate(&pool).await.unwrap();
-            assert_eq!(schema_version(&pool).await.unwrap(), 20);
+            assert_eq!(schema_version(&pool).await.unwrap(), 22);
             let (name, color): (String, Option<String>) =
                 sqlx::query_as("SELECT label,color FROM book_devices")
                     .fetch_one(&pool)
@@ -1339,7 +1371,7 @@ mod upgrade_tests {
             .unwrap();
         migrate(&pool).await.unwrap();
         migrate(&pool).await.unwrap();
-        assert_eq!(schema_version(&pool).await.unwrap(), 20);
+        assert_eq!(schema_version(&pool).await.unwrap(), 22);
         let copies: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -1347,7 +1379,7 @@ mod upgrade_tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("pre-v8-to-v20-")
+                    .starts_with("pre-v8-to-v22-")
             })
             .collect();
         assert_eq!(copies.len(), 1);
@@ -1365,7 +1397,7 @@ mod upgrade_tests {
             team.id
         );
         migrate(&restored).await.unwrap();
-        assert_eq!(schema_version(&restored).await.unwrap(), 20);
+        assert_eq!(schema_version(&restored).await.unwrap(), 22);
         assert!(!crate::grades::enabled(&restored, &team.id).await.unwrap());
     }
 }
