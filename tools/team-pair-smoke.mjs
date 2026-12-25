@@ -289,6 +289,43 @@ exercise: try{
   const before=await snap(b);
   assert.equal(before.accounts.length,second.accounts.length+2);
   assert.equal(Object.keys(before.devices.accounts).length,2);
+  if(process.env.QA_CONFLICT_ONLY==='1'){
+    const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
+    const initial=await Promise.all([snap(a),snap(b)]);
+    const ids=state=>state.accounts.map(r=>r.id).sort();
+    async function changeNote(page,note){
+      await nav(page,'账号枢纽');
+      await page.locator('tr[data-row="'+id+'"] .detail-col button').click();
+      await click(page,'编辑账号');
+      const modal=page.getByRole('dialog',{name:'编辑账号'});
+      await modal.getByLabel('备注',{exact:true}).fill(note);
+      await click(modal,'保存账号');
+      await modal.waitFor({state:'hidden'});
+      assert.equal((await snap(page)).accounts.find(r=>r.id===id).notes,note);
+    }
+    await changeNote(a,'QA note A');
+    await changeNote(b,'QA note B');
+    await command(a,'sync');
+    await command(b,'sync');
+    await command(a,'sync');
+    await command(b,'sync');
+    for(const [index,page] of [a,b].entries()){
+      const state=await snap(page);
+      assert.deepEqual(ids(state),ids(initial[index]));
+      assert.equal(state.accounts.find(r=>r.id===id).notes,'QA note B');
+      const alt=state.devices.accounts[id].alternative;
+      if(page===b)assert.equal(alt.notes,'QA note A');
+      else assert.equal(alt,null);
+    }
+    await b.reload();
+    await b.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
+    await desk(b);
+    await b.locator('.wb-target').filter({hasText:'atlas@example.com'}).click();
+    await b.getByText('查看最近一次同步冲突的另一版资料').click();
+    await b.locator('.wb-profile details').getByText('QA note A',{exact:false}).waitFor();
+    console.log('PASS: concurrent notes, no extra identities on either device, local-only team conflict details after resync');
+    break exercise;
+  }
   if(process.env.QA_DISTRIBUTION_ONLY==='1'){
     const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
     await command(a,'access',{id:before.devices.device,external:true,end:Math.floor(Date.now()/1000)+3600});

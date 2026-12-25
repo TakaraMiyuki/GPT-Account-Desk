@@ -225,6 +225,7 @@ export interface DeviceState {
   last:number;
   devices:Machine[];
   accounts:Record<string,{
+    alternative?:{updatedAt:number;number:string;email:string;tags:string[];notes:string;credentialsDiffer:boolean}|null;
     origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
     candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
     activity?:Record<string,number>;

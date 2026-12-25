@@ -213,7 +213,7 @@ pub(super) fn receive(state: &AppState, g: u64, s: &mut Local, res: &Response) -
                 local,
                 hidden,
                 version: res.version,
-                conflicts: vec![],
+                conflicts: Rows::new(),
             },
         )
     })?;

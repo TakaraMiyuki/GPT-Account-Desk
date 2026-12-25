@@ -244,6 +244,9 @@ struct Local {
     wire: BTreeMap<Uuid, Uuid>,
     #[serde(default)]
     saved: BTreeMap<Uuid, Account>,
+    // Latest alternative per shared identity, only in this encrypted pairing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    alternatives: Rows,
     #[serde(default)]
     intents: BTreeMap<String, Intent>,
     #[serde(default)]
@@ -674,6 +677,18 @@ impl Local {
         }
         Some(json!({"account":id,"at":login.at}))
     }
+    fn update_alternatives(&mut self, merged: &Rows, conflicts: Rows) {
+        if self.external() {
+            self.alternatives.clear();
+            return;
+        }
+        self.alternatives.extend(conflicts);
+        self.alternatives.retain(|id, alt| {
+            merged.get(id).is_some_and(|r| !r.same_core(alt))
+                && !self.private_collisions.contains(id)
+        });
+    }
+
     fn view(&self) -> Value {
         if self.parked.is_some() {
             let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"external":self.external(),"primary":false,"suspended":true,"color":d.color})).collect();
@@ -700,11 +715,17 @@ impl Local {
                 .entry(r.info.email.trim().to_lowercase())
                 .or_default() += 1;
         }
+        let external = self.external();
         let accounts: BTreeMap<_, _> = self
             .base
             .iter()
             .filter(|(id,_)| self.shared(id))
             .map(|(id, r)| (id, json!({"origin":r.origin,"manager":self.manager(r),"canManage":self.index_allowed(r, counts[&r.info.email.trim().to_lowercase()]==1),
+                "alternative": self.alternatives.get(id).filter(|_| !external && !self.held.contains(id)).map(|alt| json!({
+                    "updatedAt":alt.info.updated_at,"email":alt.info.email,"number":alt.info.number,
+                    "notes":alt.info.notes,"tags":alt.info.tags,
+                    "credentialsDiffer":alt.password != r.password || alt.totp != r.totp
+                })),
                 "candidate":self.intents.get(&self.group(r)).map(|i|i.id),
                 "localClaim":self.intents.get(&self.group(r)).is_some_and(|i| i.draft),
                 "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
@@ -1501,7 +1522,51 @@ fn number(rows: &mut Rows, remote: &Rows) {
         }
     }
 }
-fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> Result<Rows> {
+// Notes and tags are independent of the rest of a profile. Treat identity,
+// credentials and availability as a unit, including future profile fields.
+fn reconcile(base: &Portable, mine: &Portable, peer: &Portable) -> Option<Portable> {
+    if !same_email(base, mine)
+        || !same_email(base, peer)
+        || (mine.info.availability.blocked() && !peer.info.availability.blocked())
+    {
+        return None;
+    }
+    fn choose<T: Eq + Clone>(base: &T, mine: &T, peer: &T) -> Option<T> {
+        if mine == base {
+            Some(peer.clone())
+        } else if peer == base || mine == peer {
+            Some(mine.clone())
+        } else {
+            None
+        }
+    }
+    let mut left = mine.clone();
+    let mut right = peer.clone();
+    for r in [&mut left, &mut right] {
+        r.info.notes.clone_from(&base.info.notes);
+        r.info.tags.clone_from(&base.info.tags);
+        r.info.updated_at = base.info.updated_at;
+    }
+    let mut row = if left.same_core(base) {
+        right
+    } else if right.same_core(base) || left.same_core(&right) {
+        left
+    } else {
+        return None;
+    };
+    row.info.notes = choose(&base.info.notes, &mine.info.notes, &peer.info.notes)?;
+    row.info.tags = choose(&base.info.tags, &mine.info.tags, &peer.info.tags)?;
+    row.info.updated_at = mine.info.updated_at.max(peer.info.updated_at);
+    Some(row)
+}
+
+struct Merge {
+    shared: Rows,
+    conflicts: Rows,
+}
+
+fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> Result<Merge> {
+    let mut conflicts = Rows::new();
     let mut out = remote.clone();
     for (id, r) in remote {
         if r.info.id != *id
@@ -1534,14 +1599,17 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
             continue;
         };
         let changed = old.is_none_or(|b| !b.same_core(other));
-        if edited && changed && !mine.same_core(other) {
-            // Preserve concurrent edits in an independent, unlinked record.
-            let mut copy = other.clone();
-            copy.info.id = Uuid::new_v4();
-            copy.info.tags.push("同步冲突".into());
-            out.insert(copy.info.id, copy);
-        }
-        let mut row = if edited { mine.clone() } else { other.clone() };
+        let mut row = if edited && changed && !mine.same_core(other) {
+            old.and_then(|base| reconcile(base, mine, other))
+                .unwrap_or_else(|| {
+                    conflicts.insert(*id, other.clone());
+                    mine.clone()
+                })
+        } else if edited {
+            mine.clone()
+        } else {
+            other.clone()
+        };
         row.info.team_fingerprint =
             latest_fingerprint(&mine.info.team_fingerprint, &other.info.team_fingerprint);
         if protected.contains(id) && !row.info.email.eq_ignore_ascii_case(&mine.info.email) {
@@ -1593,7 +1661,10 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
         r.reading = None;
     }
     number(&mut out, remote);
-    Ok(out)
+    Ok(Merge {
+        shared: out,
+        conflicts,
+    })
 }
 
 // Track categories only, never the changed records or their identifiers.
@@ -1936,7 +2007,7 @@ struct SyncResult {
     local: Rows,
     hidden: HashSet<Uuid>,
     version: i64,
-    conflicts: Vec<Account>,
+    conflicts: Rows,
 }
 
 fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> Result<()> {
@@ -2026,26 +2097,6 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             changed = true;
         }
     }
-    for mut a in conflicts {
-        let mut n = 1;
-        while book
-            .accounts
-            .iter()
-            .any(|r| r.info.number.eq_ignore_ascii_case(&a.info.number))
-            || s.owned
-                .as_ref()
-                .is_some_and(|ids| ids.values().any(|v| v.eq_ignore_ascii_case(&a.info.number)))
-        {
-            a.info.number = format!("GPT-{n:03}");
-            n += 1;
-        }
-        s.owned
-            .as_mut()
-            .ok_or(BAD)?
-            .insert(a.info.id, a.info.number.clone());
-        book.accounts.push(a);
-        changed = true;
-    }
     // Restore absorbed originals when the last shared row is withdrawn.
     let restore: Vec<_> = s
         .saved
@@ -2072,6 +2123,7 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
         let groups: HashSet<_> = merged.values().map(|r| s.group(r)).collect();
         s.intents.retain(|key, _| groups.contains(key));
     }
+    s.update_alternatives(&merged, conflicts);
     s.base = merged;
     s.version = version;
     s.receiving.clear();
@@ -2916,18 +2968,10 @@ async fn sync_inner(
         }
     }
     original.retain(|id, _| !s.held.contains(id));
-    let mut merged = merge(s, &local, &remote, &protected_ids)?;
-    // Concurrent edits cannot produce a second shared identity. Keep the
-    // alternative as a private conflict copy on this device.
-    let mut conflicts = vec![];
-    merged.retain(|id, row| {
-        if !remote.contains_key(id) && !local.contains_key(id) {
-            conflicts.push(row.materialize());
-            false
-        } else {
-            true
-        }
-    });
+    let Merge {
+        shared: mut merged,
+        conflicts,
+    } = merge(s, &local, &remote, &protected_ids)?;
     let resolution = resolve
         .map(|a| resolve_rows(s, &remote, &mut merged, a, candidate.as_ref()))
         .transpose()?;
@@ -3737,6 +3781,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 idle_manager: res.idle_manager,
                 wire: BTreeMap::new(),
                 saved: BTreeMap::new(),
+                alternatives: Rows::new(),
                 intents: BTreeMap::new(),
                 protocol: 0,
                 primary_account_control: false,
@@ -5164,7 +5209,9 @@ pub(crate) mod tests {
             until: None,
         };
         let local = rows(&space, &[a.clone()], &BTreeMap::new());
-        let merged = merge(&space, &local, &remote, &HashSet::new()).unwrap();
+        let merged = merge(&space, &local, &remote, &HashSet::new())
+            .unwrap()
+            .shared;
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[&id].info.notes, "peer edit");
         space.base = merged;
@@ -5176,7 +5223,9 @@ pub(crate) mod tests {
         assert!(space.subscription_view(&a).is_none());
         let local = rows(&space, &[a.clone()], &BTreeMap::new());
         assert_eq!(
-            merge(&space, &local, &remote, &HashSet::new()).unwrap()[&id]
+            merge(&space, &local, &remote, &HashSet::new())
+                .unwrap()
+                .shared[&id]
                 .info
                 .team_subscription
                 .as_ref()
@@ -5402,6 +5451,7 @@ pub(crate) mod tests {
         assert!(local[&id].same(&s.base[&id]));
         assert!(merge(&s, &local, &s.base, &HashSet::new())
             .unwrap()
+            .shared
             .contains_key(&id));
         let next = || {
             enrollment(&vault, &path, "https://example.invalid", "setup", true)
@@ -5434,7 +5484,9 @@ pub(crate) mod tests {
         let mut local = s.base.clone();
         local.get_mut(&other).unwrap().info.notes = "update".into();
         s.held.insert(id);
-        let merged = merge(&s, &local, &remote, &HashSet::from([id])).unwrap();
+        let merged = merge(&s, &local, &remote, &HashSet::from([id]))
+            .unwrap()
+            .shared;
         assert_eq!(merged[&id].info.email, "new@example.com");
         assert_eq!(merged[&other].info.notes, "update");
         assert!(merged.len() == 2);
@@ -5527,6 +5579,7 @@ pub(crate) mod tests {
             idle_manager: false,
             wire: BTreeMap::new(),
             saved: BTreeMap::new(),
+            alternatives: Rows::new(),
             intents: BTreeMap::new(),
             protocol: 0,
             primary_account_control: false,
@@ -5832,6 +5885,62 @@ pub(crate) mod tests {
         assert!(resolve_rows(&s, &remote, &mut merged, &action, None).is_ok());
     }
     #[test]
+    fn independent_edits_merge_without_splitting_login_identity() {
+        let mut s = test_local();
+        let (accounts, _) = crate::import::plan(
+            "sample@example.com----example----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let id = accounts[0].info.id;
+        let base = Portable::local(&accounts[0], s.device, None);
+        s.base.insert(id, base.clone());
+        let legacy = serde_json::to_value(&s).unwrap();
+        assert!(legacy.get("alternatives").is_none());
+        assert!(serde_json::from_value::<Local>(legacy)
+            .unwrap()
+            .alternatives
+            .is_empty());
+        let mut mine = base.clone();
+        mine.info.tags.push("同步冲突".into());
+        mine.info.updated_at += 1;
+        let mut peer = base.clone();
+        peer.info.notes = "note".into();
+        peer.info.updated_at += 2;
+        let result = merge(
+            &s,
+            &Rows::from([(id, mine.clone())]),
+            &Rows::from([(id, peer.clone())]),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(result.conflicts.is_empty());
+        let row = &result.shared[&id];
+        assert_eq!(row.info.tags, mine.info.tags);
+        assert_eq!(row.info.notes, peer.info.notes);
+        assert_eq!(row.info.updated_at, peer.info.updated_at);
+        peer.info.email = "another@example.com".into();
+        assert!(reconcile(&base, &mine, &peer).is_none());
+        peer.info.email.clone_from(&base.info.email);
+        peer.password = Zeroizing::new("fixture-peer-secret".into());
+        mine.totp = Zeroizing::new("fixture-totp".into());
+        assert!(reconcile(&base, &mine, &peer).is_none());
+        s.update_alternatives(&s.base.clone(), Rows::from([(id, peer)]));
+        assert!(!s.view().to_string().contains("fixture-peer-secret"));
+        s.primary = false;
+        s.distribution = true;
+        s.devices = serde_json::from_value(
+            json!([{"id":s.device,"name":"QA","primary":false,"seen":1,"end":1234567890}]),
+        )
+        .unwrap();
+        assert!(s.external());
+        assert!(s.view()["accounts"][id.to_string()]["alternative"].is_null());
+        s.update_alternatives(&s.base.clone(), Rows::new());
+        assert!(s.alternatives.is_empty());
+    }
+
+    #[test]
     fn local_state_is_excluded_and_edits_do_not_clobber() {
         let mut s = test_local();
         let (mut accounts, _) = crate::import::plan(
@@ -5914,18 +6023,28 @@ pub(crate) mod tests {
         local.get_mut(&id).unwrap().info.notes = "local".into();
         let mut remote = s.base.clone();
         remote.get_mut(&id).unwrap().info.notes = "other".into();
-        let out = merge(&s, &local, &remote, &HashSet::new()).unwrap();
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[&id].info.notes, "local");
-        assert!(out
-            .values()
-            .any(|r| r.info.notes == "other" && r.info.number != out[&id].info.number));
+        let Merge { shared, conflicts } = merge(&s, &local, &remote, &HashSet::new()).unwrap();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[&id].info.notes, "local");
+        assert_eq!(conflicts[&id].info.notes, "other");
+        s.update_alternatives(&shared, conflicts);
+        assert_eq!(
+            s.view()["accounts"][id.to_string()]["alternative"]["notes"],
+            "other"
+        );
+        let serialized = serde_json::to_vec(&s).unwrap();
+        let mut restored: Local = serde_json::from_slice(&serialized).unwrap();
+        assert!(restored.alternatives[&id].same_core(&remote[&id]));
+        restored.update_alternatives(&Rows::new(), Rows::new());
+        assert!(restored.alternatives.is_empty());
         assert!(merge(&s, &Rows::new(), &s.base, &HashSet::new())
             .unwrap()
+            .shared
             .is_empty());
         assert_eq!(
             merge(&s, &Rows::new(), &remote, &HashSet::new())
                 .unwrap()
+                .shared
                 .len(),
             1
         );

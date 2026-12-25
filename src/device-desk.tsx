@@ -569,7 +569,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const events=(a:Account)=>spaceEvents(space,a);
   function row(a:Account){
     const r=space.accounts[a.id];
-    const status=groups.get(keyOf(a))!.rows.length>1?'旧版重复':r.localClaim?'本机待处理':r.claim?.pending.length?'待认领':'';
+    const status=groups.get(keyOf(a))!.rows.length>1?'旧版重复':r.localClaim?'本机待处理':r.claim?.pending.length?'待认领':r.alternative?'同步冲突':'';
     const last=events(a).reduce<SpaceEvent|undefined>((prev,e)=>!prev||e.at>=prev.at?e:prev,undefined);
     const identity=<span className="wb-copy"><b>{a.email}</b><small>{a.number}</small></span>;
     const active=accountId===a.id;
@@ -628,6 +628,13 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
           <div><small>使用过的设备</small>{Object.keys(entry.activity??{}).length?Object.keys(entry.activity!).map(id=>devices.some(d=>d.id===id)?<Button kind="ghost" key={id} onClick={()=>inspect(id)}>{name(id)}</Button>:<b key={id}>—</b>):<b>尚无已归属请求</b>}</div>
         </div>
         {needsReview&&<div className="wb-actions"><b>该账号有待处理的认领</b><Button onClick={()=>{setReview(keyOf(account));taskList.current?.scrollIntoView({block:'start'})}}>查看认领</Button></div>}
+        {entry.alternative&&<details>
+          <summary>查看最近一次同步冲突的另一版资料</summary>
+          <p>{entry.alternative.number} · {entry.alternative.email} · {formatDate(entry.alternative.updatedAt,true)}</p>
+          <p>标签　{entry.alternative.tags.join('、')||'无'}</p>
+          <p>备注　{entry.alternative.notes||'无'}</p>
+          {entry.alternative.credentialsDiffer&&<p>密码或二次验证资料有差异，请核对当前团队授权。</p>}
+        </details>}
         <Timeline events={events(account)} name={name}/>
         {(entry.canManage||space.primary)&&!needsReview&&<div className="wb-actions wb-manage">
           {space.primary&&!entry.canManage&&entry.manager!==me&&!space.primaryAccountControl&&<small>请升级同步服务，主设备即可直接改号或移除团队账号。</small>}
@@ -709,6 +716,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
           const conflict=!match?numberConflict(a):undefined;
           const draft=numberDrafts[a.id]??freeNumber;
           const sameData=!!(match&&match.rows.length===1&&matchEntry&&sameTeamData(a,match.rows[0],matchEntry));
+          const comparison=a.tags.includes('同步冲突')?'疑似旧冲突副本，请核对':sameData?'资料一致':'资料有差异';
           const canQuick=!!(!space.end&&match&&match.rows.length===1&&a.editVersion&&(!candidate||candidate===a.id));
           return <div className="wb-item wb-select wb-sync-row" key={a.id}>
             <input className="wb-check" type="checkbox" aria-label={'选择同步 '+a.email+' '+a.number}
@@ -726,7 +734,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
                 {candidate===a.id&&canQuick&&<Button kind="primary" disabled={sync.busy||!a.editVersion} onClick={()=>match&&void adoptTeam(a,match)}>一键按团队</Button>}
                 <Button onClick={()=>reviewAccount(keyOf(a))}>继续认领</Button>
               </>:match?<>
-                <span className="wb-status attention">{match.rows.length>1?`旧版重复 ${match.rows.length} 条`:`团队已有 ${match.rows[0].number} · ${sameData?'资料一致':'资料有差异'}`}</span>
+                <span className="wb-status attention">{match.rows.length>1?`旧版重复 ${match.rows.length} 条`:`团队已有 ${match.rows[0].number} · ${comparison}`}</span>
                 {canQuick&&<Button kind="primary" disabled={sync.busy||!a.editVersion} onClick={()=>void adoptTeam(a,match)}>一键按团队</Button>}
               </>:<span className="wb-status">可直接同步</span>}
             </div>
@@ -1033,7 +1041,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
             </Button>
           </div>
           <div className="k-line"><span>最近同步</span><b>{formatDate(space.last,true)} · v{space.version}</b></div>
-          <p>解锁后每 3～5 分钟同步，编辑共享账号后约 30 秒同步。网络异常会自动重试，冲突副本保存在本机。</p>
+          <p>解锁后每 3～5 分钟同步，编辑共享账号后约 30 秒同步。网络异常会自动重试，可在团队账号详情查看最近一次同步冲突的另一版资料。</p>
           {(!space.primary||space.devices.filter(item=>item.primary).length>1)&&<>{confirm?<><p>断开后返回个人空间，仅保留本机账号。团队设备库仍保留原记录。{space.primary?'主设备需要联网确认。':'离线断开后，主设备仍需移除旧设备。'}</p>
             <div className="wb-actions"><Button onClick={()=>ask(false)}>取消</Button>
               <Button kind="danger" disabled={busy} onClick={()=>void run({op:'detach'})}>确认断开</Button></div></>:
