@@ -826,7 +826,7 @@ if (mode === 'fingerprint') {
   // Pro plan only after the asynchronous fixture refresh has completed.
   await page.locator('tr[data-row]').filter({hasText:'atlas@example.com'}).locator('.pill.plan-pro200').waitFor();
   const saved=(await snapshot()).accounts.find(row=>row.number==='GPT-005');
-  assert.equal(await page.getByLabel('分组方式',{exact:true}).inputValue(),'plan');
+  assert.equal(await page.getByLabel('分组方式',{exact:true}).inputValue(),'owner');
   assert(!saved.linkProfile && saved.desktopSaved);
   const calendar=button('刷新订阅 GPT-005');
   const tones=['warning','warning','critical','expired','healthy'];
@@ -1183,8 +1183,10 @@ if (mode === 'team') {
   await page.screenshot({path:join(output,'personal-refresh.png'),animations:'disabled'});
   const initialSize=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
   const grouping=page.getByLabel('分组方式',{exact:true});
-  assert.equal(await grouping.inputValue(),'plan');
-  assert.deepEqual(await grouping.locator('option').allTextContents(),['按套餐分组','按编号排序']);
+  assert.equal(await grouping.inputValue(),'owner');
+  assert(await page.locator('tbody[data-owner-group]').count()>0);
+  await grouping.selectOption('plan');
+  assert.deepEqual(await grouping.locator('option').allTextContents(),['归属 → 套餐','按套餐分组','按编号排序']);
   const listRows=page.locator('tr[data-row]');
   assert.equal(await listRows.count(),localRows.length);
   assert(await page.locator('.account-plan-heading').count()>1);
@@ -2376,6 +2378,21 @@ const recordIds = () => accountRows.evaluateAll(rows => rows.map(row => row.data
 assert.equal(await asCards.getAttribute('aria-pressed'),'true');
 await accountRows.first().waitFor();
 const initialIds = await recordIds();
+const ownerGrouping = page.locator('select.group-control, .group-control select').first();
+const previousGrouping = await ownerGrouping.inputValue();
+await ownerGrouping.selectOption('owner');
+await page.locator('tbody[data-owner-group]').first().waitFor();
+const groupButtons = page.locator('.account-owner-toggle, .account-plan-toggle');
+assert.equal(await groupButtons.count(), 0);
+await screenshot('owner-cards.png');
+assert.deepEqual((await recordIds()).sort(), [...initialIds].sort());
+await asTable.click();
+assert(await groupButtons.count() > 0);
+await screenshot('owner-table.png');
+await asCards.click();
+assert.equal(await groupButtons.count(), 0);
+await ownerGrouping.selectOption(previousGrouping);
+console.log('PASS: flat owner cards preserve all accounts and table-only group toggles');
 await asTable.click();
 assert.equal(await accountRows.first().evaluate(row => getComputedStyle(row).display),'table-row');
 assert.deepEqual(await recordIds(),initialIds);
