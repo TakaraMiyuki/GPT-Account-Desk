@@ -125,10 +125,10 @@ export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppU
       <span className="path-info">
         <strong role="status">{update.checking ? '正在检查更新…' : available ? '发现新版本 v' + available.version
           : update.info ? '已是最新版本' : update.error ? '未能确认最新版本' : '等待检查更新'}</strong>
-        <small>{update.checking ? '正在通过 GitHub CLI 检查更新…'
-          : update.info ? '已通过 GitHub CLI 检查发布版本。'
-          : update.error ? <>请确认已登录 GitHub CLI。登录命令为 <code>gh auth login --hostname github.com</code></>
-          : '解锁后每 4 小时自动检查一次。'}</small>
+        <small>{update.checking ? '正在检查 GitHub 发布版本…'
+          : update.info ? '已检查 GitHub 发布版本。'
+          : update.error ? '请检查网络连接或稍后重试。'
+          : '优先使用 GitHub CLI，未安装时直接读取公开仓库发布信息。解锁后每 4 小时自动检查一次。'}</small>
       </span>
       <Button disabled={busy || update.checking || update.installing} onClick={() => void update.check()}>
         <RefreshCw size={15} className={update.checking ? 'spin' : ''}/> 检查更新

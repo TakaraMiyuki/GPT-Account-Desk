@@ -1615,7 +1615,8 @@ if (mode === 'update') {
   await button('设置').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
   await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
-  await panel.getByText('已通过 GitHub CLI 检查发布版本。',{exact:true}).waitFor();
+  await panel.getByText('已检查 GitHub 发布版本。',{exact:true}).waitFor();
+  await panel.screenshot({path:join(output,'public-update.png')});
   assert.equal(await panel.locator('code').count(),0);
   const beta = panel.getByRole('switch',{name:'接收 Beta 版本更新'});
   const defaultBeta = (await panel.getByText(/^当前版本 v/).innerText()).includes('-beta.');
@@ -1626,7 +1627,7 @@ if (mode === 'update') {
   await panel.getByRole('button',{name:'检查更新'}).click();
   await panel.getByRole('status').filter({hasText:'未能确认最新版本'}).waitFor();
   await panel.getByRole('alert').filter({hasText:'gh auth status'}).waitFor();
-  await panel.getByText('gh auth login --hostname github.com',{exact:true}).waitFor();
+  await panel.getByText('请检查网络连接或稍后重试。',{exact:true}).waitFor();
   assert.equal(await panel.getByText('已是最新版本',{exact:true}).count(),0);
   await page.evaluate(() => { window.fixtureCheckFails = false; });
   await panel.getByRole('button',{name:'检查更新'}).click();
