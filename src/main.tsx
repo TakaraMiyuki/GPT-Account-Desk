@@ -8,7 +8,7 @@ import {
   ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
-import { FormEvent, lazy, startTransition, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, FormEvent, lazy, startTransition, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   Account, AccountFilters, AccountInput, compareAccountNumbers, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, fingerprintFilterKey, formatDate, ImportOptions, ImportResult, isManuallyUnavailable, LoginStage,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, reuseSnapshotAccounts, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
@@ -23,6 +23,7 @@ import { LocalAccount, useLocalLogin, loginMarks } from './local-login';
 import { AccountReceipt } from './account-receipt';
 import {makeReport, RefreshResults, type RefreshReport} from './refresh-report';
 import { useRowReorder } from './reorder';
+import { useOwnerGroupReorder } from './owner-reorder';
 import { UsageView } from './usage-view';
 import { createUsageCache, useLedger, usageScope } from './usage-cache';
 import { PriceView } from './price-view';
@@ -59,6 +60,7 @@ import './account-editor.css';
 import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
 import { QuickPreferences, fingerprintBlock, readQuickDefaults } from './quick-fingerprint';
 import './account-actions.css';
+import './owner-groups.css';
 import './settings.css';
 import { ArchivePrompt, ArchivedAccounts } from './archived-accounts';
 
@@ -179,22 +181,43 @@ function App() {
   const filterPage = page === 'review' ? 'review' : 'accounts';
   const detailed = accountPreset ? defaultDetailedFilters : savedFilters[filterPage];
   const [descending, setDescending] = useState(false);
-  const [groupMode, setGroupMode] = useState<'plan' | 'number'>(() => {
+  const [groupMode, setGroupMode] = useState<'owner' | 'plan' | 'number'>(() => {
     try {
-      return localStorage.getItem('accountdesk.accountGrouping') === 'number' ? 'number' : 'plan';
+      // Official builds overwrite the shared grouping key when they cannot display owner groups.
+      const saved = localStorage.getItem('accountdesk.ownerAwareGrouping.v1');
+      if (saved === 'owner' || saved === 'plan' || saved === 'number') return saved;
+      const previous = localStorage.getItem('accountdesk.accountGrouping');
+      return previous === 'number' || previous === 'plan' ? previous : 'owner';
     } catch {
-      return 'plan';
+      return 'owner';
     }
   });
   const [collapsedPlans, setCollapsedPlans] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedPlans.v1')));
+  const [collapsedOwners, setCollapsedOwners] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedOwners.v1')));
+  const [ownerOrder, setOwnerOrder] = useState<string[]>(() => readStoredStringArray('accountdesk.ownerOrder.v1'));
   const localOwnerColors = useMemo(() => readOwnerColors(), []);
   useEffect(() => {
     try {
+      localStorage.setItem('accountdesk.ownerAwareGrouping.v1', groupMode);
       localStorage.setItem('accountdesk.accountGrouping', groupMode);
     } catch {
       // Persisting the preferred grouping is optional.
     }
   }, [groupMode]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.ownerOrder.v1', JSON.stringify(ownerOrder));
+    } catch {
+      // Persisting the owner group order is optional.
+    }
+  }, [ownerOrder]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('accountdesk.collapsedOwners.v1', JSON.stringify([...collapsedOwners]));
+    } catch {
+      // Persisting collapsed groups is optional.
+    }
+  }, [collapsedOwners]);
   useEffect(() => {
     try {
       localStorage.setItem('accountdesk.accountCardView', String(cardView));
@@ -556,6 +579,15 @@ function App() {
     const numberColor = (row: Account) => ownerColor(originOf(row));
     return {deviceLabels, originOf, labelOf, numberColor, ownerColor};
   }, [current?.devices, accounts, localOwnerColors]);
+  const allOwnerKeys = useMemo(() => {
+    const seen = new Set(accounts.map(originOf));
+    const order = new Set(ownerOrder.filter(id => seen.has(id)));
+    for (const id of deviceLabels.keys()) {
+      if (id !== 'personal' && seen.has(id)) order.add(id);
+    }
+    if (seen.has('personal')) order.add('personal');
+    return [...order];
+  }, [accounts, originOf, ownerOrder, deviceLabels]);
   const migratedOwnerColor = useRef('');
   useEffect(() => {
     const devices = current?.devices;
@@ -814,6 +846,34 @@ function App() {
   const displayRows = useMemo(() => page === 'review' && lane !== 'all'
     ? matchingRows.filter(row => reviewLane(row) === lane)
     : matchingRows, [page, lane, matchingRows]);
+  const ownerGroups = useMemo(() => {
+    if (page !== 'accounts' || groupMode !== 'owner') return [];
+    const buckets = new Map<string, Account[]>();
+    for (const row of displayRows) {
+      const id = originOf(row);
+      if (!buckets.has(id)) buckets.set(id, []);
+      buckets.get(id)!.push(row);
+    }
+    return allOwnerKeys.filter(key => buckets.has(key)).map(key => {
+      const ownerRows = buckets.get(key)!;
+      const color = ownerColor(key);
+      const planGroups = planOrder.map(planKey => ({
+        key: `${key}::${planKey}`,
+        ownerId: key,
+        plan: planKey,
+        label: plans[planKey],
+        pillClass: `plan-${planKey}`,
+        rows: ownerRows.filter(row => planGroup(row) === planKey),
+      })).filter(group => group.rows.length);
+      return {
+        key,
+        label: key === 'personal' ? '本地' : key === IDLE_OWNER ? '空闲' : (deviceLabels.get(key) ?? '—'),
+        color,
+        rows: ownerRows,
+        plans: planGroups,
+      };
+    });
+  }, [page, groupMode, displayRows, originOf, allOwnerKeys, ownerColor, deviceLabels]);
   const grouped = page === 'accounts' && groupMode === 'plan';
   const planGroups = useMemo(() => {
     if (!grouped) return [];
@@ -826,8 +886,12 @@ function App() {
   const visibleGroups = useMemo(() => grouped
     ? planGroups.filter(group => !collapsedPlans.has(group.key))
     : [{rows:displayRows}], [grouped, planGroups, collapsedPlans, displayRows]);
-  const visibleRows = useMemo(() => grouped ? visibleGroups.flatMap(group => group.rows) : displayRows,
-    [grouped, visibleGroups, displayRows]);
+  const showOwner = (key: string) => cardView || !collapsedOwners.has(key);
+  const showPlan = (group: {key: string}) => cardView || !collapsedPlans.has(group.key);
+  const visiblePlanGroups = useMemo(() => page === 'accounts' && groupMode === 'owner'
+    ? ownerGroups.flatMap(owner => showOwner(owner.key) ? owner.plans.filter(showPlan) : [])
+    : visibleGroups, [page, groupMode, ownerGroups, cardView, collapsedOwners, collapsedPlans, visibleGroups]);
+  const visibleRows = useMemo(() => visiblePlanGroups.flatMap(group => group.rows), [visiblePlanGroups]);
   const visibleRowIdSet = useMemo(() => new Set(visibleRows.map(row => row.id)), [visibleRows]);
   useEffect(() => {
     setSelected(previous => {
@@ -871,6 +935,15 @@ function App() {
     });
   }
 
+  function toggleOwner(ownerId: string, rows: Account[], expanded: boolean) {
+    setCollapsedOwners(previous => {
+      const next = new Set(previous);
+      if (expanded) next.add(ownerId); else next.delete(ownerId);
+      return next;
+    });
+    if (expanded) clearSelected(rows.map(row => row.id));
+  }
+
   function togglePlanGroup(key: string, rows: Account[], expanded: boolean) {
     setCollapsedPlans(previous => {
       const next = new Set(previous);
@@ -880,12 +953,23 @@ function App() {
     if (expanded) clearSelected(rows.map(row => row.id));
   }
 
+  function reorderOwner(from: string, target: { id: string; after: boolean }) {
+    if (from === target.id) return;
+    setOwnerOrder(() => {
+      const order = allOwnerKeys.filter(id => id !== from);
+      const index = order.indexOf(target.id);
+      if (index < 0) return allOwnerKeys;
+      order.splice(index + (target.after ? 1 : 0), 0, from);
+      return order;
+    });
+  }
+
   const hasDetailedFilters = Object.values(detailed).some(values => values !== null);
   const hasFilters = !!(query.trim() || plan || availability || hasDetailedFilters || (page === 'review' && lane !== 'all') || (page === 'accounts' && origin!=='all'));
   const canReorder = page === 'accounts' && !busy;
   function reorder(id: string, target: {id: string; after: boolean}) {
     if (!canReorder || id === target.id) return;
-    const group = visibleGroups.find(g => g.rows.some(row => row.id === id));
+    const group = visiblePlanGroups.find(g => g.rows.some(row => row.id === id));
     if (!group || !group.rows.some(row => row.id === target.id)) return;
     const ids = group.rows.map(row => row.id);
     const slots = new Set(ids);
@@ -903,6 +987,10 @@ function App() {
     void run('reorder', () => invoke<Snapshot>('reorder_accounts', {ids:order}), applySnapshot);
   }
   const {hold, drag, preview: dragPreview, blocksClick} = useRowReorder(canReorder, reorder);
+  const {holdOwner, ownerDrag} = useOwnerGroupReorder(
+    page === 'accounts' && groupMode === 'owner' && ownerGroups.length > 1,
+    reorderOwner,
+  );
   function setOrder(manual: boolean) {
     setDescending(false);
     if (manual === current?.manualOrder) return;
@@ -1467,10 +1555,13 @@ function App() {
                 onOpen={() => setAccountPreset(false)} onChange={changeDetailedFilters}/>
               {page === 'accounts' && <label className="filter-select group-control"><span className="sr-only">分组方式</span>
                 <select aria-label="分组方式" value={groupMode} onChange={event => {
-                  setGroupMode(event.target.value === 'number' ? 'number' : 'plan');
+                  const next = event.target.value === 'owner' || event.target.value === 'plan' ? event.target.value : 'number';
+                  setGroupMode(next);
+                  setCollapsedOwners(new Set());
                   setCollapsedPlans(new Set());
                   setSelected(new Set());
                 }}>
+                  <option value="owner">归属 → 套餐</option>
                   <option value="plan">按套餐分组</option>
                   <option value="number">按编号排序</option>
                 </select><ChevronDown size={13}/></label>}
@@ -1493,6 +1584,57 @@ function App() {
               <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th><th className="fingerprint-column">模型指纹</th><th className="subscription-column">订阅</th>
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
+            {page === 'accounts' && groupMode === 'owner' && ownerGroups.map(owner => {
+              const ownerExpanded = showOwner(owner.key);
+              const ownerLabel = <>
+                <span className="owner-color-dot" style={{background: owner.color}} aria-hidden="true"/>
+                <strong>{owner.label}</strong>
+                <small>{owner.rows.length} 个账号</small>
+              </>;
+              const ownerDragging = ownerDrag?.from === owner.key;
+              const ownerDrop = ownerDrag?.target?.id === owner.key
+                ? ownerDrag.target.after ? ' owner-drop-after' : ' owner-drop-before'
+                : '';
+              return <tbody key={owner.key} aria-label={owner.label}
+                data-owner-group={owner.key}
+                className={'account-owner-body' + (drag ? ' dragging-rows' : '') + (ownerDragging ? ' owner-dragging' : '') + ownerDrop}
+                data-owner-color=""
+                style={{'--owner-color': owner.color} as CSSProperties}>
+                <tr className="account-owner-heading">
+                  <th scope="rowgroup" colSpan={10}>
+                    <div className="account-owner-bar">
+                      <button type="button" className="owner-drag-grip"
+                        aria-label={`拖动调整 ${owner.label} 分组顺序`} title="拖动调整分组上下位置"
+                        onPointerDown={event => holdOwner(event, owner.key)}>
+                        <GripVertical size={15}/>
+                      </button>
+                      {cardView ? ownerLabel :
+                      <button type="button" className="account-owner-toggle" aria-expanded={ownerExpanded}
+                        onClick={() => toggleOwner(owner.key, owner.rows, ownerExpanded)}>
+                        {ownerLabel}
+                        <span className="account-plan-action">{ownerExpanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
+                      </button>}
+                    </div>
+                  </th>
+                </tr>
+                {ownerExpanded && owner.plans.map(group => {
+                  const expanded = showPlan(group);
+                  return <Fragment key={group.key}>
+                    {!cardView && <tr className="account-plan-heading account-subplan-heading">
+                      <th scope="rowgroup" colSpan={10}>
+                        <button type="button" className="account-plan-toggle" aria-expanded={expanded}
+                          onClick={() => togglePlanGroup(group.key, group.rows, expanded)}>
+                          <span className={`pill ${group.pillClass}`}>{group.label}</span>
+                          <span className="account-plan-count">{group.rows.length} 个账号</span>
+                          <span className="account-plan-action">{expanded ? '收起' : '展开'} <ChevronDown size={15}/></span>
+                        </button>
+                      </th>
+                    </tr>}
+                    {expanded && group.rows.map((row, index) => renderAccountRow(row, group.rows, index))}
+                  </Fragment>;
+                })}
+              </tbody>;
+            })}
             {page === 'accounts' && groupMode === 'plan' && planGroups.map(group => {
               const expanded = !collapsedPlans.has(group.key);
               return <tbody key={group.key} aria-label={group.label}
