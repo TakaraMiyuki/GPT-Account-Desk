@@ -266,7 +266,8 @@ function deadline(value:string) {
 export function FreezeDialog({targets,close,confirm,busy}:{
   targets:Account[];close:()=>void;confirm:(time:number|null)=>void;busy:boolean;
 }){
-  const [value,change]=useState(()=>freezeValue(targets.length===1?targets[0]:null));
+  const expiredPrior = targets.length===1 && !!targets[0].freezeUntil && targets[0].freezeUntil <= seconds();
+  const [value,change]=useState(()=>expiredPrior ? localDateTime(seconds()+86400) : freezeValue(targets.length===1?targets[0]:null));
   const [error,setError]=useState('');
   const editing=targets.length===1 && targets[0].availability==='frozen';
   return <Modal title={editing?'调整冻结时间':'冻结账号'} close={close} variant="freeze-dialog">
@@ -277,6 +278,7 @@ export function FreezeDialog({targets,close,confirm,busy}:{
       <div className="modal-body">
         <strong>{targets.length===1?targets[0].number+' · '+targets[0].email:'已选择 '+targets.length+' 个账号'}</strong>
         <FreezeTime value={value} onChange={next=>{change(next);setError('')}}/>
+        {expiredPrior && <small>原冻结提醒时间已过，已默认顺延 24 小时。</small>}
         <p>冻结将暂停额度检查和自动换号，断开独立 CLI，并解除本机桌面授权。请先保存任务，确认后将尝试退出所选账号的默认窗口和独立实例。解冻后需重新授权。</p>
         {error&&<p role="alert">{error}</p>}
       </div>
@@ -353,7 +355,7 @@ function CredentialField({kind, value, disabled, placeholder, onChange}: {
     <span className="field-with-icon">
       <input id={id} type={visible && !disabled ? 'text' : 'password'} value={value} disabled={disabled}
         autoComplete={kind === 'password' ? 'new-password' : 'off'} autoCapitalize="off" spellCheck={false}
-        maxLength={kind === 'password' ? 4096 : 256} placeholder={placeholder} onChange={e => onChange(e.target.value)}/>
+        maxLength={kind === 'password' ? 4096 : 512} placeholder={placeholder} onChange={e => onChange(e.target.value)}/>
       <button type="button" title={toggle} aria-label={toggle} aria-controls={id} aria-pressed={visible}
         disabled={disabled} onMouseDown={e => e.preventDefault()} onClick={() => setVisible(show => !show)}>
         {visible ? <EyeOff size={17}/> : <Eye size={17}/>}
@@ -406,7 +408,12 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
   const [removeTotp, setRemoveTotp] = useState(false);
   const [error, setError] = useState('');
   const needsCredentials = source.hasPassword || source.hasTotp;
+  const [readAttempt, setReadAttempt] = useState(0);
+  const [readFailed, setReadFailed] = useState(false);
   const loading = needsCredentials && !saved;
+  const canSaveOtherFields = readFailed && !removePassword && !removeTotp &&
+    password === undefined && totp === undefined && source.editVersion === account?.editVersion;
+  const saveBlocked = teamDraft || (loading && !canSaveOtherFields);
 
   useEffect(() => {
     if (!needsCredentials) return;
@@ -414,13 +421,13 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
     const {id, editVersion, vaultGeneration} = source;
     invoke<{password: string; totp: string}>('read_editor_credentials', {id, editVersion, vaultGeneration})
       .then(value => { if (active) setSaved(value); })
-      .catch(() => { if (active) setError('无法读取当前账号的凭据，请关闭编辑器后重新打开。'); });
+      .catch(() => { if (active) setReadFailed(true); });
     return () => { active = false; };
-  }, [source, needsCredentials]);
+  }, [source, needsCredentials, readAttempt]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (loading||teamDraft) return;
+    if (saveBlocked) return;
     if(source.team!==!!team||source.personal!==team?.personalNumber||source.id!==(account?.id??null)){
       setError('账号归属或个人编号已变化，请重新打开编辑页。');return;
     }
@@ -470,16 +477,21 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
           {subscriptionPurchaseDate && <label className="field"><span>订阅购买时间</span><input type="time" value={subscriptionPurchaseTime}
             onChange={e => setSubscriptionPurchaseTime(e.target.value)}/><small>选填，留空按当天 00:00 计算</small></label>}
         </div></div>
-        <div className="form-section"><h3>登录凭据</h3><div className="field-grid">
+        <div className="form-section"><h3>登录凭据</h3>
+          {readFailed && <div role="alert" className="form-error">
+            {canSaveOtherFields ? '凭据读取失败。保存其他资料时会保留原密码和密钥。' : '账号已变化，请关闭后重新打开编辑页。'}
+            <Button type="button" disabled={busy} onClick={() => { setReadFailed(false); setReadAttempt(v => v+1); }}>重新读取凭据</Button>
+          </div>}
+          <div className="field-grid">
           <CredentialField kind="password" onChange={setPassword}
             value={removePassword ? '' : password ?? saved?.password ?? ''} disabled={loading || removePassword}
             placeholder={removePassword ? '保存后清除密码' : source.hasPassword ? '留空保留已保存密码' : '选填'}/>
           <SelectField label="2FA 方式" value={factor} options={factorLabels} onChange={setFactor}/>
           <CredentialField kind="totp" onChange={setTotp}
             value={removeTotp ? '' : totp ?? saved?.totp ?? ''} disabled={loading || removeTotp}
-            placeholder={removeTotp ? '保存后清除密钥' : source.hasTotp ? '留空保留已保存密钥' : '选填 · Base32 密钥'}/>
-          {source.hasPassword && <label className="checkbox-text"><input type="checkbox" checked={removePassword} onChange={e => setRemovePassword(e.target.checked)}/> 清除已保存密码</label>}
-          {source.hasTotp && <label className="checkbox-text"><input type="checkbox" checked={removeTotp} onChange={e => setRemoveTotp(e.target.checked)}/> 清除已保存密钥</label>}
+            placeholder={removeTotp ? '保存后清除密钥' : source.hasTotp ? '留空保留已保存密钥' : '选填 · Base32 密钥或 TOTP 链接'}/>
+          {source.hasPassword && <label className="checkbox-text"><input type="checkbox" disabled={loading} checked={removePassword} onChange={e => setRemovePassword(e.target.checked)}/> 清除已保存密码</label>}
+          {source.hasTotp && <label className="checkbox-text"><input type="checkbox" disabled={loading} checked={removeTotp} onChange={e => setRemoveTotp(e.target.checked)}/> 清除已保存密钥</label>}
         </div></div>
         <div className="form-section"><h3>账号备注</h3><div className="field-grid">
           <label className="field span-two"><textarea aria-label="备注" rows={5} maxLength={2000} value={notes} onChange={e => setNotes(e.target.value)} placeholder="补充账号情况、处理经过或后续安排"/></label>
@@ -495,7 +507,7 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
         </aside>}
       </div>
       <div className="modal-footer">{teamDraft&&<small>请先确认或撤销团队修改</small>}{error&&!teamDraft&&<p className="form-error" role="alert">{error}</p>}<Button onClick={onClose}>取消</Button>
-        <Button type="submit" kind="primary" disabled={busy || loading || teamDraft}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
+        <Button type="submit" kind="primary" disabled={busy || saveBlocked}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
     </form>
   </Modal>;
 }
@@ -793,13 +805,15 @@ function StartupSetting({busy}: {busy: boolean}) {
   const [enabled, setEnabled] = useState<boolean | null>();
   const [changing, setChanging] = useState(false);
   const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     let active = true;
+    setError('');
     void invoke<boolean | null>('get_autostart').then(value => {
       if (active) setEnabled(value);
     }).catch(reason => { if (active) setError(String(reason)); });
     return () => { active = false; };
-  }, []);
+  }, [retry]);
   async function change(next: boolean) {
     setChanging(true);
     setError('');
@@ -811,7 +825,7 @@ function StartupSetting({busy}: {busy: boolean}) {
     <small>{enabled === null ? '默认账号库支持此选项。' : '在当前 Windows 用户登录时打开账号簿。'}</small></label>
     <input id="start-with-windows" type="checkbox" role="switch" checked={enabled === true}
       disabled={enabled == null || busy || changing} onChange={event => void change(event.target.checked)}/>
-    {error && <p className="form-error" role="alert">{error}</p>}
+    {error && <p className="form-error" role="alert">{error}{enabled === undefined && <Button kind="ghost" onClick={() => setRetry(n => n + 1)}>重试</Button>}</p>}
   </div>;
 }
 
@@ -821,13 +835,15 @@ function WindowSetting({busy}: {busy: boolean}) {
   const [action, setAction] = useState<CloseAction>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     let mounted = true;
+    setError('');
     void invoke<CloseAction>('get_close_action').then(value => {
       if (mounted) setAction(value);
     }).catch(reason => { if (mounted) setError(String(reason)); });
     return () => { mounted = false; };
-  }, []);
+  }, [retry]);
 
   async function change(next: CloseAction) {
     setSaving(true);
@@ -848,7 +864,7 @@ function WindowSetting({busy}: {busy: boolean}) {
         <option value="exit">直接退出</option>
         <option value="tray">最小化到系统托盘</option>
       </select><ChevronDown size={14}/></span></label>
-    {error && <p className="form-error" role="alert">{error}</p>}
+    {error && <p className="form-error" role="alert">{error}{!action && <Button kind="ghost" onClick={() => setRetry(n => n + 1)}>重试</Button>}</p>}
   </>;
 }
 

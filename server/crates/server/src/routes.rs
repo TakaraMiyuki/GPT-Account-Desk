@@ -369,7 +369,7 @@ async fn post_observations(
         return Err(ApiError::forbidden());
     }
     if batch.observations.is_empty() {
-        return Err(ApiError::bad_request("observations 不能为空。"));
+        return Ok(Json(serde_json::json!({"accepted":0})));
     }
     if batch.observations.len() > MAX_OBSERVATIONS {
         return Err(ApiError::bad_request("单次观测数量过多。"));

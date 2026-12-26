@@ -27,6 +27,12 @@ export function WindowFrame({unlocked, children, action, leading}: {unlocked: bo
     }).catch(() => setError('窗口操作未完成，请重试。'));
   }
 
+  useEffect(() => {
+    if (!error) return;
+    const timer = window.setTimeout(() => setError(''), 5000);
+    return () => window.clearTimeout(timer);
+  }, [error]);
+
   return <>
     <header className="window-frame" aria-label="账号簿窗口">
       {leading && <div className="window-controls cluster-toggle">{leading}</div>}
@@ -45,6 +51,6 @@ export function WindowFrame({unlocked, children, action, leading}: {unlocked: bo
         <button type="button" className="window-close" aria-label="关闭账号簿" title="关闭" onClick={() => control('close')}><X size={16}/></button>
       </div>
     </header>
-    {error && <p className="toast toast-error" role="alert">{error}</p>}
+    {error && <p className="toast toast-error" role="alert" onClick={() => setError('')} title="点击关闭">{error}</p>}
   </>;
 }

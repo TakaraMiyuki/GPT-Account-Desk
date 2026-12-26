@@ -1,3 +1,4 @@
+import {cleanTokenInput,normalizeServerInput,sanitizeDeviceName} from './server-input';
 import {reasonFor,retryLabel,type RecordStatus,type RetryReply} from './operation-status';
 import {invoke} from '@tauri-apps/api/core';
 import {useEffect,useEffectEvent,useMemo,useRef,useState} from 'react';
@@ -26,6 +27,9 @@ const completed:Partial<Record<Change['op'],string>>={
 export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,notify:(message:string)=>void,recordStatus:RecordStatus){
   const generation=book?.vaultGeneration,enabled=book?.devices?.enabled;
   const [error,setError]=useState('');
+  const [syncError,setSyncError]=useState('');
+  const [heartbeatError,setHeartbeatError]=useState('');
+  const [background,setBackground]=useState(false);
   const [busy,setBusy]=useState(false);
   const [waiting,setWaiting]=useState('');
   const awaitingSync=useRef(false);
@@ -33,7 +37,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const dismissed=useRef<string|undefined>(undefined);
   const space=book?.devices;
   const schedule=useMemo(()=>new DeviceSyncSchedule(),[generation,enabled,space?.device,space?.server]);
-  const active=useRef(false);
+  const active=useRef<Change|null>(null);
   const epoch=useRef(generation);
   epoch.current=generation;
   function offerAnnouncement(current?:DeviceState|null){
@@ -43,15 +47,18 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
     setAnnouncementId(id);
   }
   async function run(action:Change,onError?:(message:string)=>void){
-    if(active.current||generation===undefined)return;
+    const replacing=action.op==='changeServer'&&active.current?.op==='sync'&&active.current.background;
+    if((active.current&&!replacing)||generation===undefined)return;
+    if(replacing)schedule.finish(Date.now(),true);
     if(action.op!=='sync')setError('');
-    active.current=true;
+    active.current=action;
+    setBackground(action.op==='sync'&&!!action.background);
     setBusy(true);
     const syncing=action.op==='sync';
     if(syncing)schedule.start();
     try{
       const reply=await invoke<Reply|RetryReply>('device_action',{generation,action,scheduledRetry:syncing});
-      if(epoch.current!==generation)return;
+      if(epoch.current!==generation||active.current!==action)return;
       if(reply && 'retry' in reply){
         schedule.finish(Date.now(),true);
         awaitingSync.current=true;
@@ -67,9 +74,12 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
         awaitingSync.current=false;
         setWaiting('');
       }
-      setError('');
+      if(syncing||action.op==='changeServer') {
+        setSyncError('');setHeartbeatError('');
+        if(action.op==='changeServer'){setWaiting('');awaitingSync.current=false;}
+      } else setError('');
       await refresh();
-      if(epoch.current!==generation)return;
+      if(epoch.current!==generation||active.current!==action)return;
       offerAnnouncement(reply);
       const previous=book?.devices;
       const linked=action.op==='resolve' && previous?.accounts[action.decision.account]?.candidate &&
@@ -78,7 +88,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       if(message&&action.op!=='color')notify(message);
       return reply;
     }catch(e){
-      if(epoch.current===generation){
+      if(epoch.current===generation&&active.current===action){
         if(syncing){
           schedule.finish(Date.now(),true);
           setWaiting('');
@@ -86,14 +96,17 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
         }
         const code=reasonFor(String(e));
         recordStatus(syncing?'设备同步':'团队操作','待核对',code);
-        const uncertain=!syncing&&action.op!=='changeServer'&&(code==='network'||code==='receipt');
+        const uncertain=!syncing&&action.op!=='changeServer'&&
+          (code==='receipt'||(code==='network'&&!/连接建立失败|无法连接/.test(String(e))));
         const message=uncertain?'操作结果待确认，请先同步核对，避免重复提交。'+String(e):String(e);
         if(onError)onError(message);
-        else {setError(message);refresh();}
+        else {if(syncing)setSyncError(message);else setError(message);void refresh();}
       }
     }finally{
-      active.current=false;
-      setBusy(false);
+      if(active.current===action){
+        active.current=null;
+        setBusy(false);setBackground(false);
+      }
     }
   }
   // Observe only shared rows. Changing a private account never publishes it.
@@ -115,7 +128,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const deadline=useEffectEvent(()=>space?.end);
   const announce=useEffectEvent(()=>offerAnnouncement(space));
   useEffect(()=>{
-    setError('');setWaiting('');awaitingSync.current=false;setAnnouncementId(undefined);
+    setError('');setSyncError('');setHeartbeatError('');setWaiting('');awaitingSync.current=false;setAnnouncementId(undefined);
     if(!enabled)return;
     let disposed=false,checking=false,checkedEnd=0,missed=false;
     let nextCheck=Date.now()+30_000;
@@ -132,6 +145,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
           missed=true;
           return;
         }
+        setHeartbeatError('');
         if(missed)recordStatus('后台联机检查','已恢复','recovered');
         missed=false;
         cursor=reply.cursor;
@@ -139,7 +153,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
         await refresh();
         if(!disposed)announce();
       }catch(e){
-        if(!disposed){recordStatus('后台联机检查','待核对',reasonFor(String(e)));setError(String(e));void refresh();}
+        if(!disposed){recordStatus('后台联机检查','待核对',reasonFor(String(e)));setHeartbeatError(String(e));void refresh();}
       }finally{checking=false;}
     }
     const online=()=>{schedule.reconnect(Date.now());nextCheck=Date.now()+30_000;};
@@ -165,7 +179,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
     }
     setAnnouncementId(undefined);
   }
-  return {busy,error,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id),closeAnnouncement,
+  return {busy,background,error:error||syncError||heartbeatError,syncError:syncError||heartbeatError,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id),closeAnnouncement,
     announcement:announcement?.id===announcementId ? announcement : null};
 }
 
@@ -217,7 +231,7 @@ const localDate=(seconds:number)=>{
 };
 function Duration({value,onChange}:{value:string;onChange:(v:string)=>void}){
   return <label>合同到期时间<input type="datetime-local" aria-label="合同到期时间" value={value} required
-    min={localDate(Date.now()/1000+60)} onChange={e=>onChange(e.target.value)}/></label>
+    onChange={e=>onChange(e.target.value)}/></label>
 }
 type DeskActions={publishLocal?:boolean};
 type Ticket={code:string;expires:number};
@@ -225,34 +239,45 @@ function Access({d,sync,close,issue,replace,advanced,rolesV2,distribution,extern
   const [role,setRole]=useState(d?grade(d):7);
   const temporary=role===6||role===2;
   const unavailable=role===2&&!externalDevices||role===6&&distribution&&!externalDevices;
-  const [end,setEnd]=useState(()=>localDate(d?.end||Date.now()/1000+86400));
+  const expiredPrior=!!(d?.end&&d.end<=Date.now()/1000+300);
+  const [end,setEnd]=useState(()=>localDate(d?.end&&d.end>Date.now()/1000+300?d.end:Date.now()/1000+86400));
+  const [endError,setEndError]=useState('');
   const [remove,ask]=useState(false);
-  const changed=!d||grade(d)!==role||temporary&&end!==localDate(d.end!);
+  const parsedEnd=temporary?Date.parse(end):0;
+  const endInvalid=temporary&&(!Number.isFinite(parsedEnd)||parsedEnd<=Date.now());
+  const changed=!d||grade(d)!==role||temporary&&(expiredPrior||!d.end||end!==localDate(d.end));
   if(remove&&d)return <div className="wb-form"><p>「{d.name}」下次连接时将返回个人空间，仅保留其本机账号。重新加入需要新的配对码。</p>
     <div className="wb-actions"><Button onClick={()=>ask(false)}>取消</Button>
       <Button disabled={sync.busy} kind="danger" onClick={async()=>{if(await sync.run({op:'remove',id:d.id}))close()}}>确认移除</Button></div></div>;
-  return <form className="wb-form" onSubmit={async e=>{
+  return <form className="wb-form" noValidate onSubmit={async e=>{
     e.preventDefault();
     if(!changed||sync.busy||unavailable)return;
-    const deadline=temporary?Math.floor(Date.parse(end)/1000):null;
+    if(temporary&&(!Number.isFinite(parsedEnd)||parsedEnd<=Date.now())){
+      setEndError('请选择晚于当前时间的合同到期时间。');
+      return;
+    }
+    setEndError('');
+    const deadline=temporary?Math.floor(parsedEnd/1000):null;
     const permission={end:deadline,...(role===2?{external:true}:{}),...(role===8?{primary:true}:{})};
     const r=await sync.run(d?{op:'access',id:d.id,...permission}:{op:'pair',...permission});
     if(r?.code&&r.expires)issue?.({code:r.code,expires:r.expires});
     else if(r)close();
   }}>
-    <div className="wb-options">{(advanced?[8,7,6,2]:[7,6]).map(t=><button key={t} type="button" aria-pressed={role===t} onClick={()=>setRole(t)}>
+    <div className="wb-options">{(advanced?[8,7,6,2]:[7,6]).map(t=><button key={t} type="button" aria-pressed={role===t} onClick={()=>{setRole(t);setEndError('');}}>
       {t<=6?<Clock3/>:<ShieldCheck/>}<b>{t===2?'K2 外部设备':t===6?'K6 临时设备':t===8?'K8 主设备':'K7 辅助设备'}</b>
       <small>{t===8?'管理账号与设备':t===2?(externalDevices?'仅使用分发账号':'需升级同步服务'):t===6?'同步全部，管理名下账号':(rolesV2?'管理全部账号':'管理名下账号')}</small>
     </button>)}</div>
     {role===8&&<p>{rolesV2?'其他 K8 可调整这台设备的权限。':'当前服务不支持调整其他 K8 的权限。'}团队至少保留一台主设备。</p>}
     {d?.primary&&role!==8&&<p>降级后，这台设备将无法配对新设备或调整设备等级，未使用的配对码立即失效。</p>}
     {d?.suspended&&<p>请先恢复团队库访问，再调整权限或续约。</p>}
-    {temporary&&<><Duration value={end} onChange={setEnd}/>
-      <div className="wb-actions">{[1,7,30].map(days=><Button key={days} onClick={()=>setEnd(localDate(Math.max(Date.now()/1000,d?.end||0)+days*86400))}>
+    {temporary&&<><Duration value={end} onChange={v=>{setEnd(v);setEndError('');}}/>
+      {expiredPrior&&<small>原合同已过期或即将到期，已默认顺延 1 天。</small>}
+      {endError&&<p className="device-alert" role="alert">{endError}</p>}
+      <div className="wb-actions">{[1,7,30].map(days=><Button key={days} onClick={()=>{setEnd(localDate(Math.max(Date.now()/1000,d?.end||0)+days*86400));setEndError('');}}>
         {d?.end?'续期 ':''}{days} 天</Button>)}</div></>}
     <p>{!d&&'仅配对本人设备。'}{unavailable?'请先升级同步服务，再设置此档位。':role===2?'仅接收 K7 或 K8 分发的账号，不能上传或认领。':role===6?'可同步全部团队账号、上传本机账号和申请认领。'+(rolesV2?'仅可管理名下账号。':''):'可查看和使用全部团队账号、审批认领。'}{temporary&&'合同到期后仅保留本机账号。'}{d?.external&&role!==2&&'保存后，此设备将获得全部团队账号。'}{replace&&'生成新码后，原配对码立即失效。'}</p>
     <div className="wb-actions">{d&&!d.primary&&<Button kind="ghost" className="wb-remove" onClick={()=>ask(true)}>移除设备</Button>}
-      <Button onClick={close}>取消</Button><Button type="submit" kind="primary" disabled={d?.suspended||!changed||sync.busy||unavailable}>{d?'保存权限':'生成配对码'}</Button></div>
+      <Button onClick={close}>取消</Button><Button type="submit" kind="primary" disabled={d?.suspended||!changed||sync.busy||unavailable||endInvalid}>{d?'保存权限':'生成配对码'}</Button></div>
   </form>
 }
 
@@ -527,12 +552,15 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const freeNumber=useMemo(()=>{
     if(pane!=='sync')return '';
     const used=new Set(book.accounts.map(a=>a.number.trim().toLowerCase()));
-    for(let n=1;n<10000;n++){
+    for(const entry of Object.values(space.accounts)){
+      if(entry.personalNumber)used.add(entry.personalNumber.trim().toLowerCase());
+    }
+    for(let n=1;n<=used.size+1;n++){
       const candidate=`GPT-${String(n).padStart(3,'0')}`;
       if(!used.has(candidate.toLowerCase()))return candidate;
     }
-    return 'GPT-999';
-  },[pane,book]);
+    return '';
+  },[pane,book,space.accounts]);
   function sameTeamData(a:Account,b:Account,entry:DeviceState['accounts'][string]){
     if(entry.candidate===a.id&&(entry.passwordDiff||entry.totpDiff))return false;
     return a.plan===b.plan&&a.notes===b.notes&&a.hasPassword===b.hasPassword&&a.hasTotp===b.hasTotp&&a.tags.join('\u0000')===b.tags.join('\u0000');
@@ -587,11 +615,11 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const online=(d:Machine)=>{
     if(d.suspended)return false;
     const age=Date.now()/1000-d.seen;
-    return !!d.seen&&age>=-30&&age<90&&!sync.error&&!sync.waiting;
+    return !!d.seen&&age>=-30&&age<90&&!sync.syncError&&!sync.waiting;
   };
   function deviceIcon(d:Machine) {
     const recent=online(d);
-    const label=d.suspended?'访问已冻结':sync.error?'同步异常，在线状态未知':sync.waiting?'等待同步，在线状态未知':recent?'近期在线':d.seen?'离线 · 最近联系 '+shortDate(d.seen):'尚未联系';
+    const label=d.suspended?'访问已冻结':sync.syncError?'同步异常，在线状态未知':sync.waiting?'等待同步，在线状态未知':recent?'近期在线':d.seen?'离线 · 最近联系 '+shortDate(d.seen):'尚未联系';
     return <span className="wb-symbol" data-online={recent}>
       {d.primary?<Monitor size={18}/>:<Laptop size={18}/>}
       <span className="wb-connection" role="img" aria-label={label} title={label}/>
@@ -838,7 +866,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
   const invalidName=!nameBytes || nameBytes>12 || /[\x00-\x1f\x7f-\x9f]/.test(name.trim());
   const nameField=<label>设备名称
     <input aria-label="设备名称" aria-describedby="device-name-hint" required placeholder="例如，书房电脑"
-      aria-invalid={!!name && invalidName} value={name} onChange={e=>setName(e.target.value)}/>
+      aria-invalid={!!name && invalidName} value={name} onChange={e=>setName(sanitizeDeviceName(e.target.value))}/>
     <small id="device-name-hint" className="wb-name-hint" data-error={!!name && invalidName} aria-live="polite">
       {nameBytes} / 12 字节 · {nameBytes>12?'名称过长，请缩短':name&&invalidName?'请输入有效名称':'最多 4 个常用汉字'}
     </small>
@@ -932,7 +960,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
   return <div className="k-desk device-workspace">
     <header className="page-header k-heading"><h1>{settings?'同步管理':'成员工牌'}</h1>
       {settings&&ready&&local&&<div className="wb-identity">
-        <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!error&&!sync.waiting&&!!space.last} title={formatDate(space.last,true)}>{space.suspended?'访问已暂停':error?'同步异常':busy?'同步中…':sync.waiting?'等待自动同步':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
+        <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!sync.syncError&&!sync.waiting&&!!space.last} title={formatDate(space.last,true)}>{space.suspended?'访问已暂停':sync.syncError?'同步异常':busy?'同步中…':sync.waiting?'等待自动同步':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
         {!space.suspended && <Button className="announcement-link" disabled={!space.announcement}
           title={space.announcement?'查看最新团队公告':space.announcements?'暂无团队公告':'当前服务端暂不支持公告'}
           onClick={sync.showAnnouncement}><Megaphone size={16}/>查看公告</Button>}
@@ -950,23 +978,23 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
         {modal!=='server'&&error&&<div className="device-alert" role="alert">{error}</div>}
         {modal==='server'&&<form className="wb-form" autoComplete="off" onSubmit={async e=>{
           e.preventDefault();
-          if(busy||checkingAddress||!newServer.trim())return;
+          if((busy&&!sync.background)||checkingAddress||!newServer.trim())return;
           setAddressError('');
           setCheckingAddress(true);
           try {
-            if(await run({op:'changeServer',server:newServer.trim()},setAddressError))setModal(undefined);
+            if(await run({op:'changeServer',server:normalizeServerInput(newServer)},setAddressError))setModal(undefined);
           } finally {
             setCheckingAddress(false);
           }
         }}>
           <div className="k-line"><span>当前地址</span><b>{space.server}</b></div>
-          <label>新同步地址<input type="url" required autoFocus placeholder="https://sync.example.com"
+          <label>新同步地址<input type="text" inputMode="url" required autoFocus placeholder="https://sync.example.com"
             disabled={checkingAddress} value={newServer} onChange={e=>{setNewServer(e.target.value);setAddressError('');}}/></label>
           <p>仅输入维护者提供的可信 HTTPS 地址。客户端会用本机配对凭据验证原团队空间，通过后才保存地址。此操作只更改本机连接。</p>
           {addressError&&<div className="device-alert" role="alert">{addressError}</div>}
           <div className="wb-actions">
             <Button type="button" disabled={checkingAddress} onClick={close}>取消</Button>
-            <Button type="submit" kind="primary" disabled={busy||checkingAddress||!newServer.trim()}>{checkingAddress?'正在验证…':'验证并更换'}</Button>
+            <Button type="submit" kind="primary" disabled={(busy&&!sync.background)||checkingAddress||!newServer.trim()}>{checkingAddress?'正在验证…':'验证并更换'}</Button>
           </div>
         </form>}
         {modal==='distribute'&&target?.external&&local&&!local.end&&space.externalDevices&&<Distribution device={target} book={book} space={space} key={target.id} sync={sync} close={close}/>}
@@ -1011,16 +1039,19 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
       <form autoComplete="off" onSubmit={async e=>{
           e.preventDefault();
           if(!consent||busy||invalidName)return;
-          const reply=await run({op:join?'join':'create',server:server.trim(),name:name.trim(),code:code.trim()});
+          const normalizedServer=normalizeServerInput(server,{allowLoopbackHttp:true});
+          if(normalizedServer!==server)setServer(normalizedServer);
+          const cleanedCode=cleanTokenInput(code,{lowercase:!join,stripPadding:join});
+          const reply=await run({op:join?'join':'create',server:normalizedServer,name:name.trim(),code:cleanedCode});
           if(reply){setCode('');setConsent(false);setConnection(false);}
         }}>
           <div className="device-tabs">{['设为主设备','加入已有空间'].map((label,i)=><button key={i} type="button" aria-pressed={join===!!i} onClick={()=>{setJoin(!!i);setCode('');setConsent(false);}}>{label}</button>)}</div>
           <p>{join?'输入主设备显示的配对码，有效期为 5 分钟。':'首次创建需要服务端开通码。请在常用、可信的电脑上进行。'}</p>
-          <label>服务地址<input type="url" placeholder="https://sync.example.com" required value={server} onChange={e=>setServer(e.target.value)}/></label>
+          <label>服务地址<input type="text" inputMode="url" spellCheck={false} autoCapitalize="off" placeholder="https://sync.example.com" required value={server} onChange={e=>setServer(e.target.value)} onBlur={()=>setServer(v=>normalizeServerInput(v,{allowLoopbackHttp:true}))}/></label>
           {nameField}
           <label>{join?'一次性配对码':'服务端开通码'}<input type="password" autoComplete="new-password" required value={code} onChange={e=>setCode(e.target.value)}/></label>
           <label className="device-accept"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我确认这些设备都归本人使用，同意同步团队账号的加密资料和工牌用量汇总。</label>
-          <Button type="submit" kind="primary" disabled={busy||!code.trim()||invalidName||!server.trim()||!consent||!!space?.error}>{join?'连接设备':'创建团队空间'}<ArrowRight size={15}/></Button>
+          <Button type="submit" kind="primary" disabled={busy||!cleanTokenInput(code)||invalidName||!server.trim()||!consent||!!space?.error}>{join?'连接设备':'创建团队空间'}<ArrowRight size={15}/></Button>
         </form>
     </section><Scope/></div>:<>
       <div hidden={connection}>
@@ -1032,11 +1063,11 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           </Button>}/>}
       </div>
       {connection&&<div className="device-grid wb-connect"><section className="k-panel wb-form">
-          <h3><Cloud size={18}/>本机连接 <span className="k-indicator">{error?'同步异常':busy?'同步中':'已配对'}</span></h3>
+          <h3><Cloud size={18}/>本机连接 <span className="k-indicator">{sync.syncError?'同步异常':busy?'同步中':'已配对'}</span></h3>
           <div className="k-line"><span>本机</span><b>{local?.name} · K{local&&grade(local)}</b></div>
           <div className="k-line"><span>服务地址</span><b>{space.server}</b></div>
           <div className="wb-actions wb-server-actions">
-            <Button disabled={busy} onClick={()=>{setNewServer('');setAddressError('');ask(false);setModal('server');}}>
+            <Button disabled={busy&&!sync.background} onClick={()=>{setNewServer('');setAddressError('');ask(false);setModal('server');}}>
               <ArrowRightLeft size={15}/>更换同步服务地址
             </Button>
           </div>

@@ -19,6 +19,25 @@ pub struct BatchOptions {
     pub subscription_purchase_date: String,
 }
 
+fn number_bound(raw: &str) -> String {
+    let value = raw.trim();
+    let value = if value
+        .get(..4)
+        .is_some_and(|v| v.eq_ignore_ascii_case("gpt-"))
+    {
+        &value[4..]
+    } else {
+        value
+    };
+    value
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => (b'0' + (c as u32 - '０' as u32) as u8) as char,
+            _ => c,
+        })
+        .collect()
+}
+
 impl BatchOptions {
     fn number_range(&self) -> Result<Option<RangeInclusive<u64>>, String> {
         let start = self.start_number.trim();
@@ -38,8 +57,8 @@ impl BatchOptions {
                 .map(u64::from)
                 .ok_or("编号必须为 1 到 4294967295 之间的整数。")
         };
-        let start = parse(start)?;
-        let end = parse(end)?;
+        let start = parse(&number_bound(start))?;
+        let end = parse(&number_bound(end))?;
         if start > end {
             return Err("结束编号不能小于起始编号。".into());
         }
@@ -52,7 +71,14 @@ pub fn plan(
     existing: &[Account],
     options: &BatchOptions,
 ) -> Result<(Vec<Account>, Vec<Issue>), String> {
-    if input.len() > 512 * 1024 || input.lines().count() > 1000 {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    if input.len() > 512 * 1024
+        || input
+            .lines()
+            .filter(|l| !l.trim_start_matches('\u{feff}').trim().is_empty())
+            .nth(1000)
+            .is_some()
+    {
         return Err("一次最多导入 1000 行，且文本不能超过 512 KB。".into());
     }
     let mut emails: HashSet<_> = existing
@@ -61,17 +87,16 @@ pub fn plan(
         .collect();
     let mut accounts = Vec::new();
     let mut issues = Vec::new();
-    for (index, line) in input.lines().enumerate() {
+    for (index, raw_line) in input.lines().enumerate() {
+        let line = raw_line.trim_start_matches('\u{feff}');
         if line.trim().is_empty() {
             continue;
         }
         let create = (|| {
             let (email, fields) = line
                 .split_once("----")
-                .ok_or("需要三个字段，使用四个半角连字符分隔。")?;
-            let (password, seed) = fields
-                .rsplit_once("----")
-                .ok_or("缺少 2FA 字段，可以保留为空。")?;
+                .ok_or("请用四个半角连字符分隔邮箱、密码和可选的 2FA 密钥。")?;
+            let (password, seed) = fields.rsplit_once("----").unwrap_or((fields, ""));
             let email = email.trim();
             if !model::validate_email(email) {
                 return Err("邮箱格式无效。".into());
@@ -82,12 +107,7 @@ pub fn plan(
             if password.is_empty() {
                 return Err("密码字段为空。".into());
             }
-            let seed = seed.trim();
-            let seed = if seed.starts_with("otpauth://") {
-                authenticator_uri(seed)?
-            } else {
-                Zeroizing::new(seed.to_owned())
-            };
+            let seed = Zeroizing::new(seed.trim().to_owned());
             let row = AccountInput {
                 id: None,
                 // Allocate the final number after all importable rows are known.
@@ -209,32 +229,27 @@ fn apply_batch<'a>(
     Ok(())
 }
 
-fn authenticator_uri(input: &str) -> Result<Zeroizing<String>, String> {
-    let uri = url::Url::parse(input).map_err(|_| "2FA 链接的格式无效。")?;
-    if uri.host_str() != Some("totp") {
-        return Err("只支持 TOTP 验证器链接。".into());
-    }
-    let mut secret = None;
-    for (key, value) in uri.query_pairs() {
-        match key.as_ref() {
-            "secret" if secret.is_none() => secret = Some(Zeroizing::new(value.into_owned())),
-            "secret" => return Err("2FA 链接包含重复密钥。".into()),
-            "algorithm" if !value.eq_ignore_ascii_case("SHA1") => {
-                return Err("只支持 SHA1 验证器。".into())
-            }
-            "digits" if value != "6" => return Err("只支持六位验证码。".into()),
-            "period" if value != "30" => return Err("只支持 30 秒更新的验证码。".into()),
-            _ => {}
-        }
-    }
-    secret
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| "2FA 链接缺少密钥。".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_pasted_rows_without_changing_passwords_or_line_numbers() {
+        let opts = BatchOptions {
+            start_number: "GPT-１２".into(),
+            end_number: "１３".into(),
+            ..Default::default()
+        };
+        let raw = format!(
+            "\u{feff}test@example.org---- abc \n{}bad",
+            "\n".repeat(1000)
+        );
+        let (rows, issues) = plan(&raw, &[], &opts).unwrap();
+        assert_eq!(rows[0].password.as_str(), " abc ");
+        assert_eq!(rows[0].info.number, "GPT-012");
+        assert_eq!(issues[0].line, 1002);
+        assert!(plan(&"x\n".repeat(1001), &[], &opts).is_err());
+    }
 
     #[test]
     fn imports_without_overwriting_and_never_echoes_secrets_in_errors() {

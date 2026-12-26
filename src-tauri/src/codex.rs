@@ -232,7 +232,7 @@ impl Connection {
         // account/read can wait for workspace discovery. Give each RPC its own
         // deadline, so a slow identity check cannot consume the quota budget.
         let (seconds, timeout_message) = match method {
-            "initialize" => (10, "Codex CLI 启动超时，请检查设置中的程序路径。"),
+            "initialize" => (20, "Codex CLI 启动超时，请检查设置中的程序路径。"),
             "account/read" => (35, "读取 Codex 身份超时，请检查网络和系统代理。"),
             "account/rateLimits/read" => (25, "身份已确认，读取 Codex 额度超时，请稍后重试。"),
             _ => (25, "Codex 请求超时，请稍后重试。"),

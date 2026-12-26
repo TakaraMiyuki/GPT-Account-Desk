@@ -276,6 +276,24 @@ pub async fn act(
             } else if !manage || uid == &subject {
                 return Err(ApiError::forbidden());
             }
+            if a.kind == "remove" {
+                let target: Option<(String, bool)> =
+                    sqlx::query_as("SELECT role,disabled FROM users WHERE team_id=? AND id=?")
+                        .bind(team)
+                        .bind(&subject)
+                        .fetch_optional(&mut *c)
+                        .await?;
+                let Some((old_role, disabled)) = target else {
+                    return Err(ApiError::forbidden());
+                };
+                if role != "owner" && matches!(old_role.as_str(), "owner" | "admin") {
+                    return Err(ApiError::forbidden());
+                }
+                if disabled {
+                    tx.commit().await?;
+                    return Ok(StatusCode::NO_CONTENT);
+                }
+            }
             let old = member(c, team, &subject).await?;
             if a.kind != "leave" && role != "owner" && matches!(old.as_str(), "owner" | "admin") {
                 return Err(ApiError::forbidden());
@@ -331,18 +349,32 @@ pub async fn act(
             }
         }
         "revoke" => {
-            let target: String =
-                sqlx::query_scalar("SELECT user_id FROM devices WHERE id=? AND revoked_at IS NULL")
+            let device_row: Option<(String, Option<i64>)> =
+                sqlx::query_as("SELECT user_id,revoked_at FROM devices WHERE id=?")
                     .bind(&subject)
                     .fetch_optional(&mut *c)
-                    .await?
-                    .ok_or_else(ApiError::forbidden)?;
-            let old = member(c, team, &target).await?;
+                    .await?;
+            let Some((target, revoked_at)) = device_row else {
+                return Err(ApiError::forbidden());
+            };
+            let target_role: Option<String> =
+                sqlx::query_scalar("SELECT role FROM users WHERE team_id=? AND id=?")
+                    .bind(team)
+                    .bind(&target)
+                    .fetch_optional(&mut *c)
+                    .await?;
+            let Some(old) = target_role else {
+                return Err(ApiError::forbidden());
+            };
             if subject == user.device_id
                 || (target != *uid
                     && (!manage || old == "owner" || (old == "admin" && role != "owner")))
             {
                 return Err(ApiError::forbidden());
+            }
+            if revoked_at.is_some() {
+                tx.commit().await?;
+                return Ok(StatusCode::NO_CONTENT);
             }
             let before_log_id: i64 =
                 sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM admin_log")

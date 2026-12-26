@@ -1059,37 +1059,59 @@ impl TeamSync {
     }
 
     pub async fn test_connection(input: TeamTestInput) -> Result<TeamInfo, String> {
-        let server_url = normalize_server_url(&input.server_url)?;
+        Self::test_connection_detailed(input)
+            .await
+            .map_err(|(_, msg)| msg)
+    }
+
+    pub(super) async fn test_connection_detailed(
+        input: TeamTestInput,
+    ) -> Result<TeamInfo, (Option<reqwest::StatusCode>, String)> {
+        let server_url = normalize_server_url(&input.server_url).map_err(|e| (None, e))?;
         let team_id = Uuid::parse_str(input.team_id.trim())
-            .map_err(|_| "团队 ID 必须是 UUID。".to_string())?
+            .map_err(|_| (None, "团队 ID 必须是 UUID。".to_string()))?
             .to_string();
-        if input.token.is_empty() {
-            return Err("请填写团队访问令牌。".into());
+        let token = input.token.trim();
+        if token.is_empty() {
+            return Err((None, "请填写团队访问令牌。".into()));
         }
-        let client = http_client()?;
+        let client = http_client().map_err(|e| (None, e))?;
         let response = client
             .get(format!("{}/v1/team", server_url.trim_end_matches('/')))
-            .bearer_auth(input.token.as_str())
+            .bearer_auth(token)
             .send()
             .await
-            .map_err(|error| format!("无法连接团队服务器: {error}"))?;
+            .map_err(|error| {
+                let msg = if error.is_timeout() {
+                    "连接团队服务器超时，请检查网络后重试。"
+                } else if error.is_connect() {
+                    "无法连接团队服务器，请检查地址和网络。"
+                } else {
+                    "团队服务器连接中断，请稍后重试。"
+                };
+                (None, msg.to_string())
+            })?;
         if !response.status().is_success() {
-            return Err(format!("团队服务器返回 {}", response.status()));
+            let status = response.status();
+            return Err((Some(status), format!("团队服务器返回 {status}")));
         }
         let body = response
             .text()
             .await
-            .map_err(|_| "无法读取团队服务器响应。".to_string())?;
+            .map_err(|_| (None, "无法读取团队服务器响应。".to_string()))?;
         let info: TeamInfo = serde_json::from_str(&body)
-            .map_err(|_| "团队服务器返回了无法识别的数据。".to_string())?;
+            .map_err(|_| (None, "团队服务器返回了无法识别的数据。".to_string()))?;
         if info.protocol_version != PROTOCOL_VERSION {
-            return Err(format!(
-                "协议版本不匹配：服务器 {}，客户端 {}。",
-                info.protocol_version, PROTOCOL_VERSION
+            return Err((
+                None,
+                format!(
+                    "协议版本不匹配：服务器 {}，客户端 {}。",
+                    info.protocol_version, PROTOCOL_VERSION
+                ),
             ));
         }
         if info.team_id != team_id {
-            return Err("访问令牌与团队 ID 不匹配。".into());
+            return Err((None, "访问令牌与团队 ID 不匹配。".into()));
         }
         Ok(info)
     }
@@ -1131,11 +1153,26 @@ fn client_builder() -> reqwest::ClientBuilder {
 }
 
 pub(crate) fn normalize_server_url(value: &str) -> Result<String, String> {
-    let value = value.trim();
-    if value.is_empty() {
+    let cleaned: String = value
+        .chars()
+        .filter(|c| !matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}' | '\u{2060}'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let url = Url::parse(value).map_err(|_| "团队服务器地址无效。".to_string())?;
+    if trimmed.contains('\\') || trimmed.chars().any(char::is_whitespace) {
+        return Err("团队服务器地址无效。".into());
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else if trimmed.contains('.') || trimmed.starts_with("localhost") || trimmed.starts_with('[')
+    {
+        format!("https://{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let mut url = Url::parse(&candidate).map_err(|_| "团队服务器地址无效。".to_string())?;
     if url.fragment().is_some()
         || url.query().is_some()
         || !url.username().is_empty()
@@ -1143,9 +1180,18 @@ pub(crate) fn normalize_server_url(value: &str) -> Result<String, String> {
     {
         return Err("团队服务器地址不能包含账号、查询参数或片段。".into());
     }
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    let loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
     if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
         return Err("团队服务器必须使用 HTTPS（本机测试可用 http://127.0.0.1）。".into());
+    }
+    let path = url.path().trim_end_matches('/');
+    if matches!(path, "/readyz" | "/healthz" | "/v1/device-books") {
+        url.set_path("");
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
@@ -1341,6 +1387,14 @@ mod tests {
         assert_eq!(
             normalize_server_url("http://127.0.0.1:8787").unwrap(),
             "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_server_url("team.example.com/readyz").unwrap(),
+            "https://team.example.com"
+        );
+        assert_eq!(
+            normalize_server_url("http://[::1]:8787/").unwrap(),
+            "http://[::1]:8787"
         );
         assert!(normalize_server_url("http://team.example.com").is_err());
         assert!(normalize_server_url("https://user:pass@team.example.com").is_err());

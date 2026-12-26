@@ -92,7 +92,11 @@ impl SaveBatch {
     }
 
     pub fn recover(team: &super::TeamSync, vault: &crate::vault::Vault) -> Result<(), String> {
-        if !team.batch_path().try_exists().map_err(|e| e.to_string())? {
+        if !team
+            .batch_path()
+            .try_exists()
+            .map_err(|_| "无法检查团队同步缓存状态。".to_string())?
+        {
             return Ok(());
         }
         let key = vault.subkey(b"account-desk-team-batch-v1")?;
@@ -106,11 +110,13 @@ impl SaveBatch {
     fn finish(&self, team: &super::TeamSync, vault: &crate::vault::Vault) -> Result<(), String> {
         let secrets_key = vault.subkey(b"account-desk-team-secrets-v1")?;
         let state_key = vault.subkey(b"account-desk-team-state-v1")?;
-        let config = serde_json::to_vec_pretty(&self.config).map_err(|e| e.to_string())?;
+        let config = serde_json::to_vec_pretty(&self.config)
+            .map_err(|_| "无法编码团队设置。".to_string())?;
         write_state(&team.state_path(), &state_key, &self.state)?;
         write_secrets(&team.secrets_path(), &secrets_key, &self.secrets)?;
         crate::vault::write_atomic(&team.config_path(), &config)?;
-        std::fs::remove_file(team.batch_path()).map_err(|e| format!("无法完成团队设置保存: {e}"))
+        crate::vault::remove_file_retry(&team.batch_path())
+            .map_err(|_| "无法完成团队设置保存，请重试。".to_string())
     }
 }
 

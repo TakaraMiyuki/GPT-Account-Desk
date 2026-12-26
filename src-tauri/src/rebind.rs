@@ -90,7 +90,7 @@ fn first_column(bytes: &[u8], csv: bool) -> Result<Vec<String>, String> {
             &first[..end]
         };
         if let Ok(address) = std::str::from_utf8(field) {
-            let email = address.trim();
+            let email = address.trim_start_matches('\u{feff}').trim();
             if valid_address(email) {
                 emails.push(email.to_owned());
             }
@@ -107,10 +107,20 @@ fn available(book: &Book, mut emails: Vec<String>) -> Vec<String> {
     emails
 }
 
+fn is_local_disk_path(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(p))
+                if matches!(
+                    p.kind(),
+                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                )
+        )
+}
+
 fn read_library(path: &std::path::Path) -> Result<(Zeroizing<Vec<u8>>, bool), String> {
-    if !path.is_absolute()
-        || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
-    {
+    if !is_local_disk_path(path) {
         return Err("请选择本机磁盘上的邮箱库。".into());
     }
     let ext = path
@@ -162,6 +172,7 @@ fn bulk_row(line: &str, email: &str) -> Option<Zeroizing<String>> {
 }
 
 fn mailbox_rows(bytes: &[u8], csv: bool) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut rows = Vec::new();
     if csv {
         let mut reader = csv::ReaderBuilder::new()
@@ -261,8 +272,7 @@ pub async fn export_rebind_batch(
             return Ok(None);
         };
         let folder = folder.into_path().map_err(|_| "请选择本机文件夹。")?;
-        if !folder.is_absolute() || !folder.is_dir()
-            || !matches!(folder.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) {
+        if !folder.is_dir() || !is_local_disk_path(&folder) {
             return Err("请选择有效的本机文件夹。".into());
         }
         let state = app.state::<AppState>();
@@ -370,6 +380,7 @@ pub async fn export_rebind_batch(
 // Return the selected address's full bulk-import line for the inbox helper.
 // It stays in memory and is injected only into the matching inbox window.
 pub(crate) fn library_line(state_path: &std::path::Path, email: &str) -> Option<Zeroizing<String>> {
+    let email = email.trim();
     if !valid_address(email) {
         return None;
     }
@@ -506,6 +517,7 @@ fn validate_change(
     version: &str,
     email: &str,
 ) -> Result<(), String> {
+    let email = email.trim();
     validate(vault, id, version, email)?;
     let mut proposed = get_account(&vault.book.accounts, id)?.clone();
     proposed.info.email = email.to_owned();
@@ -619,11 +631,13 @@ async fn run_settings_page(
         }
     }
     let mut baseline_code = None;
+    let mut baseline_checked = false;
     if let Some(client) = mailbox.as_mut() {
-        if let Ok(Ok(Some(latest))) =
+        if let Ok(Ok(latest)) =
             tokio::time::timeout(Duration::from_secs(8), client.latest_verification_code(8)).await
         {
-            baseline_code = Some(latest.code);
+            baseline_checked = true;
+            baseline_code = latest.map(|item| item.code);
         }
     }
     let auto_code = mailbox.is_some();
@@ -778,7 +792,7 @@ async fn run_settings_page(
                             expected = None;
                             let Some(client) = mailbox.as_mut() else { return Ok("inbox_code_timeout"); };
                             let started = chrono::Utc::now();
-                            let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                            let poll_deadline = (tokio::time::Instant::now() + Duration::from_secs(90)).min(deadline);
                             let mut found: Option<String> = None;
                             loop {
                                 {
@@ -790,7 +804,7 @@ async fn run_settings_page(
                                 match client.latest_verification_code(8).await {
                                     Ok(Some(item)) => {
                                         let same = baseline_code.as_deref() == Some(item.code.as_str());
-                                        let too_old = item.received_at < started - chrono::Duration::seconds(120);
+                                        let too_old = item.received_at < started - chrono::Duration::seconds(if baseline_checked {120} else {15});
                                         if !same && !too_old {
                                             found = Some(item.code);
                                             break;
@@ -828,6 +842,7 @@ pub fn prepare_rebind(
     if window.label() != "main" {
         return Err("请在主窗口操作。".into());
     }
+    let email = email.trim().to_owned();
     let app = window.app_handle();
     let state = app.state::<AppState>();
     let mut inner = state.guard()?;
@@ -1037,6 +1052,7 @@ pub fn record_rebind(
     if window.label() != "main" {
         return Err("请在主窗口确认换绑。".into());
     }
+    let email = email.trim().to_owned();
     let mut inner = state.guard()?;
     if inner.generation != vault_generation {
         return Err(LOCKED.into());

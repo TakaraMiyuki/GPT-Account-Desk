@@ -63,25 +63,27 @@ function Notice({entry, open}: {entry: ResetNotice; open: (url: string) => void}
 
 export function useRadarFeed() {
   const [snapshot, setSnapshot] = useState<RadarSnapshot | null>(null);
-  const [syncing, setSyncing] = useState(true);
+  const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState('');
   const pending = useRef(false);
+  const mountedRef = useRef(true);
   const refresh = useCallback(async (manual: boolean) => {
     if (pending.current) return;
     pending.current = true;
-    setSyncing(true);
+    if (mountedRef.current) setSyncing(true);
     try {
-      setSnapshot(await invoke<RadarSnapshot>('sync_radar', {manual}));
-      setSyncError('');
+      const next = await invoke<RadarSnapshot>('sync_radar', {manual});
+      if (mountedRef.current) { setSnapshot(next); setSyncError(''); }
     } catch (error) {
-      setSyncError(String(error));
+      if (mountedRef.current) setSyncError(String(error));
     } finally {
       pending.current = false;
-      setSyncing(false);
+      if (mountedRef.current) setSyncing(false);
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     let mounted = true;
     const whenVisible = () => { if (!document.hidden) void refresh(false); };
     void invoke<RadarSnapshot | null>('read_radar').then(saved => {
@@ -91,6 +93,7 @@ export function useRadarFeed() {
     document.addEventListener('visibilitychange', whenVisible);
     return () => {
       mounted = false;
+      mountedRef.current = false;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', whenVisible);
     };

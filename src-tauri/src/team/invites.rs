@@ -31,12 +31,16 @@ pub struct Destination {
     team_id: Uuid,
 }
 
-fn parse(value: &str) -> Result<(Destination, &str), String> {
+fn parse(value: &str) -> Result<(Destination, String), String> {
     let bad = "邀请码格式不正确，请复制完整邀请码。";
     if value.len() > 2048 {
         return Err(bad.into());
     }
-    let mut parts = value.trim().split('.');
+    let cleaned: String = value
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}'))
+        .collect();
+    let mut parts = cleaned.split('.');
     if parts.next() != Some("acbi1") {
         return Err(bad.into());
     }
@@ -60,7 +64,7 @@ fn parse(value: &str) -> Result<(Destination, &str), String> {
             server_url,
             team_id,
         },
-        code,
+        code.to_owned(),
     ))
 }
 

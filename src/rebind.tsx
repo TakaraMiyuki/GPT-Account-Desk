@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { Clipboard, ExternalLink, FileUp, Inbox, Shuffle, Cloud, Mail, RefreshCw } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Account } from './domain';
 import { Button, Modal } from './ui';
 import './rebind.css';
@@ -39,22 +39,33 @@ function LocalInbox({email = ''}: {email?: string}) {
   const [error, setError] = useState('');
   const [selectedId, setSelectedId] = useState('');
   const [copied, setCopied] = useState('');
+  const reqSeq = useRef(0);
+  const currentEmail = useRef(email);
+  currentEmail.current = email;
 
   useEffect(() => {
+    reqSeq.current += 1;
+    setLoading(false);
     setMessages([]); setLoaded(false); setError(''); setSelectedId(''); setCopied('');
   }, [email]);
 
   async function load() {
     if (!email) { setError('请先选择邮箱地址。'); return; }
+    const seq = ++reqSeq.current;
+    const requested = email;
     setLoading(true); setError(''); setCopied('');
     try {
-      const result = await invoke<LocalMailboxResult>('fetch_mailbox', {email});
+      const result = await invoke<LocalMailboxResult>('fetch_mailbox', {email: requested});
+      if (seq !== reqSeq.current || currentEmail.current !== requested) return;
       setMessages(result.messages);
-      setSelectedId(result.messages[0]?.id ?? '');
+      setSelectedId(prev => result.messages.some(m => m.id === prev) ? prev : result.messages[0]?.id ?? '');
       setLoaded(true);
     } catch (reason) {
-      setMessages([]); setLoaded(false); setError(String(reason));
-    } finally { setLoading(false); }
+      if (seq !== reqSeq.current || currentEmail.current !== requested) return;
+      setError(String(reason));
+    } finally {
+      if (seq === reqSeq.current) setLoading(false);
+    }
   }
 
   async function copy(code: string) {
@@ -122,10 +133,14 @@ function useLibrary(all: boolean, select?: (value: string) => void) {
     setLoading(true);
     try {
       const addresses = await invoke<string[] | null>('choose_rebind_file',{remembered, all});
-      if (active() && addresses?.length) {
+      if (!active() || addresses === null) return;
+      if (addresses.length) {
         setOptions(addresses);
         select?.(addresses[Math.floor(Math.random() * addresses.length)]);
         setIssue('');
+      } else {
+        setOptions([]);
+        setIssue('这份邮箱库中没有可用的新邮箱地址。');
       }
     } catch (e) {
       if (active()) { setIssue(String(e)); setOptions([]); }
@@ -147,7 +162,7 @@ function LibraryInbox() {
   const [address, setAddress] = useState('');
   const groups = ['Hotmail','Outlook','iCloud'];
   const groupOf = (s: string) => {
-    const domain = s.split('@')[1].toLowerCase();
+    const domain = (s.split('@')[1] ?? '').toLowerCase();
     return domain === 'hotmail.com' ? 'Hotmail' : providers[0].domains.includes(domain) ? 'Outlook'
       : providers[1].domains.includes(domain) ? 'iCloud' : '';
   };
@@ -198,7 +213,10 @@ export function RebindEmail({account, vaultGeneration, close, save}: {
   account: Account; vaultGeneration: number; close: () => void; save: (account: Account, email: string) => Promise<void>;
 }) {
   const [source] = useState(account);
-  const {options, loading, issue, load} = useLibrary(false, choose);
+  const userEdited = useRef(false);
+  const {options, loading, issue, load} = useLibrary(false, value => {
+    if (!userEdited.current) choose(value, false);
+  });
   const [input, setInput] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -218,7 +236,7 @@ export function RebindEmail({account, vaultGeneration, close, save}: {
   const disabled = busy || stale || !email || unchanged;
   const emailLooksValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   const checkReady = mailCheck?.status === 'ok' || mailCheck?.status === 'manual';
-  const manualDisabled = busy || stale || loading || (!!email && (unchanged || !emailLooksValid));
+  const manualDisabled = busy || stale || (!!email && (unchanged || !emailLooksValid));
   const startDisabled = manualDisabled || (!!email && (checking || !checkReady));
   const inLibrary = options.some(address => address.toLowerCase() === email.toLowerCase());
   const noMailFields = disabled || loading || !inLibrary || mailCheck?.status === 'manual';
@@ -247,7 +265,8 @@ export function RebindEmail({account, vaultGeneration, close, save}: {
     return () => { active = false; window.clearTimeout(timer); };
   }, [email, unchanged, emailLooksValid, checkNonce]);
 
-  function choose(value: string) {
+  function choose(value: string, byUser = true) {
+    if (byUser) userEdited.current = true;
     setInput(value); setNavigation(''); setConfirmed(false); setError(''); setStatus('');
   }
   async function run(action: () => Promise<void>) {
@@ -359,7 +378,7 @@ export function RebindEmail({account, vaultGeneration, close, save}: {
       </div>
       <div className="mail-choices">
         <div className="mail-row">
-          <Button disabled={busy || loading} onClick={load}><FileUp size={16}/>{loading ? '读取邮箱库…' : options.length ? '重新选择邮箱库' : '选择邮箱库'}</Button>
+          <Button disabled={busy || loading} onClick={() => { userEdited.current = false; load(); }}><FileUp size={16}/>{loading ? '读取邮箱库…' : options.length ? '重新选择邮箱库' : '选择邮箱库'}</Button>
           {options.length > 0 && <>
             <label className="field"><span className="sr-only">可用邮箱顺位</span>
               <select disabled={busy} value={index} onChange={e => choose(options[Number(e.target.value)])}>
@@ -372,7 +391,7 @@ export function RebindEmail({account, vaultGeneration, close, save}: {
         </div>
         <small>{issue || (options.length ? '已记住路径，从 ' + options.length + ' 个可用地址中随机选择，已排除本机已用邮箱。' : '支持 TXT 和 CSV，只使用第一列邮箱。也可以直接输入。')}</small>
         <div className="mail-row">
-          <label className="field"><span>新邮箱</span><input type="email" readOnly={loading} value={input} maxLength={320} autoComplete="off"
+          <label className="field"><span>新邮箱</span><input type="email" value={input} maxLength={320} autoComplete="off"
             placeholder="输入新邮箱" disabled={busy} onChange={e => choose(e.target.value)}/></label>
           <Button disabled={disabled} onClick={copy}><Clipboard size={15}/>复制新邮箱</Button>
         </div>

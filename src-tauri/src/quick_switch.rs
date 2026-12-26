@@ -33,10 +33,14 @@ const BUSY: &str = "检测到 Codex 正在处理任务。可等待任务结束�
 const CANCEL: &str = "已取消，本次没有替换默认桌面授权。";
 
 fn read(path: &Path) -> Result<Bytes, String> {
-    let mut data = Zeroizing::new(Vec::new());
-    fs::File::open(path)
-        .and_then(|f| f.take(1_048_577).read_to_end(&mut data))
-        .map_err(|_| "无法读取本机桌面授权。")?;
+    let data = vault::retry_windows_io(|| {
+        let mut buf = Zeroizing::new(Vec::new());
+        fs::File::open(path)?
+            .take(1_048_577)
+            .read_to_end(&mut buf)?;
+        Ok(buf)
+    })
+    .map_err(|_| "无法读取本机桌面授权。")?;
     if data.len() > 1_048_576 || data.is_empty() {
         return Err(STORE.into());
     }
@@ -44,12 +48,13 @@ fn read(path: &Path) -> Result<Bytes, String> {
 }
 
 fn file_store(home: &Path) -> Result<(), String> {
-    let raw = match fs::read_to_string(home.join("config.toml")) {
+    let raw = match vault::retry_windows_io(|| fs::read_to_string(home.join("config.toml"))) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => return Err(STORE.into()),
     };
-    let config: toml::Table = toml::from_str(&raw).map_err(|_| STORE)?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let config: toml::Table = toml::from_str(clean).map_err(|_| STORE)?;
     if config
         .get("cli_auth_credentials_store")
         .is_some_and(|v| v.as_str() != Some("file"))
@@ -93,11 +98,7 @@ fn load(path: &Path, id: Uuid) -> Result<Bytes, String> {
     Ok(Zeroizing::new(raw.to_vec()))
 }
 fn remove(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err("未能清理授权文件，请关闭相关实例后重试。".into()),
-    }
+    vault::remove_file_retry(path).map_err(|_| "未能清理授权文件，请关闭相关实例后重试。".into())
 }
 
 #[derive(Deserialize, PartialEq, Clone, Copy)]
@@ -583,7 +584,11 @@ impl Runtime {
             .await
             .map_err(|_| "无法发送桌面操作。")?;
         let out = timeout(
-            Duration::from_secs(if operation == "ready" { 26 } else { 16 }),
+            Duration::from_secs(if operation == "ready" || operation == "stop" {
+                26
+            } else {
+                16
+            }),
             child.wait_with_output(),
         )
         .await
@@ -599,6 +604,7 @@ impl Runtime {
             "unknown" => Err("无法确认对应的 Codex 进程是否已退出，未替换授权。请核对当前窗口。".into()),
             "identity" => Err("客户端已启动，尚未核对窗口邮箱。请打开侧栏并检查账号。".into()),
             "missing" => Err("未找到 Microsoft Store 版 Codex。".into()),
+            "client-updated" => Err("检测到 Codex 客户端已更新，请重启正在运行的 Codex 窗口后再试。".into()),
             "ambiguous" => Err(desktop_switch::AMBIGUOUS_DESKTOP.into()),
             "unpackaged" => Err("当前 Codex 窗口没有正确的程序包身份，Skydive 无法启动。请先保存任务并从托盘退出该窗口，再用账号簿重新打开。".into()),
             "changed" => Err("窗口已发生变化，本次未替换授权。".into()),

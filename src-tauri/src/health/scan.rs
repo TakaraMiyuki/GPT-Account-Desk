@@ -256,25 +256,58 @@ fn discover(
     depth: u8,
     cut: u64,
     files: &mut HashMap<PathBuf, (SystemTime, u64)>,
-) -> io::Result<()> {
-    if depth > 4 || !dir.is_dir() || is_link(&dir.symlink_metadata()?) {
-        return Ok(());
+    missed: &mut bool,
+) {
+    if depth > 4 {
+        return;
     }
-    for entry in fs::read_dir(dir)? {
-        let e = entry?;
-        let m = e.metadata()?;
+    let meta = match dir.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => {
+            *missed = true;
+            return;
+        }
+    };
+    if !meta.is_dir() || is_link(&meta) {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => {
+            *missed = true;
+            return;
+        }
+    };
+    for entry in entries {
+        let Ok(e) = entry else {
+            *missed = true;
+            continue;
+        };
+        let m = match e.metadata() {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                *missed = true;
+                continue;
+            }
+        };
         if is_link(&m) {
             continue;
         }
         if m.is_dir() {
-            discover(&e.path(), depth + 1, cut, files)?
+            discover(&e.path(), depth + 1, cut, files, missed);
         } else if m.is_file() && {
             let name = e.file_name();
             let name = name.to_string_lossy();
             name.starts_with("rollout-")
                 && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
         } {
-            let time = m.modified()?;
+            let Ok(time) = m.modified() else {
+                *missed = true;
+                continue;
+            };
             if time
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -285,7 +318,6 @@ fn discover(
             }
         }
     }
-    Ok(())
 }
 fn is_link(m: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -327,7 +359,7 @@ fn read_db(path: &Path) -> rusqlite::Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.busy_timeout(std::time::Duration::from_millis(350))?;
+    db.busy_timeout(std::time::Duration::from_millis(1800))?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     Ok(db)
 }
@@ -558,9 +590,7 @@ impl Scanner {
         let mut paths = HashMap::new();
         let mut missed = false;
         for dir in ["sessions", "archived_sessions"] {
-            if discover(&home.join(dir), 0, cut, &mut paths).is_err() {
-                missed = true;
-            }
+            discover(&home.join(dir), 0, cut, &mut paths, &mut missed);
         }
         self.files
             .retain(|p, (m, n, _)| paths.get(p) == Some(&(*m, *n)));

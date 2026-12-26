@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Check, Clipboard, RefreshCw, UserRoundPlus } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatDate, type TeamView } from './domain';
+import { cleanTokenInput } from './server-input';
 import { Button, Modal, SelectField } from './ui';
 const roles = {member:'K0 外部成员'};
 const details = {member:'新成员仅可查阅本人获发的账号。管理员可在入团后调整职级和合同。'};
@@ -106,10 +107,11 @@ function JoinTeam({team,close,joined}:{team:TeamView;close:()=>void;joined:()=>v
     setWorking(true);
     setError('');
     try {
+      const cleaned = cleanTokenInput(code);
       if (!dest) {
-        setDest(await invoke<Destination>('preview_team_invite',{value:code}));
+        setDest(await invoke<Destination>('preview_team_invite',{value:cleaned}));
       } else {
-        await invoke('join_team',{value:code, name, preferences, requestId});
+        await invoke('join_team',{value:cleaned, name: name.trim(), preferences, requestId});
         joined();
         close();
       }

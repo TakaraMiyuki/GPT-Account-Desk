@@ -69,7 +69,13 @@ impl Session {
     }
 
     pub(super) async fn verify(&self) -> Result<TeamInfo, String> {
-        super::TeamSync::test_connection(super::TeamTestInput {
+        self.verify_detailed().await.map_err(|(_, msg)| msg)
+    }
+
+    pub(super) async fn verify_detailed(
+        &self,
+    ) -> Result<TeamInfo, (Option<reqwest::StatusCode>, String)> {
+        super::TeamSync::test_connection_detailed(super::TeamTestInput {
             server_url: self.config.server_url.clone(),
             team_id: self.config.team_id.clone(),
             token: self.token.clone(),
@@ -265,14 +271,15 @@ async fn sync_once(state: &AppState, session: &Session, cycle: Cycle) -> Result<
     let _snapshot = state.team.snapshot_lock.lock().await;
     // Background and manual reconciliation only read the team directory.
     session.check(state)?;
-    let info = match session.verify().await {
-        Err(e) if e.contains("401") => {
+    let info = match session.verify_detailed().await {
+        Err((Some(reqwest::StatusCode::UNAUTHORIZED), e)) => {
             let mut guard = session.guard(state)?;
             state.team.detach(guard.vault()?)?;
             state.team.set_error("设备授权已失效，已清除本机团队访问。");
             return Err(e);
         }
-        other => other?,
+        Err((_, e)) => return Err(e),
+        Ok(info) => info,
     };
     let supported = info.capabilities.iter().any(|c| c == "teamStreamV1");
     state.team.metrics.syncs.fetch_add(1, Ordering::Relaxed);
@@ -384,7 +391,7 @@ pub(super) async fn upload(
                 .body(body(&request)?)
                 .send()
                 .await
-                .map_err(|error| format!("创建共享账号失败: {error}"))?;
+                .map_err(|error| team_net_error("创建共享账号失败", &error))?;
             let status = response.status();
             if status.is_success() {
                 let view = read_account(response).await?;
@@ -447,7 +454,7 @@ pub(super) async fn upload(
                     .body(body(&request)?)
                     .send()
                     .await
-                    .map_err(|error| format!("更新共享账号失败: {error}"))?;
+                    .map_err(|error| team_net_error("更新共享账号失败", &error))?;
                 let status = response.status();
                 if status == reqwest::StatusCode::CONFLICT {
                     let _guard = session.guard(state)?;
@@ -533,7 +540,7 @@ async fn poll(
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|error| format!("读取团队事件失败: {error}"))?;
+            .map_err(|error| team_net_error("读取团队事件失败", &error))?;
         if events_response.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err("团队访问令牌已失效，请在设置中重新填写。".into());
         }
@@ -583,7 +590,7 @@ async fn poll(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|error| format!("读取共享账号失败: {error}"))?;
+        .map_err(|error| team_net_error("读取共享账号失败", &error))?;
     if !accounts_response.status().is_success() {
         return Err(format!(
             "读取共享账号失败: HTTP {}",
@@ -607,6 +614,16 @@ async fn poll(
         state.team.request_sync();
     }
     Ok(())
+}
+
+fn team_net_error(prefix: &str, error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        format!("{prefix}：连接超时，请检查网络后重试。")
+    } else if error.is_connect() {
+        format!("{prefix}：无法连接团队服务器，请检查地址和网络。")
+    } else {
+        format!("{prefix}：网络连接中断，请稍后重试。")
+    }
 }
 
 pub(super) fn decrypt_remote(
@@ -914,6 +931,28 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with("GET /v1/team "));
+    }
+
+    #[tokio::test]
+    async fn only_http_401_detaches_a_team_session() {
+        let info = serde_json::json!({
+            "teamId": TEAM, "teamName": "QA", "userId": "qa",
+            "userName": "Alice", "protocolVersion": 401
+        });
+        for status in [200, 503, 401] {
+            let (addr, requests) = mock_server(vec![("/v1/team", status, info.to_string())]);
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path(), vec![]);
+            let session = test_session(&state, addr);
+            let reason = sync_once(&state, &session, Cycle::Snapshot)
+                .await
+                .unwrap_err();
+            if status == 200 {
+                assert!(reason.contains("401") && reason.contains("协议版本"));
+            }
+            assert_eq!(state.team.config().enabled, status != 401);
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
