@@ -86,7 +86,12 @@ pub async fn pin_credential(window: WebviewWindow, id: Uuid) -> Result<(), Strin
     };
     let label = format!("{PREFIX}{generation}-{id}");
     if let Some(existing) = app.get_webview_window(&label) {
-        return existing.set_focus().map_err(|error| error.to_string());
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        if existing.set_focus().is_ok() {
+            return Ok(());
+        }
+        let _ = existing.destroy();
     }
 
     let mut builder = WebviewWindowBuilder::new(
@@ -111,7 +116,9 @@ pub async fn pin_credential(window: WebviewWindow, id: Uuid) -> Result<(), Strin
             f64::from(work.position.y) / scale + 24.0,
         );
     }
-    let pinned = builder.build().map_err(|error| error.to_string())?;
+    let pinned = builder
+        .build()
+        .map_err(|_| "无法打开置顶登录凭据窗口。".to_string())?;
     let allowed = state
         .guard()
         .is_ok_and(|mut inner| inner.generation == generation && inner.vault().is_ok());
@@ -119,7 +126,9 @@ pub async fn pin_credential(window: WebviewWindow, id: Uuid) -> Result<(), Strin
         let _ = pinned.destroy();
         return Err(LOCKED.into());
     }
-    pinned.show().map_err(|error| error.to_string())
+    pinned
+        .show()
+        .map_err(|_| "无法显示置顶登录凭据窗口。".to_string())
 }
 
 #[tauri::command]
@@ -173,7 +182,9 @@ pub fn copy_pinned_credential(window: WebviewWindow, kind: String) -> Result<(),
 #[tauri::command]
 pub async fn close_pinned_credential(window: WebviewWindow) -> Result<(), String> {
     Pinned::from_window(&window)?;
-    window.destroy().map_err(|error| error.to_string())
+    window
+        .destroy()
+        .map_err(|_| "无法关闭置顶登录凭据窗口。".to_string())
 }
 
 pub fn close_missing(app: &AppHandle) {

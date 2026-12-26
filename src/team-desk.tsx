@@ -7,6 +7,7 @@ import {Button,Modal} from './ui';
 import {TeamInvites} from './team-invites';
 import {MemberPass} from './member-pass';
 import {badgeNo,contract,date,directory,grades,held,live,numberOf,rank,type Act,type Directory,type Member,type Resource} from './grades';
+import {normalizeServerInput} from './server-input';
 import './team-view.css';
 import './team-desk.css';
 
@@ -26,13 +27,15 @@ function Connection({p,act}:{p:Props;act:Act}) {
   const [deviceLabel,setLabel]=useState(t.deviceLabel);
   const [token,setToken]=useState('');
   const save=async(enabled:boolean)=>{
-    const updated=await p.save({enabled,serverUrl:serverUrl.trim(),teamId:teamId.trim(),deviceLabel:deviceLabel.trim(),token:token.trim()||null,
+    const normalized = normalizeServerInput(serverUrl, {allowLoopbackHttp: true});
+    if (normalized !== serverUrl) setUrl(normalized);
+    const updated=await p.save({enabled,serverUrl:normalized,teamId:teamId.trim(),deviceLabel:deviceLabel.trim(),token:token.trim()||null,
       keyVersion:t.keyVersion||1,shareAll:true,shareUsage:false,uploadSecrets:false,autoImport:false,credentialConsent:false,excluded:t.excluded});
     if(updated)setToken('');
   };
   return <section className="k-panel"><h3><Cable size={18}/>连接设置</h3>
     <form className="k-stack" onSubmit={e=>{e.preventDefault();void save(true);}}>
-      <label>服务地址<input required value={serverUrl} placeholder="https://" onChange={e=>setUrl(e.target.value)}/></label>
+      <label>服务地址<input type="text" inputMode="url" spellCheck={false} autoCapitalize="off" required value={serverUrl} placeholder="https://" onChange={e=>setUrl(e.target.value)} onBlur={()=>setUrl(v=>normalizeServerInput(v,{allowLoopbackHttp:true}))}/></label>
       <label>团队 ID<input required value={teamId} onChange={e=>setTeam(e.target.value)}/></label>
       <label>设备名称<input value={deviceLabel} maxLength={80} onChange={e=>setLabel(e.target.value)}/></label>
       <label>设备令牌<input type="password" autoComplete="new-password" value={token} required={!t.configured} placeholder={t.configured?'留空沿用当前令牌':''} onChange={e=>setToken(e.target.value)}/></label>
@@ -66,13 +69,13 @@ function Profile({p,ws,act}:{p:Props;ws:Directory|null;act:Act}) {
     {ws?.contributions?.map((source,i)=><Button key={source} onClick={()=>act('withdrawOwn',{source},'取消此前提供的共享？个人原记录保留。')}>取消此前共享 · {p.candidates.find(c=>c.source===source)?.number??'其他设备 '+(i+1)}</Button>)}
   </section>;
 }
-const active=(m:Member)=>!m.end||m.end>Date.now()/1000;
+const active=(m:Member, serverNow?: number)=>!m.end||m.end>(serverNow ?? Date.now()/1000);
 function ManageMember({m,ws,act}:{m:Member;ws:Directory;act:Act}){
   const [g,setG]=useState(m.grade);
   const [end,setEnd]=useState(m.end?date(m.end,true).replace(' ','T'):'');
   const target=m.id;
   return <details className="k-entry">
-    <summary><b>{m.name} · {rank(m.grade)}</b><span>#{badgeNo(m.number)}　{!active(m)?'合同已过期':contract(m)}　{held(m)}
+    <summary><b>{m.name} · {rank(m.grade)}</b><span>#{badgeNo(m.number)}　{!active(m,ws.time)?'合同已过期':contract(m)}　{held(m)}
       {m.requestGrade?'　申请 K'+m.requestGrade:''}{m.requestResource?'　申请账号':''}</span></summary>
     <div className="k-row">
       {m.requestGrade&&<><Button onClick={()=>act('grade',{target,value:m.requestGrade},'批准 '+m.name+' 晋升至 '+rank(m.requestGrade!)+'？')}>批准晋升</Button>
@@ -94,7 +97,7 @@ function Issue({m,ws,act}:{m:Member;ws:Directory;act:Act}){
   const [id,select]=useState('');
   const free=ws.resources.filter(r=>!r.unavailable&&!r.issuedAt&&!r.pending);
   const r=free.find(r=>r.id===id);
-  if (!active(m)) return <p>合同过期，暂停发放。</p>;
+  if (!active(m, ws.time)) return <p>合同过期，暂停发放。</p>;
   if(m.cap!==null&&m.held>=m.cap)return <p>席位已满。确认原账号不可用后可在共享管理中停用。</p>;
   return <div className="k-row"><select aria-label="待发放账号" value={id} onChange={e=>select(e.target.value)}>
     <option value="">{free.length?'选择未发放账号':'暂无可发放账号'}</option>
@@ -119,7 +122,7 @@ function ManageResource({r,ws,p,act}:{r:Resource;ws:Directory;p:Props;act:Act}){
     {admin&&(r.pending||!!r.claims?.length||r.steward)&&<div className="k-row">
       {r.pending&&<Button onClick={()=>change('assign',{target:me.id})}>直接认领</Button>}
       <select value={person} aria-label="认领人" onChange={e=>select(e.target.value)}><option value="">选择认领人</option>
-        {ws.members.filter(m=>m.grade>=6&&active(m)).map(m=><option key={m.id} value={m.id}>{m.name} · #{badgeNo(m.number)}{r.claims?.includes(m.id)?'（已申请）':''}</option>)}</select>
+        {ws.members.filter(m=>m.grade>=6&&active(m,ws.time)).map(m=><option key={m.id} value={m.id}>{m.name} · #{badgeNo(m.number)}{r.claims?.includes(m.id)?'（已申请）':''}</option>)}</select>
       <Button disabled={!person} onClick={()=>change('assign',{target:person},'指派 '+who(person)+' 负责此共享记录？个人归属不变。')}>确认认领人</Button>
     </div>}
     {me.grade===6&&r.pending&&<Button disabled={r.claims?.includes(me.id)} onClick={()=>change('claim',{})}>{r.claims?.includes(me.id)?'等待审批':'申请认领'}</Button>}
@@ -204,9 +207,9 @@ export function TeamDesk(p:Props){
         {warning}
         {m&&ws&&<section className="k-panel member-status">
           <h3><BadgeCheck size={18}/>{mine?'团队状态':'成员状态'}
-            <span className={'k-indicator'+(active(m)?'':' k-expired')}>{active(m)?'合同有效':'合同过期'}</span>
+            <span className={'k-indicator'+(active(m,ws.time)?'':' k-expired')}>{active(m,ws.time)?'合同有效':'合同过期'}</span>
           </h3>
-          <Line label="目录权限">{!active(m)?'暂停访问':m.grade>=6?'全部共享账号':'仅本人获发'}</Line>
+          <Line label="目录权限">{!active(m,ws.time)?'暂停访问':m.grade>=6?'全部共享账号':'仅本人获发'}</Line>
           {m.grade>=6&&mine
             ?<><Line label="我的共享">{ws.resources.filter(r=>r.sources.length).length} 个</Line>
                <Line label="待认领">{ws.resources.filter(r=>r.pending).length} 个</Line></>

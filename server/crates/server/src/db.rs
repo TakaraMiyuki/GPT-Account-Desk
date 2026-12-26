@@ -28,10 +28,10 @@ pub async fn connect(config: &Config) -> Result<SqlitePool, String> {
         .filename(&config.database)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(5))
+        .busy_timeout(Duration::from_secs(10))
         .foreign_keys(true);
     pool_options()
-        .max_connections(4)
+        .max_connections(12)
         .connect_with(options)
         .await
         .map_err(|error| format!("无法打开数据库: {error}"))
@@ -987,6 +987,18 @@ pub async fn insert_observations(
         .fetch_optional(&mut *tx)
         .await?;
         if exists.is_none() {
+            if uploads.len() > 1 {
+                let deleted_in_team: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM accounts WHERE remote_id = ?1 AND team_id = ?2 AND deleted_at IS NOT NULL)",
+                )
+                .bind(&upload.account_id)
+                .bind(team_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if deleted_in_team {
+                    continue;
+                }
+            }
             return Err(ApiError::not_found(format!(
                 "共享账号 {} 不存在。",
                 upload.account_id

@@ -28,7 +28,7 @@ export function directory(team?:TeamView) {
 }
 export function live(team?:TeamView) {
   const ws = directory(team);
-  return team?.connected && ws?.active && (!ws.me.end || ws.me.end>Date.now()/1000) ? ws : null;
+  return team?.connected && ws?.active && (!ws.me.end || ws.me.end > ws.time) ? ws : null;
 }
 export const held = (m:Member)=> m.held+' / '+(m.cap ?? '不限');
 export const contract = (m:Member) => m.end ? date(m.end,true) : '永久';

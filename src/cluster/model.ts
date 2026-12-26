@@ -102,11 +102,11 @@ export function clusterModel({
     const entry = space?.accounts?.[a.id];
     const owner = index.get(entry?.manager || (team ? 'personal' : self)) ?? 0;
     const manage = !entry || !!(team && !space?.suspended && (entry.canManage || space?.primary));
-    const review =
+    const conflict =
       entry?.candidate ||
-      entry?.stale ||
       entry?.claim?.pending.length ||
       (duplicates.get(emailKey(a)) || 0) > 1;
+    const staleOnly = !conflict && !!entry?.stale;
     const status = effectiveStatus(a, now);
     const observation = displayObservation(a, now);
     const windows = observation?.quota?.windows ?? [];
@@ -171,9 +171,11 @@ export function clusterModel({
         ? '本地账号需先在团队空间完成同步'
         : !manage
           ? '无移交权限'
-          : review
+          : conflict
             ? '请先在团队空间处理重复账号或认领申请'
-            : '',
+            : staleOnly
+              ? '请先在团队空间完成同步'
+              : '',
       job: jobs[a.id] ? 'scan' : authorizing === a.id ? 'auth' : '',
       stamp: a.fingerprint?.detectedAt ?? 0,
     };

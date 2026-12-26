@@ -215,7 +215,10 @@ pub async fn act(
     let level=sqlx::query_scalar::<_,i64>("SELECT e.level FROM effective_access e JOIN accounts a ON a.remote_id=e.remote_id WHERE e.team_id=? AND e.user_id=? AND e.remote_id=? AND a.deleted_at IS NULL").bind(team).bind(uid).bind(id).fetch_optional(&mut *c).await?.unwrap_or_default();
     match a.kind.as_str() {
         "intent" | "cancel" | "login" | "uncertain" | "logout" => {
-            if role == "viewer" || (!id.is_empty() && level < 2) || a.attempt.len() > 64 {
+            if role == "viewer"
+                || (matches!(a.kind.as_str(), "intent" | "login") && !id.is_empty() && level < 2)
+                || a.attempt.len() > 64
+            {
                 return Err(ApiError::forbidden());
             }
             hint = Change::Usage;
@@ -276,6 +279,24 @@ pub async fn act(
             } else if !manage || uid == &subject {
                 return Err(ApiError::forbidden());
             }
+            if a.kind == "remove" {
+                let target: Option<(String, bool)> =
+                    sqlx::query_as("SELECT role,disabled FROM users WHERE team_id=? AND id=?")
+                        .bind(team)
+                        .bind(&subject)
+                        .fetch_optional(&mut *c)
+                        .await?;
+                let Some((old_role, disabled)) = target else {
+                    return Err(ApiError::forbidden());
+                };
+                if role != "owner" && matches!(old_role.as_str(), "owner" | "admin") {
+                    return Err(ApiError::forbidden());
+                }
+                if disabled {
+                    tx.commit().await?;
+                    return Ok(StatusCode::NO_CONTENT);
+                }
+            }
             let old = member(c, team, &subject).await?;
             if a.kind != "leave" && role != "owner" && matches!(old.as_str(), "owner" | "admin") {
                 return Err(ApiError::forbidden());
@@ -331,18 +352,32 @@ pub async fn act(
             }
         }
         "revoke" => {
-            let target: String =
-                sqlx::query_scalar("SELECT user_id FROM devices WHERE id=? AND revoked_at IS NULL")
+            let device_row: Option<(String, Option<i64>)> =
+                sqlx::query_as("SELECT user_id,revoked_at FROM devices WHERE id=?")
                     .bind(&subject)
                     .fetch_optional(&mut *c)
-                    .await?
-                    .ok_or_else(ApiError::forbidden)?;
-            let old = member(c, team, &target).await?;
+                    .await?;
+            let Some((target, revoked_at)) = device_row else {
+                return Err(ApiError::forbidden());
+            };
+            let target_role: Option<String> =
+                sqlx::query_scalar("SELECT role FROM users WHERE team_id=? AND id=?")
+                    .bind(team)
+                    .bind(&target)
+                    .fetch_optional(&mut *c)
+                    .await?;
+            let Some(old) = target_role else {
+                return Err(ApiError::forbidden());
+            };
             if subject == user.device_id
                 || (target != *uid
                     && (!manage || old == "owner" || (old == "admin" && role != "owner")))
             {
                 return Err(ApiError::forbidden());
+            }
+            if revoked_at.is_some() {
+                tx.commit().await?;
+                return Ok(StatusCode::NO_CONTENT);
             }
             let before_log_id: i64 =
                 sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM admin_log")
@@ -374,11 +409,32 @@ pub async fn act(
                 .version
                 .ok_or_else(|| ApiError::bad_request("缺少 version。"))?;
             subject.clone_from(id);
+            if a.kind == "claim"
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM account_claims WHERE account_id=? AND user_id=?)",
+                )
+                .bind(id)
+                .bind(uid)
+                .fetch_one(&mut *c)
+                .await?
+            {
+                let live_ver: Option<i64> = sqlx::query_scalar(
+                    "SELECT control_version FROM accounts WHERE remote_id=? AND team_id=? AND deleted_at IS NULL",
+                )
+                .bind(id)
+                .bind(team)
+                .fetch_optional(&mut *c)
+                .await?;
+                if live_ver == Some(version) {
+                    tx.commit().await?;
+                    return Ok(StatusCode::NO_CONTENT);
+                }
+            }
             if sqlx::query("UPDATE accounts SET control_version=control_version+1 WHERE remote_id=? AND team_id=? AND control_version=? AND deleted_at IS NULL")
      .bind(id).bind(team).bind(version).execute(&mut *c).await?.rows_affected()!=1{return Err(ApiError::conflict("归属或权限已变化，请刷新后重试。"))}
             match a.kind.as_str() {
                 "claim" => {
-                    sqlx::query("INSERT INTO account_claims VALUES(?,?,?)")
+                    sqlx::query("INSERT OR IGNORE INTO account_claims VALUES(?,?,?)")
                         .bind(id)
                         .bind(uid)
                         .bind(now)

@@ -42,7 +42,10 @@ fn known_browser(name: &str) -> Option<PathBuf> {
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     match name {
         "firefox" => {
-            for root in [&program_files, &program_files_x86].into_iter().flatten() {
+            for root in [&program_files, &program_files_x86, &local_app_data]
+                .into_iter()
+                .flatten()
+            {
                 candidates.push(root.join(r"Mozilla Firefox/firefox.exe"));
             }
         }
@@ -181,8 +184,11 @@ fn registry_disables_private_mode(mode: &PrivateMode) -> bool {
     })
 }
 
-fn private_command(preference: &str, url: &str, fresh_window: bool) -> Option<Command> {
-    let executable = selected_browser(preference)?;
+fn private_command_for_executable(
+    executable: PathBuf,
+    url: &str,
+    fresh_window: bool,
+) -> Option<Command> {
     let mode = private_mode(&executable)?;
     if registry_disables_private_mode(&mode) {
         return None;
@@ -218,6 +224,27 @@ fn private_command(preference: &str, url: &str, fresh_window: bool) -> Option<Co
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000);
     Some(command)
+}
+
+fn private_command(preference: &str, url: &str, fresh_window: bool) -> Option<Command> {
+    if let Some(executable) = selected_browser(preference) {
+        if let Some(command) = private_command_for_executable(executable, url, fresh_window) {
+            return Some(command);
+        }
+    }
+    if preference == "system" {
+        // When the user's default browser is unsupported or has private browsing blocked by policy,
+        // automatically fall back to an installed supported browser (never falling back for explicit choices).
+        for fallback in ["edge", "chrome", "firefox", "brave"] {
+            if let Some(executable) = known_browser(fallback) {
+                if let Some(command) = private_command_for_executable(executable, url, fresh_window)
+                {
+                    return Some(command);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn open_authorization(preference: &str, url: &str, private_window: bool) -> bool {

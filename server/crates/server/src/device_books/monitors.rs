@@ -105,17 +105,31 @@ pub(super) async fn coordinate(
     book: &str,
     device: &str,
     devices: &[Value],
-    offer: Offer,
+    mut offer: Offer,
     now: i64,
 ) -> Result<Value, ApiError> {
-    if offer.candidates.len() > 4096
-        || offer.candidates.iter().any(|t| !proof(t))
-        || offer
-            .active
-            .as_ref()
-            .is_some_and(|a| !offer.candidates.contains(a))
+    if offer.candidates.iter().any(|t| !proof(t))
+        || offer.active.as_ref().is_some_and(|a| !proof(a))
     {
         return Err(ApiError::bad_request("监控范围无效。"));
+    }
+    if offer
+        .active
+        .as_ref()
+        .is_some_and(|a| !offer.candidates.contains(a))
+    {
+        offer.active = None;
+    }
+    if offer.candidates.len() > 4096 {
+        let active = offer.active.clone();
+        let mut trimmed: BTreeSet<String> = offer.candidates.into_iter().take(4096).collect();
+        if let Some(a) = active {
+            if !trimmed.contains(&a) {
+                trimmed.pop_last();
+                trimmed.insert(a);
+            }
+        }
+        offer.candidates = trimmed;
     }
     let raw: String = sqlx::query_scalar("SELECT monitors FROM device_books WHERE id=?")
         .bind(book)

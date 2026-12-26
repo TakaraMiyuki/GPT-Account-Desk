@@ -111,9 +111,9 @@ export function WorkspacePanel({
   const [notice, message] = useState('');
   const [pending, confirm] = useState<{ items: Action[]; text: string; danger?: boolean } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TeamAccount | null>(null);
-  const [login, setLogin] = useState<TeamSwitch | null>(null);
-  // Preserve the revision that was visible when the user started typing.
-  const [tagEdit, setTagEdit] = useState<{id: string; version: number; text: string} | null>(null);
+  const [login, setLogin] = useState<(TeamSwitch & { label?: string; maintenance?: boolean }) | null>(null);
+  // Preserve the tag text that was visible when the user started typing.
+  const [tagEdit, setTagEdit] = useState<{id: string; version: number; baseTag: string; text: string} | null>(null);
   const ws = team.workspace;
   useEffect(() => { setTagEdit(null); }, [selected]);
   if (!ws) return null;
@@ -172,13 +172,31 @@ export function WorkspacePanel({
   const canLogin = (row: TeamAccount) =>
     row.hasSecret && row.latest?.availability !== "unavailable" && dir[row.remoteId]?.level >= 3 && team.credentialsConfigured && team.autoImport;
   const offerLogin = (row: TeamAccount) =>
-    setLogin({ id: row.remoteId, revision: row.revision, device: ws.device, tasksConfirmed: false });
-  const validLogin =
+    setLogin({
+      id: row.remoteId,
+      revision: row.revision,
+      device: ws.device,
+      tasksConfirmed: false,
+      label: row.label,
+      maintenance: !!dir[row.remoteId]?.maintenance,
+    });
+  const validLogin = !!(
     login &&
     loginRow &&
     canLogin(loginRow) &&
-    loginRow.revision === login.revision &&
-    ws.device === login.device;
+    ws.device === login.device &&
+    (!login.label || loginRow.label === login.label)
+  );
+  const effectiveLogin: TeamSwitch | null =
+    validLogin && login && loginRow
+      ? {
+          id: login.id,
+          revision: loginRow.revision,
+          device: login.device,
+          tasksConfirmed:
+            login.tasksConfirmed && (!dir[login.id]?.maintenance || !!login.maintenance),
+        }
+      : null;
 
   const stats = team.diagnostics;
   const summary = accounts.map((a) => {
@@ -673,11 +691,12 @@ export function WorkspacePanel({
             <Button data-cancel="true" onClick={() => setLogin(null)}>取消</Button>
             <Button
               kind="danger"
-              disabled={!validLogin || !login.tasksConfirmed || switchBusy || disabled}
+              disabled={!effectiveLogin || !effectiveLogin.tasksConfirmed || switchBusy || disabled}
               onClick={() => {
+                if (!effectiveLogin) return;
                 setLogin(null);
                 setSelected('');
-                switchAccount(login);
+                switchAccount(effectiveLogin);
               }}
             >
               退出并自动登录
@@ -886,11 +905,12 @@ export function WorkspacePanel({
                   </div>
                   {entry.level >= 2 ? (() => {
                     const edit = tagEdit?.id === selected ? tagEdit : null;
-                    const changedRemotely = !!edit && edit.version !== entry.version;
-                    const tagDraft = edit?.text ?? entry.tag ?? '';
+                    const currentTag = entry.tag ?? '';
+                    const changedRemotely = !!edit && edit.version !== entry.version && currentTag !== edit.baseTag;
+                    const activeVersion = entry.version;
+                    const tagDraft = edit?.text ?? currentTag;
                     const trimmed = tagDraft.trim();
                     const chars = Array.from(trimmed).length;
-                    const currentTag = entry.tag ?? '';
                     return (
                       <div className="crew-tag-inputs">
                         <span className="crew-tag-input-wrap">
@@ -901,34 +921,39 @@ export function WorkspacePanel({
                             value={tagDraft}
                             disabled={disabled}
                             onChange={(e) => {
-                              setTagEdit({id: selected, version: edit?.version ?? entry.version, text: e.target.value});
+                              setTagEdit({
+                                id: selected,
+                                version: edit?.version ?? entry.version,
+                                baseTag: edit?.baseTag ?? currentTag,
+                                text: e.target.value,
+                              });
                             }}
                           />
                           <small className={chars > 5 ? 'over' : ''}>{chars}/5</small>
                         </span>
                         <Button
                           kind="primary"
-                          disabled={disabled || changedRemotely || !trimmed || chars > 5 || trimmed === currentTag}
+                          disabled={disabled || !trimmed || chars > 5 || trimmed === currentTag}
                           onClick={async () => {
                             const ok = await execute(
-                              [{...action('tag', '', trimmed), version: edit?.version ?? entry.version}],
+                              [{...action('tag', '', trimmed), version: activeVersion}],
                               '已同步团队标记「' + trimmed + '」给所有成员。',
                             );
                             if (ok) setTagEdit(null);
                           }}
                         >
-                          保存标记
+                          {changedRemotely ? '覆盖保存' : '保存标记'}
                         </Button>
                         {changedRemotely && <>
-                          <span role="alert">记录已变更，请核对最新标记后重新编辑。</span>
+                          <span role="alert">其他成员已将标记更新为「{currentTag || '无'}」，可直接覆盖保存或载入最新。</span>
                           <Button disabled={disabled} onClick={() => setTagEdit(null)}>载入最新标记</Button>
                         </>}
                         {currentTag && (
                           <Button
-                            disabled={disabled || changedRemotely}
+                            disabled={disabled}
                             onClick={async () => {
                               const ok = await execute(
-                                [action('tag', '', '')],
+                                [{...action('tag', '', ''), version: activeVersion}],
                                 '已撤销团队标记并同步给所有成员。',
                               );
                               if (ok) setTagEdit(null);

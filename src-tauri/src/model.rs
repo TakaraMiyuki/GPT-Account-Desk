@@ -320,7 +320,7 @@ mod vault_settings {
             None => match settings.auto_refresh_minutes {
                 0 => 5,
                 15 | 30 | 60 => 10,
-                _ => return Err(serde::de::Error::custom("invalid legacy refresh interval")),
+                _ => 0,
             },
         };
         Ok(settings)
@@ -439,11 +439,17 @@ impl Account {
             return Ok(false);
         }
         let reason = if archived {
-            let text = reason.as_deref().unwrap_or_default().trim();
-            if text.chars().count() > 160 || text.chars().any(char::is_control) {
+            let cleaned: String = reason
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let text: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.chars().count() > 160 {
                 return Err("归档原因限 160 字，请勿使用换行符。".into());
             }
-            (!text.is_empty()).then(|| text.to_owned())
+            (!text.is_empty()).then_some(text)
         } else {
             None
         };
@@ -714,10 +720,96 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}' | '\u{2060}')
+}
+
+pub(crate) fn clean_email(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !is_invisible(c))
+        .map(|c| if c == '＠' { '@' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn clean_single_line(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !is_invisible(c) && !matches!(c, '\r' | '\n' | '\t'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn normalize_date(text: &str) -> String {
+    let trimmed: String = text.chars().filter(|&c| !is_invisible(c)).collect();
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let sep = if trimmed.contains('-') {
+        '-'
+    } else if trimmed.contains('/') {
+        '/'
+    } else if trimmed.contains('.') {
+        '.'
+    } else {
+        return trimmed.to_owned();
+    };
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() == 3
+        && parts[0].len() == 4
+        && (1..=2).contains(&parts[1].len())
+        && (1..=2).contains(&parts[2].len())
+        && parts
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return format!("{}-{:0>2}-{:0>2}", parts[0], parts[1], parts[2]);
+    }
+    trimmed.to_owned()
+}
+
+pub(crate) fn normalize_time(text: &str) -> String {
+    let trimmed: String = text
+        .chars()
+        .filter(|&c| !is_invisible(c))
+        .map(|c| if c == '：' { ':' } else { c })
+        .collect();
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if (parts.len() == 2 || parts.len() == 3)
+        && (1..=2).contains(&parts[0].len())
+        && parts[1].len() == 2
+        && parts
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return format!("{:0>2}:{}", parts[0], parts[1]);
+    }
+    trimmed.to_owned()
+}
+
 pub fn totp_seed(text: &str) -> Result<Zeroizing<String>, String> {
+    let cleaned: String = text.chars().filter(|&c| !is_invisible(c)).collect();
+    let trimmed = cleaned.trim();
+    let raw_seed = if trimmed
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("otpauth://"))
+    {
+        crate::import::parse_authenticator_uri(trimmed)?
+    } else {
+        Zeroizing::new(trimmed.to_owned())
+    };
     let seed = Zeroizing::new(
-        text.chars()
-            .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        raw_seed
+            .chars()
+            .filter(|c| {
+                !c.is_whitespace() && !is_invisible(*c) && !matches!(*c, '-' | '－' | '–' | '—')
+            })
             .collect::<String>()
             .to_ascii_uppercase(),
     );
@@ -815,9 +907,9 @@ pub fn valid_tag(tag: &str, previous: &[String]) -> bool {
 
 impl AccountInput {
     pub fn into_account(self, existing: Option<&Account>) -> Result<Account, String> {
-        let number = self.number.trim().to_string();
-        let email = self.email.trim().to_string();
-        let previous_email = self.previous_email.trim().to_string();
+        let number = clean_single_line(&self.number);
+        let email = clean_email(&self.email);
+        let previous_email = clean_email(&self.previous_email);
         if number.is_empty() || number.chars().count() > 32 || number.chars().any(char::is_control)
         {
             return Err("账号编号需为 1 到 32 个字符。".into());
@@ -827,14 +919,20 @@ impl AccountInput {
         {
             return Err("请检查登录邮箱和原邮箱的格式。".into());
         }
-        if self.notes.chars().count() > 2000 {
+        let notes = self.notes.trim().to_string();
+        if notes.chars().count() > 2000 {
             return Err("备注最多 2000 字。".into());
         }
-        if !valid_date(&self.rebind_date)
-            || !valid_date(&self.subscription_purchase_date)
-            || (!self.subscription_purchase_time.is_empty()
-                && (self.subscription_purchase_date.is_empty()
-                    || !valid_time(&self.subscription_purchase_time)))
+        let rebind_date = normalize_date(&self.rebind_date);
+        let subscription_purchase_date = normalize_date(&self.subscription_purchase_date);
+        let subscription_purchase_time = if subscription_purchase_date.is_empty() {
+            String::new()
+        } else {
+            normalize_time(&self.subscription_purchase_time)
+        };
+        if !valid_date(&rebind_date)
+            || !valid_date(&subscription_purchase_date)
+            || (!subscription_purchase_time.is_empty() && !valid_time(&subscription_purchase_time))
         {
             return Err("请检查改绑日期和订阅日期。".into());
         }
@@ -918,12 +1016,12 @@ impl AccountInput {
                     .unavailable_since(existing.map(|account| &account.info), updated_at),
                 review_confirmed,
                 rebind: self.rebind,
-                rebind_date: self.rebind_date,
+                rebind_date,
                 renewal_date: String::new(),
-                subscription_purchase_date: self.subscription_purchase_date,
-                subscription_purchase_time: self.subscription_purchase_time,
+                subscription_purchase_date,
+                subscription_purchase_time,
                 two_factor,
-                notes: self.notes.trim().to_string(),
+                notes,
                 tags,
                 verified_at,
                 updated_at,
@@ -949,6 +1047,24 @@ impl Settings {
                 .auto_refresh_accounts
                 .as_ref()
                 .is_none_or(|ids| ids.contains(&id))
+    }
+
+    pub fn normalize_for_load(&mut self) {
+        if ![0, 1, 5, 15, 30].contains(&self.lock_minutes) {
+            self.lock_minutes = 5;
+        }
+        if ![7, 14, 30, 60, 90].contains(&self.review_days) {
+            self.review_days = 30;
+        }
+        if ![0, 5, 10].contains(&self.auto_refresh_minutes) {
+            self.auto_refresh_minutes = 0;
+        }
+        if !matches!(
+            self.browser.as_str(),
+            "system" | "firefox" | "edge" | "chrome" | "brave"
+        ) {
+            self.browser = "system".into();
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {

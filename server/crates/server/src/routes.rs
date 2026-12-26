@@ -39,10 +39,13 @@ pub fn router(state: AppState) -> Router {
             "/v1/accounts/{id}",
             patch(update_account).delete(delete_account),
         )
-        .route("/v1/observations", post(post_observations))
         .route("/v1/events", get(list_events))
         .route("/v1/stream", get(stream_events))
         .layer(RequestBodyLimitLayer::new(256 * 1024))
+        .route(
+            "/v1/observations",
+            post(post_observations).layer(RequestBodyLimitLayer::new(1024 * 1024)),
+        )
         .route(
             "/v1/device-books",
             post(crate::device_books::handle)
@@ -363,19 +366,43 @@ async fn delete_account(
 async fn post_observations(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(batch): Json<ObservationBatch>,
+    Json(mut batch): Json<ObservationBatch>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if user.role == "viewer" {
         return Err(ApiError::forbidden());
     }
     if batch.observations.is_empty() {
-        return Err(ApiError::bad_request("observations 不能为空。"));
+        return Ok(Json(json!({ "accepted": 0 })));
     }
     if batch.observations.len() > MAX_OBSERVATIONS {
         return Err(ApiError::bad_request("单次观测数量过多。"));
     }
     let now = now_seconds();
-    for observation in &batch.observations {
+    for observation in &mut batch.observations {
+        // Safely adapt mild client forward clock skew (up to 24h) and benign API boundary quirks.
+        if observation.observed_at > now && observation.observed_at <= now + 86_400 {
+            observation.observed_at = now;
+        }
+        if let Some(quota) = observation.quota.as_mut() {
+            if quota.next_card_expiry == Some(0) {
+                quota.next_card_expiry = None;
+            }
+            for window in &mut quota.windows {
+                if window.used_percent.is_finite() {
+                    if window.used_percent > 100.0 && window.used_percent <= 200.0 {
+                        window.used_percent = 100.0;
+                    } else if window.used_percent < 0.0 && window.used_percent >= -1.0 {
+                        window.used_percent = 0.0;
+                    }
+                }
+                if window.duration_minutes == Some(0) {
+                    window.duration_minutes = None;
+                }
+                if window.resets_at == Some(0) {
+                    window.resets_at = None;
+                }
+            }
+        }
         validate_observation(observation, now).map_err(ApiError::bad_request)?;
     }
     let events = db::insert_observations(&state.pool, &user, &batch.observations, now).await?;

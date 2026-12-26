@@ -136,20 +136,21 @@ fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static st
         }
         let seconds = w["limit_window_seconds"]
             .as_u64()
-            .filter(|s| *s > 0 && *s % 60 == 0)
+            .filter(|s| *s > 0)
             .ok_or(FAILED)?;
         let reset = w["reset_at"]
             .as_u64()
             .or_else(|| time.checked_add(w["reset_after_seconds"].as_u64()?))
-            .filter(|t| *t > time)
+            .filter(|t| *t > time && *t <= 253_402_300_799)
             .ok_or(FAILED)?;
         windows.push(QuotaWindow {
             used_percent: w["used_percent"]
                 .as_f64()
-                .filter(|n| (0.0..=100.0).contains(n))
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n.min(100.0))
                 .ok_or(FAILED)?,
             resets_at: Some(reset),
-            duration_minutes: Some((seconds / 60).try_into().map_err(|_| FAILED)?),
+            duration_minutes: Some(seconds.div_ceil(60).try_into().map_err(|_| FAILED)?),
         });
     }
     if windows.is_empty() {
@@ -413,6 +414,29 @@ pub(crate) async fn query_subscription(
         .ok_or_else(|| "未获取到工作区订阅日期，已保留原记录。".into())
 }
 
+fn session_matches_for_result(
+    current: &Tokens,
+    original: &Tokens,
+    id: &Identity,
+    succeeded: bool,
+) -> bool {
+    let exact = current.account_id == original.account_id
+        && current.access_token == original.access_token
+        && current.id_token == original.id_token;
+    if exact {
+        return true;
+    }
+    // Preserve #53: a stale 401/error from an older token must never pause a newer authorization.
+    if !succeeded {
+        return false;
+    }
+    identity(current).is_some_and(|cur| {
+        cur.email.eq_ignore_ascii_case(&id.email)
+            && cur.user_id == id.user_id
+            && cur.workspace_id == id.workspace_id
+    })
+}
+
 #[tauri::command]
 pub async fn monitor_desktop(
     app: AppHandle,
@@ -483,12 +507,30 @@ pub async fn monitor_desktop(
     // Do not make a foreground switch wait behind network polling.
     drop(_desktop);
     let result = usage_response(proxy, &auth).await;
-    let _desktop = state.desktop_job.try_lock().map_err(|_| CHANGED)?;
-    if !session().is_some_and(|s| {
-        s.account_id == auth.account_id
-            && s.access_token == auth.access_token
-            && s.id_token == auth.id_token
-    }) {
+    let Ok(_desktop) = state.desktop_job.try_lock() else {
+        if automatic == Some(true) {
+            return Ok(None);
+        }
+        return Err(CHANGED.into());
+    };
+    let current_session = session();
+    let same_identity = current_session
+        .as_ref()
+        .and_then(identity)
+        .is_some_and(|current| {
+            current.email.eq_ignore_ascii_case(&id.email)
+                && current.user_id == id.user_id
+                && current.workspace_id == id.workspace_id
+        });
+    if !current_session
+        .as_ref()
+        .is_some_and(|s| session_matches_for_result(s, &auth, &id, result.is_ok()))
+    {
+        if !same_identity {
+            if let Ok(mut inner) = state.guard() {
+                inner.verified_desktop = None;
+            }
+        }
         return Err(CHANGED.into());
     }
     let mut inner = state.guard()?;
@@ -498,7 +540,10 @@ pub async fn monitor_desktop(
     let vault = inner.vault()?;
     if !vault.book.settings.desktop_monitor
         || vault.book.settings.codex_proxy != proxy
-        || !crate::desktop_account(&vault.book.accounts, &id)?.is_some_and(|r| r.info.id == target)
+        || !crate::desktop_account(&vault.book.accounts, &id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.info.id == target)
     {
         return Ok(None);
     }
@@ -634,5 +679,56 @@ mod tests {
         assert!(measurement(&data, &id, 410).is_err());
         data["user_id"] = json!("other");
         assert!(measurement(&data, &id, 1).is_err());
+    }
+
+    #[test]
+    fn stale_error_never_matches_rotated_token_but_success_allows_same_identity() {
+        let jwt = |v: Value| {
+            Zeroizing::new(format!(
+                "header.{}.sig",
+                data_encoding::BASE64URL_NOPAD.encode(v.to_string().as_bytes())
+            ))
+        };
+        let old_auth = Tokens {
+            access_token: jwt(
+                json!({"jti":"old","https://api.openai.com/auth":{"chatgpt_user_id":"user-123","chatgpt_account_id":"w"}}),
+            ),
+            id_token: jwt(json!({"email":"a@example.com","jti":"old"})),
+            account_id: "w".into(),
+        };
+        let rotated_same = Tokens {
+            access_token: jwt(
+                json!({"jti":"new","https://api.openai.com/auth":{"chatgpt_user_id":"user-123","chatgpt_account_id":"w"}}),
+            ),
+            id_token: jwt(json!({"email":"a@example.com","jti":"new"})),
+            account_id: "w".into(),
+        };
+        let other_account = Tokens {
+            access_token: jwt(
+                json!({"jti":"other","https://api.openai.com/auth":{"chatgpt_user_id":"user-999","chatgpt_account_id":"w"}}),
+            ),
+            id_token: jwt(json!({"email":"b@example.com","jti":"other"})),
+            account_id: "w".into(),
+        };
+        let id = identity(&old_auth).unwrap();
+        assert!(session_matches_for_result(&old_auth, &old_auth, &id, false));
+        assert!(!session_matches_for_result(
+            &rotated_same,
+            &old_auth,
+            &id,
+            false
+        ));
+        assert!(session_matches_for_result(
+            &rotated_same,
+            &old_auth,
+            &id,
+            true
+        ));
+        assert!(!session_matches_for_result(
+            &other_account,
+            &old_auth,
+            &id,
+            true
+        ));
     }
 }

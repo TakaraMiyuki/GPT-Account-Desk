@@ -43,10 +43,11 @@ impl PriceStore {
     }
 
     fn read(&self) -> Result<Disk, String> {
-        match fs::read(&self.path) {
+        match crate::vault::retry_windows_io(|| fs::read(&self.path)) {
             Ok(data) => {
-                let mut disk: Disk =
-                    serde_json::from_slice(&data).map_err(|_| "无法读取本地价格历史。")?;
+                let Ok(mut disk) = serde_json::from_slice::<Disk>(&data) else {
+                    return Ok(Disk::default());
+                };
                 let history = disk.view.history.iter_mut().map(|point| &mut point.sources);
                 let current = disk.view.current.iter_mut().map(|point| &mut point.sources);
                 for sources in history.chain(current).flatten() {
@@ -70,13 +71,19 @@ impl PriceStore {
         let mut last_attempt = self.last_attempt.lock().await;
         let disk = self.read()?;
         let now = crate::model::now();
+        let attempt_cooldown = if manual && last_attempt.error.is_some() {
+            3
+        } else {
+            minimum_interval
+        };
         if last_attempt
             .started
-            .is_some_and(|time| time.elapsed().as_secs() < minimum_interval)
-            || disk
-                .view
-                .checked_at
-                .is_some_and(|time| now.saturating_sub(time) < minimum_interval)
+            .is_some_and(|time| time.elapsed().as_secs() < attempt_cooldown)
+            || (last_attempt.error.is_none()
+                && disk
+                    .view
+                    .checked_at
+                    .is_some_and(|time| now.saturating_sub(time) < minimum_interval))
         {
             return last_attempt.error.clone().map_or(Ok(disk.view), Err);
         }
@@ -88,7 +95,16 @@ impl PriceStore {
 
     async fn sync_now(&self, mut disk: Disk, now: u64) -> Result<PriceView, String> {
         let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let allowed = attempt.previous().len() < 2
+                    && attempt.url().scheme() == "https"
+                    && attempt.url().host_str() == Some("data.priceai.cc");
+                if allowed {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
             .timeout(Duration::from_secs(14))
             .user_agent(concat!(
                 "AccountDesk/",
@@ -147,8 +163,9 @@ impl PriceStore {
             .history
             .retain(|point| point.time >= (now as i64).saturating_sub(RETENTION_SECONDS));
         disk.view.checked_at = Some(now);
-        let bytes = serde_json::to_vec(&disk).map_err(|_| "无法整理价格历史。")?;
-        vault::write_atomic(&self.path, &bytes).map_err(|_| "无法保存本地价格历史。")?;
+        if let Ok(bytes) = serde_json::to_vec(&disk) {
+            let _ = vault::write_atomic(&self.path, &bytes);
+        }
         Ok(disk.view)
     }
 }
@@ -659,5 +676,16 @@ mod tests {
                 .name,
             "平台商家"
         );
+    }
+
+    #[test]
+    fn corrupt_price_history_self_heals_to_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prices.json");
+        fs::write(&path, b"{truncated json").unwrap();
+        let store = PriceStore::new(path);
+        let disk = store.read().unwrap();
+        assert!(disk.view.current.is_none());
+        assert!(disk.view.history.is_empty());
     }
 }

@@ -42,10 +42,13 @@ export function AccountHistory({account,book}:{account:Account;book:Unlocked}){
     let active=true;
     invoke<{switches:SwitchRow[]}>('read_history',{generation:book.vaultGeneration,includeLogs:false})
       .then(data=>{
-        if(active)setSwitches(data.switches.filter(row=>row.target===account.id).map(row=>({
-          at:row.at,kind:row.result==='verified'?'verified':'switch',
-          detail:row.result==='success'?'邮箱已确认':row.result==='failed'?'未完成':undefined,
-        })));
+        if(active){
+          setSwitchError(false);
+          setSwitches(data.switches.filter(row=>row.target===account.id).map(row=>({
+            at:row.at,kind:row.result==='verified'?'verified':'switch',
+            detail:row.result==='success'?'邮箱已确认':row.result==='failed'?'未完成':undefined,
+          })));
+        }
       }).catch(()=>{if(active)setSwitchError(true);});
     return ()=>{active=false;};
   },[account.id,book.vaultGeneration]);
@@ -110,31 +113,37 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
   const [target,setTarget]=useState(entry.manager);
   const [confirm,setConfirm]=useState<'number'|'transfer'>();
   const [attempt,setAttempt]=useState(false);
-  const [version,setVersion]=useState(space.version);
-  const conflict=entry.candidate||entry.claim?.pending?.length||account.pendingEmail||book.accounts.some(a=>
-    a.id!==account.id&&space.accounts[a.id]&&a.email.trim().toLowerCase()===account.email.trim().toLowerCase());
+  const [confirmSnap,setConfirmSnap]=useState<{number:string;manager:string;conflict:boolean}>();
+  const conflict=!!(entry.candidate||entry.claim?.pending?.length||account.pendingEmail||book.accounts.some(a=>
+    !a.archivedAt&&a.id!==account.id&&space.accounts[a.id]&&a.email.trim().toLowerCase()===account.email.trim().toLowerCase()));
   const allowed=!conflict;
   const transfer=allowed&&(entry.canManage||space.primary);
   const changed=confirm==='number'?number.trim()!==account.number:target!==entry.manager;
   const blocked=dirty||sync.busy;
-  const editingNumber=number!==account.number;
+  const editingNumber=number.trim()!==account.number;
   const editingManager=target!==entry.manager;
   const drafting=editingNumber||editingManager||!!confirm;
+  const targetChanged=!!confirmSnap&&(confirmSnap.number!==account.number||confirmSnap.manager!==entry.manager||confirmSnap.conflict!==conflict);
   useEffect(()=>{onDraft(drafting);return ()=>onDraft(false);},[drafting,onDraft]);
   function discard(){
     setNumber(account.number);
     setTarget(entry.manager);
     setConfirm(undefined);
+    setConfirmSnap(undefined);
     setAttempt(false);
   }
-  function ask(which:'number'|'transfer'){setVersion(space.version);setAttempt(false);setConfirm(which);}
+  function ask(which:'number'|'transfer'){
+    setConfirmSnap({number:account.number,manager:entry.manager,conflict});
+    setAttempt(false);
+    setConfirm(which);
+  }
   async function submit(){
-    if(blocked||!changed||version!==space.version)return;
+    if(blocked||!changed||targetChanged)return;
     setAttempt(true);
     const result=await sync.run(confirm==='number'?{op:'renumber',account:account.id,number:number.trim()}:
-      {op:'resolve',decision:{account:account.id,source:account.id,manager:target,version}});
+      {op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}});
     if(result)onUpdate();
-    else setConfirm(undefined);
+    else {setConfirm(undefined);setConfirmSnap(undefined);}
   }
   return <section className="team-controls" onKeyDown={e=>{if(e.key==='Enter'&&e.target instanceof HTMLInputElement)e.preventDefault();}}>
     <h3><Users size={17}/>团队管理
@@ -151,10 +160,10 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
       </select>
       {transfer&&<button type="button" disabled={blocked||target===entry.manager||!!confirm} onClick={()=>ask('transfer')}>移交</button>}</div>
     {confirm?<div className="team-verify">
-      <span>{version!==space.version?'团队已更新，请取消后重新确认。':confirm==='number'?'将 '+account.number+' 改为 '+number.trim()+'？':
+      <span>{targetChanged?'该账号的编号或归属已更新，请取消后重新确认。':confirm==='number'?'将 '+account.number+' 改为 '+number.trim()+'？':
         '将管理权从 '+machine(space,entry.manager)+' 移交给 '+machine(space,target)+'？'}</span>
       <button type="button" disabled={sync.busy} onClick={discard}>取消操作</button>
-      <button type="button" disabled={blocked||!changed||version!==space.version} onClick={()=>void submit()}>{confirm==='number'?'确认改号':'确认移交'}</button>
+      <button type="button" disabled={blocked||!changed||targetChanged} onClick={()=>void submit()}>{confirm==='number'?'确认改号':'确认移交'}</button>
     </div>:<small>{conflict?'请先在设备工作台处理待核对事项。':!transfer&&!entry.canManage?'当前设备仅可查看团队归属。':
       dirty?'请先保存资料，再执行团队操作。':'改号与移交需单独确认，确认后立即同步。'}</small>}
     {attempt&&sync.error&&<small role="alert">{sync.error}</small>}

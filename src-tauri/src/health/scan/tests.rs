@@ -10,7 +10,9 @@ fn compressed_archive_preserves_history_metadata() {
     let line=serde_json::json!({"type":"session_meta","timestamp":"2026-12-01T12:00:00Z","payload":{"id":id}}).to_string();
     fs::write(&path, zstd::encode_all(line.as_bytes(), 1).unwrap()).unwrap();
     let mut files = HashMap::new();
-    discover(root.path(), 0, 0, &mut files).unwrap();
+    let mut missed = false;
+    discover(root.path(), 0, 0, &mut files, &mut missed);
+    assert!(!missed);
     assert!(files.contains_key(&path));
     assert_eq!(read_file(&path, 0).unwrap().thread, Some(id));
 }

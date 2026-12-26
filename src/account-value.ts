@@ -1,4 +1,4 @@
-import { displayObservation, cardsStale, connectionState, connectionLabels, quotaStale, subscriptionExpiryDate, subscriptionObservationProgress, type Account } from './domain';
+import { displayObservation, cardsStale, connectionState, connectionLabels, subscriptionExpiryDate, subscriptionObservationProgress, windowEnded, type Account } from './domain';
 
 const daySeconds = 86_400;
 const hourSeconds = 3600;
@@ -27,10 +27,13 @@ export function accountValue(account: Account, now: number) {
   if (!quota || !observation.onlineVerifiedAt) return {kind: 'pending', reason: '缺少已核验的额度'} as const;
   if (quota.status === 'workspaceLimited') return {kind: 'blocked', reason: '工作区受限'} as const;
 
-  if (quotaStale(observation, now)) return {kind: 'pending', reason: '部分额度周期已结束'} as const;
   const shortWindow = quota.windows.find(window => window.durationMinutes === 300);
   const weeklyWindow = quota.windows.find(window => window.durationMinutes === 10_080);
-  if (quota.status === 'unknown' || !shortWindow || !weeklyWindow || !observation.plan ||
+  const weeklyExpired = weeklyWindow ? windowEnded(weeklyWindow.resetsAt, now) : true;
+  const shortExpired = shortWindow ? windowEnded(shortWindow.resetsAt, now) : false;
+  if (weeklyExpired) return {kind: 'pending', reason: '部分额度周期已结束'} as const;
+  if (shortExpired && quota.status !== 'available') return {kind: 'pending', reason: '部分额度周期已结束'} as const;
+  if (quota.status === 'unknown' || !weeklyWindow || !observation.plan ||
       observation.plan.toLowerCase() === 'unknown') {
     return {kind: 'pending', reason: '缺少已核验的套餐或完整额度'} as const;
   }
@@ -41,11 +44,11 @@ export function accountValue(account: Account, now: number) {
   const cards = !quota.cardExpiries?.length && cardsStale(observation, now) ? null
     : quota.resetCards === null ? null : Math.max(0, quota.resetCards - (allExpiries.length - expiries.length));
   const nextExpiry = expiries[0];
-  const short = 100 - shortWindow.usedPercent;
   const weekly = 100 - weeklyWindow.usedPercent;
   const weeklyAsShort = weekly * weeklyToShort;
+  const short = !shortWindow ? weeklyAsShort : shortExpired ? 100 : 100 - shortWindow.usedPercent;
   const usable = quota.status === 'available' ? Math.min(short, weeklyAsShort) : 0;
-  const shortHours = shortWindow.resetsAt === null ? null : (shortWindow.resetsAt - now) / hourSeconds;
+  const shortHours = !shortWindow || shortExpired || shortWindow.resetsAt === null ? null : (shortWindow.resetsAt - now) / hourSeconds;
   const weeklyDays = weeklyWindow.resetsAt === null ? null : (weeklyWindow.resetsAt - now) / daySeconds;
 
   const shortExpiry = shortHours !== null && shortHours > 0 && shortHours < 4

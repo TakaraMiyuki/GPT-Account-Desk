@@ -59,6 +59,7 @@ fn proxy_url(value: &str) -> Option<String> {
 fn parse_system_proxy(server: &str, overrides: &str) -> Option<Group> {
     let mut http = None;
     let mut https = None;
+    let mut socks = None;
     let mut fallback = None;
     for part in server.split(';') {
         let part = part.trim();
@@ -66,10 +67,20 @@ fn parse_system_proxy(server: &str, overrides: &str) -> Option<Group> {
             continue;
         }
         if let Some((kind, address)) = part.split_once('=') {
-            let url = proxy_url(address)?;
+            let address = address.trim();
+            if address.is_empty() {
+                continue;
+            }
             match kind.trim().to_ascii_lowercase().as_str() {
-                "http" => http = Some(url),
-                "https" => https = Some(url),
+                "http" => http = proxy_url(address),
+                "https" => https = proxy_url(address),
+                "socks" | "socks5" | "socks4" => {
+                    socks = Some(if address.contains("://") {
+                        address.to_owned()
+                    } else {
+                        format!("socks5h://{address}")
+                    });
+                }
                 _ => {}
             }
         } else {
@@ -78,13 +89,16 @@ fn parse_system_proxy(server: &str, overrides: &str) -> Option<Group> {
     }
     let http_url = http
         .or_else(|| https.clone())
-        .or_else(|| fallback.clone())?;
+        .or_else(|| fallback.clone())
+        .or_else(|| socks.clone())?;
     let https_url = https
         .or_else(|| Some(http_url.clone()))
-        .or_else(|| fallback)?;
+        .or_else(|| fallback)
+        .or_else(|| socks.clone())?;
+    let all_url = socks.unwrap_or_else(|| https_url.clone());
     let mut group = Group::default();
     group[0] = Some(OsString::from(&https_url));
-    group[1] = Some(OsString::from(&https_url));
+    group[1] = Some(OsString::from(&all_url));
     group[3] = Some(OsString::from(&http_url));
     let bypass = overrides
         .split(';')
@@ -110,15 +124,27 @@ fn system_group() -> Option<Group> {
     parse_system_proxy(&server, &overrides)
 }
 
+fn has_proxy_server(group: &Group) -> bool {
+    [0, 1, 3].into_iter().any(|idx| {
+        group[idx]
+            .as_ref()
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    })
+}
+
 fn source(mode: Mode, process: &Group, user: Option<&Group>, system: Option<&Group>) -> Source {
     match mode {
         // An explicitly empty value, a partial group, and a lone NO_PROXY
-        // all belong to the launcher. Preserve each of them exactly.
+        // on the process belong to the launcher. Preserve each of them exactly.
+        // For user registry settings, only prefer Source::User over Windows System proxy
+        // when at least one non-empty proxy server is actually configured in HKCU\Environment.
         Mode::Auto if process.iter().all(Option::is_none) => {
-            if user.is_some_and(|group| group.iter().any(Option::is_some)) {
+            if user.is_some_and(has_proxy_server) {
                 Source::User
             } else if system.is_some() {
                 Source::System
+            } else if user.is_some_and(|group| group.iter().any(Option::is_some)) {
+                Source::User
             } else {
                 Source::Process
             }
@@ -170,9 +196,7 @@ impl Mode {
         let system = match self {
             Mode::Auto
                 if process.iter().all(Option::is_none)
-                    && user
-                        .as_ref()
-                        .is_none_or(|group| group.iter().all(Option::is_none)) =>
+                    && user.as_ref().is_none_or(|group| !has_proxy_server(group)) =>
             {
                 system_group()
             }
@@ -184,14 +208,14 @@ impl Mode {
             Source::System => system.as_ref().ok_or("无法读取 Windows 系统代理设置。")?,
             Source::Process => return Ok(builder),
         };
-        let Some(url) = group[0]
-            .as_ref()
-            .or(group[1].as_ref())
-            .filter(|v| !v.is_empty())
+        let Some(url) = [0, 1, 3]
+            .into_iter()
+            .filter_map(|idx| group[idx].as_ref())
+            .find_map(|v| proxy_url(&v.to_string_lossy()))
         else {
             return Ok(builder.no_proxy());
         };
-        let proxy = reqwest::Proxy::https(url.to_string_lossy().as_ref())
+        let proxy = reqwest::Proxy::https(&url)
             .map_err(|_| "请检查用户代理设置。")?
             .no_proxy(
                 group[2]
@@ -211,9 +235,7 @@ impl Mode {
         let system = match self {
             Mode::Auto
                 if process.iter().all(Option::is_none)
-                    && user
-                        .as_ref()
-                        .is_none_or(|group| group.iter().all(Option::is_none)) =>
+                    && user.as_ref().is_none_or(|group| !has_proxy_server(group)) =>
             {
                 system_group()
             }

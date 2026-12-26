@@ -246,6 +246,7 @@ impl AppState {
                     .map(|account| {
                         let mut value = serde_json::to_value(account.view()).unwrap_or(Value::Null);
                         value["editVersion"] = json!(vault.edit_version(account).ok());
+                        value["switchVersion"] = json!(vault.switch_version(account).ok());
                         let (saved, instance) = desktop_flags(account.info.id);
                         value["desktopSaved"] = Value::Bool(saved);
                         value["instanceReady"] = Value::Bool(instance);
@@ -369,16 +370,9 @@ impl AppState {
     // This guard outlives a vault lock/unlock or a remounted title bar. Managed
     // profiles have their own directories and do not use the desktop login.
     fn reserve_desktop(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, &'static str> {
-        let guard = self
-            .desktop_job
+        self.desktop_job
             .try_lock()
-            .map_err(|_| "本机 Codex 正在检测登录或切换账号，请稍后再试。")?;
-        // A switch or an unsuccessful verification must retire the prior report.
-        self.inner
-            .lock()
-            .map_err(|_| "无法读取账号库。")?
-            .verified_desktop = None;
-        Ok(guard)
+            .map_err(|_| "本机 Codex 正在检测登录或切换账号，请稍后再试。")
     }
 
     fn profile(&self, id: Uuid) -> PathBuf {
@@ -475,12 +469,15 @@ async fn local_codex_identity(
     expected_account: Option<Uuid>,
 ) -> Result<Option<Value>, String> {
     let _desktop = state.reserve_desktop()?;
+    let mut executable = state.guard()?.codex_exe.clone();
+    if executable.as_ref().is_none_or(|path| !path.is_file()) {
+        executable = resolve_codex_exe(&state).await;
+    }
     let (executable, generation, proxy) = {
         let mut inner = state.guard()?;
         let proxy = inner.vault()?.book.settings.codex_proxy;
-        let exe = inner
-            .codex_exe
-            .clone()
+        let exe = executable
+            .filter(|path| path.is_file())
             .ok_or("请先在设置中选择 Codex CLI。")?;
         (exe, inner.generation, proxy)
     };
@@ -512,41 +509,67 @@ async fn local_codex_identity(
     let (server, identity) = match session {
         Ok(Some(session)) => session,
         Ok(None) => {
-            validate(&mut *state.guard()?)?;
+            let mut inner = state.guard()?;
+            validate(&mut inner)?;
+            inner.verified_desktop = None;
             return Ok(None);
         }
         Err(reason) => {
-            validate(&mut *state.guard()?)?;
+            let mut inner = state.guard()?;
+            validate(&mut inner)?;
+            if matches!(
+                reason,
+                codex::Failure::Auth | codex::Failure::SignedOut | codex::Failure::IdentityChanged
+            ) {
+                inner.verified_desktop = None;
+            }
             return Ok(Some(
                 json!({"status": reason.status(), "message": reason.message()}),
             ));
         }
     };
     let mut error = None;
-    let target = {
+    let (target, existing_verified) = {
         let mut inner = state.guard()?;
         validate(&mut inner)?;
-        let accounts = &inner.vault()?.book.accounts;
-        let account = desktop_account(accounts, &identity).unwrap_or_else(|reason| {
-            error = Some(reason);
-            None
-        });
-        account
-            .filter(|row| {
-                force.unwrap_or(false)
-                    || row
-                        .desktop
-                        .as_ref()
-                        .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
-            })
-            .map(|row| row.info.id)
+        let (matched_id, target) = {
+            let accounts = &inner.vault()?.book.accounts;
+            let account = desktop_account(accounts, &identity).unwrap_or_else(|reason| {
+                error = Some(reason);
+                None
+            });
+            let matched_id = account.map(|row| row.info.id);
+            let target = account
+                .filter(|row| {
+                    force.unwrap_or(false)
+                        || row
+                            .desktop
+                            .as_ref()
+                            .is_none_or(|last| now().saturating_sub(last.checked_at) >= 55)
+                })
+                .map(|row| row.info.id);
+            (matched_id, target)
+        };
+        let kept = inner
+            .verified_desktop
+            .as_ref()
+            .and_then(|v| v.account(generation))
+            .filter(|id| Some(*id) == matched_id);
+        if matched_id.is_none() {
+            inner.verified_desktop = None;
+        }
+        (target, kept)
     };
     if expected_account.is_some() && target != expected_account {
         return Ok(Some(json!({"identityChanged":true})));
     }
     // Only an explicit desktop check enters this path. Managed CLI
     // refreshes, switches and background reconciliation never call it.
-    let mut verified = None;
+    let mut verified = if target.is_none() {
+        existing_verified
+    } else {
+        None
+    };
     let mut quota = None;
     if target.is_some() {
         let result = codex::desktop_quota(server, &identity).await;
@@ -820,8 +843,8 @@ fn keep_active(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn save_account(
-    state: State<AppState>,
+async fn save_account(
+    state: State<'_, AppState>,
     account: AccountInput,
     edit_version: Option<String>,
     editor: Option<account_activity::EditorOptions>,
@@ -829,9 +852,8 @@ fn save_account(
     let personal = editor.as_ref().filter(|e| e.personal_number.is_some());
     let _devices = if personal.is_some() {
         Some(
-            state
-                .devices
-                .try_lock()
+            tokio::time::timeout(Duration::from_secs(3), state.devices.lock())
+                .await
                 .map_err(|_| "团队正在同步，请稍后保存个人编号。")?,
         )
     } else {
@@ -1021,9 +1043,12 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
 
 async fn remove_from_book(state: &AppState, id: Uuid) -> Result<Value, String> {
     let _job = state.codex_jobs.start(CodexJob::Remove(id))?;
+    let mut exe = state.guard()?.codex_exe.clone();
+    if exe.as_ref().is_some_and(|path| !path.is_file()) {
+        exe = resolve_codex_exe(state).await;
+    }
     let (profile, exe, proxy) = {
         let mut inner = state.guard()?;
-        let exe = inner.codex_exe.clone();
         let vault = inner.vault()?;
         let mut book = vault.book.clone();
         device_book::guard_number(vault, &state.path, id, None)?;
@@ -1227,11 +1252,17 @@ fn copy_mail_code(
     if window.label() != "main" {
         return Err("请在账号簿主窗口复制验证码。".into());
     }
-    let code = code.trim();
-    if code.is_empty() || code.len() > 12 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+    let cleaned: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '－')
+        .collect();
+    if cleaned.is_empty()
+        || cleaned.len() > 12
+        || !cleaned.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return Err("验证码格式无效。".into());
     }
-    copy_and_clear(app, &code)
+    copy_and_clear(app, &cleaned)
 }
 
 fn copy_and_clear(app: AppHandle, value: &str) -> Result<(), String> {
@@ -1249,6 +1280,26 @@ fn selected_path(selection: Option<FilePath>) -> Result<Option<PathBuf>, String>
     selection
         .map(|item| item.into_path().map_err(|_| "请选择本机文件。".into()))
         .transpose()
+}
+
+pub(crate) async fn resolve_codex_exe(state: &AppState) -> Option<PathBuf> {
+    if let Ok(inner) = state.guard() {
+        if let Some(path) = inner.codex_exe.as_ref().filter(|path| path.is_file()) {
+            return Some(path.clone());
+        }
+    }
+    let executable = codex::discover_executable().await?;
+    if let Ok(mut inner) = state.guard() {
+        if inner.codex_exe.as_ref().is_none_or(|path| !path.is_file()) {
+            let _ = vault::write_atomic(
+                &state.executable_config,
+                executable.to_string_lossy().as_bytes(),
+            );
+            inner.codex_exe = Some(executable.clone());
+        }
+        return inner.codex_exe.clone().filter(|path| path.is_file());
+    }
+    Some(executable)
 }
 
 // Store updates replace the versioned WindowsApps directory. Explorer's PATH
@@ -1323,7 +1374,7 @@ async fn choose_codex(app: AppHandle) -> Result<Option<Value>, String> {
         }
         let mut inner = state.guard()?;
         inner.vault()?.activity();
-        fs::write(&state.executable_config, path.to_string_lossy().as_bytes())
+        vault::write_atomic(&state.executable_config, path.to_string_lossy().as_bytes())
             .map_err(|_| "无法保存 CLI 路径。")?;
         inner.codex_exe = Some(path);
         Ok(Some(state.view(&inner)))
@@ -1379,10 +1430,19 @@ async fn restore_backup(
         let (mut incoming, history) = Vault::open_backup(&path, &password)?;
         // Selecting and decrypting a file does not touch the current book.
         let _job = state.codex_jobs.start(CodexJob::Restore)?;
-        let _devices = state
-            .devices
-            .try_lock()
-            .map_err(|_| "设备同步中，请稍后再恢复。")?;
+        let _devices = {
+            let mut waited = 0u32;
+            loop {
+                match state.devices.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(_) if waited < 30 => {
+                        waited += 1;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(_) => return Err("设备同步中，请稍后再恢复。".into()),
+                }
+            }
+        };
         let _scan = state.usage_scan.lock().map_err(|_| "无法锁定消费账本。")?;
         let mut inner = state.guard()?;
         inner.expire();
@@ -1462,14 +1522,16 @@ async fn connect_codex(
     // checkbox only applies to manual authorization.
     let private_window = private_window || automatic;
     let _job = state.codex_jobs.start(CodexJob::Connect(id))?;
+    let mut exe_candidate = state.guard()?.codex_exe.clone();
+    if exe_candidate.as_ref().is_none_or(|path| !path.is_file()) {
+        exe_candidate = resolve_codex_exe(&state).await;
+    }
     let pending = Arc::new(login::Attempt::new());
     let _registration;
     let (exe, expected_email, generation, old_profile, browser, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
-        let exe = inner
-            .codex_exe
-            .clone()
+        let exe = exe_candidate
             .filter(|path| path.is_file())
             .ok_or("请先在设置中选择 Codex CLI。")?;
         let generation = inner.generation;
@@ -1618,10 +1680,14 @@ async fn refresh_accounts(
     let _batch = state.codex_jobs.start(CodexJob::RefreshBatch)?;
     let single = !automatic && ids.as_ref().is_some_and(|ids| ids.len() == 1);
     let include_archived = !automatic && ids.is_some();
+    let mut exe_candidate = state.guard()?.codex_exe.clone();
+    if exe_candidate.as_ref().is_none_or(|path| !path.is_file()) {
+        exe_candidate = resolve_codex_exe(&state).await;
+    }
     let (exe, connections, generation, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
-        let exe = inner.codex_exe.clone();
+        let exe = exe_candidate;
         let generation = inner.generation;
         let active = inner
             .verified_desktop

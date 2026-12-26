@@ -78,7 +78,7 @@ export function QuickFingerprint({account,defaults,blocked,running,start,childre
   useEffect(()=>()=>{
     cancel();
     window.clearTimeout(hintTimer.current);
-  },[account.id,account.linkProfile,account.editVersion,disabled,defaults.model,defaults.effort]);
+  },[account.id,account.linkProfile,disabled,defaults.model,defaults.effort]);
   function begin(x=0,y=0,pointer?:number) {
     if (disabled || hold.current) return;
     triggered.current=false;

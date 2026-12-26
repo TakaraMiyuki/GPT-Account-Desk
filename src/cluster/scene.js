@@ -1412,10 +1412,11 @@ export function mountScene(root, initial, saved, actions) {
       '">' +
       I('Ellipsis') +
       '</button><button data-do="switch" class="primary" ' +
-      (a.accessBlock || isRunning(a) || a.current || !allowed(a) ? 'disabled' : '') +
+      (a.accessBlock ? 'title="' + esc(a.accessBlock) + '" ' : '') +
+      (a.accessBlock || isRunning(a) || !allowed(a) ? 'disabled' : '') +
       '>' +
       I('ArrowLeftRight') +
-      (a.current ? '当前账号' : a.auth ? '一键切换' : '授权登录') +
+      (a.current ? '打开 Codex' : a.auth ? '一键切换' : '授权登录') +
       '</button><button class="ico" data-do="close" title="收起">' +
       I('X') +
       '</button></div></div>';
@@ -3065,9 +3066,9 @@ export function mountScene(root, initial, saved, actions) {
     popup(label, 'CircleCheck', '<p>' + esc(desc) + '</p>', yes, caption);
   }
   function configure(id, initial = 'folder', preset = 0, placement = null) {
-    if (accounts.some(isRunning)) return toast('请等待当前操作完成');
     const old = group(id),
       type = old?.type || initial;
+    if (op(type) && accounts.some(isRunning)) return toast('请等待当前操作完成');
     if (old && !allowed(old)) return toast('当前设备无权管理这个集群');
     const opts = Object.entries(types)
       .filter(([t]) => !op(t) && (normal() || t === 'folder'))

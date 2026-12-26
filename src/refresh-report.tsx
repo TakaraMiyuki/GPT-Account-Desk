@@ -8,10 +8,17 @@ const labels = {used:'有用量', full:'零用量', missing:'未取得额度', a
 type Category = keyof typeof labels;
 const time = (at:number) => new Date(at*1000).toLocaleTimeString('zh-CN',{hour12:false});
 
+function hasFreshDesktopQuota(row:Account, now:number) {
+  const obs = row.observed;
+  return !!(obs && obs.state==='connected' && obs.onlineVerifiedAt && obs.quota?.windows.length && !quotaStale(obs, now)
+    && (row.observedOnDesktop || row.desktopSaved || row.instanceReady || row.desktopCurrent));
+}
+
 function reason(row:Account, checked:boolean, now:number) {
   const obs = row.observed;
   if (isManuallyUnavailable(row)) return row.availability==='frozen'?'冻结中':'已手动停用';
   if (row.pendingDisconnect) return '断开待核对';
+  if (hasFreshDesktopQuota(row, now)) return '';
   if (!row.linkProfile) return '未绑定托管 Codex';
   if (obs?.state==='reauth') return '需重新登录';
   if (!checked) return '本次跳过';
@@ -41,10 +48,11 @@ export function makeReport(previous:Account[], scope:Account[], checked:Account[
         previous:prev ? remainingPercent(prev.usedPercent) : null, reset:w.resetsAt,
       };
     });
+    const desktopFresh = hasFreshDesktopQuota(row, now);
     const category:Category = issue ? 'missing' : windows.some(w=>w.used>0) ? 'used' : 'full';
     return {id:row.id,number:row.number,plan:plans[planGroup(row)],category,windows,
-      at:actual.has(row.id) && obs && !row.observedOnDesktop ? time(obs.checkedAt) : '跳过',
-      status:issue || effectiveStatus(row,now).label};
+      at:(actual.has(row.id) || desktopFresh) && obs ? time(obs.checkedAt) : '跳过',
+      status:issue || (desktopFresh && !actual.has(row.id) ? '桌面监控 · ' + effectiveStatus(row,now).label : effectiveStatus(row,now).label)};
   });
   const used = rows.filter(r=>r.category==='used').length;
   const full = rows.filter(r=>r.category==='full').length;

@@ -54,7 +54,7 @@ export function usePassDeck(accounts: Account[], now: number, selectedId: string
   const index = Math.max(0, ordered.findIndex(item=>item.row.id===selectedId));
   const value = ordered[index]?.value;
   const awaitingScore = !selectedId && refreshing && ordered.length > 0 && value?.kind !== 'ranked';
-  const account = awaitingScore ? undefined : ordered[index]?.row;
+  const account = ordered[index]?.row;
   return {ordered, index, value, account, awaitingScore};
 }
 
@@ -76,7 +76,7 @@ function CardFront({account, recommended, pending, details}: {account?: Account;
       <Nfc strokeWidth={1.65}/>
     </span>
     <span className="pass-id">
-      <small>{pending ? '正在评分…' : account?.number ?? 'LOCAL VAULT'}</small>
+      <small>{account?.number ?? (pending ? '正在评分…' : 'LOCAL VAULT')}</small>
       <b>{account ? plans[planGroup(account)] : 'AI Workspace'}</b>
     </span>
   </>;
@@ -109,7 +109,7 @@ export function AccountDeck({accounts = [], now = 0, onOpen, onSwitch, switchBus
   const canTurn = !!account && ordered.length > 1;
   const gesture = useCardGesture(mount,account?.id);
   const [departing, setDeparting] = useState<Draw>();
-  const score = value?.kind==='ranked' ? Number(value.score.toFixed(1))+' 分' : '待评分';
+  const score = value?.kind==='ranked' ? Number(value.score.toFixed(1))+' 分' : awaitingScore ? '正在评分…' : '待评分';
   const quick = !!(account && onSwitch);
   const switchDisabled = switchBusy || !!(account && desktopAccessBlock(account));
   const openDetails = () => {

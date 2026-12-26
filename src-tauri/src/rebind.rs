@@ -90,7 +90,7 @@ fn first_column(bytes: &[u8], csv: bool) -> Result<Vec<String>, String> {
             &first[..end]
         };
         if let Ok(address) = std::str::from_utf8(field) {
-            let email = address.trim();
+            let email = address.trim_start_matches('\u{feff}').trim();
             if valid_address(email) {
                 emails.push(email.to_owned());
             }
@@ -107,10 +107,20 @@ fn available(book: &Book, mut emails: Vec<String>) -> Vec<String> {
     emails
 }
 
+fn is_local_disk_path(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(p))
+                if matches!(
+                    p.kind(),
+                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                )
+        )
+}
+
 fn read_library(path: &std::path::Path) -> Result<(Zeroizing<Vec<u8>>, bool), String> {
-    if !path.is_absolute()
-        || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
-    {
+    if !is_local_disk_path(path) {
         return Err("请选择本机磁盘上的邮箱库。".into());
     }
     let ext = path
@@ -164,37 +174,56 @@ fn bulk_row(line: &str, email: &str) -> Option<Zeroizing<String>> {
 fn mailbox_rows(bytes: &[u8], csv: bool) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     let mut rows = Vec::new();
     if csv {
+        let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
         let mut reader = csv::ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
-            .from_reader(bytes);
-        for row in reader.records() {
+            .from_reader(stripped);
+        let mut saw_ambiguous = false;
+        for row in reader.byte_records() {
             let row = row.map_err(|_| "无法读取邮箱库，请检查 CSV 格式。")?;
-            if row.len() != 4 {
+            if row.len() < 4 {
                 continue;
             }
-            let email = row[0].trim();
+            let (Ok(col0), Ok(col1), Ok(col2), Ok(col3)) = (
+                std::str::from_utf8(&row[0]),
+                std::str::from_utf8(&row[1]),
+                std::str::from_utf8(&row[2]),
+                std::str::from_utf8(&row[3]),
+            ) else {
+                continue;
+            };
+            let email = col0.trim_start_matches('\u{feff}').trim();
             if valid_address(email)
-                && row
+                && [col1, col2, col3]
                     .iter()
-                    .skip(1)
-                    .all(|value| !value.contains(['\0', '\n', '\r']))
-                && row.iter().skip(1).all(|value| !value.trim().is_empty())
+                    .all(|value| !value.contains(['\0', '\n', '\r']) && !value.trim().is_empty())
             {
-                if row[1].contains("----") || row[2].contains("----") {
-                    return Err("邮箱库中的密码或 clientId 包含分隔符，无法无损导出为 TXT。".into());
+                if col1.contains("----") || col2.contains("----") {
+                    saw_ambiguous = true;
+                    continue;
                 }
                 // Password whitespace is significant. Only the final field can contain delimiters.
                 rows.push((
                     email.to_lowercase(),
-                    Zeroizing::new([email, &row[1], row[2].trim(), row[3].trim()].join("----")),
+                    Zeroizing::new([email, col1, col2.trim(), col3.trim()].join("----")),
                 ));
             }
         }
+        if rows.is_empty() && saw_ambiguous {
+            return Err("邮箱库中的密码或 clientId 包含分隔符，无法无损导出为 TXT。".into());
+        }
     } else {
-        let text = std::str::from_utf8(bytes).map_err(|_| "请使用 UTF-8 邮箱库。")?;
-        for line in text.trim_start_matches('\u{feff}').lines() {
-            let parts: Vec<&str> = line.trim().splitn(4, "----").collect();
+        let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let mut saw_non_utf8 = false;
+        for raw_line in stripped.split(|&b| b == b'\n') {
+            let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let Ok(line) = std::str::from_utf8(raw_line) else {
+                saw_non_utf8 = true;
+                continue;
+            };
+            let trimmed = line.trim_start_matches('\u{feff}').trim();
+            let parts: Vec<&str> = trimmed.splitn(4, "----").collect();
             if parts.len() != 4
                 || !valid_address(parts[0].trim())
                 || parts[1..]
@@ -204,7 +233,10 @@ fn mailbox_rows(bytes: &[u8], csv: bool) -> Result<Vec<(String, Zeroizing<String
                 continue;
             }
             let email = parts[0].trim().to_lowercase();
-            rows.push((email, Zeroizing::new(line.trim().to_owned())));
+            rows.push((email, Zeroizing::new(trimmed.to_owned())));
+        }
+        if rows.is_empty() && saw_non_utf8 {
+            return Err("请使用 UTF-8 邮箱库。".into());
         }
     }
     let mut seen = HashSet::new();
@@ -231,12 +263,13 @@ pub async fn export_rebind_batch(
             return Err("请在账号簿主窗口操作。".into());
         }
         let app = window.app_handle();
+        let mut seen_ids = HashSet::new();
+        let ids: Vec<Uuid> = ids
+            .into_iter()
+            .filter(|id| seen_ids.insert(*id))
+            .collect();
         if ids.is_empty() {
             return Err("请先选择要换绑的账号。".into());
-        }
-        let wanted: HashSet<Uuid> = ids.iter().copied().collect();
-        if wanted.len() != ids.len() {
-            return Err("选择列表中有重复账号，请重新选择。".into());
         }
         // Ask before reading credentials. Never hold the vault lock across native dialogs.
         let allowed = app.dialog()
@@ -261,8 +294,7 @@ pub async fn export_rebind_batch(
             return Ok(None);
         };
         let folder = folder.into_path().map_err(|_| "请选择本机文件夹。")?;
-        if !folder.is_absolute() || !folder.is_dir()
-            || !matches!(folder.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) {
+        if !folder.is_dir() || !is_local_disk_path(&folder) {
             return Err("请选择有效的本机文件夹。".into());
         }
         let state = app.state::<AppState>();
@@ -334,8 +366,23 @@ pub async fn export_rebind_batch(
             pairs.push((Zeroizing::new(old_line), row));
         }
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
-        let old_path = folder.join(format!("chatgpt-rebind-old-{stamp}.txt"));
-        let new_path = folder.join(format!("chatgpt-rebind-new-{stamp}.txt"));
+        let (old_path, new_path) = {
+            let mut chosen = None;
+            for suffix in 0..100u32 {
+                let tag = if suffix == 0 {
+                    format!("{stamp}")
+                } else {
+                    format!("{stamp}-{}", suffix + 1)
+                };
+                let old_candidate = folder.join(format!("chatgpt-rebind-old-{tag}.txt"));
+                let new_candidate = folder.join(format!("chatgpt-rebind-new-{tag}.txt"));
+                if !old_candidate.exists() && !new_candidate.exists() {
+                    chosen = Some((old_candidate, new_candidate));
+                    break;
+                }
+            }
+            chosen.ok_or("同名文件已存在，请重新导出。")?
+        };
         let old_text = Zeroizing::new(pairs
             .iter()
             .map(|(old_line, _)| old_line.as_str())
@@ -348,9 +395,6 @@ pub async fn export_rebind_batch(
             .collect::<Vec<_>>()
             .join("\r\n")
             + "\r\n");
-        if old_path.exists() || new_path.exists() {
-            return Err("同名文件已存在，请重新导出。".into());
-        }
         crate::vault::write_atomic(&old_path, old_text.as_bytes())?;
         if let Err(error) = crate::vault::write_atomic(&new_path, new_text.as_bytes()) {
             std::fs::remove_file(&old_path).map_err(|_| format!("导出未完成，请手动删除残留的明文文件 {}",old_path.display()))?;
@@ -370,6 +414,7 @@ pub async fn export_rebind_batch(
 // Return the selected address's full bulk-import line for the inbox helper.
 // It stays in memory and is injected only into the matching inbox window.
 pub(crate) fn library_line(state_path: &std::path::Path, email: &str) -> Option<Zeroizing<String>> {
+    let email = email.trim();
     if !valid_address(email) {
         return None;
     }
@@ -377,34 +422,47 @@ pub(crate) fn library_line(state_path: &std::path::Path, email: &str) -> Option<
     let recorded = std::fs::read_to_string(config).ok()?;
     let path = std::path::PathBuf::from(recorded.trim());
     let (bytes, csv) = read_library(&path).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     if csv {
         let mut reader = csv::ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
             .quoting(true)
             .delimiter(b',')
-            .from_reader(text.as_bytes());
-        for record in reader.records() {
+            .from_reader(stripped);
+        for record in reader.byte_records() {
             let record = record.ok()?;
-            if record.len() != 4
-                || !record
-                    .get(0)
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(email))
+            if record.len() < 4 {
+                continue;
+            }
+            let (Ok(c0), Ok(c1), Ok(c2), Ok(c3)) = (
+                std::str::from_utf8(&record[0]),
+                std::str::from_utf8(&record[1]),
+                std::str::from_utf8(&record[2]),
+                std::str::from_utf8(&record[3]),
+            ) else {
+                continue;
+            };
+            if !c0
+                .trim_start_matches('\u{feff}')
+                .trim()
+                .eq_ignore_ascii_case(email)
             {
                 continue;
             }
-            let fields: Vec<&str> = record.iter().collect();
-            let line = fields.join("----");
+            let line = [c0.trim_start_matches('\u{feff}'), c1, c2, c3].join("----");
             if let Some(row) = bulk_row(&line, email) {
                 return Some(row);
             }
         }
         return None;
     }
-    for line in text.lines() {
-        let raw = line.trim();
+    for raw_line in stripped.split(|&b| b == b'\n') {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let raw = line.trim_start_matches('\u{feff}').trim();
         if raw.is_empty() || !first_library_address(raw).eq_ignore_ascii_case(email) {
             continue;
         }
@@ -453,7 +511,14 @@ pub async fn choose_rebind_file(
             };
             path
         };
-        let (bytes, csv) = read_library(&path)?;
+        let (bytes, csv) = match read_library(&path) {
+            Ok(data) => data,
+            Err(_) if remembered && !path.is_file() => {
+                let _ = std::fs::remove_file(&config);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let emails = first_column(&bytes, csv)?;
         if emails.is_empty() {
             return Err("第一列未找到有效邮箱，请检查文件格式并使用 UTF-8 编码。".into());
@@ -469,11 +534,11 @@ pub async fn choose_rebind_file(
         } else {
             available(&vault.book, emails)
         };
-        if !remembered {
-            crate::vault::write_atomic(&config, path.to_str().ok_or("路径编码无效。")?.as_bytes())?;
-        }
         if choices.is_empty() {
             return Err("这份邮箱库的地址都已使用，请换一份文件。".into());
+        }
+        if !remembered {
+            crate::vault::write_atomic(&config, path.to_str().ok_or("路径编码无效。")?.as_bytes())?;
         }
         Ok(Some(choices))
     })
@@ -481,10 +546,25 @@ pub async fn choose_rebind_file(
     .map_err(|_| "读取邮箱库失败。")?
 }
 
+fn check_rebind_version(
+    vault: &Vault,
+    account: &model::Account,
+    version: &str,
+) -> Result<(), String> {
+    if vault.check_edit_version(account, Some(version)).is_ok() {
+        return Ok(());
+    }
+    if vault.switch_version(account)? == version {
+        return Ok(());
+    }
+    Err(crate::vault::EDIT_CONFLICT.into())
+}
+
 fn validate(vault: &Vault, id: Uuid, edit_version: &str, email: &str) -> Result<(), String> {
+    let email = email.trim();
     let current = get_account(&vault.book.accounts, id)?;
     current.require_stable_link()?;
-    vault.check_edit_version(current, Some(edit_version))?;
+    check_rebind_version(vault, current, edit_version)?;
     if !valid_address(email) {
         return Err("请检查新邮箱的格式。".into());
     }
@@ -506,6 +586,7 @@ fn validate_change(
     version: &str,
     email: &str,
 ) -> Result<(), String> {
+    let email = email.trim();
     validate(vault, id, version, email)?;
     let mut proposed = get_account(&vault.book.accounts, id)?.clone();
     proposed.info.email = email.to_owned();
@@ -586,17 +667,24 @@ async fn run_settings_page(
     target_email: Option<String>,
     manual: bool,
 ) -> Result<&'static str, String> {
-    let (browser, email, generation) = {
+    let target_email = target_email.map(|s| s.trim().to_owned());
+    let (browser, email, generation, switch_guard) = {
         let mut inner = state.guard()?;
         let vault = inner.vault()?;
         let account = get_account(&vault.book.accounts, id)?;
-        vault.check_edit_version(account, Some(&edit_version))?;
+        check_rebind_version(vault, account, &edit_version)?;
         if let Some(target) = &target_email {
             validate_change(vault, &state.path, id, &edit_version, target)?;
         }
         let email = account.info.email.clone();
+        let switch_guard = vault.switch_version(account)?;
         vault.activity();
-        (vault.book.settings.browser.clone(), email, inner.generation)
+        (
+            vault.book.settings.browser.clone(),
+            email,
+            inner.generation,
+            switch_guard,
+        )
     };
     // Validate the selected address in either mode. In manual mode the browser
     // helper only opens the editor and never receives the new address.
@@ -618,12 +706,14 @@ async fn run_settings_page(
             Err(_) => return Err(crate::mail::PREFLIGHT_TIMEOUT.into()),
         }
     }
-    let mut baseline_code = None;
+    let mut baseline: Option<crate::mail::VerificationCode> = None;
+    let mut baseline_checked = false;
     if let Some(client) = mailbox.as_mut() {
-        if let Ok(Ok(Some(latest))) =
+        if let Ok(Ok(latest)) =
             tokio::time::timeout(Duration::from_secs(8), client.latest_verification_code(8)).await
         {
-            baseline_code = Some(latest.code);
+            baseline_checked = true;
+            baseline = latest;
         }
     }
     let auto_code = mailbox.is_some();
@@ -735,8 +825,11 @@ async fn run_settings_page(
                 return Err(LOCKED.into());
             }
             let vault = inner.vault()?;
-            vault
-                .check_edit_version(get_account(&vault.book.accounts, id)?, Some(&edit_version))?;
+            let account = get_account(&vault.book.accounts, id)?;
+            account.require_stable_link()?;
+            if vault.switch_version(account)? != switch_guard {
+                return Err(crate::vault::EDIT_CONFLICT.into());
+            }
         }
         tokio::select! {
             line = output.next_line(), if expected.is_some() => {
@@ -750,8 +843,16 @@ async fn run_settings_page(
                                 if generation != inner.generation { return Err(LOCKED.into()); }
                                 let vault = inner.vault()?;
                                 let account = get_account(&vault.book.accounts, id)?;
-                                vault.check_edit_version(account, Some(&edit_version))?;
-                                Zeroizing::new(serde_json::to_vec(account.password.as_str()).map_err(|_| "无法准备登录信息。")?)
+                                account.require_stable_link()?;
+                                if vault.switch_version(account)? != switch_guard {
+                                    return Err(crate::vault::EDIT_CONFLICT.into());
+                                }
+                                let bytes = Zeroizing::new(
+                                    serde_json::to_vec(account.password.as_str())
+                                        .map_err(|_| "无法准备登录信息。")?,
+                                );
+                                vault.activity();
+                                bytes
                             };
                             wire.push(b'\n');
                             if input.write_all(&wire).await.is_err() { return Ok("continued"); }
@@ -767,9 +868,18 @@ async fn run_settings_page(
                                 if generation != inner.generation { return Err(LOCKED.into()); }
                                 let vault = inner.vault()?;
                                 let account = get_account(&vault.book.accounts, id)?;
-                                vault.check_edit_version(account, Some(&edit_version))?;
+                                account.require_stable_link()?;
+                                if vault.switch_version(account)? != switch_guard {
+                                    return Err(crate::vault::EDIT_CONFLICT.into());
+                                }
                                 if account.totp.is_empty() { return Ok("otp_missing"); }
-                                Zeroizing::new(serde_json::to_vec(model::totp_code(&account.totp, model::now())?.as_str()).map_err(|_| "无法准备登录信息。")?)
+                                let code = model::totp_code(&account.totp, model::now())?;
+                                let bytes = Zeroizing::new(
+                                    serde_json::to_vec(code.as_str())
+                                        .map_err(|_| "无法准备登录信息。")?,
+                                );
+                                vault.activity();
+                                bytes
                             };
                             wire.push(b'\n');
                             if input.write_all(&wire).await.is_err() { return Ok("otp_write"); }
@@ -778,20 +888,33 @@ async fn run_settings_page(
                             expected = None;
                             let Some(client) = mailbox.as_mut() else { return Ok("inbox_code_timeout"); };
                             let started = chrono::Utc::now();
-                            let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                            let poll_deadline = (tokio::time::Instant::now() + Duration::from_secs(90)).min(deadline);
                             let mut found: Option<String> = None;
                             loop {
                                 {
                                     let mut inner = state.guard()?;
                                     if generation != inner.generation { return Err(LOCKED.into()); }
                                     let vault = inner.vault()?;
-                                    vault.check_edit_version(get_account(&vault.book.accounts, id)?, Some(&edit_version))?;
+                                    let account = get_account(&vault.book.accounts, id)?;
+                                    account.require_stable_link()?;
+                                    if vault.switch_version(account)? != switch_guard {
+                                        return Err(crate::vault::EDIT_CONFLICT.into());
+                                    }
+                                    vault.activity();
                                 }
                                 match client.latest_verification_code(8).await {
                                     Ok(Some(item)) => {
-                                        let same = baseline_code.as_deref() == Some(item.code.as_str());
-                                        let too_old = item.received_at < started - chrono::Duration::seconds(120);
-                                        if !same && !too_old {
+                                        let same_baseline = baseline.as_ref().is_some_and(|base| {
+                                            (!base.id.is_empty() && base.id == item.id)
+                                                || (base.code == item.code && item.received_at <= base.received_at)
+                                        });
+                                        let cutoff = if baseline_checked {
+                                            started - chrono::Duration::seconds(120)
+                                        } else {
+                                            started - chrono::Duration::seconds(15)
+                                        };
+                                        let too_old = item.received_at < cutoff;
+                                        if !same_baseline && !too_old {
                                             found = Some(item.code);
                                             break;
                                         }
@@ -828,6 +951,7 @@ pub fn prepare_rebind(
     if window.label() != "main" {
         return Err("请在主窗口操作。".into());
     }
+    let email = email.trim().to_owned();
     let app = window.app_handle();
     let state = app.state::<AppState>();
     let mut inner = state.guard()?;
@@ -924,7 +1048,7 @@ pub async fn copy_rebind_field(
     );
     let check = |vault: &Vault| -> Result<(), String> {
         let account = get_account(&vault.book.accounts, id)?;
-        vault.check_edit_version(account, Some(&edit_version))?;
+        check_rebind_version(vault, account, &edit_version)?;
         if account.archived_at.is_some() {
             return Err("账号已归档，请重新选择。".into());
         }
@@ -1037,6 +1161,7 @@ pub fn record_rebind(
     if window.label() != "main" {
         return Err("请在主窗口确认换绑。".into());
     }
+    let email = email.trim().to_owned();
     let mut inner = state.guard()?;
     if inner.generation != vault_generation {
         return Err(LOCKED.into());
@@ -1134,6 +1259,21 @@ mod tests {
         let rows = mailbox_rows(csv, true).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1.as_str(), "a@test.org----pw----client----refresh");
+
+        // BOM single-row TXT, 5-column CSV, GBK header + ASCII row, and mixed ambiguous CSV row.
+        assert_eq!(
+            first_column(b"\xef\xbb\xbfone@hotmail.com----pw----cid----tok", false).unwrap(),
+            ["one@hotmail.com"]
+        );
+        let five_col = b"\xef\xbb\xbfa@example.org,pw,cid,tok,note\r\nb@example.org,bad----pw,cid,tok,note\r\n";
+        let rows = mailbox_rows(five_col, true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "a@example.org");
+        let gbk_header =
+            b"\xd3\xca\xcf\xe4----\xc3\xdc\xc2\xeb\r\ngbk@hotmail.com----pw----cid----tok\r\n";
+        let rows = mailbox_rows(gbk_header, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "gbk@hotmail.com");
     }
 
     #[test]

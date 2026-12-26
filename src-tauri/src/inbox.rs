@@ -53,9 +53,14 @@ impl Provider {
             Self::Outlook => matches!(
                 host,
                 "outlook.live.com"
+                    | "outlook.cloud.microsoft"
+                    | "m365.cloud.microsoft"
                     | "login.live.com"
                     | "account.live.com"
+                    | "proofs.live.com"
+                    | "consent.live.com"
                     | "login.microsoftonline.com"
+                    | "login.windows.net"
                     | "account.microsoft.com"
                     | "www.microsoft.com"
                     | "outlook.office.com"
@@ -107,10 +112,12 @@ fn show_inbox(window: &WebviewWindow, provider: Provider, external: bool) -> Res
             .ok_or_else(|| "请检查设置中的浏览器。".into());
     }
     if let Some(existing) = app.get_webview_window(label) {
+        let _ = existing.show();
         let _ = existing.unminimize();
-        return existing
-            .set_focus()
-            .map_err(|_| "请关闭原官方收件箱后重试。".into());
+        if existing.set_focus().is_ok() {
+            return Ok(());
+        }
+        let _ = existing.destroy();
     }
     let builder =
         WebviewWindowBuilder::new(app, label, WebviewUrl::External(Url::parse(link).unwrap()))
@@ -136,7 +143,7 @@ fn show_inbox(window: &WebviewWindow, provider: Provider, external: bool) -> Res
     };
     let inbox = builder
         .build()
-        .map_err(|reason| format!("无法打开内置收件箱，请选择「浏览器打开」。{reason}"))?;
+        .map_err(|_| "无法打开内置收件箱，请选择「浏览器打开」。".to_string())?;
     if !state
         .guard()
         .is_ok_and(|mut inner| inner.generation == generation && inner.vault().is_ok())
@@ -179,5 +186,11 @@ mod tests {
             }
         }
         assert!(!Provider::Outlook.allows(&Url::parse(Provider::Icloud.settings().2).unwrap()));
+        assert!(
+            Provider::Outlook.allows(&Url::parse("https://outlook.cloud.microsoft/mail/").unwrap())
+        );
+        assert!(Provider::Outlook.allows(&Url::parse("https://proofs.live.com/verify").unwrap()));
+        assert!(!Provider::Outlook
+            .allows(&Url::parse("https://evil.outlook.cloud.microsoft.example/").unwrap()));
     }
 }

@@ -134,21 +134,35 @@ fn gh_executable() -> Result<PathBuf, String> {
 }
 
 fn https_proxy(servers: &str) -> Option<String> {
-    let address = if servers.contains('=') {
-        servers.split(';').find_map(|entry| {
-            let (scheme, value) = entry.split_once('=')?;
-            scheme
-                .trim()
-                .eq_ignore_ascii_case("https")
-                .then_some(value.trim())
-        })?
+    let (scheme_hint, address) = if servers.contains('=') {
+        let mut https = None;
+        let mut socks = None;
+        for entry in servers.split(';') {
+            let Some((scheme, value)) = entry.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if scheme.trim().eq_ignore_ascii_case("https") {
+                https = Some(("http", value));
+            } else if scheme.trim().eq_ignore_ascii_case("socks") {
+                socks = Some(("socks5", value));
+            }
+        }
+        https.or(socks)?
     } else {
-        servers.trim()
+        let trimmed = servers.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        ("http", trimmed)
     };
     let proxy = if address.contains("://") {
         address.to_owned()
     } else {
-        format!("http://{address}")
+        format!("{scheme_hint}://{address}")
     };
     let parsed = url::Url::parse(&proxy).ok()?;
     (matches!(parsed.scheme(), "http" | "https" | "socks5")
@@ -163,7 +177,10 @@ fn https_proxy(servers: &str) -> Option<String> {
 
 fn system_proxy() -> Option<String> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-    if std::env::var_os("HTTPS_PROXY").is_some() {
+    if ["HTTPS_PROXY", "https_proxy"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))
+    {
         return None;
     }
     let settings = RegKey::predef(HKEY_CURRENT_USER)
@@ -189,6 +206,13 @@ fn gh_failure(code: Option<i32>, stderr: &[u8]) -> &'static str {
         "timed out",
         "eof",
         "connection reset",
+        "connection refused",
+        "proxyconnect",
+        "tls:",
+        "x509",
+        "wsarecv",
+        "wsasend",
+        "network is unreachable",
         "connectex",
         "http 502",
         "http 503",
@@ -233,9 +257,27 @@ async fn run_gh(
         }
         Ok(data)
     }
+    async fn read_diagnostic(
+        mut pipe: impl tokio::io::AsyncRead + Unpin,
+        limit: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = pipe.read(&mut buf).await.map_err(|_| CLI_ERROR)?;
+            if n == 0 {
+                break;
+            }
+            if data.len() < limit {
+                let take = (limit - data.len()).min(n);
+                data.extend_from_slice(&buf[..take]);
+            }
+        }
+        Ok(data)
+    }
     let (data, diagnostic) = tokio::try_join!(
         read_pipe(child.stdout.take().ok_or(CLI_ERROR)?, limit, TOO_LARGE),
-        read_pipe(child.stderr.take().ok_or(CLI_ERROR)?, 16 * 1024, CLI_ERROR)
+        read_diagnostic(child.stderr.take().ok_or(CLI_ERROR)?, 16 * 1024)
     )?;
     let status = child.wait().await.map_err(|_| CLI_ERROR)?;
     if !status.success() {
@@ -647,6 +689,10 @@ pub async fn install_update(
     include_beta: bool,
 ) -> Result<(), String> {
     let _installation = updater.0.try_lock().map_err(|_| "更新已经在进行中。")?;
+    // Pre-check before downloading up to 96 MB so we do not waste bandwidth during active Codex work.
+    {
+        let _check = state.codex_jobs.start(crate::CodexJob::Install)?;
+    }
     let executable = std::env::current_exe().map_err(|_| "无法定位当前程序。")?;
     let directory = executable.parent().ok_or("无法定位安装目录。")?;
     if !executable.is_file() || !directory.join(DLL).is_file() {
@@ -825,6 +871,20 @@ mod tests {
             gh_failure(Some(1), b"Get signed-url?secret=fixture: EOF"),
             NETWORK_ERROR
         );
+        assert_eq!(
+            gh_failure(
+                Some(1),
+                b"proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused"
+            ),
+            NETWORK_ERROR
+        );
+        assert_eq!(
+            gh_failure(
+                Some(1),
+                b"tls: first record does not look like a TLS handshake"
+            ),
+            NETWORK_ERROR
+        );
         assert_eq!(gh_failure(Some(1), b"secret=fixture"), CLI_ERROR);
         assert_ne!(
             gh_failure(Some(1), b"API rate limit exceeded (HTTP 403)"),
@@ -841,6 +901,10 @@ mod tests {
         assert_eq!(
             https_proxy("http=localhost:1;https=localhost:2").as_deref(),
             Some("http://localhost:2")
+        );
+        assert_eq!(
+            https_proxy("socks=127.0.0.1:1080").as_deref(),
+            Some("socks5://127.0.0.1:1080")
         );
         assert_eq!(https_proxy("http=localhost:1"), None);
         assert_eq!(https_proxy("http://name:pass@localhost:1"), None);

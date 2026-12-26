@@ -3,17 +3,21 @@ use axum::{extract::Request as HttpRequest, middleware::Next, response::Response
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as Queue, OwnedMutexGuard};
 
 // One FIFO per book. Never wait for the network holding a database transaction.
 // These are scheduling hints only. Each commit still checks permissions and CAS.
 type Ticket = OwnedMutexGuard<()>;
+const EXPIRED_TTL: Duration = Duration::from_secs(300);
+const EXPIRED_LIMIT: usize = 4096;
+
 #[derive(Default)]
 pub(crate) struct Writes {
     queues: Mutex<HashMap<String, Weak<Queue<()>>>>,
     reserved: Mutex<HashMap<String, (String, Ticket)>>,
+    expired: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 impl Writes {
@@ -28,13 +32,34 @@ impl Writes {
         };
         tokio::time::timeout(Duration::from_secs(150), queue.lock_owned())
             .await
-            .map_err(|_| ApiError::rate_limited())
+            .map_err(|_| {
+                ApiError::new(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "busy",
+                    "其他设备正在同步，请稍后重试。",
+                )
+            })
+    }
+
+    pub(super) fn release_owner(&self, digest: &str) {
+        if let Ok(mut held) = self.reserved.lock() {
+            held.retain(|_, (owner, _)| owner != digest);
+        }
     }
 
     pub(super) fn reserve(
         self: &Arc<Self>,
         digest: String,
         guard: Ticket,
+    ) -> Result<String, ApiError> {
+        self.reserve_for(digest, guard, Duration::from_secs(25))
+    }
+
+    pub(crate) fn reserve_for(
+        self: &Arc<Self>,
+        digest: String,
+        guard: Ticket,
+        ttl: Duration,
     ) -> Result<String, ApiError> {
         let token = Uuid::new_v4().to_string();
         self.reserved
@@ -44,21 +69,66 @@ impl Writes {
         let key = token.clone();
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(25)).await;
+            tokio::time::sleep(ttl).await;
             if let Some(state) = weak.upgrade() {
-                if let Ok(mut held) = state.reserved.lock() {
-                    held.remove(&key);
+                let owner = state
+                    .reserved
+                    .lock()
+                    .ok()
+                    .and_then(|mut held| held.remove(&key).map(|(owner, _)| owner));
+                if let Some(owner) = owner {
+                    if let Ok(mut expired) = state.expired.lock() {
+                        let now = Instant::now();
+                        expired.retain(|_, (_, at)| now.duration_since(*at) < EXPIRED_TTL);
+                        if expired.len() >= EXPIRED_LIMIT {
+                            if let Some(oldest) = expired
+                                .iter()
+                                .min_by_key(|(_, (_, at))| *at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                expired.remove(&oldest);
+                            }
+                        }
+                        expired.insert(key, (owner, now));
+                    }
                 }
             }
         });
         Ok(token)
     }
-    fn take(&self, token: &str, digest: &str) -> Result<Ticket, ApiError> {
-        let mut held = self.reserved.lock().map_err(ApiError::internal)?;
-        if !held.get(token).is_some_and(|(owner, _)| owner == digest) {
-            return Err(deltas::conflict());
+
+    async fn take_or_reacquire(
+        &self,
+        book: &str,
+        token: &str,
+        digest: &str,
+    ) -> Result<Ticket, ApiError> {
+        {
+            let mut held = self.reserved.lock().map_err(ApiError::internal)?;
+            if let Some((owner, _)) = held.get(token) {
+                if owner != digest {
+                    return Err(deltas::conflict());
+                }
+                return Ok(held.remove(token).ok_or_else(deltas::conflict)?.1);
+            }
         }
-        Ok(held.remove(token).ok_or_else(deltas::conflict)?.1)
+        let was_own_expired = {
+            let mut expired = self.expired.lock().map_err(ApiError::internal)?;
+            let now = Instant::now();
+            expired.retain(|_, (_, at)| now.duration_since(*at) < EXPIRED_TTL);
+            if expired.get(token).is_some_and(|(owner, _)| owner == digest) {
+                expired.remove(token);
+                true
+            } else {
+                false
+            }
+        };
+        if was_own_expired {
+            // Proxy/slow-network request buffering can exceed the 25s reservation TTL.
+            // Re-enter the book queue cleanly and let version/deltaCount CAS validate data.
+            return self.acquire(book).await;
+        }
+        Err(deltas::conflict())
     }
 }
 
@@ -94,7 +164,8 @@ pub(crate) async fn admit(
     let _ticket = if let Some(t) = token {
         state
             .writes
-            .take(t.to_str().map_err(|_| deltas::conflict())?, &digest)?
+            .take_or_reacquire(&book, t.to_str().map_err(|_| deltas::conflict())?, &digest)
+            .await?
     } else {
         state.writes.acquire(&book).await?
     };

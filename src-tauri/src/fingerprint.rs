@@ -103,8 +103,9 @@ impl ProfileConfigGuard {
             Err(_) => return Err("无法读取 Codex profile 配置。".into()),
         };
         let invalid = || "无法解析 Codex profile 配置。".to_string();
-        let text =
-            std::str::from_utf8(original.as_deref().unwrap_or_default()).map_err(|_| invalid())?;
+        let raw_bytes = original.as_deref().unwrap_or_default();
+        let stripped = raw_bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw_bytes);
+        let text = std::str::from_utf8(stripped).map_err(|_| invalid())?;
         let mut config: toml::Table = toml::from_str(text).map_err(|_| invalid())?;
         let mut changed = false;
         if !config.contains_key("cli_auth_credentials_store") {
@@ -326,9 +327,18 @@ fn diagnostic(value: &str) -> String {
     if lower.contains("access_token")
         || lower.contains("refresh_token")
         || lower.contains("bearer ")
-        || lower.contains("eyj")
+        || (value.contains("eyJ") && value.contains('.'))
     {
         return "指纹测试失败，已隐藏可能包含凭据的错误详情。".into();
+    }
+    if lower.contains("econnrefused")
+        || lower.contains("enotfound")
+        || lower.contains("econnreset")
+        || lower.contains("etimedout")
+        || lower.contains("fetch failed")
+        || lower.contains("proxy")
+    {
+        return "指纹测试网络请求失败或超时，请检查网络和代理设置后重试。".into();
     }
     value.chars().take(360).collect()
 }
@@ -520,12 +530,14 @@ pub async fn run_fingerprint_test(
         account: id,
         id: job_id,
     };
+    let mut exe_candidate = state.guard()?.codex_exe.clone();
+    if exe_candidate.as_ref().is_none_or(|path| !path.is_file()) {
+        exe_candidate = crate::resolve_codex_exe(&state).await;
+    }
     let (executable, profile, email, proxy, version) = {
         let mut inner = state.guard()?;
         inner.expire();
-        let executable = inner
-            .codex_exe
-            .clone()
+        let executable = exe_candidate
             .filter(|path| path.is_file())
             .ok_or("请先在设置中选择可用的 Codex CLI。")?;
         if generation != inner.generation {
@@ -576,10 +588,13 @@ pub async fn run_fingerprint_test(
     };
     {
         let mut inner = state.guard()?;
-        inner.expire();
         if generation != inner.generation {
             return Err(crate::LOCKED.into());
         }
+        if let Ok(vault) = inner.vault() {
+            vault.activity();
+        }
+        inner.expire();
         let row = get_account(&inner.vault()?.book.accounts, id)?;
         if !row.info.email.eq_ignore_ascii_case(&email)
             || row.link.as_ref().map(|link| link.profile) != profile

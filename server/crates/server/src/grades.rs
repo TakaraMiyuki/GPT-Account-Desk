@@ -144,14 +144,18 @@ async fn publish(c: &mut SqliteConnection, u: &AuthUser, a: &Action) -> Result<(
     if !label.contains("***") {
         return Err(ApiError::bad_request("请使用掩码标签"));
     }
-    let duplicate: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM grade_sources WHERE provider=? AND source_id=?)",
+    let existing_source: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT r.team_id,r.fingerprint,r.archived FROM grade_sources s JOIN grade_resources r ON r.id=s.resource WHERE s.provider=? AND s.source_id=?",
     )
     .bind(&u.id)
     .bind(&a.source)
-    .fetch_one(&mut *c)
+    .fetch_optional(&mut *c)
     .await?;
-    if duplicate {
+    if let Some((src_team, src_fp, src_archived)) = existing_source {
+        if src_team == u.team_id && src_fp == a.fingerprint && !src_archived {
+            // Idempotent retry of the exact same active publish.
+            return Ok(());
+        }
         return Err(ApiError::conflict("此来源已共享，请先取消原共享。"));
     }
     let existing: Option<(String, bool)> =
@@ -268,15 +272,17 @@ pub async fn act(
         let grade = member(c, team, uid, kind == "leave").await?;
         let admin = grade >= 7;
         match kind {
+            "activate" if grade == 8 => {}
             "publish" if grade >= 6 => publish(c, &u, &a).await?,
             "withdrawOwn" => {
-                let resource: String = sqlx::query_scalar("SELECT s.resource FROM grade_sources s JOIN grade_resources r ON s.resource=r.id WHERE s.provider=? AND s.source_id=? AND r.team_id=? AND r.archived=0")
-                    .bind(uid).bind(&a.source).bind(team).fetch_optional(&mut *c).await?.ok_or_else(ApiError::forbidden)?;
-                withdraw(c, &resource, uid, &a.source).await?;
-                sqlx::query("UPDATE grade_resources SET version=version+1 WHERE id=?")
-                    .bind(resource)
-                    .execute(&mut *c)
-                    .await?;
+                if let Some(resource) = sqlx::query_scalar::<_, String>("SELECT s.resource FROM grade_sources s JOIN grade_resources r ON s.resource=r.id WHERE s.provider=? AND s.source_id=? AND r.team_id=? AND r.archived=0")
+                    .bind(uid).bind(&a.source).bind(team).fetch_optional(&mut *c).await? {
+                    withdraw(c, &resource, uid, &a.source).await?;
+                    sqlx::query("UPDATE grade_resources SET version=version+1 WHERE id=?")
+                        .bind(resource)
+                        .execute(&mut *c)
+                        .await?;
+                }
             }
             "requestGrade" => {
                 let n = value()?;
@@ -298,6 +304,27 @@ pub async fn act(
             }
             "grade" | "contract" | "remove" | "declineGrade" | "declineResource" | "leave" => {
                 let subject = if kind == "leave" { uid } else { &a.target };
+                if kind == "remove" {
+                    if !admin || subject == uid {
+                        return Err(ApiError::forbidden());
+                    }
+                    let target: Option<(i64, bool)> = sqlx::query_as(
+                        "SELECT grade,disabled FROM users WHERE team_id=? AND id=?",
+                    )
+                    .bind(team)
+                    .bind(subject)
+                    .fetch_optional(&mut *c)
+                    .await?;
+                    match target {
+                        Some((8, _)) | None => return Err(ApiError::forbidden()),
+                        Some((_, true)) => {
+                            // Already disabled concurrently or on retry: idempotent success.
+                            tx.commit().await?;
+                            return Ok(StatusCode::NO_CONTENT);
+                        }
+                        Some((_, false)) => {}
+                    }
+                }
                 let old = member(c, team, subject, true).await?;
                 if old == 8 || (kind != "leave" && (!admin || subject == uid)) {
                     return Err(ApiError::forbidden());
@@ -375,8 +402,31 @@ pub async fn act(
                         .as_ref()
                         .ok_or_else(|| ApiError::bad_request("缺少核验额度"))?;
                     validate_quota(quota).map_err(ApiError::bad_request)?;
-                    if sqlx::query("UPDATE grade_resources SET quota=?,observed_at=?,observed_by=? WHERE id=? AND team_id=? AND archived=0 AND unavailable=0 AND (holder=? OR ?)")
-    .bind(json!(quota).to_string()).bind(now).bind(uid).bind(id).bind(team).bind(uid).bind(grade>=6).execute(&mut *c).await?.rows_affected()!=1{return Err(ApiError::forbidden())}
+                    let row: Option<(bool, bool, bool)> = sqlx::query_as(
+                        "SELECT archived,unavailable,(holder=? OR ?) FROM grade_resources WHERE id=? AND team_id=?",
+                    )
+                    .bind(uid)
+                    .bind(grade >= 6)
+                    .bind(id)
+                    .bind(team)
+                    .fetch_optional(&mut *c)
+                    .await?;
+                    let Some((archived, unavailable, allowed)) = row else {
+                        return Err(ApiError::forbidden());
+                    };
+                    if !allowed {
+                        return Err(ApiError::forbidden());
+                    }
+                    if !archived && !unavailable {
+                        sqlx::query("UPDATE grade_resources SET quota=?,observed_at=?,observed_by=? WHERE id=? AND team_id=?")
+                            .bind(json!(quota).to_string())
+                            .bind(now)
+                            .bind(uid)
+                            .bind(id)
+                            .bind(team)
+                            .execute(&mut *c)
+                            .await?;
+                    }
                 }
             }
             "issue" | "number" | "availability" | "claim" | "assign" | "withdraw" | "archive" => {

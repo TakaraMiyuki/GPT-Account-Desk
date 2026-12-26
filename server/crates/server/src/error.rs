@@ -65,22 +65,49 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let status = self.status;
         let body = ApiErrorBody {
             error: ApiErrorDetail {
                 code: self.code.to_string(),
                 message: self.message,
             },
         };
-        (self.status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("5"),
+            );
+        }
+        response
     }
 }
 
 impl From<sqlx::Error> for ApiError {
     fn from(error: sqlx::Error) -> Self {
-        if let sqlx::Error::Database(database) = &error {
-            if database.is_unique_violation() {
-                return Self::conflict("记录已存在。");
+        match &error {
+            sqlx::Error::PoolTimedOut => {
+                tracing::warn!(%error, "SQLite pool timed out");
+                return Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "busy",
+                    "服务繁忙，请稍后重试。",
+                );
             }
+            sqlx::Error::Database(database) => {
+                if database.is_unique_violation() {
+                    return Self::conflict("记录已存在。");
+                }
+                if matches!(database.code().as_deref(), Some("5" | "6" | "261" | "517")) {
+                    tracing::warn!(%error, "SQLite transient busy/locked");
+                    return Self::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "busy",
+                        "服务繁忙，请稍后重试。",
+                    );
+                }
+            }
+            _ => {}
         }
         Self::internal(error)
     }

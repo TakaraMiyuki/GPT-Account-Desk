@@ -105,6 +105,7 @@ function AssignmentDialog({row, accounts, close, save, candidates, hidden}: {
   const options = [...accounts].sort((a, b) => compareAccountNumbers(a.number, b.number));
   async function submit(next: string | null) {
     setPending(true);
+    setError('');
     try { await save(next, applyTurn && next ? candidates : undefined); }
     catch (reason) { setError(String(reason)); setPending(false); }
   }
@@ -112,10 +113,10 @@ function AssignmentDialog({row, accounts, close, save, candidates, hidden}: {
     <div className="hd-editor">
       <p>{stamp(row.at)} · {event ? (eventNames[kindOf(row)] ?? '其他重试') + ' · 轮次 ' + row.turn.slice(0, 8) : '切换历史'}</p>
       {event && <p>日志匹配　{source ? source.number + ' · ' : ''}{bases[row.basis]}</p>}
-      <SelectField label="选择本地账号" value={choice} onChange={setChoice}
+      <SelectField label="选择本地账号" value={choice} onChange={v => { setChoice(v); setError(''); }}
         options={Object.fromEntries([['', '请选择账号'], ...options.map(item => [item.id, item.number])])}/>
       {candidates.length > 1 && <label className="hd-scope">
-        <input type="checkbox" checked={applyTurn} disabled={pending} onChange={e => setApplyTurn(e.target.checked)}/>
+        <input type="checkbox" checked={applyTurn} disabled={pending} onChange={e => { setApplyTurn(e.target.checked); setError(''); }}/>
         <span>应用到本轮所有未归属记录（{candidates.length} 条）</span>
         {hidden > 0 && <small>其中 {hidden} 条在当前筛选范围外。</small>}
       </label>}

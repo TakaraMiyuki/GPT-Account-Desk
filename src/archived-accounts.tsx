@@ -31,7 +31,7 @@ export function ArchivePrompt({account,busy,close,confirm}:{
       <p>归档原因仅保存在本机。账号可在「归档账号」中恢复。</p>
     </div>
     <div className="modal-footer"><Button onClick={close} disabled={busy}>取消</Button>
-      <Button kind="primary" disabled={busy||!reason} onClick={()=>confirm(reason)}>确认归档</Button></div>
+      <Button kind="primary" disabled={busy} onClick={()=>confirm(reason)}>确认归档</Button></div>
   </Modal>;
 }
 

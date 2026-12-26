@@ -96,13 +96,16 @@ fn execute(options: Options, announcement: Option<PathBuf>) -> Result<(), String
     }
     if let Some(file) = announcement {
         use std::io::Read;
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         std::fs::File::open(file)
-            .and_then(|file| file.take(8196).read_to_string(&mut text))
+            .and_then(|file| file.take(8196).read_to_end(&mut bytes))
             .map_err(|_| "无法读取公告，请检查文件路径及 UTF-8 编码。")?;
-        if text.len() >= 8196 {
+        if bytes.len() >= 8196 {
             return Err("公告文件过大，纯文本正文最多 8192 字节。".into());
         }
+        let text =
+            String::from_utf8(bytes).map_err(|_| "无法读取公告，请检查文件路径及 UTF-8 编码。")?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let path = directory.join("accounts.vault");
         let vault = Vault::from_device(&path, &directory.join("trusted-device.dat"))
             .or_else(|_| Vault::from_file(&path, &read_password()?))?;

@@ -266,7 +266,8 @@ function deadline(value:string) {
 export function FreezeDialog({targets,close,confirm,busy}:{
   targets:Account[];close:()=>void;confirm:(time:number|null)=>void;busy:boolean;
 }){
-  const [value,change]=useState(()=>freezeValue(targets.length===1?targets[0]:null));
+  const expiredPrior = targets.length===1 && !!targets[0].freezeUntil && targets[0].freezeUntil <= seconds();
+  const [value,change]=useState(()=>expiredPrior ? localDateTime(seconds()+86400) : freezeValue(targets.length===1?targets[0]:null));
   const [error,setError]=useState('');
   const editing=targets.length===1 && targets[0].availability==='frozen';
   return <Modal title={editing?'调整冻结时间':'冻结账号'} close={close} variant="freeze-dialog">
@@ -277,6 +278,7 @@ export function FreezeDialog({targets,close,confirm,busy}:{
       <div className="modal-body">
         <strong>{targets.length===1?targets[0].number+' · '+targets[0].email:'已选择 '+targets.length+' 个账号'}</strong>
         <FreezeTime value={value} onChange={next=>{change(next);setError('')}}/>
+        {expiredPrior && <small>原冻结提醒时间已过，已默认顺延 24 小时。</small>}
         <p>冻结将暂停额度检查和自动换号，断开独立 CLI，并解除本机桌面授权。请先保存任务，确认后将尝试退出所选账号的默认窗口和独立实例。解冻后需重新授权。</p>
         {error&&<p role="alert">{error}</p>}
       </div>
@@ -353,7 +355,7 @@ function CredentialField({kind, value, disabled, placeholder, onChange}: {
     <span className="field-with-icon">
       <input id={id} type={visible && !disabled ? 'text' : 'password'} value={value} disabled={disabled}
         autoComplete={kind === 'password' ? 'new-password' : 'off'} autoCapitalize="off" spellCheck={false}
-        maxLength={kind === 'password' ? 4096 : 256} placeholder={placeholder} onChange={e => onChange(e.target.value)}/>
+        maxLength={kind === 'password' ? 4096 : 512} placeholder={placeholder} onChange={e => onChange(e.target.value)}/>
       <button type="button" title={toggle} aria-label={toggle} aria-controls={id} aria-pressed={visible}
         disabled={disabled} onMouseDown={e => e.preventDefault()} onClick={() => setVisible(show => !show)}>
         {visible ? <EyeOff size={17}/> : <Eye size={17}/>}
@@ -400,43 +402,80 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
   }
   const [presets,setPresets]=useState(book.tagPresets??[]);
   const [saved, setSaved] = useState<{password: string; totp: string}>();
+  const [credStatus, setCredStatus] = useState<'idle' | 'loading' | 'ready' | 'failed'>(() =>
+    (source.hasPassword || source.hasTotp) ? 'loading' : 'ready');
+  const [credRetry, setCredRetry] = useState(0);
   const [password, setPassword] = useState<string>();
   const [totp, setTotp] = useState<string>();
   const [removePassword, setRemovePassword] = useState(false);
   const [removeTotp, setRemoveTotp] = useState(false);
   const [error, setError] = useState('');
+  const [credError, setCredError] = useState('');
   const needsCredentials = source.hasPassword || source.hasTotp;
-  const loading = needsCredentials && !saved;
+  const credLoading = needsCredentials && credStatus === 'loading';
+  const credDisabled = needsCredentials && credStatus !== 'ready';
+  const latestEditVersion = account?.editVersion ?? source.editVersion;
 
   useEffect(() => {
-    if (!needsCredentials) return;
+    if (!needsCredentials) { setCredStatus('ready'); return; }
     let active = true;
-    const {id, editVersion, vaultGeneration} = source;
-    invoke<{password: string; totp: string}>('read_editor_credentials', {id, editVersion, vaultGeneration})
-      .then(value => { if (active) setSaved(value); })
-      .catch(() => { if (active) setError('无法读取当前账号的凭据，请关闭编辑器后重新打开。'); });
+    setCredStatus('loading');
+    setCredError('');
+    const {id, vaultGeneration} = source;
+    const versionToRead = latestEditVersion;
+    invoke<{password: string; totp: string}>('read_editor_credentials', {id, editVersion: versionToRead, vaultGeneration})
+      .then(value => { if (active) { setSaved(value); setCredStatus('ready'); setCredError(''); } })
+      .catch(() => {
+        if (active) {
+          setCredStatus('failed');
+          setCredError('凭据暂时未能读取，可点击重试或先保存其他资料修改。');
+        }
+      });
     return () => { active = false; };
-  }, [source, needsCredentials]);
+  }, [source, needsCredentials, latestEditVersion, credRetry]);
+
+  function normalizeTotpInput(raw: string): string {
+    const cleaned = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    if (/^otpauth:\/\//i.test(cleaned)) {
+      try {
+        const parsed = new URL(cleaned);
+        const secret = parsed.searchParams.get('secret');
+        if (secret) return secret.replace(/\s+/g, '');
+      } catch {}
+    }
+    return cleaned;
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (loading||teamDraft) return;
-    if(source.team!==!!team||source.personal!==team?.personalNumber||source.id!==(account?.id??null)){
+    if (credLoading||teamDraft) return;
+    const personalTrimmed = number.trim();
+    const editingPersonal = !!source.personal && personalTrimmed !== source.personal;
+    if(source.team!==!!team||source.id!==(account?.id??null)||(editingPersonal && source.personal!==team?.personalNumber)){
       setError('账号归属或个人编号已变化，请重新打开编辑页。');return;
+    }
+    if (source.team && source.personal && !personalTrimmed) {
+      setError('个人编号不能为空。');
+      return;
     }
     setError('');
     // Preserve the original order on unrelated edits to a legacy account.
     const unchanged=originalTags.length===items.length+legacy.length
       && originalTags.filter(isShortTag).every((t,i)=>items[i]===t);
+    const submitEditVersion = account && account.email.toLowerCase() === email.trim().toLowerCase()
+      ? (account.editVersion ?? source.editVersion)
+      : source.editVersion;
+    const cleanTime = subscriptionPurchaseDate ? subscriptionPurchaseTime.trim().slice(0, 5) : '';
+    const nextTotp = removeTotp ? '' : totp !== undefined ? normalizeTotpInput(totp) : undefined;
     try {
       await onSave({
-        id: source.id, editVersion: source.editVersion, number:source.team?source.activeNumber!:number, email, previousEmail, plan, availability, freezeUntil:availability!=='frozen'?null:freeze===freezeValue(account)?account?.freezeUntil??null:deadline(freeze), rebind, rebindDate,
-        subscriptionPurchaseDate, subscriptionPurchaseTime: subscriptionPurchaseDate ? subscriptionPurchaseTime : '',
+        id: source.id, editVersion: submitEditVersion, number:source.team?(account?.number ?? source.activeNumber!):number.trim(), email: email.trim(), previousEmail: previousEmail.trim(), plan, availability, freezeUntil:availability!=='frozen'?null:freeze===freezeValue(account)?account?.freezeUntil??null:deadline(freeze), rebind, rebindDate,
+        subscriptionPurchaseDate, subscriptionPurchaseTime: cleanTime,
         twoFactor: factor, notes, tags:unchanged?originalTags:[...items,...legacy], verifiedAt: account?.availability === availability ? account.verifiedAt : null,
-        password: removePassword ? '' : password && password !== saved?.password ? password : undefined,
-        totp: removeTotp ? '' : totp && totp !== saved?.totp ? totp : undefined,
+        password: credDisabled ? undefined : (removePassword ? '' : password && password !== saved?.password ? password : undefined),
+        totp: credDisabled ? undefined : (removeTotp ? '' : nextTotp && nextTotp !== saved?.totp ? nextTotp : undefined),
       },{presets,vaultGeneration:source.vaultGeneration,
-          personalNumber:source.personal&&number.trim()!==source.personal?number.trim():undefined,previousNumber:source.personal});
+          personalNumber:editingPersonal && personalTrimmed ? personalTrimmed : undefined,previousNumber:source.personal});
     } catch (error) { setError(String(error instanceof Error ? error.message : error)); }
   }
 
@@ -470,16 +509,18 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
           {subscriptionPurchaseDate && <label className="field"><span>订阅购买时间</span><input type="time" value={subscriptionPurchaseTime}
             onChange={e => setSubscriptionPurchaseTime(e.target.value)}/><small>选填，留空按当天 00:00 计算</small></label>}
         </div></div>
-        <div className="form-section"><h3>登录凭据</h3><div className="field-grid">
+        <div className="form-section"><h3>登录凭据</h3>
+          {credError && <div className="field-grid" style={{marginBottom: 8}}><p className="form-error span-two" role="alert">{credError} <Button type="button" kind="ghost" onClick={() => setCredRetry(n => n + 1)}>重试读取凭据</Button></p></div>}
+          <div className="field-grid">
           <CredentialField kind="password" onChange={setPassword}
-            value={removePassword ? '' : password ?? saved?.password ?? ''} disabled={loading || removePassword}
+            value={removePassword ? '' : password ?? saved?.password ?? ''} disabled={credDisabled || removePassword}
             placeholder={removePassword ? '保存后清除密码' : source.hasPassword ? '留空保留已保存密码' : '选填'}/>
           <SelectField label="2FA 方式" value={factor} options={factorLabels} onChange={setFactor}/>
           <CredentialField kind="totp" onChange={setTotp}
-            value={removeTotp ? '' : totp ?? saved?.totp ?? ''} disabled={loading || removeTotp}
-            placeholder={removeTotp ? '保存后清除密钥' : source.hasTotp ? '留空保留已保存密钥' : '选填 · Base32 密钥'}/>
-          {source.hasPassword && <label className="checkbox-text"><input type="checkbox" checked={removePassword} onChange={e => setRemovePassword(e.target.checked)}/> 清除已保存密码</label>}
-          {source.hasTotp && <label className="checkbox-text"><input type="checkbox" checked={removeTotp} onChange={e => setRemoveTotp(e.target.checked)}/> 清除已保存密钥</label>}
+            value={removeTotp ? '' : totp ?? saved?.totp ?? ''} disabled={credDisabled || removeTotp}
+            placeholder={removeTotp ? '保存后清除密钥' : source.hasTotp ? '留空保留已保存密钥' : '选填 · Base32 密钥或 otpauth:// 链接'}/>
+          {source.hasPassword && <label className="checkbox-text"><input type="checkbox" disabled={credDisabled} checked={removePassword} onChange={e => setRemovePassword(e.target.checked)}/> 清除已保存密码</label>}
+          {source.hasTotp && <label className="checkbox-text"><input type="checkbox" disabled={credDisabled} checked={removeTotp} onChange={e => setRemoveTotp(e.target.checked)}/> 清除已保存密钥</label>}
         </div></div>
         <div className="form-section"><h3>账号备注</h3><div className="field-grid">
           <label className="field span-two"><textarea aria-label="备注" rows={5} maxLength={2000} value={notes} onChange={e => setNotes(e.target.value)} placeholder="补充账号情况、处理经过或后续安排"/></label>
@@ -495,7 +536,7 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
         </aside>}
       </div>
       <div className="modal-footer">{teamDraft&&<small>请先确认或撤销团队修改</small>}{error&&!teamDraft&&<p className="form-error" role="alert">{error}</p>}<Button onClick={onClose}>取消</Button>
-        <Button type="submit" kind="primary" disabled={busy || loading || teamDraft}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
+        <Button type="submit" kind="primary" disabled={busy || credLoading || teamDraft}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
     </form>
   </Modal>;
 }
@@ -609,13 +650,13 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
         </div>
         {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
         <div className="connection-actions">
-          <Button kind="primary" disabled={busyAny || !!desktopAccessBlock(account)} onClick={()=>switchDesktop(desktopLogin||savedDesktop?'switch':'authorize')}
+          <Button kind="primary" disabled={busyAny || !!desktopAccessBlock(account)} onClick={()=>{setError('');switchDesktop(desktopLogin||savedDesktop?'switch':'authorize');}}
             title={desktopAccessBlock(account) ?? (desktopLogin?'打开当前客户端':savedDesktop?'查看切换确认':'在浏览器中授权一次')}>
             <Code2 size={15}/> {desktopLogin?'打开 Codex':savedDesktop?'一键切换':'授权 Codex'}
           </Button>
-          <Button disabled={busyAny} onClick={()=>switchDesktop(false)}>管理本机授权</Button>
+          <Button disabled={busyAny} onClick={()=>{setError('');switchDesktop(false);}}>管理本机授权</Button>
           {(desktopLogin || account.desktopCurrent || savedDesktop || account.desktopRevokePending) &&
-            <Button disabled={busyAny} onClick={()=>switchDesktop('revoke')}><Unlink size={15}/>解除本机授权</Button>}
+            <Button disabled={busyAny} onClick={()=>{setError('');switchDesktop('revoke');}}><Unlink size={15}/>解除本机授权</Button>}
         </div>
         {account.desktopRevokePending && <p className="connection-note" role="alert">本机桌面授权待解除。请结束任务并退出对应窗口，或点「解除本机授权」重试。</p>}
         {error && <p className="form-error" role="alert">{error}</p>}
@@ -654,9 +695,9 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           {savedDesktop && !desktopLogin && account.desktopIssue && <p className="connection-note" role="status">{account.desktopIssue} 显示上次成功核验的数据。</p>}
           {(account.subscriptionUntil || account.subscriptionSource==='free') && <p title={account.subscriptionCheckedAt?'订阅查询于 '+formatDate(account.subscriptionCheckedAt,true):'来自上次登录授权'}>
             {account.subscriptionSource==='free'?'当前无有效付费订阅':`订阅有效至 ${formatDate(account.subscriptionUntil,true)} · ${subscriptionLabel}`}</p>}
-          {(savedDesktop || desktopLogin || (account.linkProfile && observation && observation.state!=='reauth')) && !signingIn && <div className="connection-actions">
+          {(savedDesktop || desktopLogin || !!account.linkProfile) && !signingIn && <div className="connection-actions">
             <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : savedDesktop?'刷新额度':account.linkProfile ? '刷新' : '刷新本机额度'}</Button>
-            {(savedDesktop||account.desktopCurrent)&&<Button disabled={busyAny||unavailable||!!subscriptionQueryId} onClick={refreshSubscription}>{subscriptionQueryId===account.id?'查询订阅中…':'刷新订阅'}</Button>}
+            {(savedDesktop||account.desktopCurrent)&&<Button disabled={busyAny||!!desktopAccessBlock(account)||!!subscriptionQueryId} title={desktopAccessBlock(account)??undefined} onClick={refreshSubscription}>{subscriptionQueryId===account.id?'查询订阅中…':'刷新订阅'}</Button>}
           </div>}
           <details className="cli-options" open={cliOpen || signingIn} onToggle={event=>setCliOpen(event.currentTarget.open)}>
           <summary>高级 · 独立 CLI 连接</summary>
@@ -793,13 +834,15 @@ function StartupSetting({busy}: {busy: boolean}) {
   const [enabled, setEnabled] = useState<boolean | null>();
   const [changing, setChanging] = useState(false);
   const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     let active = true;
+    setError('');
     void invoke<boolean | null>('get_autostart').then(value => {
       if (active) setEnabled(value);
     }).catch(reason => { if (active) setError(String(reason)); });
     return () => { active = false; };
-  }, []);
+  }, [retry]);
   async function change(next: boolean) {
     setChanging(true);
     setError('');
@@ -811,7 +854,7 @@ function StartupSetting({busy}: {busy: boolean}) {
     <small>{enabled === null ? '默认账号库支持此选项。' : '在当前 Windows 用户登录时打开账号簿。'}</small></label>
     <input id="start-with-windows" type="checkbox" role="switch" checked={enabled === true}
       disabled={enabled == null || busy || changing} onChange={event => void change(event.target.checked)}/>
-    {error && <p className="form-error" role="alert">{error}</p>}
+    {error && <p className="form-error" role="alert">{error}{enabled === undefined && <Button kind="ghost" onClick={() => setRetry(n => n + 1)}>重试</Button>}</p>}
   </div>;
 }
 
@@ -821,13 +864,15 @@ function WindowSetting({busy}: {busy: boolean}) {
   const [action, setAction] = useState<CloseAction>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     let mounted = true;
+    setError('');
     void invoke<CloseAction>('get_close_action').then(value => {
       if (mounted) setAction(value);
     }).catch(reason => { if (mounted) setError(String(reason)); });
     return () => { mounted = false; };
-  }, []);
+  }, [retry]);
 
   async function change(next: CloseAction) {
     setSaving(true);
@@ -848,7 +893,7 @@ function WindowSetting({busy}: {busy: boolean}) {
         <option value="exit">直接退出</option>
         <option value="tray">最小化到系统托盘</option>
       </select><ChevronDown size={14}/></span></label>
-    {error && <p className="form-error" role="alert">{error}</p>}
+    {error && <p className="form-error" role="alert">{error}{!action && <Button kind="ghost" onClick={() => setRetry(n => n + 1)}>重试</Button>}</p>}
   </>;
 }
 
@@ -856,12 +901,21 @@ export function SettingsView({quickPreferences, book, onSave, choose, discover, 
   {quickPreferences: ReactNode; book: Unlocked; onSave: (settings: Settings) => Promise<void>; choose: () => void; discover: () => void; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
+  const lastSaved = useRef(JSON.stringify(book.settings));
+  useEffect(() => {
+    const serialized = JSON.stringify(book.settings);
+    if (serialized !== lastSaved.current) {
+      setSettings(prev => JSON.stringify(prev) === lastSaved.current ? book.settings : prev);
+      lastSaved.current = serialized;
+    }
+  }, [book.settings]);
   const proxy = book.proxyReport;
   const proxySource = {process: '启动环境', user: 'Windows 用户环境', system: 'Windows 系统代理', off: '已关闭传递'}[proxy.source];
   const variables = (names: string[] | null) => names === null ? '无法读取' : names.join('、') || '未设置';
   const changed = Object.keys(settings).some(key => JSON.stringify(settings[key as keyof Settings]) !== JSON.stringify(book.settings[key as keyof Settings]));
-  const selection = settings.autoRefreshAccounts;
-  const selectable = book.accounts.filter(row => row.linkProfile || row.desktopSaved || row.instanceReady || selection?.includes(row.id));
+  const existingIds = new Set(book.accounts.filter(row => !row.archivedAt).map(row => row.id));
+  const selection = settings.autoRefreshAccounts === null ? null : settings.autoRefreshAccounts.filter(id => existingIds.has(id));
+  const selectable = book.accounts.filter(row => !row.archivedAt && (row.linkProfile || row.desktopSaved || row.instanceReady || selection?.includes(row.id)));
   const select = (label: string, field: 'lockMinutes' | 'autoRefreshMinutes' | 'reviewDays', choices: [number, string][]) => (
     <label className="settings-row"><span>{label}</span><span className="select-wrap">
       <select aria-label={label} value={settings[field]} onChange={event => setSettings({...settings, [field]: Number(event.target.value)})}>

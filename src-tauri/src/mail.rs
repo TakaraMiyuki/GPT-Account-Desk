@@ -21,6 +21,7 @@ pub(crate) const PREFLIGHT_TIMEOUT: &str =
 #[derive(Debug)]
 pub(crate) struct MailError {
     pub(crate) fatal: bool,
+    pub(crate) folder_unavailable: bool,
     pub(crate) message: String,
 }
 
@@ -28,6 +29,15 @@ impl MailError {
     fn transient(message: &str) -> Self {
         Self {
             fatal: false,
+            folder_unavailable: false,
+            message: message.to_owned(),
+        }
+    }
+
+    fn folder_unavailable(message: &str) -> Self {
+        Self {
+            fatal: false,
+            folder_unavailable: true,
             message: message.to_owned(),
         }
     }
@@ -35,6 +45,7 @@ impl MailError {
     fn fatal(message: &str) -> Self {
         Self {
             fatal: true,
+            folder_unavailable: false,
             message: message.to_owned(),
         }
     }
@@ -77,6 +88,7 @@ pub(crate) fn preflight_error_message(error: &MailError) -> String {
 
 #[derive(Clone, Debug)]
 pub(crate) struct VerificationCode {
+    pub(crate) id: String,
     pub(crate) code: String,
     pub(crate) received_at: DateTime<Utc>,
 }
@@ -97,18 +109,25 @@ pub(crate) struct GraphMailbox {
     token: Option<(Zeroizing<String>, Instant)>,
 }
 
-fn mailbox_address_matches(value: &serde_json::Value, email: &str) -> bool {
-    let primary = value["mail"].as_str();
+fn mailbox_addresses(value: &serde_json::Value) -> Vec<&str> {
+    let primary = value["mail"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let aliases = value["proxyAddresses"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|alias| alias.as_str()?.split_once(':'))
         .filter(|(kind, _)| kind.eq_ignore_ascii_case("smtp"))
-        .map(|(_, address)| address);
-    primary
+        .map(|(_, address)| address.trim())
+        .filter(|s| !s.is_empty());
+    primary.into_iter().chain(aliases).collect()
+}
+
+fn mailbox_address_matches(value: &serde_json::Value, email: &str) -> bool {
+    mailbox_addresses(value)
         .into_iter()
-        .chain(aliases)
         .any(|address| address.eq_ignore_ascii_case(email))
 }
 
@@ -237,6 +256,17 @@ impl GraphMailbox {
                 .map_err(|_| MailError::transient("无法读取 Microsoft 邮箱资料。"))?,
         )
         .map_err(|_| MailError::transient("Microsoft 邮箱资料格式无效。"))?;
+        if mailbox_addresses(&value).is_empty() {
+            // Personal consumer accounts may return HTTP 200 with empty mail/proxyAddresses;
+            // fall back to the same two-route inbox ID check used for 401/403.
+            let own = self.inbox_id(token, None).await?;
+            let selected = self.inbox_id(token, Some(&self.email)).await?;
+            return if own == selected {
+                Ok(())
+            } else {
+                Err(MailError::fatal(ADDRESS_MISMATCH))
+            };
+        }
         if !mailbox_address_matches(&value, &self.email) {
             return Err(MailError::fatal(ADDRESS_MISMATCH));
         }
@@ -325,6 +355,11 @@ impl GraphMailbox {
                 .await
                 .map_err(|_| MailError::transient("无法读取 Microsoft Graph 响应。"))?;
             if !status.is_success() {
+                if status == reqwest::StatusCode::NOT_FOUND || status.is_server_error() {
+                    return Err(MailError::folder_unavailable(
+                        "Microsoft Graph 暂时无法读取邮箱。",
+                    ));
+                }
                 return Err(MailError::transient("Microsoft Graph 暂时无法读取邮箱。"));
             }
             let value: serde_json::Value = serde_json::from_str(&text)
@@ -339,14 +374,23 @@ impl GraphMailbox {
     }
 
     async fn fetch_recent_parsed(&mut self, top: usize) -> Result<Vec<ParsedMessage>, MailError> {
+        self.ensure_token(false).await?;
         let mut messages = Vec::new();
-        for folder in ["inbox", "junkemail"] {
-            let items = self.folder_messages(folder, top).await?;
-            for item in items {
-                if let Some(message) = parse_message(&item, folder) {
-                    messages.push(message);
+        for item in self.folder_messages("inbox", top).await? {
+            if let Some(message) = parse_message(&item, "inbox") {
+                messages.push(message);
+            }
+        }
+        match self.folder_messages("junkemail", top).await {
+            Ok(items) => {
+                for item in items {
+                    if let Some(message) = parse_message(&item, "junkemail") {
+                        messages.push(message);
+                    }
                 }
             }
+            Err(error) if error.folder_unavailable => {}
+            Err(error) => return Err(error),
         }
         messages.sort_by(|left, right| right.received_utc.cmp(&left.received_utc));
         Ok(messages)
@@ -366,10 +410,12 @@ impl GraphMailbox {
 
     pub(crate) async fn verify_receivable(&mut self) -> Result<(), MailError> {
         self.ensure_token(false).await?;
-        for folder in ["inbox", "junkemail"] {
-            self.folder_messages(folder, 1).await?;
+        self.folder_messages("inbox", 1).await?;
+        match self.folder_messages("junkemail", 1).await {
+            Ok(_) => Ok(()),
+            Err(error) if error.folder_unavailable => Ok(()),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     pub(crate) async fn latest_verification_code(
@@ -387,7 +433,11 @@ impl GraphMailbox {
             let Some(received_at) = message.received_utc else {
                 continue;
             };
-            return Ok(Some(VerificationCode { code, received_at }));
+            return Ok(Some(VerificationCode {
+                id: message.view.id,
+                code,
+                received_at,
+            }));
         }
         Ok(None)
     }
@@ -431,11 +481,11 @@ fn otp_patterns() -> &'static [Regex; 2] {
     PATTERNS.get_or_init(|| {
         [
             Regex::new(
-                r"(?i)(?:verification\s*code|security\s*code|one[-\s]?time\s*(?:passcode|code|password)|passcode|pin\s*code|otp|confirm(?:ation)?\s*code|login\s*code|auth(?:entication)?\s*code|验证码|校验码|动态码|安全代码|登录码|确认码)[^0-9A-Za-z]{0,24}([0-9]{6})(?:[^0-9]|$)",
+                r"(?i)(?:verification\s*code|security\s*code|one[-\s]?time\s*(?:passcode|code|password)|passcode|pin\s*code|otp|confirm(?:ation)?\s*code|login\s*code|auth(?:entication)?\s*code|chatgpt\s+code|验证码|校验码|动态码|安全代码|登录码|确认码)(?:\s*(?:is|for\s+[a-z0-9\s]{1,20}?is|为|是))?[^0-9A-Za-z]{0,24}([0-9]{6})(?:[^0-9]|$)",
             )
             .expect("valid otp regex"),
             Regex::new(
-                r"(?i)(?:^|[^0-9])([0-9]{6})\s*(?:is\s+your\s+(?:verification|security|login|confirmation|one[-\s]?time)\s+code|为您的验证码|是您的验证码)",
+                r"(?i)(?:^|[^0-9])([0-9]{6})\s*(?:is\s+your\s+(?:verification|security|login|confirmation|one[-\s]?time|chatgpt)\s+code|为您的验证码|是您的验证码)",
             )
             .expect("valid otp regex"),
         ]
@@ -443,6 +493,8 @@ fn otp_patterns() -> &'static [Regex; 2] {
 }
 
 fn extract_otp(subject: &str, body: &str) -> Option<String> {
+    static URLS: OnceLock<Regex> = OnceLock::new();
+    static SIX: OnceLock<Regex> = OnceLock::new();
     let combined = format!("{subject}\n{body}");
     for pattern in otp_patterns() {
         if let Some(captures) = pattern.captures(&combined) {
@@ -451,8 +503,11 @@ fn extract_otp(subject: &str, body: &str) -> Option<String> {
             }
         }
     }
-    for matched in Regex::new(r"[0-9]{6}").ok()?.find_iter(&combined) {
-        let bytes = combined.as_bytes();
+    let urls = URLS.get_or_init(|| Regex::new(r"(?i)https?://\S+").expect("valid url regex"));
+    let without_urls = urls.replace_all(&combined, " ");
+    let six = SIX.get_or_init(|| Regex::new(r"[0-9]{6}").expect("valid digit regex"));
+    for matched in six.find_iter(&without_urls) {
+        let bytes = without_urls.as_bytes();
         let start = matched.start();
         let end = matched.end();
         if (start > 0 && bytes[start - 1].is_ascii_digit())
@@ -508,8 +563,12 @@ fn parse_message(item: &serde_json::Value, folder: &str) -> Option<ParsedMessage
     } else {
         preview = truncate_chars(&preview, MAX_PREVIEW_CHARS);
     }
-    let openai = sender.to_ascii_lowercase().contains("openai")
-        || subject.to_ascii_lowercase().contains("chatgpt");
+    let sender_lower = sender.to_ascii_lowercase();
+    let subject_lower = subject.to_ascii_lowercase();
+    let openai = sender_lower.contains("openai")
+        || sender_lower.contains("chatgpt")
+        || subject_lower.contains("chatgpt")
+        || subject_lower.contains("openai");
     let verification_code = if openai {
         extract_otp(&subject, &body)
     } else {
@@ -857,5 +916,30 @@ mod tests {
         let parsed = parse_message(&other, "junkemail").unwrap();
         assert_eq!(parsed.view.verification_code, None);
         assert!(!parsed.openai);
+    }
+
+    #[tokio::test]
+    async fn empty_profile_falls_back_to_inbox_id_and_tolerates_junkemail_503() {
+        let mut client = mock_mailbox(&[
+            TOKEN,
+            (PROFILE, 200, r#"{"mail":null,"proxyAddresses":[]}"#),
+            (OWN, 200, ID),
+            (SELECTED, 200, ID),
+            (
+                INBOX,
+                200,
+                r#"{"value":[{
+                    "id":"m-chatgpt",
+                    "from":{"emailAddress":{"address":"noreply@chatgpt.com"}},
+                    "subject":"Your verification code",
+                    "receivedDateTime":"2026-12-17T14:46:00Z",
+                    "body":{"contentType":"text","content":"Visit https://cdn.openai.com/999888/logo.png - Your ChatGPT verification code is 654321."}
+                }]}"#,
+            ),
+            (JUNK, 503, "Service Unavailable"),
+        ]);
+        let found = client.latest_verification_code(8).await.unwrap().unwrap();
+        assert_eq!(found.id, "m-chatgpt");
+        assert_eq!(found.code, "654321");
     }
 }

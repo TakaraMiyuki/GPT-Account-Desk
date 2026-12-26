@@ -232,7 +232,7 @@ impl Connection {
         // account/read can wait for workspace discovery. Give each RPC its own
         // deadline, so a slow identity check cannot consume the quota budget.
         let (seconds, timeout_message) = match method {
-            "initialize" => (10, "Codex CLI 启动超时，请检查设置中的程序路径。"),
+            "initialize" => (20, "Codex CLI 启动超时，请检查设置中的程序路径。"),
             "account/read" => (35, "读取 Codex 身份超时，请检查网络和系统代理。"),
             "account/rateLimits/read" => (25, "身份已确认，读取 Codex 额度超时，请稍后重试。"),
             _ => (25, "Codex 请求超时，请稍后重试。"),
@@ -240,7 +240,13 @@ impl Connection {
         timeout(Duration::from_secs(seconds), async {
             self.send(call).await?;
             loop {
-                let response = self.next().await?;
+                let response = match self.next().await {
+                    Ok(response) => response,
+                    Err(Failure::Unsupported) if method != "initialize" => {
+                        return Err(Failure::Network);
+                    }
+                    Err(err) => return Err(err),
+                };
                 if response["id"].as_u64() != Some(id as u64) {
                     continue;
                 }
@@ -315,7 +321,10 @@ impl Connection {
             || !uri.username().is_empty()
             || uri.password().is_some()
             || uri.port().is_some()
-            || !matches!(uri.host_str(), Some("auth.openai.com" | "chatgpt.com"))
+            || !matches!(
+                uri.host_str(),
+                Some("auth.openai.com" | "auth0.openai.com" | "chatgpt.com")
+            )
         {
             return Err("授权链接的来源无法确认。".into());
         }
@@ -733,13 +742,19 @@ async fn refresh_quota(
     outcome: &mut Observation,
     plan: Option<String>,
 ) -> RpcResult<()> {
-    let response = server
+    let mut response = server
         .request("account/rateLimits/read", Value::Null)
         .await?;
     if quota::contradictory_empty_usage(&response) {
-        return Err(Failure::Request(
-            "Codex 同一额度周期的两份读数不一致，本次未覆盖上次记录。",
-        ));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        response = server
+            .request("account/rateLimits/read", Value::Null)
+            .await?;
+        if quota::contradictory_empty_usage(&response) {
+            return Err(Failure::Request(
+                "Codex 同一额度周期的两份读数不一致，本次未覆盖上次记录。",
+            ));
+        }
     }
     let report = quota::read(&response).ok_or(Failure::Unsupported)?;
     let verified = now();

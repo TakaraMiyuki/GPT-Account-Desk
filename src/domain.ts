@@ -274,6 +274,7 @@ export interface Account {
 
   id: string;
   editVersion?: string;
+  switchVersion?: string;
   number: string;
   email: string;
   previousEmail: string;

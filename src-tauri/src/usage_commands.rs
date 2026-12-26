@@ -539,153 +539,168 @@ async fn read_usage<T: Send + 'static>(
         } else {
             Some(state.usage_scan.lock().map_err(|_| "无法启动用量扫描。")?)
         };
-        let (generation, sources, key, (ledger_key, ledger_path)) = {
-            let mut inner = state.guard()?;
-            inner.expire();
-            let generation = inner.generation;
-            let vault = inner.vault()?;
-            (
-                generation,
-                Sources::for_book(&vault.book),
-                vault.usage_cache_key(),
-                vault.ledger_store(&state.path)?,
-            )
-        };
-        let cache_file = state.path.with_file_name("usage-index.cache");
-        let (previous, persisted, history) = state
-            .usage_cache
-            .lock()
-            .map_err(|_| "无法读取用量缓存。")?
-            .as_ref()
-            .filter(|cache| generation == cache.generation && sources == cache.stored.sources)
-            .map(|cache| {
+        let mut retry_used = false;
+        let (stored, ledger, write_needed) = loop {
+            let (generation, sources, key, (ledger_key, ledger_path)) = {
+                let mut inner = state.guard()?;
+                inner.expire();
+                let generation = inner.generation;
+                let vault = inner.vault()?;
                 (
-                    Some(Arc::clone(&cache.stored)),
-                    cache.persisted,
-                    cache.ledger.clone(),
+                    generation,
+                    Sources::for_book(&vault.book),
+                    vault.usage_cache_key(),
+                    vault.ledger_store(&state.path)?,
                 )
-            })
-            .unwrap_or((None, true, None));
-        let ledger_missing = history.is_none();
-        let mut ledger = history
-            .map(Ok)
-            .unwrap_or_else(|| usage::Ledger::load(&ledger_key, &ledger_path).map(Arc::new));
-        let previous = previous.or_else(|| {
-            key.read::<StoredUsage>(&cache_file)
-                .filter(|stored| stored.sources == sources)
-                .map(Arc::new)
-        });
-
-        let mut scanned = false;
-        let stored = if matches!(mode, UsageRead::Cached) {
-            let Some(stored) = previous.clone() else {
-                let result = read(None, ledger.as_deref().map_err(Clone::clone));
-                let mut inner = state.guard()?;
-                inner.expire();
-                if inner.generation != generation {
-                    return Err(LOCKED.into());
-                }
-                return result;
             };
-            stored
-        } else {
-            let managed = {
-                let mut inner = state.guard()?;
-                inner.expire();
-                if inner.generation != generation {
-                    return Err(LOCKED.into());
-                }
-                managed_sources(&state, &inner.vault()?.book.accounts)
-            };
-            if let Some(previous) = previous.as_ref().filter(|previous| {
-                matches!(mode, UsageRead::Refresh)
-                    && previous.index.has_event_keys()
-                    && !ledger_missing
-                    && previous.managed == managed
-                    && previous.index.is_recent(Duration::from_secs(60))
-            }) {
-                Arc::clone(previous)
-            } else {
-                let index = usage::Index::try_scan_with_cache(
-                    previous
-                        .as_deref()
-                        .filter(|_| !matches!(mode, UsageRead::Force))
-                        .map(|stored| &stored.index),
-                    &sources.selected,
-                    &managed,
-                    &sources.identities,
-                )
-                .map_err(|_| "日志在扫描期间发生变化，本次未更新统计，请稍后重试。".to_string())?;
-                // The append-only ledger retains charges missing from a partial scan.
-                // Do not reject new charges from healthy sources on every future scan.
-                scanned = true;
-                Arc::new(StoredUsage {
-                    sources,
-                    managed,
-                    index,
-                    report: Default::default(),
+            let cache_file = state.path.with_file_name("usage-index.cache");
+            let (previous, persisted, history) = state
+                .usage_cache
+                .lock()
+                .map_err(|_| "无法读取用量缓存。")?
+                .as_ref()
+                .filter(|cache| generation == cache.generation && sources == cache.stored.sources)
+                .map(|cache| {
+                    (
+                        Some(Arc::clone(&cache.stored)),
+                        cache.persisted,
+                        cache.ledger.clone(),
+                    )
                 })
-            }
-        };
+                .unwrap_or((None, true, None));
+            let ledger_missing = history.is_none();
+            let mut ledger = history
+                .map(Ok)
+                .unwrap_or_else(|| usage::Ledger::load(&ledger_key, &ledger_path).map(Arc::new));
+            let previous = previous.or_else(|| {
+                key.read::<StoredUsage>(&cache_file)
+                    .filter(|stored| stored.sources == sources)
+                    .map(Arc::new)
+            });
 
-        let write_needed = scanned
-            && (!persisted
-                || !previous.as_ref().is_some_and(|prior| {
-                    prior.managed == stored.managed && stored.index.shares_snapshot(&prior.index)
-                }));
-        // The scan mutex serializes writers. A cache hit, lock or source removal
-        // must never truncate the independent account history.
-        let ledger_changed = scanned
-            && (write_needed || ledger_missing)
-            && ledger
-                .as_mut()
-                .is_ok_and(|history| Arc::make_mut(history).ingest(&stored.index));
-        {
-            let mut inner = state.guard()?;
-            inner.expire();
-            if inner.generation != generation {
-                return Err(LOCKED.into());
-            }
-            if Sources::for_book(&inner.vault()?.book) != stored.sources {
+            let mut scanned = false;
+            let stored = if matches!(mode, UsageRead::Cached) {
+                let Some(stored) = previous.clone() else {
+                    let result = read(None, ledger.as_deref().map_err(Clone::clone));
+                    let mut inner = state.guard()?;
+                    inner.expire();
+                    if inner.generation != generation {
+                        return Err(LOCKED.into());
+                    }
+                    return result;
+                };
+                stored
+            } else {
+                let managed = {
+                    let mut inner = state.guard()?;
+                    inner.expire();
+                    if inner.generation != generation {
+                        return Err(LOCKED.into());
+                    }
+                    managed_sources(&state, &inner.vault()?.book.accounts)
+                };
+                if let Some(previous) = previous.as_ref().filter(|previous| {
+                    matches!(mode, UsageRead::Refresh)
+                        && previous.index.has_event_keys()
+                        && !ledger_missing
+                        && previous.managed == managed
+                        && previous.index.is_recent(Duration::from_secs(60))
+                }) {
+                    Arc::clone(previous)
+                } else {
+                    let index = usage::Index::try_scan_with_cache(
+                        previous
+                            .as_deref()
+                            .filter(|_| !matches!(mode, UsageRead::Force))
+                            .map(|stored| &stored.index),
+                        &sources.selected,
+                        &managed,
+                        &sources.identities,
+                    )
+                    .map_err(|_| {
+                        "日志在扫描期间发生变化，本次未更新统计，请稍后重试。".to_string()
+                    })?;
+                    // The append-only ledger retains charges missing from a partial scan.
+                    // Do not reject new charges from healthy sources on every future scan.
+                    scanned = true;
+                    Arc::new(StoredUsage {
+                        sources,
+                        managed,
+                        index,
+                        report: Default::default(),
+                    })
+                }
+            };
+
+            let write_needed = scanned
+                && (!persisted
+                    || !previous.as_ref().is_some_and(|prior| {
+                        prior.managed == stored.managed
+                            && stored.index.shares_snapshot(&prior.index)
+                    }));
+            // The scan mutex serializes writers. A cache hit, lock or source removal
+            // must never truncate the independent account history.
+            let ledger_changed = scanned
+                && (write_needed || ledger_missing)
+                && ledger
+                    .as_mut()
+                    .is_ok_and(|history| Arc::make_mut(history).ingest(&stored.index));
+            let sources_changed = {
+                let mut inner = state.guard()?;
+                inner.expire();
+                if inner.generation != generation {
+                    return Err(LOCKED.into());
+                }
+                if Sources::for_book(&inner.vault()?.book) != stored.sources {
+                    true
+                } else {
+                    if ledger_changed {
+                        if let Ok(history) = &ledger {
+                            if ledger_key.write(&ledger_path, history.as_ref()).is_err() {
+                                // Never report uncommitted charges. The next scan retries from disk.
+                                ledger = Err("无法保存消费账本，已保留上次入账记录。".into());
+                            }
+                        }
+                    }
+                    let mut cache = state.usage_cache.lock().map_err(|_| "无法保存用量缓存。")?;
+                    if scanned
+                        || cache.as_ref().is_none_or(|cache| {
+                            cache.generation != generation || cache.stored.sources != stored.sources
+                        })
+                    {
+                        *cache = Some(Cache {
+                            generation,
+                            stored: Arc::clone(&stored),
+                            ledger: ledger.as_ref().ok().cloned(),
+                            persisted: !write_needed,
+                        });
+                    }
+                    false
+                }
+            };
+            if sources_changed {
+                if !retry_used && !matches!(mode, UsageRead::Cached) {
+                    retry_used = true;
+                    continue;
+                }
                 return Err("日志来源已变更，请刷新。".into());
             }
-            if ledger_changed {
-                if let Ok(history) = &ledger {
-                    if ledger_key.write(&ledger_path, history.as_ref()).is_err() {
-                        // Never report uncommitted charges. The next scan retries from disk.
-                        ledger = Err("无法保存消费账本，已保留上次入账记录。".into());
-                    }
+            // Retry failed writes on a later scan, even if its files are unchanged.
+            if write_needed && key.write(&cache_file, stored.as_ref()).is_ok() {
+                let mut cache = state.usage_cache.lock().map_err(|_| "无法保存用量缓存。")?;
+                if let Some(current) = cache.as_mut().filter(|c| Arc::ptr_eq(&c.stored, &stored)) {
+                    current.persisted = true;
                 }
             }
-            let mut cache = state.usage_cache.lock().map_err(|_| "无法保存用量缓存。")?;
-            if scanned
-                || cache.as_ref().is_none_or(|cache| {
-                    cache.generation != generation || cache.stored.sources != stored.sources
-                })
-            {
-                *cache = Some(Cache {
-                    generation,
-                    stored: Arc::clone(&stored),
-                    ledger: ledger.as_ref().ok().cloned(),
-                    persisted: !write_needed,
-                });
-            }
-        }
-        // Retry failed writes on a later scan, even if its files are unchanged.
-        if write_needed && key.write(&cache_file, stored.as_ref()).is_ok() {
-            let mut cache = state.usage_cache.lock().map_err(|_| "无法保存用量缓存。")?;
-            if let Some(current) = cache.as_mut().filter(|c| Arc::ptr_eq(&c.stored, &stored)) {
-                current.persisted = true;
-            }
-        }
+            break ((generation, stored), ledger, write_needed);
+        };
+        let (generation, stored) = stored;
+        let _ = write_needed;
         let result = read(Some(&stored), ledger.as_deref().map_err(Clone::clone));
         let mut inner = state.guard()?;
         inner.expire();
         if inner.generation != generation {
             return Err(LOCKED.into());
-        }
-        if Sources::for_book(&inner.vault()?.book) != stored.sources {
-            return Err("日志来源已变更，请刷新。".into());
         }
         result
     })

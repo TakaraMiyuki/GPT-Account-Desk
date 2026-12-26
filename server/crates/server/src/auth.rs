@@ -59,19 +59,38 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     pub fn allow(&self, user_id: &str) -> bool {
-        const LIMIT: usize = 120;
+        self.allow_with_limit(user_id, 120)
+    }
+
+    pub fn allow_authenticated(&self, user_id: &str) -> bool {
+        self.allow_with_limit(user_id, 600)
+    }
+
+    pub fn allow_with_limit(&self, key: &str, limit: usize) -> bool {
         let now = Instant::now();
+        let window = Duration::from_secs(60);
         let Ok(mut attempts) = self.attempts.lock() else {
             return false;
         };
-        let queue = attempts.entry(user_id.to_owned()).or_default();
+        if attempts.len() > 1024 {
+            attempts.retain(|_, q| {
+                while q
+                    .front()
+                    .is_some_and(|seen| now.duration_since(*seen) > window)
+                {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+        }
+        let queue = attempts.entry(key.to_owned()).or_default();
         while queue
             .front()
-            .is_some_and(|seen| now.duration_since(*seen) > Duration::from_secs(60))
+            .is_some_and(|seen| now.duration_since(*seen) > window)
         {
             queue.pop_front();
         }
-        if queue.len() >= LIMIT {
+        if queue.len() >= limit {
             return false;
         }
         queue.push_back(now);
@@ -99,7 +118,7 @@ impl FromRequestParts<AppState> for AuthUser {
             .await
             .map_err(ApiError::internal)?
             .ok_or_else(ApiError::unauthorized)?;
-        if !state.rate_limit.allow(&user.device_id) {
+        if !state.rate_limit.allow_authenticated(&user.device_id) {
             return Err(ApiError::rate_limited());
         }
         // An enabled workspace has exactly one filtered snapshot. No legacy

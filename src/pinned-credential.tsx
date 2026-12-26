@@ -14,6 +14,7 @@ export function PinnedCredential() {
   const [copied, setCopied] = useState<CredentialKind>();
   const [error, setError] = useState('');
   const [readFailed, setReadFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
   const expiresAt = credentials?.expiresAt;
   const codeExpired = expiresAt != null && clock >= expiresAt;
 
@@ -28,16 +29,18 @@ export function PinnedCredential() {
     if (!needsRead || readFailed) return;
     let active = true;
     void invoke<Credentials>('read_pinned_credential').then(value => {
-      if (active) { setClock(seconds()); setCredentials(value); }
+      if (active) { setClock(seconds()); setCredentials(value); setError(''); }
     }).catch(reason => {
       if (active) {
-        setCredentials(undefined);
-        setError(String(reason));
+        const message = String(reason);
+        const terminal = /锁定|失效|关闭/.test(message);
+        if (terminal) setCredentials(undefined);
+        setError(message);
         setReadFailed(true);
       }
     });
     return () => { active = false; };
-  }, [needsRead, expiresAt, readFailed]);
+  }, [needsRead, expiresAt, readFailed, retryNonce]);
 
   useEffect(() => {
     if (!copied) return;
@@ -85,6 +88,11 @@ export function PinnedCredential() {
         {copyButton(kind)}
       </section>;
     })}
-    <p className="pinned-credential-note" role="status">{error || (copied ? `已复制${labels[copied]}` : '')}</p>
+    <p className="pinned-credential-note" role="status">
+      {error || (copied ? `已复制${labels[copied]}` : '')}
+      {readFailed && !/锁定|失效|关闭/.test(error) && (
+        <button type="button" style={{marginLeft: 8}} onClick={() => { setError(''); setReadFailed(false); setRetryNonce(n => n + 1); }}>重试</button>
+      )}
+    </p>
   </main>;
 }

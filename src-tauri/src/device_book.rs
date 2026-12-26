@@ -1415,7 +1415,16 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         409 => return Err(conflict_message(control_reply(res).await.as_ref()).into()),
         413 => return Err("账号簿超过同步容量。".into()),
         429 => return Err(BUSY.into()),
-        502..=504 if is_sync => return Err(GATEWAY_FAILED.into()),
+        503 => {
+            if control_reply(res)
+                .await
+                .is_some_and(|v| v["error"]["code"] == "busy")
+            {
+                return Err(BUSY.into());
+            }
+            return Err(GATEWAY_FAILED.into());
+        }
+        500 | 502 | 504 | 520..=530 => return Err(GATEWAY_FAILED.into()),
         _ => return Err("服务未开通设备同步或请求无效，请检查地址和输入。".into()),
     }
     let mut bytes = vec![];
@@ -2473,14 +2482,22 @@ fn expire_on_error<T>(state: &AppState, g: u64, s: &mut Local, result: Result<T>
             let mut current = unlocked(state, g, |v| load(v, &state.path))?.ok_or(BAD)?;
             park(state, g, &mut current, true)?;
         }
-        if (s.device_roles_v2 || !s.primary)
-            && (reason == REMOVED
-                || reason == EXPIRED
-                || ((reason == OFFLINE || transport_error(reason))
-                    && s.end().is_some_and(|end| end <= now())))
-        {
+        if (s.device_roles_v2 || !s.primary) && matches!(reason.as_str(), REMOVED | EXPIRED) {
             disconnect(state, g, s)?;
             return Err(if reason == REMOVED { REMOVED } else { EXPIRED }.into());
+        }
+        if (s.device_roles_v2 || !s.primary)
+            && (reason == OFFLINE || transport_error(reason))
+            && s.end().is_some_and(|end| end <= now())
+        {
+            // Never irreversibly disconnect on transient offline/gateway errors:
+            // an admin may have extended the contract while this device was offline.
+            let mut current = unlocked(state, g, |v| load(v, &state.path))?.ok_or(BAD)?;
+            park(state, g, &mut current, true)?;
+            return Err(
+                "网络异常且本机缓存的设备合同已到期，已暂停团队访问。请联网后同步以确认最新期限。"
+                    .into(),
+            );
         }
     }
     result
@@ -2490,12 +2507,14 @@ async fn sync(state: &AppState, g: u64, s: &mut Local) -> Result<()> {
 }
 async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -> Result<()> {
     let mut retries = 0;
+    let mut busy_retries = 0usize;
     let mut reconnected = false;
     let started = std::time::Instant::now();
     loop {
         let result = sync_selection(state, g, s, &BTreeMap::new(), None, background).await;
         let local_edit = matches!(&result, Err(reason) if reason == LOCAL_EDIT);
-        let stale = matches!(&result, Err(reason) if reason == PREPARE_STALE);
+        let stale = matches!(&result, Err(reason) if reason == PREPARE_STALE || reason == CHANGED);
+        let busy = matches!(&result, Err(reason) if reason == BUSY);
         let interrupted = matches!(&result, Err(reason) if transport_error(reason));
         if interrupted {
             // A missing acknowledgement is not proof of a failed write. Pull
@@ -2508,6 +2527,14 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
             }
             reconnected = true;
             let _ = ROUND.try_with(|r| r.borrow_mut().reconnects += 1);
+        } else if busy {
+            if busy_retries >= 2
+                || retries >= SYNC_RETRY_LIMIT
+                || started.elapsed().as_secs() >= CONFLICT_RETRY_WINDOW_SECS
+            {
+                return result;
+            }
+            busy_retries += 1;
         } else if stale || local_edit {
             let _ = ROUND.try_with(|r| r.borrow_mut().rebases += 1);
         } else if !matches!(&result, Err(reason) if reason == REVISION_CONFLICT) {
@@ -2528,6 +2555,8 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
         // Never replay its encrypted payload against a newer revision.
         let delay = if interrupted {
             1000
+        } else if busy {
+            2000u64.saturating_mul(busy_retries as u64)
         } else if stale || local_edit {
             // The other writer has already finished. Pull its new baseline now.
             rand::random::<u64>() % 350
@@ -2556,6 +2585,7 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
         })?;
     }
 }
+#[derive(Clone)]
 enum IndexEdit {
     Checkpoint,
     Withdraw(Uuid),
@@ -2563,11 +2593,56 @@ enum IndexEdit {
     Compact(BTreeMap<Uuid, String>),
 }
 
+async fn sync_selection_retry(
+    state: &AppState,
+    g: u64,
+    s: &mut Local,
+    selected: &BTreeMap<Uuid, String>,
+    edit: Option<IndexEdit>,
+) -> Result<()> {
+    for attempt in 0..3usize {
+        let result = sync_selection(state, g, s, selected, edit.clone(), false).await;
+        let retryable = matches!(
+            &result,
+            Err(reason)
+                if reason == REVISION_CONFLICT
+                    || reason == PREPARE_STALE
+                    || reason == BUSY
+                    || (attempt == 0 && reason == CHANGED)
+        );
+        if !retryable || attempt == 2 {
+            return result;
+        }
+        #[cfg(not(test))]
+        let delay = if matches!(&result, Err(reason) if reason == BUSY) {
+            1500
+        } else {
+            150 + rand::random::<u64>() % 300
+        };
+        #[cfg(not(test))]
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        *s = unlocked(state, g, |v| {
+            let current = load(v, &state.path)?.ok_or(CHANGED)?;
+            if current.book != s.book
+                || current.device != s.device
+                || current.server != s.server
+                || current.leave_requested
+                || current.leaving
+                || current.parked.is_some()
+            {
+                return Err(CHANGED.into());
+            }
+            Ok(current)
+        })?;
+    }
+    unreachable!()
+}
+
 fn checked_index_row(s: &Local, remote: &Rows, id: Uuid) -> Result<()> {
     if !s.can_manage(id) {
         return Err("请先处理认领或核对管理设备权限。K2 仅可使用已分发的账号。".into());
     }
-    if !remote.get(&id).is_some_and(|r| r.same(&s.base[&id])) {
+    if !remote.get(&id).is_some_and(|r| r.same_core(&s.base[&id])) {
         return Err(CHANGED.into());
     }
     Ok(())
@@ -2822,7 +2897,25 @@ async fn sync_inner(
     if s.protocol < 2 && (resolve.is_some() || !selected.is_empty()) {
         return Err("请先升级设备同步服务，再同步本地账号或认领。".into());
     }
-    let wire_remote = wire_rows(s, &res)?;
+    let wire_remote = match wire_rows(s, &res) {
+        Ok(rows) => rows,
+        Err(reason)
+            if reason == BAD && res.delta_sync.is_some() && res.payload.is_none() && !compact =>
+        {
+            // Self-heal incremental delta baseline drift by requesting a full encrypted snapshot.
+            let full = request_with(
+                &client,
+                &s.server,
+                &s.token,
+                json!({"op":"sync","version":-1,"sampleCursor":0}),
+            )
+            .await?;
+            s.update(&full)?;
+            res = full;
+            wire_rows(s, &res)?
+        }
+        Err(reason) => return Err(reason),
+    };
     if let Some(index) = res
         .registry
         .as_ref()
@@ -2857,116 +2950,141 @@ async fn sync_inner(
     // Recovery may retire an intent during this very pass. Keep the same
     // snapshot rules on both sides of the network request.
     let reviewed = s.intents.values().map(|intent| intent.id).collect();
-    let (mut local, protected_ids, initial, full_snapshot, candidate) = unlocked(state, g, |v| {
-        // Record personal ownership before recovering a first upload into the shared baseline.
-        remember_local(s, &v.book.accounts);
-        // An earlier push may have committed on the server but lost its reply.
-        // Only adopt its exact, unchanged personal row from this device.
-        for (id, version) in &s.publishing {
-            if let (Some(r), Ok(a)) = (remote.get(id), crate::get_account(&v.book.accounts, *id)) {
-                if r.origin == s.device
-                    && v.check_edit_version(a, Some(version)).is_ok()
-                    && a.info.email.eq_ignore_ascii_case(&r.info.email)
+    let (mut local, protected_ids, initial, full_snapshot, candidate, auto_renumber) =
+        unlocked(state, g, |v| {
+            // Record personal ownership before recovering a first upload into the shared baseline.
+            remember_local(s, &v.book.accounts);
+            // An earlier push may have committed on the server but lost its reply.
+            // Only adopt its exact, unchanged personal row from this device.
+            for (id, version) in &s.publishing {
+                if let (Some(r), Ok(a)) =
+                    (remote.get(id), crate::get_account(&v.book.accounts, *id))
                 {
-                    s.base.insert(*id, r.clone());
-                }
-            }
-        }
-        let mut emails: HashSet<_> = remote
-            .values()
-            .map(|r| r.info.email.trim().to_lowercase())
-            .collect();
-        for (id, version) in selected {
-            if s.shared(id) || s.receiving.contains(id) {
-                return Err(CHANGED.into());
-            }
-            let a = crate::get_account(&v.book.accounts, *id)?;
-            v.check_edit_version(a, Some(version))?;
-            if !emails.insert(a.info.email.trim().to_lowercase())
-                || remote.contains_key(id)
-                || s.wire.values().any(|wire| wire == id)
-            {
-                return Err("团队中已有同名账号，已暂缓同步。请刷新并发起认领。".into());
-            }
-            if let Some(other) = remote.values().find(|r| {
-                r.info
-                    .number
-                    .trim()
-                    .eq_ignore_ascii_case(a.info.number.trim())
-                    && !r
-                        .info
-                        .email
-                        .trim()
-                        .eq_ignore_ascii_case(a.info.email.trim())
-            }) {
-                return Err(format!(
-                    "{} 的编号 {} 已被团队账号 {} 占用，请先修改编号再同步。",
-                    a.info.email, a.info.number, other.info.email
-                ));
-            }
-        }
-        let candidate = if let Some(action) = resolve {
-            let r = remote.get(&action.account).ok_or(CHANGED)?;
-            if let Some(i) = s.intents.get(&s.group(r)) {
-                let a = crate::get_account(&v.book.accounts, i.id)?;
-                v.check_edit_version(a, Some(&i.version))?;
-                if s.shared(&i.id) || !a.info.email.eq_ignore_ascii_case(&r.info.email) {
-                    return Err(CHANGED.into());
-                }
-                Some(a.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        for a in &v.book.accounts {
-            let id = a.info.id;
-            if remote.contains_key(&id)
-                && (!s.base.contains_key(&id) || s.private_collisions.contains(&id))
-                && !s.receiving.contains(&id)
-            {
-                // A restored vault may already have the server UUID. Stage the team
-                // record under a fresh local ID until the user explicitly claims it.
-                let mut team = remote.remove(&id).ok_or(BAD)?;
-                let temp = Uuid::new_v4();
-                team.info.id = temp;
-                remote.insert(temp, team);
-                let wire = s.wire.remove(&id).unwrap_or(id);
-                s.wire.insert(temp, wire);
-                s.private_collisions.remove(&id);
-            }
-        }
-        Ok((
-            {
-                let mut local = rows(s, &v.book.accounts, selected);
-                for (id, row) in &mut local {
-                    if s.shared(id) && !s.held.contains(id) {
-                        if let Some(events) = v.book.history.get(id) {
-                            combine(
-                                &mut row.events,
-                                events.iter().filter(|e| e.actor == Some(s.device)).cloned(),
-                                64,
-                            );
-                        }
+                    if r.origin == s.device
+                        && v.check_edit_version(a, Some(version)).is_ok()
+                        && a.info.email.eq_ignore_ascii_case(&r.info.email)
+                    {
+                        s.base.insert(*id, r.clone());
                     }
                 }
-                local
-            },
-            v.book
-                .accounts
-                .iter()
-                .filter(|a| protected(a))
-                .map(|a| a.info.id)
-                .collect::<HashSet<_>>(),
-            sync_guard(s, &v.book.accounts, ordinary, &reviewed)?,
-            (ordinary && diagnostics_enabled())
-                .then(|| digest(&v.book.accounts))
-                .transpose()?,
-            candidate,
-        ))
-    })?;
+            }
+            let mut emails: HashSet<_> = remote
+                .values()
+                .map(|r| r.info.email.trim().to_lowercase())
+                .collect();
+            let mut auto_renumber = Vec::new();
+            for (id, version) in selected {
+                if s.shared(id) || s.receiving.contains(id) {
+                    return Err(CHANGED.into());
+                }
+                let a = crate::get_account(&v.book.accounts, *id)?;
+                v.check_edit_version(a, Some(version))?;
+                if !emails.insert(a.info.email.trim().to_lowercase())
+                    || remote.contains_key(id)
+                    || s.wire.values().any(|wire| wire == id)
+                {
+                    return Err("团队中已有同名账号，已暂缓同步。请刷新并发起认领。".into());
+                }
+                if remote.values().any(|r| {
+                    r.info
+                        .number
+                        .trim()
+                        .eq_ignore_ascii_case(a.info.number.trim())
+                        && !r
+                            .info
+                            .email
+                            .trim()
+                            .eq_ignore_ascii_case(a.info.email.trim())
+                }) {
+                    auto_renumber.push(*id);
+                }
+            }
+            let candidate = if let Some(action) = resolve {
+                let r = remote.get(&action.account).ok_or(CHANGED)?;
+                if let Some(i) = s.intents.get(&s.group(r)) {
+                    let a = crate::get_account(&v.book.accounts, i.id)?;
+                    if action.source == i.id {
+                        v.check_edit_version(a, Some(&i.version))?;
+                    }
+                    if s.shared(&i.id) || !a.info.email.eq_ignore_ascii_case(&r.info.email) {
+                        return Err(CHANGED.into());
+                    }
+                    Some(a.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            for a in &v.book.accounts {
+                let id = a.info.id;
+                if remote.contains_key(&id)
+                    && (!s.base.contains_key(&id) || s.private_collisions.contains(&id))
+                    && !s.receiving.contains(&id)
+                {
+                    // A restored vault may already have the server UUID. Stage the team
+                    // record under a fresh local ID until the user explicitly claims it.
+                    let mut team = remote.remove(&id).ok_or(BAD)?;
+                    let temp = Uuid::new_v4();
+                    team.info.id = temp;
+                    remote.insert(temp, team);
+                    let wire = s.wire.remove(&id).unwrap_or(id);
+                    s.wire.insert(temp, wire);
+                    s.private_collisions.remove(&id);
+                }
+            }
+            Ok((
+                {
+                    let mut local = rows(s, &v.book.accounts, selected);
+                    for (id, row) in &mut local {
+                        if s.shared(id) && !s.held.contains(id) {
+                            if let Some(events) = v.book.history.get(id) {
+                                combine(
+                                    &mut row.events,
+                                    events.iter().filter(|e| e.actor == Some(s.device)).cloned(),
+                                    64,
+                                );
+                            }
+                        }
+                    }
+                    local
+                },
+                v.book
+                    .accounts
+                    .iter()
+                    .filter(|a| protected(a))
+                    .map(|a| a.info.id)
+                    .collect::<HashSet<_>>(),
+                sync_guard(s, &v.book.accounts, ordinary, &reviewed)?,
+                (ordinary && diagnostics_enabled())
+                    .then(|| digest(&v.book.accounts))
+                    .transpose()?,
+                candidate,
+                auto_renumber,
+            ))
+        })?;
     let mut original = local.clone();
+    if !auto_renumber.is_empty() {
+        let mut taken: HashSet<String> = remote
+            .values()
+            .chain(local.values())
+            .map(|r| r.info.number.trim().to_lowercase())
+            .collect();
+        let mut next = 1u64;
+        for id in auto_renumber {
+            if let Some(row) = local.get_mut(&id) {
+                loop {
+                    let candidate_num = format!("GPT-{next:03}");
+                    next += 1;
+                    if taken.insert(candidate_num.to_lowercase()) {
+                        row.info.number = candidate_num;
+                        row.info.updated_at = now();
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if s.end().is_some() {
         // A change of access may have happened during an offline edit.
         for (id, r) in &remote {
@@ -3288,7 +3406,10 @@ async fn sync_inner(
             },
         )
     })?;
-    distribution::refresh(&client, s, &res, &s.base).await
+    // Best-effort copy refresh: the vault and team baseline have already committed.
+    // Any transient failure here will be repaired automatically on the next pull.
+    let _ = distribution::refresh(&client, s, &res, &s.base).await;
+    Ok(())
 }
 
 pub async fn report(state: &AppState, g: u64, id: Uuid, quota: Quota) -> Result<bool> {
@@ -3383,6 +3504,11 @@ pub enum Action {
         end: Option<u64>,
     },
     Claim {
+        account: Uuid,
+        local: Uuid,
+        version: String,
+    },
+    RefreshClaim {
         account: Uuid,
         local: Uuid,
         version: String,
@@ -3694,6 +3820,10 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
     if let Action::Heartbeat { cursor } = action {
         return heartbeat(state, generation, cursor).await;
     }
+    if matches!(action, Action::ChangeServer { .. }) {
+        // Cancel any hung background sync on a dead tunnel so server migration is never blocked.
+        state.device_revoked.notify_waiters();
+    }
     let _guard = state.devices.lock().await;
     let current = unlocked(state, generation, |v| load(v, &state.path))?;
     let create = matches!(action, Action::Create { .. });
@@ -3701,7 +3831,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
     let mut s = match action {
         Action::ChangeServer { server } => {
             let paired = current.ok_or("请先创建或加入设备空间。")?;
-            if paired.leaving || paired.leave_requested {
+            if paired.leaving {
                 return Err("当前设备正在断开连接，无法更换同步地址。".into());
             }
             let server = replacement_server(&server)?;
@@ -3716,7 +3846,6 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     || latest.server != paired.server
                     || latest.version > verified_version
                     || latest.leaving
-                    || latest.leave_requested
                 {
                     return Err(CHANGED.into());
                 }
@@ -3735,7 +3864,18 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 return Err("请输入设备同步服务地址。".into());
             }
             let name = device_name(&name)?;
-            let code = code.trim();
+            let cleaned_code: String = code
+                .chars()
+                .filter(|c| {
+                    !c.is_whitespace() && !matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}')
+                })
+                .collect();
+            let normalized_code = if create {
+                cleaned_code.to_ascii_lowercase()
+            } else {
+                cleaned_code.trim_end_matches('=').to_owned()
+            };
+            let code = normalized_code.as_str();
             let body = if create {
                 if HEXLOWER
                     .decode(code.as_bytes())
@@ -3842,7 +3982,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 let result = crate::team::http_client()?
                     .post(format!("{}/v1/device-books", s.server))
                     .bearer_auth(&*s.token)
-                    .timeout(std::time::Duration::from_secs(5))
+                    .timeout(std::time::Duration::from_secs(15))
                     .header("content-type", "application/json")
                     .body(r#"{"op":"leave"}"#)
                     .send()
@@ -3901,9 +4041,58 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     version,
                     expected,
                     accounts,
-                } => Some(distribution::distribute(
-                    &s, id, version, expected, accounts,
-                )?),
+                } => {
+                    let expected_set: HashSet<Uuid> = expected.iter().copied().collect();
+                    let mut current_version = version;
+                    let mut attempts = 0usize;
+                    loop {
+                        let req_body = match distribution::distribute(
+                            &s,
+                            id,
+                            current_version,
+                            expected.clone(),
+                            accounts.clone(),
+                        ) {
+                            Ok(body) => body,
+                            Err(reason) if reason == CHANGED && attempts == 0 => {
+                                attempts += 1;
+                                sync(state, generation, &mut s).await?;
+                                let live_grants: HashSet<Uuid> = distribution::view(&s)
+                                    .remove(&id)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .collect();
+                                if live_grants != expected_set {
+                                    return Err(REVISION_CONFLICT.into());
+                                }
+                                current_version = s.version;
+                                continue;
+                            }
+                            Err(reason) => return Err(reason),
+                        };
+                        let response = request(&s.server, &s.token, req_body).await;
+                        if matches!(&response, Err(reason) if reason == REVISION_CONFLICT)
+                            && attempts == 0
+                        {
+                            attempts += 1;
+                            sync(state, generation, &mut s).await?;
+                            let live_grants: HashSet<Uuid> = distribution::view(&s)
+                                .remove(&id)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .collect();
+                            if live_grants != expected_set {
+                                return Err(REVISION_CONFLICT.into());
+                            }
+                            current_version = s.version;
+                            continue;
+                        }
+                        let res = expire_on_error(state, generation, &mut s, response)?;
+                        s.update(&res)?;
+                        unlocked(state, generation, |v| store(v, &state.path, &s))?;
+                        return Ok(s.view());
+                    }
+                }
                 Action::AcceptEmail {
                     account,
                     email,
@@ -4071,18 +4260,19 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     };
                     Some(json!({"op":"clearClaims","group":group}))
                 }
-                Action::Publish { versions } if !versions.is_empty() => {
-                    sync_selection(state, generation, &mut s, &versions, None, false).await?;
+                Action::Publish { versions } => {
+                    if !versions.is_empty() {
+                        sync_selection_retry(state, generation, &mut s, &versions, None).await?;
+                    }
                     return Ok(s.view());
                 }
                 Action::Withdraw { account } => {
-                    sync_selection(
+                    sync_selection_retry(
                         state,
                         generation,
                         &mut s,
                         &BTreeMap::new(),
                         Some(IndexEdit::Withdraw(account)),
-                        false,
                     )
                     .await?;
                     return Ok(s.view());
@@ -4157,6 +4347,33 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     })?;
                     return Ok(s.view());
                 }
+                Action::RefreshClaim {
+                    account,
+                    local,
+                    version,
+                } if s.shared(&account) && !s.shared(&local) => {
+                    let base = s.base.get(&account).ok_or(BAD)?;
+                    let group = s.group(base);
+                    let email = base.info.email.clone();
+                    if s.held.contains(&account) {
+                        return Err(CHANGED.into());
+                    }
+                    unlocked(state, generation, |v| {
+                        let a = crate::get_account(&v.book.accounts, local)?;
+                        v.check_edit_version(a, Some(&version))?;
+                        if !a.info.email.eq_ignore_ascii_case(&email) {
+                            return Err(CHANGED.into());
+                        }
+                        let intent = s
+                            .intents
+                            .get_mut(&group)
+                            .filter(|i| i.id == local)
+                            .ok_or(CHANGED)?;
+                        intent.version = version;
+                        store(v, &state.path, &s)
+                    })?;
+                    return Ok(s.view());
+                }
                 Action::SubmitApproval { account, local }
                     if s.shared(&account) && s.end().is_some() =>
                 {
@@ -4217,13 +4434,12 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     {
                         return Err("请输入 1 至 32 个字符的编号。".into());
                     }
-                    sync_selection(
+                    sync_selection_retry(
                         state,
                         generation,
                         &mut s,
                         &BTreeMap::new(),
                         Some(IndexEdit::Renumber(account, number.to_owned())),
-                        false,
                     )
                     .await?;
                     return Ok(s.view());
@@ -4236,13 +4452,23 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 Action::Color { color } => {
                     let color = match color.map(|value| value.trim().to_ascii_lowercase()) {
                         Some(value) if !value.is_empty() => {
-                            if value.len() != 7
-                                || !value.starts_with('#')
-                                || !value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                            let raw = value.strip_prefix('#').unwrap_or(&value);
+                            let normalized = if raw.len() == 6
+                                && raw.bytes().all(|b| b.is_ascii_hexdigit())
                             {
+                                format!("#{raw}")
+                            } else if raw.len() == 3 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                let mut expanded = String::with_capacity(7);
+                                expanded.push('#');
+                                for ch in raw.chars() {
+                                    expanded.push(ch);
+                                    expanded.push(ch);
+                                }
+                                expanded
+                            } else {
                                 return Err("颜色格式应为 #RRGGBB。".into());
-                            }
-                            Some(value)
+                            };
+                            Some(normalized)
                         }
                         _ => None,
                     };
@@ -4252,7 +4478,19 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     sync_round(state, generation, &mut s, background).await?;
                     return Ok(s.view());
                 }
-                _ => return Err("只有主设备可以管理配对。".into()),
+                Action::Pair { .. }
+                | Action::Access { .. }
+                | Action::Cancel
+                | Action::Remove { .. } => return Err("只有主设备可以管理配对。".into()),
+                Action::Suspend { .. } => return Err("仅管理设备可冻结或恢复其他设备访问。".into()),
+                Action::Claim { .. }
+                | Action::RefreshClaim { .. }
+                | Action::SubmitApproval { .. }
+                | Action::Retract { .. }
+                | Action::Review { .. } => {
+                    return Err("账号状态或认领权限已变化，请先刷新同步状态。".into())
+                }
+                _ => return Err("当前设备状态不支持此操作，请刷新后重试。".into()),
             };
             if let Some(body) = body {
                 let mut response = request(&s.server, &s.token, body.clone()).await;

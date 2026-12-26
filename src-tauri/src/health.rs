@@ -312,30 +312,43 @@ pub async fn read_history(
                 scan::Owners::new(&book.accounts),
             ))
         };
-        let time = now();
-        let (enabled, owners) = snapshot()?;
-        let mut warnings = vec![];
-        let mut oldest = None;
-        let mut events = BTreeMap::new();
-        if !enabled {
-            *scanner = Scanner::default();
-            warnings.push("默认 Codex 日志已停用，未扫描。可在用量统计恢复默认目录。".into());
-        } else if let Some(home) = crate::codex::local_home() {
-            events = scanner.collect(&home, &owners, time, &mut warnings, &mut oldest);
-        } else {
-            warnings.push("未找到 Codex 主目录。".into());
-        }
+        let mut attempt = 0;
+        let (time, enabled, warnings, oldest, events) = loop {
+            let time = now();
+            let (enabled, owners) = snapshot()?;
+            let mut warnings = vec![];
+            let mut oldest = None;
+            let mut events = BTreeMap::new();
+            if !enabled {
+                *scanner = Scanner::default();
+                warnings.push("默认 Codex 日志已停用，未扫描。可在用量统计恢复默认目录。".into());
+            } else if let Some(home) = crate::codex::local_home() {
+                events = scanner.collect(&home, &owners, time, &mut warnings, &mut oldest);
+            } else {
+                warnings.push("未找到 Codex 主目录。".into());
+            }
+            let mut inner = state.guard()?;
+            inner.expire();
+            if generation != inner.generation {
+                return Err(LOCKED.into());
+            }
+            let vault = inner.vault()?;
+            if enabled == crate::usage_commands::default_logs_enabled(&vault.book)
+                && owners == scan::Owners::new(&vault.book.accounts)
+            {
+                break (time, enabled, warnings, oldest, events);
+            }
+            if attempt >= 1 {
+                return Err("账号信息已变化，请重新读取".into());
+            }
+            attempt += 1;
+        };
         let mut inner = state.guard()?;
         inner.expire();
         if generation != inner.generation {
             return Err(LOCKED.into());
         }
         let vault = inner.vault()?;
-        if enabled != crate::usage_commands::default_logs_enabled(&vault.book)
-            || owners != scan::Owners::new(&vault.book.accounts)
-        {
-            return Err("账号信息已变化，请重新读取".into());
-        }
         Journal::update(vault, &state.path, |j| {
             for (key, mut event) in events {
                 if let Some(old) = j.events.get(&key) {

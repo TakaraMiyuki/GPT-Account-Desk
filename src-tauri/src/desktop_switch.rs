@@ -81,6 +81,34 @@ fn switch_target<'a>(
     Ok(account)
 }
 
+fn switch_target_live<'a>(
+    inner: &'a mut crate::Inner,
+    id: Uuid,
+    expected_generation: Option<u64>,
+    switch_version: &str,
+) -> Result<&'a model::Account, String> {
+    inner.expire();
+    let generation = inner.generation;
+    let vault = inner.vault()?;
+    let account = get_account(&vault.book.accounts, id)?;
+    account.require_stable_link()?;
+    if account.is_manually_unavailable() {
+        return Err("目标账号已停用。请先确认可用，再切换 Codex。".into());
+    }
+    if account.archived_at.is_some() {
+        return Err("账号已归档，请先恢复。".into());
+    }
+    if account.password.is_empty() {
+        return Err("请先保存目标账号的登录密码。".into());
+    }
+    if expected_generation != Some(generation)
+        || vault.switch_version(account).ok().as_deref() != Some(switch_version)
+    {
+        return Err("账号库或目标账号已更改，请重新确认换号。".into());
+    }
+    Ok(account)
+}
+
 pub enum LoginTarget<'a> {
     Desktop(&'a str),
     TeamDesktop,
@@ -127,6 +155,11 @@ pub async fn switch_desktop_account(
         LoginTarget::Desktop(version),
     )
     .await;
+    if result.is_ok() {
+        if let Ok(mut inner) = state.guard() {
+            inner.verified_desktop = None;
+        }
+    }
     if result
         .as_ref()
         .is_err_and(|message| message == LOGIN_SUBMITTED)
@@ -155,14 +188,28 @@ pub async fn fill_browser_login(
         LoginTarget::Desktop(_) | LoginTarget::TeamDesktop => None,
         LoginTarget::Managed(url) | LoginTarget::Staging(url, _) => Some(url),
     };
+    let initial_switch_ver = match (&source, &target) {
+        (
+            LoginSource::Local(id),
+            LoginTarget::Desktop(version) | LoginTarget::Staging(_, version),
+        ) => {
+            let mut inner = state.guard()?;
+            let account = switch_target(&mut inner, *id, Some(generation), Some(version))?.clone();
+            let switch_ver = inner.vault()?.switch_version(&account)?;
+            crate::device_book::guard_desktop(inner.vault()?, &state.path, *id)
+                .map_err(|e| format!("目标账号：{e}"))?;
+            Some(switch_ver)
+        }
+        _ => None,
+    };
     let validate = || -> Result<(), String> {
         let id = match &source {
             LoginSource::Team(login) => return login.check(state),
             LoginSource::Local(id) => *id,
         };
         let mut inner = state.guard()?;
-        if let LoginTarget::Desktop(version) | LoginTarget::Staging(_, version) = target {
-            switch_target(&mut inner, id, Some(generation), Some(version))?;
+        if let Some(switch_ver) = initial_switch_ver.as_deref() {
+            switch_target_live(&mut inner, id, Some(generation), switch_ver)?;
             crate::device_book::guard_desktop(inner.vault()?, &state.path, id)
                 .map_err(|e| format!("目标账号：{e}"))?;
         } else {
@@ -180,7 +227,7 @@ pub async fn fill_browser_login(
     let _browser = BROWSER_LOGIN
         .try_lock()
         .map_err(|_| "已有一个 Codex 自动登录正在进行。")?;
-    if authorization_url.is_some_and(|url| !is_oauth_issuer_url(url)) {
+    if authorization_url.is_some_and(|url| !is_authorization_link(url)) {
         return Err("授权链接的来源无法确认。".into());
     }
     let prefer_team = match &source {
@@ -453,7 +500,7 @@ pub async fn fill_browser_login(
         .map_err(|_| "自动换号已超时，请检查 Codex 或浏览器的登录状态。")?
 }
 
-fn is_authorization_link(value: &str) -> bool {
+pub(crate) fn is_authorization_link(value: &str) -> bool {
     let Ok(url) = Url::parse(value) else {
         return false;
     };
@@ -483,10 +530,6 @@ fn is_oauth_issuer(url: &Url) -> bool {
         && url
             .query_pairs()
             .any(|(key, value)| key == "state" && !value.is_empty())
-}
-
-fn is_oauth_issuer_url(value: &str) -> bool {
-    Url::parse(value).is_ok_and(|url| is_oauth_issuer(&url))
 }
 
 #[cfg(test)]

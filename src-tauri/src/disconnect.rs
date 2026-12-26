@@ -35,7 +35,8 @@ pub fn owned_directory(root: &Path, home: &Path) -> bool {
 }
 
 pub fn clear_local(root: &Path, home: &Path) -> bool {
-    absent(home) || (owned_directory(root, home) && fs::remove_dir_all(home).is_ok())
+    absent(home)
+        || (owned_directory(root, home) && crate::vault::remove_dir_all_retry(home).is_ok())
 }
 
 #[derive(Clone, Copy)]
@@ -191,9 +192,16 @@ pub async fn disconnect_codex(
     blocked_only: Option<bool>,
 ) -> Result<Value, String> {
     let _job = state.codex_jobs.start(crate::CodexJob::Disconnect(id))?;
+    let mut exe = state.guard()?.codex_exe.clone();
+    if recovery.is_none()
+        && blocked_only != Some(true)
+        && !absent(&state.profile(profile))
+        && exe.as_ref().is_none_or(|file| !file.is_file())
+    {
+        exe = crate::resolve_codex_exe(&state).await;
+    }
     let (exe, intent, proxy) = {
         let mut inner = state.guard()?;
-        let exe = inner.codex_exe.clone();
         if recovery.is_none()
             && blocked_only != Some(true)
             && !absent(&state.profile(profile))

@@ -239,7 +239,8 @@ function App() {
   }, [collapsedPlans]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [directDesktop,setDirectDesktop]=useState<'authorize'|'switch'|'revoke'|false>(false);
-  const [desktopIssues,setDesktopIssues]=useState<Record<string,string>>({});
+  const [desktopIssues,setDesktopIssues]=useState<Record<string,{message:string;at:number}>>({});
+  const [acceptEmailError,setAcceptEmailError]=useState('');
   const [quickSwitchId, setQuickSwitchId] = useState<string | null>(null);
   const pendingAuthorizations = useRef<string[]>([]);
   const passOrigin = useRef<DOMRect | null>(null);
@@ -268,6 +269,7 @@ function App() {
   const [quickDefaults,setQuickDefaults]=useState(readQuickDefaults);
   const fingerprintBatchRef = useRef<{stop: boolean} | null>(null);
   const [fingerprintErrors, setFingerprintErrors] = useState<Record<string, string>>({});
+  const fingerprintErrorDetectedAt = useRef<Record<string, number>>({});
   const [fingerprintToasts, setFingerprintToasts] = useState<FingerprintToastItem[]>([]);
   const fingerprintToastsRef = useRef<FingerprintToastItem[]>([]);
   fingerprintToastsRef.current = fingerprintToasts;
@@ -477,7 +479,12 @@ function App() {
   }
 
   async function perform<T>(key: string, action: () => Promise<T>): Promise<T | undefined> {
-    if (busyRef.current) return;
+    if (busyRef.current) {
+      if (key === 'save' || key === 'import' || key === 'rebind') {
+        setNotice({text: '上一项操作正在完成，请稍候片刻再试。'});
+      }
+      return;
+    }
     busyRef.current = key; setBusy(key);
     const startedAt = epoch.current;
     try {
@@ -560,7 +567,15 @@ function App() {
   // but never reuse an old snapshot based on an account ID alone.
   const hintedRows = useMemo(() => new WeakMap<Account, Account>(), [current?.vaultGeneration]);
   const allAccounts = useMemo(() => current?.accounts.map(row => {
-    const desktopIssue = desktopIssues[row.id];
+    const rawIssue = desktopIssues[row.id];
+    const newestVerified = Math.max(row.observed?.onlineVerifiedAt ?? 0, row.deviceReading?.at ?? 0);
+    const leasedElsewhere = !!(row.monitor?.device && !row.monitor.mine);
+    const desktopIssue = rawIssue &&
+      !isManuallyUnavailable(row) &&
+      !leasedElsewhere &&
+      newestVerified <= rawIssue.at
+      ? rawIssue.message
+      : undefined;
     const monitorHint = monitorPlan(row, current, quotaNow, row.id === localLogin.accountId).hint;
     const cached = hintedRows.get(row);
     if (cached && cached.desktopIssue === desktopIssue && cached.monitorHint === monitorHint) return cached;
@@ -639,6 +654,28 @@ function App() {
   const dueFreezes = useMemo(() => accounts.filter(row => row.availability === 'frozen' && row.freezeUntil && row.freezeUntil <= quotaNow),
     [accounts, quotaNow]);
   useEffect(() => {
+    setAcceptEmailError('');
+  }, [activeId]);
+
+  useEffect(() => {
+    if (!current || !Object.keys(fingerprintErrors).length) return;
+    setFingerprintErrors(prev => {
+      let changed = false;
+      const next = {...prev};
+      for (const id of Object.keys(prev)) {
+        const row = current.accounts.find(a => a.id === id);
+        const beforeAt = fingerprintErrorDetectedAt.current[id] ?? 0;
+        if (!row || (row.fingerprint?.detectedAt ?? 0) > beforeAt || fingerprintBlock(row)) {
+          delete next[id];
+          delete fingerprintErrorDetectedAt.current[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [current?.accounts]);
+
+  useEffect(() => {
     if (!current) return;
     const updateClock = () => startTransition(() => setQuotaNow(seconds()));
     updateClock();
@@ -661,7 +698,7 @@ function App() {
   const localActiveId = localLogin.accountId && accountById.get(localLogin.accountId)?.id;
   const activeRow = localActiveId ? accountById.get(localActiveId) : undefined;
   const refreshDesktop = activeRow && !activeRow.pendingEmail && !activeRow.pendingDisconnect
-    && !isManuallyUnavailable(activeRow) && (!activeRow.linkProfile || cliPaused(activeRow));
+    && !isManuallyUnavailable(activeRow) && (!activeRow.linkProfile || cliPaused(activeRow) || !installReady);
   const manualRefreshing = refreshing || (!!refreshDesktop && localLogin.checking);
   const savedRows = useMemo(() => accounts.filter(row =>
     (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row)
@@ -675,7 +712,7 @@ function App() {
     const start=epoch.current;
     samplePending.current=true;
     if(manual)setSampling(true);
-    let done=0, failure='';
+    let done=0, failedCount=0, failure='';
     try{
       for(const row of rows){
         if(start!==epoch.current || busyRef.current)break;
@@ -683,21 +720,34 @@ function App() {
           const applied = await invoke<boolean>('refresh_saved_desktop',{automatic:!manual,id:row.id,editVersion:row.editVersion,vaultGeneration:current.vaultGeneration});
           if(start!==epoch.current)return;
           if(!applied)continue;
-          setDesktopIssues(prev=>prev[row.id]?{...prev,[row.id]:''}:prev);
+          setDesktopIssues(prev=>{
+            if(!(row.id in prev))return prev;
+            const next={...prev};delete next[row.id];return next;
+          });
           savedChecks.current.set(row.id,seconds()+60);
           done++;
         }catch(e){
           if(start!==epoch.current)return;
-          failure=errText(e);
-          const issue = failure;
-          recordStatus('额度检查','待核对',reasonFor(issue));
-          if(!busyRef.current)setDesktopIssues(prev=>({...prev,[row.id]:issue}));
+          const issue = errText(e);
+          const code = reasonFor(issue);
+          if (!manual && code === 'changed') {
+            continue;
+          }
+          failure=issue;
+          failedCount++;
+          recordStatus('额度检查','待核对',code);
+          if(!busyRef.current)setDesktopIssues(prev=>({...prev,[row.id]:{message:issue,at:seconds()}}));
           savedChecks.current.set(row.id,seconds()+900);
         }
       }
       if(start!==epoch.current)return;
       if(done || failure)await refreshSnapshot();
-      if(manual && start===epoch.current)setNotice({text:failure || (done ? `已更新 ${done} 个本机授权账号。` : '本机授权正在使用或已变化，请稍后刷新。'),error:!!failure});
+      if(manual && start===epoch.current){
+        const text = failedCount && done
+          ? `已更新 ${done} 个本机授权账号，${failedCount} 个失败：${failure}`
+          : failure || (done ? `已更新 ${done} 个本机授权账号。` : '本机授权正在使用或已变化，请稍后刷新。');
+        setNotice({text,error:!!failure});
+      }
     }finally{samplePending.current=false;if(manual)setSampling(false);}
   }
   const subscriptionAttempts=useRef(new Map<string,number>());
@@ -741,11 +791,18 @@ function App() {
     const timer=setInterval(()=>checkSaved.current(),5000);
     return ()=>clearInterval(timer);
   },[current?.vaultGeneration,current?.settings.desktopMonitor]);
-  const manualDisabled = sampling || (!hasLinked && !refreshDesktop && !savedRows.length) || !!busy || manualRefreshing;
+  const manualDisabled = sampling || ((!hasLinked || !installReady) && !refreshDesktop && !savedRows.length) || !!busy || manualRefreshing;
   function refreshManual() {
     if (refreshDesktop && localActiveId) localLogin.refresh(localActiveId);
-    if(hasLinked)void refresh();
-    void sampleSaved(savedRows.filter(row=>!row.linkProfile || cliPaused(row)),true);
+    const desktopTargets = savedRows.filter(row => !row.linkProfile || cliPaused(row) || !installReady);
+    if (hasLinked && installReady) {
+      void refresh();
+      if (desktopTargets.length) void sampleSaved(desktopTargets, false);
+    } else if (desktopTargets.length) {
+      void sampleSaved(desktopTargets, true);
+    } else if (hasLinked && !installReady && !refreshDesktop) {
+      void refresh();
+    }
   }
 
   function refreshOne(id:string) {
@@ -1176,6 +1233,7 @@ function App() {
     } catch (reason) {
       if (!fingerprintSessionActive(session)) return 'stale';
       if(fromCluster)taskResult(account.id,'scan','failed','执行失败，请查看账号详情');
+      fingerprintErrorDetectedAt.current[account.id] = account.fingerprint?.detectedAt ?? 0;
       setFingerprintErrors(errors => ({...errors, [account.id]: errText(reason)}));
       return 'failed';
     } finally {
@@ -1758,9 +1816,10 @@ function App() {
       <strong>{accountById.get(drag.from)?.number}</strong></div>}
     {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
       ledger={ledger} connected={!!usageKey}/>}
-    {active && editing === null && !confirmation && <Detail key={active.id} account={active} conflictPeer={legacyConflictPeer(active, current)} syncBusy={deviceSync.busy} syncError={deviceSync.error} acceptEmail={()=>{
+    {active && editing === null && !confirmation && <Detail key={active.id} account={active} conflictPeer={legacyConflictPeer(active, current)} syncBusy={deviceSync.busy} syncError={acceptEmailError} acceptEmail={()=>{
+        setAcceptEmailError('');
         if(active.pendingEmail && current.devices && active.editVersion)
-          void deviceSync.run({op:'acceptEmail',account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
+          void deviceSync.run({op:'acceptEmail',account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion}, setAcceptEmailError);
       }} autoRefresh={!active.archivedAt && refreshMinutes > 0 && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => { if (login?.account === active.id) void cancelLogin(); else setActiveId(null); }} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
        archive={() => active.archivedAt ? archiveAccount(active) : setConfirmation('archive')}
@@ -1825,7 +1884,7 @@ function App() {
     {confirmation === 'rebind' && active && <RebindEmail key={active.id} account={active} vaultGeneration={current.vaultGeneration}
       close={() => setConfirmation(null)} save={async (source, email) => {
         const result = await perform('rebind', () => invoke<Unlocked>('record_rebind', {
-          id: source.id, email, editVersion: source.editVersion, vaultGeneration: current.vaultGeneration,
+          id: source.id, email, editVersion: source.switchVersion ?? source.editVersion, vaultGeneration: current.vaultGeneration,
         }));
         if (result) {
           applySnapshot(result);
@@ -1845,7 +1904,7 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : active.pendingDisconnect ? '仅清理本地关联' : '断开连接'}</Button></div>
     </Modal>}
-    {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id} direct={directDesktop} updated={()=>{savedChecks.current.delete(switchTarget.id);subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
+    {confirmation === 'switch-desktop' && switchTarget && <SwitchPrompt key={switchTarget.id} direct={directDesktop} updated={()=>{savedChecks.current.delete(switchTarget.id);subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>{if(!(switchTarget.id in prev))return prev;const next={...prev};delete next[switchTarget.id];return next;});void refreshSnapshot();}}
       failed={()=>{if(clusterAuth.current===switchTarget.id)taskResult(switchTarget.id,'auth','failed','授权未完成，请查看登录提示');}}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
       recordStatus={recordStatus} perform={perform} switched={(message,changed)=>{

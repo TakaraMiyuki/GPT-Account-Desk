@@ -47,31 +47,47 @@ impl Runtime {
             .and_then(|_| std::fs::write(&global_config, ""))
             .map_err(|_| "无法准备指纹工具的锁定依赖。")?;
 
-        let mut command = node_command(&node, &npm, dir, proxy)?;
-        command
-            .args([
-                "ci",
-                "--ignore-scripts",
-                "--no-audit",
-                "--no-fund",
-                "--no-bin-links",
-                "--omit=dev",
-                "--registry=https://registry.npmjs.org/",
-                "--userconfig",
-            ])
-            .arg(&user_config)
-            .arg("--globalconfig")
-            .arg(&global_config)
-            .arg("--cache")
-            .arg(dir.join("cache"));
-        let output = tokio::time::timeout(Duration::from_secs(120), run(command))
-            .await
-            .map_err(|_| "下载锁定的指纹工具超时，请检查 npm 代理。")?
-            .map_err(|_| "无法启动隔离的 npm 安装。")?;
-        if !output.status.success() || !dir.join(ENTRY).is_file() {
-            return Err("无法安装或校验锁定的指纹工具，请检查 Node.js、npm 和网络。".into());
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let mut command = node_command(&node, &npm, dir, proxy)?;
+            command
+                .args([
+                    "ci",
+                    "--ignore-scripts",
+                    "--no-audit",
+                    "--no-fund",
+                    "--no-bin-links",
+                    "--omit=dev",
+                    "--registry=https://registry.npmjs.org/",
+                    "--userconfig",
+                ])
+                .arg(&user_config)
+                .arg("--globalconfig")
+                .arg(&global_config)
+                .arg("--cache")
+                .arg(dir.join("cache"));
+            match tokio::time::timeout(Duration::from_secs(120), run(command)).await {
+                Ok(Ok(output)) if output.status.success() && dir.join(ENTRY).is_file() => {
+                    return Ok(Self { node, root });
+                }
+                Ok(Ok(_)) => {
+                    last_err = Some("无法安装或校验锁定的指纹工具，请检查 Node.js、npm 和网络。");
+                }
+                Ok(Err(_)) => {
+                    last_err = Some("无法启动隔离的 npm 安装。");
+                }
+                Err(_) => {
+                    last_err = Some("下载锁定的指纹工具超时，请检查 npm 代理。");
+                }
+            }
+            if attempt == 0 {
+                let _ = crate::vault::remove_dir_all_retry(&dir.join("node_modules"));
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
         }
-        Ok(Self { node, root })
+        Err(last_err
+            .unwrap_or("无法安装或校验锁定的指纹工具，请检查 Node.js、npm 和网络。")
+            .into())
     }
 
     pub(crate) fn command(&self, profile: &Path, proxy: Mode) -> Result<Command, String> {
@@ -84,22 +100,58 @@ impl Runtime {
     }
 }
 
+fn probe_node_dir(directory: &Path) -> Option<(PathBuf, PathBuf)> {
+    let node = directory.join("node.exe");
+    if !node.is_file() {
+        return None;
+    }
+    let direct_npm = directory.join("node_modules/npm/bin/npm-cli.js");
+    if direct_npm.is_file() {
+        return Some((node, direct_npm));
+    }
+    // Resolve symlinks/shims (e.g. nvm-windows, fnm, Scoop) to the real Node install directory.
+    if let Ok(real_node) = std::fs::canonicalize(&node) {
+        if let Some(real_dir) = real_node.parent() {
+            let real_npm = real_dir.join("node_modules/npm/bin/npm-cli.js");
+            if real_npm.is_file() {
+                return Some((real_node, real_npm));
+            }
+        }
+    }
+    None
+}
+
 fn find_node() -> Result<(PathBuf, PathBuf), String> {
     let standard = [
         ("ProgramFiles", "nodejs"),
+        ("ProgramFiles(x86)", "nodejs"),
         ("LOCALAPPDATA", "Programs/nodejs"),
+        ("USERPROFILE", "scoop/apps/nodejs/current"),
+        ("USERPROFILE", "scoop/apps/nodejs-lts/current"),
     ]
     .into_iter()
-    .filter_map(|(key, suffix)| std::env::var_os(key).map(|base| PathBuf::from(base).join(suffix)));
+    .filter_map(|(key, suffix)| std::env::var_os(key).map(|base| PathBuf::from(base).join(suffix)))
+    .chain(std::env::var_os("NVM_SYMLINK").map(PathBuf::from));
+    let mut volta_dirs = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        let volta_root = home.join(".volta/tools/image/node");
+        if let Ok(entries) = std::fs::read_dir(&volta_root) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            dirs.sort();
+            dirs.reverse();
+            volta_dirs.extend(dirs);
+        }
+    }
     let path = std::env::var_os("PATH").unwrap_or_default();
     standard
         .chain(std::env::split_paths(&path))
+        .chain(volta_dirs)
         .filter(|directory| directory.is_absolute())
-        .find_map(|directory| {
-            let node = directory.join("node.exe");
-            let npm = directory.join("node_modules/npm/bin/npm-cli.js");
-            (node.is_file() && npm.is_file()).then_some((node, npm))
-        })
+        .find_map(|directory| probe_node_dir(&directory))
         .ok_or_else(|| "未找到 Node.js 22+ 和随附的 npm。".into())
 }
 

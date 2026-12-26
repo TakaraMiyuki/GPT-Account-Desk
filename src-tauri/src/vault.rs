@@ -21,16 +21,14 @@ const HEADER: usize = MAGIC.len() + 16 + 12;
 const USAGE_MAGIC: &[u8] = b"ACCOUNT-DESK-USAGE\x01";
 const USAGE_HEADER: usize = USAGE_MAGIC.len() + 12;
 const MAX_USAGE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const EDIT_CONFLICT: &str =
+    "编辑期间账号已更新。请保留需要的修改，关闭编辑器后重新打开并核对。";
 
 pub struct UsageCacheKey(Zeroizing<[u8; 32]>);
 
 impl UsageCacheKey {
     pub fn read<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Option<T> {
-        let file = File::open(path).ok()?;
-        let mut bytes = Vec::new();
-        file.take(MAX_USAGE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
+        let bytes = read_limited_raw(path, MAX_USAGE_BYTES).ok()?;
         if bytes.len() < USAGE_HEADER + 16
             || bytes.len() as u64 > MAX_USAGE_BYTES
             || !bytes.starts_with(USAGE_MAGIC)
@@ -145,7 +143,7 @@ impl Vault {
     }
 
     // A keyed token detects same-second edits (including password-only edits)
-    // without exposing a reusable password hash or the Codex observation state.
+    // without exposing a reusable password hash or background-derived sync/Codex state.
     pub fn edit_version(&self, account: &crate::model::Account) -> Result<String, String> {
         use hmac::{Hmac, Mac};
         let key = self.subkey(b"account-desk-editor-v1")?;
@@ -153,9 +151,33 @@ impl Vault {
             .map_err(|_| "无法生成编辑版本。")?;
         let mut info = account.info.clone();
         info.tracked_quota = None;
+        info.team_fingerprint = None;
+        info.team_subscription = None;
         let bytes = Zeroizing::new(
             serde_json::to_vec(&(info, &account.password, &account.totp))
                 .map_err(|_| "无法读取账号版本。")?,
+        );
+        mac.update(&bytes);
+        Ok(data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes()))
+    }
+
+    // Core credential & identity token for long-running workflows (desktop switch,
+    // quick switch, rebind) that should not abort when background sync updates notes/tags/plan.
+    pub fn switch_version(&self, account: &crate::model::Account) -> Result<String, String> {
+        use hmac::{Hmac, Mac};
+        let key = self.subkey(b"account-desk-switch-v1")?;
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_ref())
+            .map_err(|_| "无法生成编辑版本。")?;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&(
+                &account.info.email,
+                &account.info.previous_email,
+                account.info.availability,
+                account.archived_at,
+                &account.password,
+                &account.totp,
+            ))
+            .map_err(|_| "无法读取账号版本。")?,
         );
         mac.update(&bytes);
         Ok(data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes()))
@@ -167,9 +189,7 @@ impl Vault {
         expected: Option<&str>,
     ) -> Result<(), String> {
         if Some(self.edit_version(account)?.as_str()) != expected {
-            return Err(
-                "编辑期间账号已更新。请保留需要的修改，关闭编辑器后重新打开并核对。".into(),
-            );
+            return Err(EDIT_CONFLICT.into());
         }
         Ok(())
     }
@@ -252,7 +272,7 @@ impl Vault {
                 Ledger::default(),
             )
         };
-        book.settings.validate()?;
+        book.settings.normalize_for_load();
         for account in &mut book.accounts {
             crate::ownership::migrate(account);
             crate::ownership::retain_usage_windows(account);
@@ -479,13 +499,54 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     read_limited(path, MAX_BYTES)
 }
 
+pub(crate) fn is_windows_sharing_error(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145))
+}
+
+pub(crate) fn retry_windows_io<T, F: FnMut() -> std::io::Result<T>>(
+    mut op: F,
+) -> std::io::Result<T> {
+    let mut delays = [10u64, 25, 50, 100].into_iter();
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_windows_sharing_error(&error) => {
+                if let Some(ms) = delays.next() {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    continue;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(crate) fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    retry_windows_io(|| match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    })
+}
+
+pub(crate) fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
+    retry_windows_io(|| match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    })
+}
+
+fn read_limited_raw(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    retry_windows_io(|| {
+        let mut file = File::open(path)?;
+        let mut bytes = Vec::new();
+        (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let mut file = File::open(path).map_err(|_| "无法读取加密文件。")?;
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "无法读取加密文件。")?;
+    let bytes = read_limited_raw(path, limit).map_err(|_| "无法读取加密文件。")?;
     if bytes.len() as u64 > limit {
         return Err("加密文件超过大小上限。".into());
     }

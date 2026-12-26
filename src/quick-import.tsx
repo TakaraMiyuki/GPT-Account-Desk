@@ -3,6 +3,14 @@ import { useRef, useState } from 'react';
 import { subscriptionExpiryDate, type ImportOptions, type ImportResult, type Unlocked } from './domain';
 import { Button, Modal } from './ui';
 
+function normalizeNumberInput(raw: string): string {
+  return raw
+    .replace(/[\uFF10-\uFF19]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+    .trim()
+    .replace(/^(?:gpt[-\s]?|#)/i, '')
+    .trim();
+}
+
 export function QuickImport({busy, close, inspect, commit, updateBatch}: {
   busy: boolean; close: () => void; inspect: (input: string) => Promise<ImportResult | undefined>;
   commit: (input: string, options: ImportOptions) => Promise<ImportResult | undefined>;
@@ -23,10 +31,18 @@ export function QuickImport({busy, close, inspect, commit, updateBatch}: {
     setSaved(false);
   }
 
+  function normalizedOptions(): ImportOptions {
+    return {
+      ...options,
+      startNumber: normalizeNumberInput(options.startNumber),
+      endNumber: normalizeNumberInput(options.endNumber),
+    };
+  }
+
   async function run(save: boolean) {
     setError('');
     try {
-      const result = await (save ? commit(input, options) : inspect(input));
+      const result = await (save ? commit(input, normalizedOptions()) : inspect(input));
       if (!result) return;
       setPreview(result);
       if (save && result.snapshot && result.ids.length) {
@@ -43,7 +59,7 @@ export function QuickImport({busy, close, inspect, commit, updateBatch}: {
     if (!batch) return;
     setError('');
     try {
-      const snapshot = await updateBatch(batch.ids, options);
+      const snapshot = await updateBatch(batch.ids, normalizedOptions());
       if (snapshot) {
         setBatch({...batch, snapshot});
         setSaved(true);

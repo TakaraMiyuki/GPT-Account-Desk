@@ -33,10 +33,14 @@ const BUSY: &str = "检测到 Codex 正在处理任务。可等待任务结束�
 const CANCEL: &str = "已取消，本次没有替换默认桌面授权。";
 
 fn read(path: &Path) -> Result<Bytes, String> {
-    let mut data = Zeroizing::new(Vec::new());
-    fs::File::open(path)
-        .and_then(|f| f.take(1_048_577).read_to_end(&mut data))
-        .map_err(|_| "无法读取本机桌面授权。")?;
+    let data = vault::retry_windows_io(|| {
+        let mut buf = Zeroizing::new(Vec::new());
+        fs::File::open(path)?
+            .take(1_048_577)
+            .read_to_end(&mut buf)?;
+        Ok(buf)
+    })
+    .map_err(|_| "无法读取本机桌面授权。")?;
     if data.len() > 1_048_576 || data.is_empty() {
         return Err(STORE.into());
     }
@@ -44,12 +48,13 @@ fn read(path: &Path) -> Result<Bytes, String> {
 }
 
 fn file_store(home: &Path) -> Result<(), String> {
-    let raw = match fs::read_to_string(home.join("config.toml")) {
+    let raw = match vault::retry_windows_io(|| fs::read_to_string(home.join("config.toml"))) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => return Err(STORE.into()),
     };
-    let config: toml::Table = toml::from_str(&raw).map_err(|_| STORE)?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let config: toml::Table = toml::from_str(clean).map_err(|_| STORE)?;
     if config
         .get("cli_auth_credentials_store")
         .is_some_and(|v| v.as_str() != Some("file"))
@@ -93,11 +98,7 @@ fn load(path: &Path, id: Uuid) -> Result<Bytes, String> {
     Ok(Zeroizing::new(raw.to_vec()))
 }
 fn remove(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err("未能清理授权文件，请关闭相关实例后重试。".into()),
-    }
+    vault::remove_file_retry(path).map_err(|_| "未能清理授权文件，请关闭相关实例后重试。".into())
 }
 
 #[derive(Deserialize, PartialEq, Clone, Copy)]
@@ -260,6 +261,7 @@ fn instance(state: &AppState, id: Uuid) -> PathBuf {
 struct Outgoing {
     id: Uuid,
     stale_email: bool,
+    cacheable: bool,
 }
 
 // A desktop session can outlive an email change. Only a previously verified
@@ -311,10 +313,15 @@ fn resolve_outgoing(rows: &[crate::model::Account], id: &Identity) -> Result<Out
         }
         row
     };
-    if row.is_manually_unavailable() || row.archived_at.is_some() {
-        return Err("默认 Codex 登录的账号已归档、冻结或停用，请先核对原账号。".into());
+    let cacheable = !row.is_manually_unavailable() && row.archived_at.is_none();
+    if exact.is_none() && !cacheable {
+        return Err(
+            "默认 Codex 对应的原账号已归档、冻结或停用，且邮箱已变更。请先核对原账号状态。".into(),
+        );
     }
-    row.require_stable_link()?;
+    if cacheable {
+        row.require_stable_link()?;
+    }
     ownership::validate(
         rows,
         row.info.id,
@@ -324,6 +331,7 @@ fn resolve_outgoing(rows: &[crate::model::Account], id: &Identity) -> Result<Out
     Ok(Outgoing {
         id: row.info.id,
         stale_email: exact.is_none(),
+        cacheable,
     })
 }
 
@@ -334,7 +342,10 @@ pub(crate) fn default_file_identity() -> Option<Identity> {
 }
 
 pub(crate) fn matched_desktop(rows: &[crate::model::Account], identity: &Identity) -> Option<Uuid> {
-    resolve_outgoing(rows, identity).ok().map(|m| m.id)
+    resolve_outgoing(rows, identity)
+        .ok()
+        .filter(|m| m.cacheable)
+        .map(|m| m.id)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -583,7 +594,11 @@ impl Runtime {
             .await
             .map_err(|_| "无法发送桌面操作。")?;
         let out = timeout(
-            Duration::from_secs(if operation == "ready" { 26 } else { 16 }),
+            Duration::from_secs(if operation == "ready" || operation == "stop" {
+                26
+            } else {
+                16
+            }),
             child.wait_with_output(),
         )
         .await
@@ -599,6 +614,7 @@ impl Runtime {
             "unknown" => Err("无法确认对应的 Codex 进程是否已退出，未替换授权。请核对当前窗口。".into()),
             "identity" => Err("客户端已启动，尚未核对窗口邮箱。请打开侧栏并检查账号。".into()),
             "missing" => Err("未找到 Microsoft Store 版 Codex。".into()),
+            "client-updated" => Err("检测到 Codex 客户端已更新，请重启正在运行的 Codex 窗口后再试。".into()),
             "ambiguous" => Err(desktop_switch::AMBIGUOUS_DESKTOP.into()),
             "unpackaged" => Err("当前 Codex 窗口没有正确的程序包身份，Skydive 无法启动。请先保存任务并从托盘退出该窗口，再用账号簿重新打开。".into()),
             "changed" => Err("窗口已发生变化，本次未替换授权。".into()),
@@ -1181,7 +1197,7 @@ impl<D: Desktop> Job<'_, D> {
         let Some(latest) = optional_read(&path)? else {
             return Ok(());
         };
-        if latest != raw {
+        if !same(&identity, &identify(&latest)?) {
             return Err(CHANGED.into());
         }
         remove(&path)?;
@@ -1203,6 +1219,12 @@ impl<D: Desktop> Job<'_, D> {
             .await;
         let current = match self.window.default_runtime(false) {
             Ok(runtime) => self.revoke_profile(runtime).await,
+            Err(reason)
+                if reason == STORE
+                    && !codex::local_home().is_some_and(|h| h.join("auth.json").is_file()) =>
+            {
+                Ok(())
+            }
             Err(reason) => Err(reason),
         };
         let mut failures = Vec::new();
@@ -1263,7 +1285,7 @@ impl<D: Desktop> Job<'_, D> {
         fs::create_dir_all(&runtime.home).map_err(|_| STORE)?;
         let _writer = exclusive(&runtime.home.join(".account-desk-switch.lock"))?;
         let auth = runtime.auth();
-        let before = optional_read(&auth)?;
+        let mut before = optional_read(&auth)?;
         let previous = before.as_deref().map(|d| self.outgoing(d)).transpose()?;
         // Switching may write the outgoing account's cache as well.
         let _outgoing = match previous {
@@ -1275,6 +1297,7 @@ impl<D: Desktop> Job<'_, D> {
             _ => None,
         };
         let already_active = matches!(previous,Some(SwitchSource::Known(m)) if m.id == self.req.id && !m.stale_email);
+        let mut renewed_active: Option<(Bytes, Identity)> = None;
         if already_active {
             let current = before.as_deref().ok_or(CHANGED)?;
             match self.verify(current).await {
@@ -1284,14 +1307,24 @@ impl<D: Desktop> Job<'_, D> {
                     self.launch(&runtime, &id).await?;
                     return Ok("目标账号已在默认桌面登录，已核对工作区。".into());
                 }
-                Err(e) if e == crate::desktop_monitor::REAUTH => {}
+                Err(e) if e == crate::desktop_monitor::REAUTH => {
+                    if !path.is_file() && !has_instance(self.state, self.req.id) {
+                        // Default desktop is already logged into the target account with an expired access token.
+                        // Attempt automatic silent renewal via staging before asking the user to re-authorize.
+                        let staged = self.stage(Some(current)).await;
+                        let (updated, id) = self.verify_renewal(current, staged, None).await?;
+                        self.pin_verified(&id)?;
+                        renewed_active = Some((updated, id));
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
-        if already_active && !path.is_file() && !has_instance(self.state, self.req.id) {
-            return Err(crate::desktop_monitor::REAUTH.into());
-        }
-        let (raw, id) = self.prepare(&path).await?;
+        let (raw, id) = if let Some(pair) = renewed_active {
+            pair
+        } else {
+            self.prepare(&path).await?
+        };
         if already_active && !same(&id, &identify(before.as_ref().ok_or(CHANGED)?)?) {
             return Err(CHANGED.into());
         }
@@ -1310,8 +1343,17 @@ impl<D: Desktop> Job<'_, D> {
                 return Err(CHANGED.into());
             }
         }
-        if optional_read(&auth)? != before {
-            return Err("桌面授权已变化，请重新确认。".into());
+        let current_auth = optional_read(&auth)?;
+        if current_auth != before {
+            let same_identity = before
+                .as_deref()
+                .zip(current_auth.as_deref())
+                .and_then(|(old, new)| Some(same(&identify(old).ok()?, &identify(new).ok()?)))
+                .unwrap_or(false);
+            if !same_identity {
+                return Err("桌面授权已变化，请重新确认。".into());
+            }
+            before = current_auth;
         }
         // Cancellation is accepted up to the first window mutation.
         self.commit(&id)?;
@@ -1355,7 +1397,7 @@ impl<D: Desktop> Job<'_, D> {
                     return Err(CHANGED.into());
                 }
                 if let SwitchSource::Known(source) = source {
-                    if source.id != self.req.id {
+                    if source.id != self.req.id && source.cacheable {
                         let saved = cache(self.state, source.id);
                         // Never overwrite a newer login made under the new address.
                         if !source.stale_email || !saved.try_exists().map_err(|_| STORE)? {
@@ -1490,7 +1532,11 @@ fn desktop_snapshot(state: &AppState, id: Uuid, generation: u64) -> Result<Bytes
         .as_ref()
         .and_then(|v| v.account(generation));
     if active == Some(id) {
-        return read(&Runtime::default()?.auth());
+        if let Ok(runtime) = Runtime::default() {
+            if let Ok(Some(bytes)) = optional_read(&runtime.auth()) {
+                return Ok(bytes);
+            }
+        }
     }
     let path = cache(state, id);
     if path.try_exists().map_err(|_| STORE)? {
@@ -1525,7 +1571,7 @@ pub async fn refresh_subscription(
         return Err(crate::LOCKED.into());
     }
     if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
-        return Err("监控分配已变化，等待下一轮同步。".into());
+        return Ok(());
     }
     let req = desktop_request(id, vault_generation, edit_version);
     let target = req.check(&state, None)?;
@@ -1553,8 +1599,14 @@ pub async fn refresh_subscription(
         }
     }
     let check = crate::desktop_monitor::query_subscription(target.proxy, &raw).await;
-    let _guard = state.desktop_job.try_lock().map_err(|_| CHANGED)?;
-    if desktop_snapshot(&state, id, vault_generation)? != raw {
+    let Ok(_guard) = state.desktop_job.try_lock() else {
+        if automatic == Some(true) {
+            return Ok(());
+        }
+        return Err(CHANGED.into());
+    };
+    let latest_raw = desktop_snapshot(&state, id, vault_generation)?;
+    if !same(&identity, &identify(&latest_raw)?) {
         return Err(CHANGED.into());
     }
     req.check(&state, Some(&identity))?;
@@ -1675,7 +1727,7 @@ pub async fn refresh_saved_desktop(
         return Err(crate::LOCKED.into());
     }
     if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
-        return Err("监控分配已变化，等待下一轮同步。".into());
+        return Ok(false);
     }
     let req = desktop_request(id, vault_generation, edit_version);
     req.check(&state, None)?;
@@ -1733,13 +1785,26 @@ pub async fn quick_desktop(
             crate::CodexJob::Desktop(request.id)
         }
     })?;
-    if request.action == Action::Switch {
-        state.guard()?.verified_desktop = None;
-    }
     if request.action != Action::RevokeFrozen {
         state.guard()?.vault()?.activity();
     }
+    if matches!(
+        request.action,
+        Action::Switch | Action::Authorize | Action::Instance
+    ) {
+        let missing = state
+            .guard()?
+            .codex_exe
+            .as_ref()
+            .is_none_or(|path| !path.is_file());
+        if missing {
+            let _ = crate::resolve_codex_exe(&state).await;
+        }
+    }
     let target = request.check(&state, None)?;
+    if request.action == Action::Switch {
+        state.guard()?.verified_desktop = None;
+    }
     let directory = root(&state);
     fs::create_dir_all(&directory).map_err(|_| "无法打开本机授权目录。")?;
     let _lock = exclusive(&directory.join("switch.lock"))?;

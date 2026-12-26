@@ -83,7 +83,7 @@ export function accountQuickState(
   }
   if (!obs || obs.state !== 'connected' || obs.availability !== 'available' ||
       !obs.onlineVerifiedAt || !obs.quota?.windows.length || obs.quota.status === 'unknown' ||
-      obs.quota.windows.some(w => !w.resetsAt || w.resetsAt <= now)) {
+      obs.quota.windows.some(w => (w.resetsAt != null && w.resetsAt <= now) || (w.usedPercent > 0 && !w.resetsAt))) {
     return {label: '待核验', tone: 'neutral', usable: false, score: -150};
   }
   if (obs.quota.status === 'limitReached' || obs.quota.status === 'workspaceLimited' ||
@@ -126,13 +126,13 @@ export function usageSummary(team: TeamView, remoteId?: string, hideLocal=false,
     }
     for(const row of ws.activity) {
       if(row.accountId!==remoteId || (hideLocal && row.mine))continue;
-      const stale = (row.seen != null && nowSec - row.seen > 150) || ws.time - row.at > 180 || nowSec - ws.time > 180;
+      const stale = (row.seen != null && ws.time - row.seen > 150) || ws.time - row.at > 180;
       if (stale) continue;
       add(row.userId, row.uncertain ? '登录待确认' : row.userId===team.userId && !row.mine ? '近期在其他设备登录' : '近期登录', row.at, 2);
     }
     for (const mark of team.usage) {
       if (mark.accountId !== remoteId || (hideLocal && mark.userId === team.userId)) continue;
-      if (mark.markedAt && nowSec - mark.markedAt > 300) continue;
+      if (mark.markedAt && ws.time - mark.markedAt > 300) continue;
       add(mark.userId, '近期选择', mark.markedAt, 1);
     }
     const all=[...people.values()].sort((a,b)=>b.rank-a.rank);

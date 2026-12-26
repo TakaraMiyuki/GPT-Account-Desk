@@ -180,7 +180,7 @@ export function TagEditor({account,number,items,presets,onItems,onPresets,legacy
     </div>}
     {adding&&<div className="preset-input">
       <input autoFocus aria-label="新标签名称" placeholder="最多 18 字节，约 6 个汉字" aria-invalid={bytes>18} value={draft}
-        onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing){e.preventDefault();create();}}}/>
+        onChange={e=>{setDraft(e.target.value);setMessage('');}} onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing){e.preventDefault();create();}}}/>
       <small aria-live="polite" className={bytes>18?'label-over-limit':''}>{bytes} / 18 字节</small>
       <button type="button" disabled={!bytes||bytes>18} onClick={create}>添加并选中</button>
       {bytes>18&&<small role="alert">标签不能超过 18 字节，长文字请写在账号备注里。</small>}</div>}

@@ -104,7 +104,11 @@ pub(super) async fn refresh(
     .fetch_one(db)
     .await?;
     if size > 4608 * 1024 {
-        return Err(ApiError::bad_request("分发账号超出容量。"));
+        return Err(ApiError::new(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "分发账号超出容量。",
+        ));
     }
     Ok(())
 }

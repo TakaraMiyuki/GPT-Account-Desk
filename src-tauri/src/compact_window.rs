@@ -28,7 +28,7 @@ fn ensure_topmost(window: &WebviewWindow, enabled: bool) -> Result<(), String> {
     };
     let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
     if unsafe { SetWindowPos(hwnd, order, 0, 0, 0, 0, flags) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err("无法调整窗口置顶状态，请重试。".into());
     }
     Ok(())
 }
@@ -46,7 +46,7 @@ impl Workbench {
         };
         // WINDOWPLACEMENT includes the normal bounds even when the workbench is maximized.
         if unsafe { GetWindowPlacement(window.hwnd().map_err(message)?.0, &mut placement) } == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err("无法读取当前窗口位置，请重试。".into());
         }
         Ok(Self {
             placement,
@@ -73,7 +73,7 @@ impl Workbench {
             .map_err(message)?;
         window.set_min_size(minimum).map_err(message)?;
         if unsafe { SetWindowPlacement(window.hwnd().map_err(message)?.0, &self.placement) } == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err("无法恢复窗口位置，请重试。".into());
         }
         ensure_topmost(window, self.topmost)
     }
@@ -88,34 +88,33 @@ struct Mode {
 #[derive(Default)]
 pub struct CompactWindow(Mutex<Mode>);
 
-fn message(error: tauri::Error) -> String {
-    error.to_string()
+fn message(_error: tauri::Error) -> String {
+    "无法调整窗口状态，请重试。".into()
 }
 
 fn shrink(window: &WebviewWindow, previous: Option<PhysicalPosition<i32>>) -> Result<(), String> {
-    let last_monitor = match previous {
-        Some(pos) => window
+    let last_monitor = previous.and_then(|pos| {
+        window
             .monitor_from_point(pos.x.into(), pos.y.into())
-            .map_err(message)?,
-        None => None,
+            .ok()
+            .flatten()
+    });
+    let position = if let Some(monitor) = last_monitor.or(window.current_monitor().ok().flatten()) {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let left = area.position.x;
+        let top = area.position.y;
+        let right = left + (area.size.width as i32 - (WIDTH * scale).ceil() as i32).max(0);
+        let bottom = top + (area.size.height as i32 - (HEIGHT * scale).ceil() as i32).max(0);
+        let inset = (16. * scale).round() as i32;
+        let p = previous.unwrap_or(PhysicalPosition::new(right - inset, top + inset));
+        Some(PhysicalPosition::new(
+            p.x.clamp(left, right),
+            p.y.clamp(top, bottom),
+        ))
+    } else {
+        None
     };
-    let position =
-        if let Some(monitor) = last_monitor.or(window.current_monitor().map_err(message)?) {
-            let area = monitor.work_area();
-            let scale = monitor.scale_factor();
-            let left = area.position.x;
-            let top = area.position.y;
-            let right = left + (area.size.width as i32 - (WIDTH * scale).ceil() as i32).max(0);
-            let bottom = top + (area.size.height as i32 - (HEIGHT * scale).ceil() as i32).max(0);
-            let inset = (16. * scale).round() as i32;
-            let p = previous.unwrap_or(PhysicalPosition::new(right - inset, top + inset));
-            Some(PhysicalPosition::new(
-                p.x.clamp(left, right),
-                p.y.clamp(top, bottom),
-            ))
-        } else {
-            None
-        };
     window
         .set_min_size(None::<LogicalSize<f64>>)
         .map_err(message)?;
@@ -158,8 +157,7 @@ pub fn set_compact_mode(
         (None, true) => {
             state.workbench = Some(Workbench::capture(&window)?);
             if let Err(error) = shrink(&window, state.last_position) {
-                state.workbench.as_ref().unwrap().restore(&window)?;
-                state.workbench = None;
+                let _ = state.workbench.take().unwrap().restore(&window);
                 return Err(error);
             }
         }

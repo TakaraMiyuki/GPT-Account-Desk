@@ -21,16 +21,22 @@ export function useHistory(generation: number) {
   const [revision, setRevision] = useState(0);
   const [data, setData] = useState<History>();
   const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    setData(undefined);
+  }, [generation]);
   useEffect(() => {
     let active = true;
+    setLoading(true);
     invoke<History>('read_history', {generation, includeLogs: logs})
-      .then(result => { if (active) setData(result); })
-      .catch(reason => { if (active) setError(String(reason)); });
+      .then(result => { if (active) { setData(result); setError(''); } })
+      .catch(reason => { if (active) setError(String(reason)); })
+      .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [generation, logs, revision]);
 
   function read(includeLogs: boolean) {
-    setData(undefined);
+    if (includeLogs !== logs) setData(undefined);
     setError('');
     setLogs(includeLogs);
     setRevision(current => current + 1);
@@ -47,5 +53,5 @@ export function useHistory(generation: number) {
       ? {...old, events: old.events.map(update)}
       : {...old, switches: old.switches.map(update)});
   }
-  return {data, error, logs, read, label, loading: !data && !error};
+  return {data, error, logs, read, label, loading};
 }

@@ -44,7 +44,7 @@ pub(super) async fn post(session: &Session, action: &Value) -> Result<(), String
         ))
         .bearer_auth(session.token.as_str())
         .header("Content-Type", "application/json")
-        .timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(15))
         .body(action.to_string())
         .send()
         .await
@@ -231,7 +231,7 @@ pub async fn workspace_action(
                 .patch(format!("{base}/v1/accounts/{account_id}"))
                 .bearer_auth(session.token.as_str())
                 .header("Content-Type", "application/json")
-                .timeout(std::time::Duration::from_secs(6))
+                .timeout(std::time::Duration::from_secs(15))
                 .body(json!({ "plan": value }).to_string())
                 .send()
                 .await
@@ -262,7 +262,7 @@ pub async fn workspace_action(
                 .post(format!("{base}/v1/workspace"))
                 .bearer_auth(session.token.as_str())
                 .header("Content-Type", "application/json")
-                .timeout(std::time::Duration::from_secs(6))
+                .timeout(std::time::Duration::from_secs(15))
                 .body(payload.to_string())
                 .send()
                 .await
@@ -322,7 +322,7 @@ pub async fn workspace_action(
                         .post(format!("{base}/v1/observations"))
                         .bearer_auth(session.token.as_str())
                         .header("Content-Type", "application/json")
-                        .timeout(std::time::Duration::from_secs(6))
+                        .timeout(std::time::Duration::from_secs(15))
                         .body(obs.to_string())
                         .send()
                         .await
@@ -383,7 +383,7 @@ pub async fn workspace_action(
                 Ok(client) => match client
                     .get(format!("{base}/v1/accounts"))
                     .bearer_auth(session.token.as_str())
-                    .timeout(std::time::Duration::from_secs(6))
+                    .timeout(std::time::Duration::from_secs(15))
                     .send()
                     .await
                 {
@@ -471,19 +471,34 @@ pub(super) async fn authorized_bundle(
         return Err("未授权按需访问团队凭据。".into());
     }
     let key = state.team.team_key().ok_or("请先配置团队密钥。")?;
-    let response = http_client()?
-        .post(format!(
-            "{}/v1/accounts/secrets",
-            session.config.server_url.trim_end_matches('/')
-        ))
-        .bearer_auth(session.token.as_str())
-        .header("Content-Type", "application/json")
-        .body(json!([id]).to_string())
-        .send()
-        .await
-        .map_err(|_| "无法访问团队凭据。")?;
-    if !response.status().is_success() {
-        return Err("团队授权已失效。".into());
+    let mut attempts = 0;
+    let response = loop {
+        let resp = http_client()?
+            .post(format!(
+                "{}/v1/accounts/secrets",
+                session.config.server_url.trim_end_matches('/')
+            ))
+            .bearer_auth(session.token.as_str())
+            .header("Content-Type", "application/json")
+            .body(json!([id]).to_string())
+            .send()
+            .await
+            .map_err(|_| "无法访问团队凭据。")?;
+        let code = resp.status().as_u16();
+        if matches!(code, 502..=504) && attempts == 0 {
+            attempts += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            continue;
+        }
+        break resp;
+    };
+    match response.status().as_u16() {
+        200..=299 => {}
+        401 => return Err("设备授权已失效。".into()),
+        403 => return Err("未授权按需访问团队凭据。".into()),
+        429 => return Err("操作过于频繁，请稍后重试。".into()),
+        500..=599 => return Err("团队服务暂时不可用，请稍后重试。".into()),
+        _ => return Err("团队授权已失效。".into()),
     }
     let rows: Vec<super::AccountView> =
         serde_json::from_slice(&response.bytes().await.map_err(|_| "获取团队凭据失败")?)

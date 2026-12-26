@@ -138,15 +138,26 @@ pub struct EditorOptions {
 }
 impl EditorOptions {
     pub fn apply(&self, book: &mut Book) -> Result<(), String> {
-        if self.presets.len() > 100
-            || self
-                .presets
-                .iter()
-                .any(|s| !crate::model::valid_tag(s, &book.tag_presets) || s.contains([',', '，']))
-        {
+        let mut normalized = Vec::with_capacity(self.presets.len());
+        for raw in &self.presets {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || normalized
+                    .iter()
+                    .any(|item: &String| item.eq_ignore_ascii_case(trimmed))
+            {
+                continue;
+            }
+            if !crate::model::valid_tag(trimmed, &book.tag_presets) || trimmed.contains([',', '，'])
+            {
+                return Err("最多保存 100 个预设，每个限 18 个 UTF-8 字节且不能含逗号。".into());
+            }
+            normalized.push(trimmed.to_owned());
+        }
+        if normalized.len() > 100 {
             return Err("最多保存 100 个预设，每个限 18 个 UTF-8 字节且不能含逗号。".into());
         }
-        book.tag_presets = self.presets.clone();
+        book.tag_presets = normalized;
         Ok(())
     }
 }

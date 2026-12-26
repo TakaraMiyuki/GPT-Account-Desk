@@ -83,11 +83,20 @@ impl RadarStore {
         let cached = self.read();
         let time = now();
         if let Some((at, failure)) = attempt.as_ref() {
-            if time.saturating_sub(*at) < minimum {
-                return match failure {
-                    Some(error) => Err(error.clone()),
-                    None => cached.ok_or_else(|| "暂无重置雷达缓存。".into()),
-                };
+            let cooldown = if manual && (failure.is_some() || cached.is_none()) {
+                3
+            } else {
+                minimum
+            };
+            if time.saturating_sub(*at) < cooldown {
+                match failure {
+                    Some(error) => return Err(error.clone()),
+                    None => {
+                        if let Some(snapshot) = cached {
+                            return Ok(snapshot);
+                        }
+                    }
+                }
             }
         }
         if let Some(snapshot) = cached {
@@ -103,7 +112,19 @@ impl RadarStore {
     async fn fetch(&self) -> Result<Snapshot, String> {
         let client = Client::builder()
             .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let allowed = attempt.previous().len() < 2
+                    && attempt.url().scheme() == "https"
+                    && matches!(
+                        attempt.url().host_str(),
+                        Some("prodclub.ai" | "www.prodclub.ai")
+                    );
+                if allowed {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
             .timeout(Duration::from_secs(12))
             .user_agent(concat!("AccountDesk/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -135,8 +156,9 @@ impl RadarStore {
             checked_at: now(),
             data,
         };
-        let saved = serde_json::to_vec(&snapshot).map_err(|_| "无法编码重置雷达数据。")?;
-        write_atomic(&self.path, &saved).map_err(|_| "无法保存重置雷达缓存。")?;
+        if let Ok(saved) = serde_json::to_vec(&snapshot) {
+            let _ = write_atomic(&self.path, &saved);
+        }
         Ok(snapshot)
     }
 }
@@ -151,30 +173,88 @@ pub async fn sync_radar(state: State<'_, AppState>, manual: bool) -> Result<Snap
     state.radar.sync(manual).await
 }
 
+fn valid_radar_source(address: &str) -> bool {
+    let trimmed = address.trim();
+    if trimmed == PAGE || trimmed == "https://prodclub.ai/radar/" {
+        return true;
+    }
+    Url::parse(trimmed).is_ok_and(|url| {
+        if url.scheme() != "https"
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return false;
+        }
+        if !matches!(
+            url.host_str(),
+            Some(
+                "x.com"
+                    | "twitter.com"
+                    | "www.x.com"
+                    | "www.twitter.com"
+                    | "mobile.x.com"
+                    | "mobile.twitter.com"
+            )
+        ) {
+            return false;
+        }
+        let Some(segments) = url.path_segments() else {
+            return false;
+        };
+        let mut parts: Vec<&str> = segments.collect();
+        while parts.last() == Some(&"") {
+            parts.pop();
+        }
+        let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let valid_tail = |tail: &[&str]| {
+            tail.is_empty()
+                || (tail.len() == 2 && matches!(tail[0], "photo" | "video") && is_digits(tail[1]))
+        };
+        match parts.as_slice() {
+            ["i", "web", "status", id, rest @ ..] => is_digits(id) && valid_tail(rest),
+            [user, "status", id, rest @ ..] => {
+                !user.is_empty() && is_digits(id) && valid_tail(rest)
+            }
+            _ => false,
+        }
+    })
+}
+
 #[tauri::command]
 pub fn open_radar_source(url: Option<String>) -> Result<(), String> {
-    let address = url.as_deref().unwrap_or(PAGE);
-    if address != PAGE
-        && !Url::parse(address).is_ok_and(|url| {
-            url.scheme() == "https"
-                && url.port().is_none()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && matches!(
-                    url.host_str(),
-                    Some("x.com" | "twitter.com" | "www.x.com" | "www.twitter.com")
-                )
-                && url.path_segments().is_some_and(|mut parts| {
-                    parts.next().is_some_and(|name| !name.is_empty())
-                        && parts.next() == Some("status")
-                        && parts.next().is_some_and(|id| {
-                            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
-                        })
-                        && parts.next().is_none()
-                })
-        })
-    {
+    let address = url.as_deref().map(str::trim).unwrap_or(PAGE);
+    if !valid_radar_source(address) {
         return Err("公告原文链接格式不受支持。".into());
     }
     open::that_detached(address).map_err(|_| "无法打开公告来源。".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_radar_source_urls_with_trailing_slashes_and_web_status() {
+        for ok in [
+            "https://prodclub.ai/radar",
+            "https://prodclub.ai/radar/",
+            "https://x.com/OpenAI/status/1234567890",
+            "https://x.com/OpenAI/status/1234567890/",
+            "https://x.com/i/web/status/1234567890",
+            "https://mobile.x.com/OpenAI/status/1234567890/photo/1",
+            "https://twitter.com/OpenAI/status/1234567890/video/1/",
+        ] {
+            assert!(valid_radar_source(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "http://x.com/OpenAI/status/1234567890",
+            "https://evil.com/OpenAI/status/1234567890",
+            "https://x.com:8443/OpenAI/status/1234567890",
+            "https://user@x.com/OpenAI/status/1234567890",
+            "https://x.com/OpenAI/status/notdigits",
+        ] {
+            assert!(!valid_radar_source(bad), "expected invalid: {bad}");
+        }
+    }
 }

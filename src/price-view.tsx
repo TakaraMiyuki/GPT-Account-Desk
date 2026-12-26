@@ -133,12 +133,14 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
   const {data, error: syncError, syncing, refresh} = feed;
   const [windowDays, setWindowDays] = useState(1);
   const [period, setPeriod] = useState(1800);
-  const [excludeSelfHosted, setExcludeSelfHosted] = useState(() => localStorage.getItem(filterKey) === 'true');
+  const [excludeSelfHosted, setExcludeSelfHosted] = useState(() => {
+    try { return localStorage.getItem(filterKey) === 'true'; } catch { return false; }
+  });
   const [offerPrice, setOfferPrice] = useState<number | null>(null);
   const [minimum, setMinimum] = useState('');
   const [maximum, setMaximum] = useState('');
+  const [editingRange, setEditingRange] = useState(false);
   const [sourceError, setSourceError] = useState('');
-  const error = sourceError || syncError;
 
   const now = Math.floor(Date.now() / 1000);
   const from = now - windowDays * 86_400;
@@ -158,9 +160,10 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
   const high = values.length ? Math.max(...values) : null;
   const min = minimum ? Number(minimum) : 0;
   const max = maximum ? Number(maximum) : Infinity;
-  const invalidRange = !Number.isFinite(min) || (maximum !== '' && !Number.isFinite(max)) || min < 0 || max < min;
+  const rawInvalidRange = !Number.isFinite(min) || (maximum !== '' && !Number.isFinite(max)) || min < 0 || max < min;
+  const invalidRange = rawInvalidRange && !editingRange;
   const eligible = (current?.offers ?? []).filter(offer => !excludeSelfHosted || offer.selfHosted !== true);
-  const visible = invalidRange ? [] : eligible.filter(offer => offer.price >= min && offer.price <= max);
+  const visible = rawInvalidRange ? (editingRange ? eligible : []) : eligible.filter(offer => offer.price >= min && offer.price <= max);
   const inStock = visible.filter(offer => offer.available);
   const known = inStock.filter(offer => offer.stock !== null);
   const stockTotal = known.length ? known.reduce((total, offer) => total + (offer.stock ?? 0), 0) : null;
@@ -201,16 +204,17 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
           <label className="checkbox-text"><input type="checkbox" checked={excludeSelfHosted} onChange={event => {
             const checked = event.target.checked;
             setExcludeSelfHosted(checked);
-            localStorage.setItem(filterKey, String(checked));
+            try { localStorage.setItem(filterKey, String(checked)); } catch {}
           }}/> 过滤自建卡网</label>
           <Button disabled={syncing} onClick={() => {setSourceError(''); void refresh(true);}}><RefreshCw size={16} className={syncing ? 'spin' : ''}/> {syncing ? '同步中…' : '刷新报价'}</Button>
-          <Button onClick={() => void invoke('open_price_source').catch(reason => setSourceError(String(reason)))}>PriceAI 报价页</Button>
+          <Button onClick={() => { setSourceError(''); void invoke('open_price_source').catch(reason => setSourceError(String(reason))); }}>PriceAI 报价页</Button>
         </div>
       </div>
       <p className="usage-note" role="status">{current ? '商品快照 ' + time(current.time) : '等待首份报价快照'}{data?.checkedAt ? ' · 最近检查 ' + time(data.checkedAt) : ''}。首次同步后，应用运行时约每 5 分钟检查一次。</p>
       {current?.stale && <p className="usage-note price-warning">PriceAI 将本次数据源标记为过期，报价和库存可能已有变化。</p>}
       <Button kind="ghost" onClick={openPool}>查看仪表盘大盘评级</Button>
-      {error && <p className="usage-note text-bad" role="alert">{error}{current && ' 正在显示上次保存的报价。'}</p>}
+      {syncError && <p className="usage-note text-bad" role="alert">{syncError}{current && ' 正在显示上次保存的报价。'}</p>}
+      {sourceError && <p className="usage-note text-bad" role="alert">{sourceError}</p>}
     </section>
 
     <section className="usage-panel market-history">
@@ -227,7 +231,7 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
           const source = chartDetails.get(point.key);
           return <>{point.candle && <> 收 · 开 {price(point.candle.open)} · 高 {price(point.candle.high)} · 低 {price(point.candle.low)}</>}
             {source ? <> · {source.url ? <button type="button" className="price-source-link"
-            onClick={() => void invoke('open_price_source', {url: source.url}).catch(reason => setSourceError(String(reason)))}>
+            onClick={() => { setSourceError(''); void invoke('open_price_source', {url: source.url}).catch(reason => setSourceError(String(reason))); }}>
             {source.name}
           </button> : source.name}</> : ' · 无商家记录'}</>;
         }}/>: <p className="usage-empty">{samples.length ? '所选时间内暂无符合条件的报价。' : '所选时间内暂无本地快照。'}</p>}
@@ -236,8 +240,12 @@ export function PriceView({feed, openPool}: {feed: PriceFeed; openPool: () => vo
     <section id="stock-depth" className="usage-panel stock-book" aria-label="价格与库存">
       <div className="usage-heading price-stock-heading"><h2>价位内库存</h2>
         <div className="price-inputs">
-          <label>最低价 <input type="number" min="0" step="0.01" inputMode="decimal" placeholder="不限" value={minimum} onChange={event => setMinimum(event.target.value)}/></label>
-          <label>最高价 <input type="number" min="0" step="0.01" inputMode="decimal" placeholder="不限" value={maximum} onChange={event => setMaximum(event.target.value)}/></label>
+          <label>最低价 <input type="number" min="0" step="0.01" inputMode="decimal" placeholder="不限" value={minimum}
+            onFocus={() => setEditingRange(true)} onBlur={() => setEditingRange(false)}
+            onChange={event => setMinimum(event.target.value)}/></label>
+          <label>最高价 <input type="number" min="0" step="0.01" inputMode="decimal" placeholder="不限" value={maximum}
+            onFocus={() => setEditingRange(true)} onBlur={() => setEditingRange(false)}
+            onChange={event => setMaximum(event.target.value)}/></label>
         </div>
       </div>
       {stockLevels.size > 0 && <div className="offer-ladder" role="group" aria-label="按有货报价筛选">

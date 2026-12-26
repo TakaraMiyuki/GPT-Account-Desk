@@ -13,6 +13,7 @@ import { observationStatus, usageSummary } from './team-usage';
 import { TeamAdvanced, sharingPreferences } from './team-advanced';
 import { TeamInvites } from './team-invites';
 import { WorkspacePanel, type TeamSwitch } from './team-workspace';
+import { cleanTokenInput, normalizeServerInput } from './server-input';
 import './team-view.css';
 
 export interface TeamConfigInput {
@@ -173,11 +174,13 @@ function SetupCard({view, busy, test, openSettings}: {
 
   async function check(event: FormEvent) {
     event.preventDefault();
-    if (!serverUrl.trim() || !teamId.trim()) { setError('请填写服务器地址和团队 ID。'); return; }
+    const normalized = normalizeServerInput(serverUrl, {allowLoopbackHttp: true});
+    if (normalized !== serverUrl) setServerUrl(normalized);
+    if (!normalized || !teamId.trim()) { setError('请填写服务器地址和团队 ID。'); return; }
     if (!token.trim()) { setError('测试连接需要输入访问令牌。'); return; }
     setTesting(true); setError(''); setResult(undefined);
     try {
-      const value = await test({serverUrl: serverUrl.trim(), teamId: teamId.trim(), token: token.trim()});
+      const value = await test({serverUrl: normalized, teamId: teamId.trim(), token: token.trim()});
       if (value) setResult(value);
       else setError('连接测试未完成，请查看右下角提示。');
     } catch (reason) {
@@ -190,8 +193,9 @@ function SetupCard({view, busy, test, openSettings}: {
       <div><h2>连接团队服务器</h2><p>填写服务器地址、团队 ID 与访问令牌，先测试连接，再到设置中保存并启用团队同步。</p></div></div>
     <form className="team-setup-form" onSubmit={check} autoComplete="off">
       <div className="field-grid">
-        <label className="field"><span>服务器地址</span><input type="url" required value={serverUrl} maxLength={512}
-          placeholder="https://team.example.com" onChange={event => setServerUrl(event.target.value)}/></label>
+        <label className="field"><span>服务器地址</span><input type="text" inputMode="url" spellCheck={false} autoCapitalize="off" required value={serverUrl} maxLength={512}
+          placeholder="https://team.example.com" onChange={event => setServerUrl(event.target.value)}
+          onBlur={() => setServerUrl(v => normalizeServerInput(v, {allowLoopbackHttp: true}))}/></label>
         <label className="field"><span>团队 ID</span><input required value={teamId} maxLength={128}
           placeholder="团队 UUID" onChange={event => setTeamId(event.target.value)}/></label>
         <label className="field span-two"><span>访问令牌</span><input type="password" value={token} maxLength={4096}
@@ -353,6 +357,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   const {shareAll, shareUsage, autoImport, uploadSecrets} = preferences;
   const [consent, setConsent] = useState(false);
   const [importConsent, setImportConsent] = useState(false);
+  const [generatedKey, setGeneratedKey] = useState(false);
   const [keyConfirm, setKeyConfirm] = useState(false);
   const [displayName, setDisplayName] = useState(team.userName ?? '');
   const [nameDirty, setNameDirty] = useState(false);
@@ -367,13 +372,16 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   const [testResult, setTestResult] = useState<TeamTestResult>();
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const endpointChanged = serverUrl.trim().replace(/\/+$/, '') !== team.serverUrl || teamId.trim().toLowerCase() !== team.teamId;
+  const normalizedUrl = normalizeServerInput(serverUrl, {allowLoopbackHttp: true});
+  const savedNormalizedUrl = normalizeServerInput(team.serverUrl, {allowLoopbackHttp: true});
+  const endpointChanged = normalizedUrl !== savedNormalizedUrl || teamId.trim().toLowerCase() !== team.teamId.toLowerCase();
   const switchingTeam = team.configured && endpointChanged;
+  const cleanedTeamKey = cleanTokenInput(teamKey);
   const consentRequired = enabled && (!team.enabled || switchingTeam || (shareAll && !team.shareAll));
-  const hasTeamKey = (!endpointChanged && team.credentialsConfigured) || !!teamKey.trim();
+  const hasTeamKey = (!endpointChanged && team.credentialsConfigured) || !!cleanedTeamKey;
   const receiving = enabled && autoImport && hasTeamKey;
   const sending = enabled && uploadSecrets && shareAll && hasTeamKey;
-  const newScope = !team.enabled || !team.credentialsConfigured || endpointChanged || !!teamKey.trim();
+  const newScope = !team.enabled || !team.credentialsConfigured || endpointChanged || !!cleanedTeamKey;
   const importConsentRequired = (receiving && (newScope || !team.autoImport)) ||
     (sending && (newScope || !team.uploadSecrets || !team.shareAll));
   const canRename = enabled && team.enabled && team.configured && !endpointChanged && !token.trim();
@@ -385,11 +393,15 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   }
 
   async function check() {
-    if (!serverUrl.trim() || !teamId.trim()) { setError('请填写服务器地址和团队 ID。'); return; }
-    if (!token.trim()) { setError('测试连接需要输入访问令牌；保存时可留空保持原令牌。'); return; }
+    if (normalizedUrl !== serverUrl) setServerUrl(normalizedUrl);
+    if (!normalizedUrl || !teamId.trim()) { setError('请填写服务器地址和团队 ID。'); return; }
+    if (!token.trim() && (!team.configured || endpointChanged)) {
+      setError('测试连接需要输入访问令牌；保存时可留空保持原令牌。');
+      return;
+    }
     setTesting(true); setError(''); setMessage(''); setTestResult(undefined);
     try {
-      const result = await test({serverUrl: serverUrl.trim(), teamId: teamId.trim(), token: token.trim()});
+      const result = await test({serverUrl: normalizedUrl, teamId: teamId.trim(), token: token.trim()});
       if (result) setTestResult(result);
       else setError('连接测试未完成，请查看右下角提示。');
     } catch (reason) {
@@ -403,6 +415,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
     let binary = '';
     for (const byte of bytes) binary += String.fromCharCode(byte);
     setTeamKey(btoa(binary));
+    setGeneratedKey(true);
     setImportConsent(false);
     setKeyConfirm(false);
     setMessage('已生成新的团队密钥。请先复制并安全地分享给团队成员，再保存设置。');
@@ -410,7 +423,7 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
 
   async function copyKey() {
     try {
-      await invoke('copy_team_key', {value: teamKey.trim()});
+      await invoke('copy_team_key', {value: cleanedTeamKey});
       setMessage('团队密钥已复制，25 秒后自动清除；请粘贴到安全的位置。');
       setError('');
     } catch {
@@ -433,24 +446,25 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
   }
 
   async function submit() {
+    if (normalizedUrl !== serverUrl) setServerUrl(normalizedUrl);
     if (consentRequired && !consent) { setError('请先阅读并勾选同意共享范围。'); return; }
-    if (enabled && (!serverUrl.trim() || !teamId.trim())) { setError('启用团队同步需要填写服务器地址和团队 ID。'); return; }
+    if (enabled && (!normalizedUrl || !teamId.trim())) { setError('启用团队同步需要填写服务器地址和团队 ID。'); return; }
     if (enabled && (!team.configured || endpointChanged) && !token.trim()) { setError('启用团队同步需要填写访问令牌。'); return; }
     if (importConsentRequired && !importConsent) { setError('请先阅读并勾选同意端到端凭据共享。'); return; }
-    if (teamKey.trim() && !keyConfirm) { setError('请先复制并确认已安全保存团队密钥。'); return; }
+    if (generatedKey && cleanedTeamKey && !keyConfirm) { setError('请先复制并确认已安全保存团队密钥。'); return; }
     setSaving(true); setError(''); setMessage(''); setTestResult(undefined);
     try {
       const result = await save({
-        enabled, serverUrl: serverUrl.trim(), teamId: teamId.trim(), deviceLabel: deviceLabel.trim(),
+        enabled, serverUrl: normalizedUrl, teamId: teamId.trim(), deviceLabel: deviceLabel.trim(),
         token: token.trim() ? token.trim() : null,
-        teamKey: teamKey.trim() ? teamKey.trim() : null, keyVersion: Math.max(1, Math.trunc(keyVersion) || 1),
+        teamKey: cleanedTeamKey ? cleanedTeamKey : null, keyVersion: Math.max(1, Math.trunc(keyVersion) || 1),
         ...preferences, credentialConsent: importConsent, excluded: team.excluded,
       });
       if (!result) { setError('保存未完成，请查看右下角提示。'); return; }
       setEnabled(result.enabled); setServerUrl(result.serverUrl); setTeamId(result.teamId);
       setDeviceLabel(result.deviceLabel); setPreferences(sharingPreferences(result));
       setKeyVersion(result.keyVersion);
-      setToken(''); setTeamKey(''); setConsent(false); setImportConsent(false); setKeyConfirm(false);
+      setToken(''); setTeamKey(''); setGeneratedKey(false); setConsent(false); setImportConsent(false); setKeyConfirm(false);
       setMessage(result.enabled ? '团队同步设置已保存。' : '已关闭团队同步。');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -479,9 +493,10 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
     <details className="crew-connection" open={!team.configured || !team.credentialsConfigured}>
     <summary>连接与团队密钥</summary>
     <div className="team-settings-fields">
-      <label className="field"><span>服务器地址</span><input type="url" value={serverUrl} maxLength={512}
+      <label className="field"><span>服务器地址</span><input type="text" inputMode="url" spellCheck={false} autoCapitalize="off" value={serverUrl} maxLength={512}
         placeholder="https://team.example.com" autoComplete="off" disabled={working}
-        onChange={event => { setServerUrl(event.target.value); resetConnectionCheck(); }}/></label>
+        onChange={event => { setServerUrl(event.target.value); resetConnectionCheck(); }}
+        onBlur={() => setServerUrl(v => normalizeServerInput(v, {allowLoopbackHttp: true}))}/></label>
       <label className="field"><span>团队 ID</span><input value={teamId} maxLength={128} placeholder="团队 UUID"
         autoComplete="off" disabled={working} onChange={event => { setTeamId(event.target.value); resetConnectionCheck(); }}/></label>
       <label className="field"><span>设备标识</span><input value={deviceLabel} maxLength={80} placeholder="例如 办公室 PC"
@@ -495,15 +510,15 @@ export function TeamSettingsCard({view, accounts, busy, save, test, setExclusion
         <div className="team-key-input">
           <input type="text" value={teamKey} maxLength={128} autoComplete="off" spellCheck={false} disabled={working}
             placeholder={team.credentialsConfigured && !endpointChanged ? '已配置，留空保持不变' : '粘贴团队密钥或点击生成'}
-            onChange={event => { setTeamKey(event.target.value); setKeyConfirm(false); setImportConsent(false); setMessage(''); setError(''); }}/>
+            onChange={event => { setTeamKey(event.target.value); setGeneratedKey(false); setKeyConfirm(false); setImportConsent(false); setMessage(''); setError(''); }}/>
           <Button type="button" disabled={working} onClick={generateKey}><KeyRound size={15}/> 生成</Button>
-          <Button type="button" disabled={working || !teamKey.trim()} onClick={() => void copyKey()}><Clipboard size={15}/> 复制</Button>
+          <Button type="button" disabled={working || !cleanedTeamKey} onClick={() => void copyKey()}><Clipboard size={15}/> 复制</Button>
         </div></label>
       <label className="field"><span>密钥版本</span><input type="number" min={1} max={1000000} value={keyVersion}
         disabled={working} onChange={event => setKeyVersion(Number(event.target.value) || 1)}/></label>
     </div>
     <p className="team-key-note"><ShieldCheck size={14}/> 团队密钥仅保存在本机加密库。换密钥时请提高版本号，先备份原密钥并完成同步。已关联账号保留团队编号，手动重新发布后才更新密文。未迁移的旧凭据仍需原密钥。</p>
-    {teamKey.trim() && <div className="team-consent">
+    {generatedKey && cleanedTeamKey && <div className="team-consent">
       <p role="alert">保存后浏览器/应用不会再显示这份团队密钥。丢失后共享凭据无法解密，只能重新生成并分发给所有成员。</p>
       <label className="checkbox-text"><input type="checkbox" checked={keyConfirm} disabled={working}
         onChange={event => setKeyConfirm(event.target.checked)}/>我已复制并安全保存团队密钥，并已准备好分发给团队成员</label>

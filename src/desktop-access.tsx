@@ -39,7 +39,12 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
   const mounted = useRef(true);
   const blocked = desktopAccessBlock(target);
   const browserBlocked = desktopSwitchBlock(target);
-  const reload = () => invoke<Access>('desktop_authorization',{id:target.id}).then(setAccess).catch(e=>setError(String(e)));
+  const reload = (clearError = false) => {
+    if (clearError) setError('');
+    return invoke<Access>('desktop_authorization', {id: target.id})
+      .then(value => { if (mounted.current) setAccess(value); })
+      .catch(e => { if (mounted.current) setError(String(e)); });
+  };
   useEffect(()=>{
     mounted.current = true;
     void reload();
@@ -56,8 +61,12 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
   },[access,direct,blocked]);
   async function cancel() {
     if (!attempt.current) {dismiss(); return;}
-    const cancelled = await invoke<boolean>('cancel_codex_login',{attempt:attempt.current});
-    setProgress(cancelled ? '正在取消…' : '正在完成切换，请稍候…');
+    try {
+      const cancelled = await invoke<boolean>('cancel_codex_login',{attempt:attempt.current});
+      if (mounted.current) setProgress(cancelled ? '正在取消…' : '正在完成切换，请稍候…');
+    } catch (e) {
+      if (mounted.current) setError(String(e));
+    }
   }
   async function start(action:Action) {
     if (attempt.current || submitted) return;
@@ -131,7 +140,7 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
         {sourceIssue && <><p role="alert" className="form-error">{sourceIssue}</p>
           <div className="da-actions">
             <Button disabled={!!blocked} onClick={()=>start('instance')}>{access?.instance?'打开独立实例':'授权并打开独立实例'}</Button>
-            <Button kind="ghost" onClick={()=>void reload()}>重新检测</Button>
+            <Button kind="ghost" onClick={()=>void reload(true)}>重新检测</Button>
           </div>
           <p>独立实例不会退出默认窗口。</p></>}
       </section>}
@@ -172,7 +181,7 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
         <div><strong><PanelsTopLeft size={15}/> 独立实例</strong><p>单独授权和保存会话，不退出默认账号。</p></div>
         <div className="da-actions">
           {access?.instance && <Button kind="ghost" disabled={working} onClick={()=>setForget('forgetInstance')}>解除</Button>}
-          <Button disabled={working||!!blocked} onClick={()=>start('instance')}>{access?.instance?'打开实例':'授权并打开'}</Button>
+          <Button disabled={working||!!blocked||!!incompatible} onClick={()=>start('instance')}>{access?.instance?'打开实例':'授权并打开'}</Button>
         </div>
       </section>
       {forget && <div className="da-actions" role="alert">
@@ -189,7 +198,7 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
       {working && <section className="da-card"><div className="da-title">操作进度</div>
         {steps.slice(0,-1).map((step,i)=><p key={i}>✓ {step}</p>)}
         <div className="da-progress" role="status"><LoaderCircle size={16}/>{progress}
-        {progress.includes('浏览器') && <Button onClick={()=>invoke('copy_codex_login_url',{attempt:attempt.current}).then(()=>setMessage('授权链接已复制。')).catch(e=>setError(String(e)))}>复制授权链接</Button>}</div></section>}
+        {progress.includes('浏览器') && <Button onClick={()=>invoke('copy_codex_login_url',{attempt:attempt.current}).then(()=>{setError('');setMessage('授权链接已复制。');}).catch(e=>setError(String(e)))}>复制授权链接</Button>}</div></section>}
       {message && <p role="status">{message}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
     </div>

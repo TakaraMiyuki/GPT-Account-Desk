@@ -4167,3 +4167,145 @@ async fn retention_drops_expired_k2_grants_but_preserves_other_recipients_and_bo
         assert_eq!(copies, ["y", "z"]);
     }
 }
+
+#[tokio::test]
+async fn defensive_adaptations_handle_idempotency_turns_and_clamping() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let req = |token_char: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(token_char.repeat(64))
+            .header("x-account-desk-distribution", "1")
+            .header("x-account-desk-turns", "1")
+            .header("x-account-desk-delta", "1")
+            .json(&body)
+            .send()
+    };
+    let ok = |res: Result<reqwest::Response, reqwest::Error>| async move {
+        let res = res.unwrap();
+        let status = res.status();
+        let text = res.text().await.unwrap();
+        assert_eq!(status, 200, "body: {text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+
+    // 1. Setup primary + push initial version 1 + delta
+    let owner = ok(req(
+        "1",
+        json!({"op":"create","name":"main","setup":"a".repeat(64)}),
+    )
+    .await)
+    .await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let reg = json!({(id.clone()):["b".repeat(64),"c".repeat(64)]});
+    ok(req(
+        "1",
+        json!({"op":"sync","version":0,"payload":"P".repeat(96),"registry":reg}),
+    )
+    .await)
+    .await;
+    ok(req(
+        "1",
+        json!({"op":"sync","version":1,"delta":"D".repeat(96),"deltaCount":0}),
+    )
+    .await)
+    .await;
+
+    // 2. PrepareSync retry from same device does NOT self-deadlock
+    let t1 = ok(req("1", json!({"op":"prepareSync","version":2,"deltaCount":1})).await).await;
+    assert!(t1["writeTurn"].is_string());
+    let t2 = ok(req("1", json!({"op":"prepareSync","version":2,"deltaCount":1})).await).await;
+    assert!(t2["writeTurn"].is_string());
+    assert_ne!(t1["writeTurn"], t2["writeTurn"]);
+
+    // 3. Pair external K2 succeeds even with pending deltas (no 409 PAIR_CHECKPOINT)
+    let now = account_desk_protocol::now_seconds();
+    let end = now + 3600;
+    let paired = ok(req(
+        "1",
+        json!({"op":"pair","external":true,"end":end,"ticket":"2".repeat(64),"wrapped":"W".repeat(96)}),
+    )
+    .await)
+    .await;
+    assert!(paired["expires"].is_number());
+    let k2 = ok(req(
+        "2",
+        json!({"op":"join","ticket":"2".repeat(64),"name":"guest-k2"}),
+    )
+    .await)
+    .await;
+    let k2_id = k2["device"].as_str().unwrap().to_string();
+
+    // 4. Suspend is idempotent; renewing suspended temp device works; upgrading suspended to permanent returns 409
+    ok(req("1", json!({"op":"suspend","id":k2_id,"suspended":true})).await).await;
+    ok(req("1", json!({"op":"suspend","id":k2_id,"suspended":true})).await).await;
+    ok(req(
+        "1",
+        json!({"op":"access","id":k2_id,"external":true,"end":end + 3600}),
+    )
+    .await)
+    .await;
+    assert_eq!(
+        req(
+            "1",
+            json!({"op":"access","id":k2_id,"external":false,"end":null})
+        )
+        .await
+        .unwrap()
+        .status(),
+        409
+    );
+
+    // 5. RefreshCopies with older version returns idempotent 200 without failing
+    let old_refresh = ok(req(
+        "1",
+        json!({"op":"refreshCopies","version":1,"sampleCount":0,"copies":{}}),
+    )
+    .await)
+    .await;
+    assert_eq!(old_refresh["refreshed"], true);
+
+    // 6. Monitors gracefully drop missing active instead of returning 400
+    let mon = ok(req(
+        "1",
+        json!({"op":"sync","version":2,"monitor":{"candidates":["a".repeat(64)],"active":"b".repeat(64)}}),
+    )
+    .await)
+    .await;
+    assert!(mon["version"].as_i64().unwrap() >= 2);
+
+    // 7. Remove is idempotent for already removed device
+    ok(req("1", json!({"op":"remove","id":k2_id})).await).await;
+    ok(req("1", json!({"op":"remove","id":k2_id})).await).await;
+
+    // 8. Legacy observations: empty batch & mild clock skew / benign >100% clamp accepted cleanly
+    let empty_obs = observations(&s, json!({"observations":[]})).await;
+    assert_eq!(empty_obs.status(), 200);
+    let empty_body: Value = empty_obs.json().await.unwrap();
+    assert_eq!(empty_body["accepted"], 0);
+
+    let acc_id = remote_id();
+    create_account(&s, &acc_id).await;
+    let clamped = observations(
+        &s,
+        json!({"observations":[{
+            "accountId":acc_id,
+            "observedAt": now + 1800,
+            "plan":"plus",
+            "availability":"available",
+            "state":"connected",
+            "onlineVerifiedAt": now + 1800,
+            "quota":{
+                "status":"available",
+                "resetCards":0,
+                "nextCardExpiry":0,
+                "cardExpiries":[],
+                "windows":[{"usedPercent":100.5,"durationMinutes":300,"resetsAt":0}]
+            }
+        }]}),
+    )
+    .await;
+    assert_eq!(clamped.status(), 200);
+    let _ = owner;
+}
