@@ -91,6 +91,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0020_book_deltas.sql"),
     include_str!("../../../migrations/0021_device_distribution.sql"),
     include_str!("../../../migrations/0022_external_devices.sql"),
+    include_str!("../../../migrations/0023_reuse_team_numbers.sql"),
 ];
 
 pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
@@ -1316,6 +1317,64 @@ mod upgrade_tests {
     }
 
     #[tokio::test]
+    async fn number_reuse_upgrades_keep_team_boundaries_and_deleted_history() {
+        for version in [18, 22] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = Config {
+                device_setup_hash: None,
+                bind: "127.0.0.1:0".into(),
+                database: dir.path().join("team.sqlite"),
+                token_pepper: "cd".repeat(32),
+                retention_days: 7,
+            };
+            let pool = connect(&config).await.unwrap();
+            for migration in &MIGRATIONS[..version] {
+                sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+            }
+            sqlx::query(&format!("PRAGMA user_version = {version}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(
+                "INSERT INTO teams(id,name,created_at) VALUES ('a','A',0),('b','B',0);
+                 INSERT INTO users(id,team_id,name,token_hash,token_prefix,created_at)
+                   VALUES ('u','a','A','fake-a','a',0),('v','b','B','fake-b','b',0);
+                 INSERT INTO accounts(remote_id,team_id,label,plan,owner_user_id,created_at,updated_at)
+                   VALUES ('old','a','old','free','u',0,0),('live','a','live','free','u',0,0);
+                 UPDATE accounts SET deleted_at=1 WHERE remote_id='old';",
+            ).execute(&pool).await.unwrap();
+            migrate(&pool).await.unwrap();
+            migrate(&pool).await.unwrap();
+            sqlx::raw_sql(
+                "INSERT INTO accounts(remote_id,team_id,label,plan,owner_user_id,created_at,updated_at)
+                   VALUES ('new-a','a','test','free','u',2,2),('new-b','b','test','free','v',2,2),
+                          ('next-a','a','test','free','u',2,2);",
+            ).execute(&pool).await.unwrap();
+            let rows: Vec<(String, i64, String)> = sqlx::query_as(
+                "SELECT remote_id,team_number,assignee FROM accounts ORDER BY remote_id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                rows,
+                [
+                    ("live".into(), 2, "u".into()),
+                    ("new-a".into(), 1, "u".into()),
+                    ("new-b".into(), 1, "v".into()),
+                    ("next-a".into(), 3, "u".into()),
+                    ("old".into(), 1, "u".into()),
+                ]
+            );
+            let error = sqlx::query("UPDATE accounts SET deleted_at=NULL WHERE remote_id='old'")
+                .execute(&pool)
+                .await
+                .unwrap_err();
+            assert!(error.as_database_error().unwrap().is_unique_violation());
+        }
+    }
+
+    #[tokio::test]
     async fn both_v14_layouts_upgrade_without_losing_their_data() {
         for upstream in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -1349,7 +1408,7 @@ mod upgrade_tests {
             }
             migrate(&pool).await.unwrap();
             migrate(&pool).await.unwrap();
-            assert_eq!(schema_version(&pool).await.unwrap(), 22);
+            assert_eq!(schema_version(&pool).await.unwrap(), 23);
             let (name, color): (String, Option<String>) =
                 sqlx::query_as("SELECT label,color FROM book_devices")
                     .fetch_one(&pool)
@@ -1389,7 +1448,7 @@ mod upgrade_tests {
             .unwrap();
         migrate(&pool).await.unwrap();
         migrate(&pool).await.unwrap();
-        assert_eq!(schema_version(&pool).await.unwrap(), 22);
+        assert_eq!(schema_version(&pool).await.unwrap(), 23);
         let copies: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -1397,7 +1456,7 @@ mod upgrade_tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("pre-v8-to-v22-")
+                    .starts_with("pre-v8-to-v23-")
             })
             .collect();
         assert_eq!(copies.len(), 1);
@@ -1415,7 +1474,7 @@ mod upgrade_tests {
             team.id
         );
         migrate(&restored).await.unwrap();
-        assert_eq!(schema_version(&restored).await.unwrap(), 22);
+        assert_eq!(schema_version(&restored).await.unwrap(), 23);
         assert!(!crate::grades::enabled(&restored, &team.id).await.unwrap());
     }
 }

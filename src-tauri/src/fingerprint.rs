@@ -502,10 +502,7 @@ pub async fn run_fingerprint_test(
     }
     let model = validate_token(model.as_deref().unwrap_or(DEFAULT_MODEL), "模型名称")?;
     let effort = validate_token(effort.as_deref().unwrap_or(DEFAULT_EFFORT), "推理强度")?;
-    let _job = state
-        .codex_jobs
-        .try_read()
-        .map_err(|_| "已有 Codex 操作，请稍候。")?;
+    let _job = state.codex_jobs.start(crate::CodexJob::Fingerprint(id))?;
     let (job, mut cancel) = FingerprintJob::new();
     let job_id = job.id;
     {
@@ -538,6 +535,9 @@ pub async fn run_fingerprint_test(
         vault.activity();
         let row = get_account(&vault.book.accounts, id)?;
         row.require_stable_link()?;
+        if let Some(link) = &row.link {
+            crate::disconnect::ensure_exclusive(&vault.book.accounts, id, link.profile)?;
+        }
         if row.archived_at.is_some() || row.is_manually_unavailable() {
             return Err("账号已归档、冻结或停用，无法运行指纹测试。".into());
         }

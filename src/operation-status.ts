@@ -36,7 +36,7 @@ export function reasonFor(text:string):Reason {
   if(/校验失败|校验未通过/.test(text))return 'validation';
   if(/进程仍在运行/.test(text))return 'process';
   if(/窗口|进程/.test(text))return 'unknownWindow';
-  if(/任务|操作仍在进行|已有 Codex 操作|桌面正在换号/.test(text))return 'busy';
+  if(/任务|操作仍在进行|已有 Codex 操作|桌面正在换号|此账号正在|已有额度检查正在进行|已有登录或桌面授权操作/.test(text))return 'busy';
   if(/已变化|已变更|已更新|编辑|分配已变化/.test(text))return 'changed';
   if(/等待上传确认|响应传输中断/.test(text))return 'receipt';
   if(/暂时无法核验|未核验到/.test(text))return 'check';

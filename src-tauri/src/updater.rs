@@ -672,10 +672,7 @@ pub async fn install_update(
         .await
         .map_err(|_| "更新包准备被中断。")??;
 
-    let _codex = state
-        .codex_jobs
-        .try_write()
-        .map_err(|_| "Codex 操作尚未完成，请稍后更新。")?;
+    let _codex = state.codex_jobs.start(crate::CodexJob::Install)?;
     launch_helper(&executable, work.path())?;
     let _ = work.keep();
     app.exit(0);

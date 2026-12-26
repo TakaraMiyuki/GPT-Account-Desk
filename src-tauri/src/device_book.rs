@@ -859,6 +859,23 @@ fn load(vault: &Vault, path: &Path) -> Result<Option<Local>> {
             state = *next;
         }
     }
+    // A purely local deletion commits the vault without grabbing the network
+    // sync lock. An older pairing (or an in-flight sync) can still list that
+    // UUID as a number owner. Resolve the journal first, then discard only
+    // reservations that have no live, recoverable or pending record.
+    if let Some(owned) = state.owned.as_mut() {
+        let mut keep: HashSet<_> = vault.book.accounts.iter().map(|a| a.info.id).collect();
+        keep.extend(state.parked.iter().flatten().map(|a| a.info.id));
+        keep.extend(state.intents.values().map(|intent| intent.id));
+        owned.retain(|id, _| {
+            keep.contains(id)
+                || state.base.contains_key(id)
+                || state.saved.contains_key(id)
+                || state.receiving.contains(id)
+                || state.publishing.contains_key(id)
+                || state.held.contains(id)
+        });
+    }
     normalize_names(&mut state.devices);
     Ok(Some(state))
 }
@@ -5369,6 +5386,66 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn personal_number_reuse_after_deletion_keeps_recoverable_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let path = &state.path;
+        let mut v = Vault::new("synthetic-reservation").unwrap();
+        let mut s = test_local();
+        let mut accounts = crate::import::plan(
+            "team@example.com----mock----\nprivate@example.com----mock----\nsaved@example.com----mock----\narchived@example.com----mock----",
+            &[], &Default::default(),
+        ).unwrap().0;
+        let saved = accounts.remove(2);
+        let saved_number = saved.info.number.clone();
+        let archived = accounts[2].info.id;
+        accounts[2].archived_at = Some(100);
+        let id = accounts[0].info.id;
+        let previous = accounts[0].info.number.clone();
+        let remove_id = accounts[1].info.id;
+        let freed = accounts[1].info.number.clone();
+        remember_local(&mut s, &accounts);
+        s.owned
+            .as_mut()
+            .unwrap()
+            .insert(saved.info.id, saved_number.clone());
+        s.saved.insert(saved.info.id, saved);
+        s.base
+            .insert(id, Portable::local(&accounts[0], s.device, None));
+        v.book.accounts = accounts;
+        store(&v, path, &s).unwrap();
+        state.guard().unwrap().current = Some(v);
+        crate::remove_from_book(&state, remove_id).await.unwrap();
+        let mut inner = state.guard().unwrap();
+        let v = inner.vault().unwrap();
+        // Simulate the last write from a sync that read the book before deletion.
+        let parked = Uuid::new_v4();
+        let mut parked_row = v.book.accounts[0].clone();
+        parked_row.info.id = parked;
+        s.owned.as_mut().unwrap().insert(parked, "PARKED".into());
+        s.parked = Some(vec![parked_row]);
+        store(v, path, &s).unwrap();
+        let after = load(v, path).unwrap().unwrap();
+        let owned = after.owned.as_ref().unwrap();
+        assert!(owned.contains_key(&parked));
+        s.parked = None;
+        store(v, path, &s).unwrap();
+        assert!(
+            !owned.contains_key(&remove_id),
+            "deleted UUID still owns a number"
+        );
+        assert!(owned.contains_key(&archived));
+        assert!(
+            save_personal(v, path, id, Some(&previous), &saved_number, v.book.clone()).is_err()
+        );
+        save_personal(v, path, id, Some(&previous), &freed, v.book.clone()).unwrap();
+        let reopened = Vault::from_file(path, "synthetic-reservation").unwrap();
+        let after = load(&reopened, path).unwrap().unwrap();
+        assert_eq!(after.owned.as_ref().unwrap()[&id], freed);
+        assert_eq!(after.saved.len(), 1);
+        assert_eq!(reopened.book.accounts.len(), 2);
+    }
     #[test]
     fn personal_number_and_editor_history_are_independent_of_team_rows() {
         use crate::account_activity::Kind;
@@ -5884,6 +5961,36 @@ pub(crate) mod tests {
         let mut merged = remote.clone();
         assert!(resolve_rows(&s, &remote, &mut merged, &action, None).is_ok());
     }
+    #[test]
+    fn delayed_email_update_after_freeze_never_allocates_a_personal_number() {
+        let mut s = test_local();
+        let mut account =
+            crate::import::plan("old@example.com----mock----", &[], &Default::default())
+                .unwrap()
+                .0
+                .remove(0);
+        account.info.number = "GPT-011".into();
+        let id = account.info.id;
+        s.base.insert(id, Portable::local(&account, s.device, None));
+        let mut remote = s.base.clone();
+        let changed = remote.get_mut(&id).unwrap();
+        changed.info.email = "new@example.com".into();
+        changed.info.availability = crate::Availability::Available;
+        changed.info.updated_at += 1;
+        let mut mine = remote.clone();
+        let frozen = mine.get_mut(&id).unwrap();
+        frozen.info.availability = crate::Availability::Frozen;
+        frozen.info.updated_at += 37;
+        let merged = merge(&s, &mine, &remote, &HashSet::new()).unwrap();
+        assert_eq!(merged.shared.len(), 1);
+        assert_eq!(merged.shared[&id].info.number, "GPT-011");
+        assert!(merged.shared[&id].info.availability.blocked());
+        s.update_alternatives(&merged.shared, merged.conflicts);
+        assert_eq!(s.alternatives.len(), 1);
+        assert!(s.alternatives[&id].same(&remote[&id]));
+        assert!(s.owned.as_ref().unwrap().is_empty());
+    }
+
     #[test]
     fn independent_edits_merge_without_splitting_login_identity() {
         let mut s = test_local();
