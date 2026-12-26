@@ -132,6 +132,17 @@ async fn revoke(
     .await?
     .rows_affected();
     if n == 0 {
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM team_invites WHERE id=? AND team_id=?)",
+        )
+        .bind(&id)
+        .bind(&user.team_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if owned {
+            tx.commit().await?;
+            return Ok(StatusCode::NO_CONTENT);
+        }
         return Err(ApiError::not_found("邀请不存在或已撤销。"));
     }
     audit(&mut tx, &user.team_id, &user.id, "invite.revoked", &id).await?;

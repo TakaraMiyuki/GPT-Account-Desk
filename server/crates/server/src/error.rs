@@ -45,6 +45,14 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
 
+    pub fn busy() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "服务繁忙，请稍后重试。",
+        )
+    }
+
     pub fn rate_limited() -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -77,7 +85,18 @@ impl IntoResponse for ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(error: sqlx::Error) -> Self {
+        if matches!(error, sqlx::Error::PoolTimedOut) {
+            return Self::busy();
+        }
         if let sqlx::Error::Database(database) = &error {
+            // SQLite extended result codes retain BUSY or LOCKED in their low byte.
+            if database
+                .code()
+                .and_then(|code| code.parse::<u32>().ok())
+                .is_some_and(|code| matches!(code & 255, 5 | 6))
+            {
+                return Self::busy();
+            }
             if database.is_unique_violation() {
                 return Self::conflict("记录已存在。");
             }

@@ -4167,3 +4167,111 @@ async fn retention_drops_expired_k2_grants_but_preserves_other_recipients_and_bo
         assert_eq!(copies, ["y", "z"]);
     }
 }
+
+#[tokio::test]
+async fn device_retries_and_external_pairing() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let req = |token_char: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(token_char.repeat(64))
+            .header("x-account-desk-distribution", "1")
+            .header("x-account-desk-turns", "1")
+            .header("x-account-desk-delta", "1")
+            .json(&body)
+            .send()
+    };
+    let ok = |res: Result<reqwest::Response, reqwest::Error>| async move {
+        let res = res.unwrap();
+        let status = res.status();
+        let text = res.text().await.unwrap();
+        assert_eq!(status, 200, "body: {text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+
+    // Setup primary + push initial version 1 + delta
+    ok(req(
+        "1",
+        json!({"op":"create","name":"main","setup":"a".repeat(64)}),
+    )
+    .await)
+    .await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let reg = json!({(id.clone()):["b".repeat(64),"c".repeat(64)]});
+    ok(req(
+        "1",
+        json!({"op":"sync","version":0,"payload":"P".repeat(96),"registry":reg}),
+    )
+    .await)
+    .await;
+    ok(req(
+        "1",
+        json!({"op":"sync","version":1,"delta":"D".repeat(96),"deltaCount":0}),
+    )
+    .await)
+    .await;
+
+    // PrepareSync retry from same device does NOT self-deadlock
+    let t1 = ok(req("1", json!({"op":"prepareSync","version":2,"deltaCount":1})).await).await;
+    assert!(t1["writeTurn"].is_string());
+    let t2 = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        req("1", json!({"op":"prepareSync","version":2,"deltaCount":1})),
+    )
+    .await
+    .unwrap();
+    let t2 = ok(t2).await;
+    assert!(t2["writeTurn"].is_string());
+    assert_ne!(t1["writeTurn"], t2["writeTurn"]);
+
+    // Pair external K2 succeeds even with pending deltas (no 409 PAIR_CHECKPOINT)
+    let now = account_desk_protocol::now_seconds();
+    let end = now + 3600;
+    let paired = ok(req(
+        "1",
+        json!({"op":"pair","external":true,"end":end,"ticket":"2".repeat(64),"wrapped":"W".repeat(96)}),
+    )
+    .await)
+    .await;
+    assert!(paired["expires"].is_number());
+    let k2 = ok(req(
+        "2",
+        json!({"op":"join","ticket":"2".repeat(64),"name":"guest-k2"}),
+    )
+    .await)
+    .await;
+    let k2_id = k2["device"].as_str().unwrap().to_string();
+
+    for _ in 0..2 {
+        ok(req("1", json!({"op":"suspend","id":k2_id,"suspended":true})).await).await;
+    }
+    assert_eq!(
+        req(
+            "1",
+            json!({"op":"refreshCopies","version":1,"sampleCount":0,"copies":{}})
+        )
+        .await
+        .unwrap()
+        .status(),
+        409
+    );
+
+    // Monitors gracefully drop missing active instead of returning 400
+    let mon = ok(req(
+        "1",
+        json!({"op":"sync","version":2,"monitor":{"candidates":["a".repeat(64)],"active":"b".repeat(64)}}),
+    )
+    .await)
+    .await;
+    assert!(mon["version"].as_i64().unwrap() >= 2);
+
+    // Remove is idempotent for already removed device
+    ok(req("1", json!({"op":"remove","id":k2_id})).await).await;
+    ok(req("1", json!({"op":"remove","id":k2_id})).await).await;
+
+    let empty_obs = observations(&s, json!({"observations":[]})).await;
+    assert_eq!(empty_obs.status(), 200);
+    let empty_body: Value = empty_obs.json().await.unwrap();
+    assert_eq!(empty_body["accepted"], 0);
+}

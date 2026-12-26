@@ -28,7 +28,15 @@ impl Writes {
         };
         tokio::time::timeout(Duration::from_secs(150), queue.lock_owned())
             .await
-            .map_err(|_| ApiError::rate_limited())
+            .map_err(|_| ApiError::busy())
+    }
+
+    pub(super) fn release_owner(&self, digest: &str) -> Result<(), ApiError> {
+        self.reserved
+            .lock()
+            .map_err(ApiError::internal)?
+            .retain(|_, (owner, _)| owner != digest);
+        Ok(())
     }
 
     pub(super) fn reserve(

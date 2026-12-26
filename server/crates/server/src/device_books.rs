@@ -244,6 +244,10 @@ pub async fn handle(
             }
         );
     if admitted.is_none() && (write || legacy_pull) {
+        if prepare {
+            // Release any stale reservation held by this same device so a retry after local edit never self-deadlocks 25s.
+            state.writes.release_owner(&digest)?;
+        }
         if let Some(book) = turns::book_for(&state, &digest).await? {
             queued = Some((book.clone(), state.writes.acquire(&book).await?));
         }
@@ -547,7 +551,7 @@ pub async fn handle(
             check_end(end, now)?;
             let external = external_flag(end, external)?;
             envelope(&wrapped, 512)?;
-            if head.has_rows() {
+            if !external && head.has_rows() {
                 return Err(ApiError::conflict("配对前需要合并增量记录。"));
             }
             sqlx::query("INSERT INTO book_invitations(issuer,ticket,wrapped,expires,deadline,principal,external) VALUES(?,?,?,?,?,?,?) ON CONFLICT(issuer) DO UPDATE SET ticket=excluded.ticket,wrapped=excluded.wrapped,expires=excluded.expires,deadline=excluded.deadline,principal=excluded.principal,external=excluded.external")
@@ -576,27 +580,64 @@ pub async fn handle(
             return Ok(Json(json!({"left":true})));
         }
         Request::Suspend { id, suspended } if deadline.is_none() => {
-            let changed=sqlx::query("UPDATE book_devices SET suspended=? WHERE book=? AND id=? AND principal=0 AND deadline>?")
-                .bind(suspended).bind(&book).bind(id).bind(now).execute(&mut *tx).await?;
+            let changed = sqlx::query(
+                "UPDATE book_devices SET suspended=? WHERE book=? AND id=? AND principal=0 AND deadline>?",
+            )
+            .bind(suspended)
+            .bind(&book)
+            .bind(&id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
             if changed.rows_affected() != 1 {
-                return Err(ApiError::forbidden());
+                let target: Option<(bool, Option<i64>)> = sqlx::query_as(
+                    "SELECT principal,deadline FROM book_devices WHERE book=? AND id=?",
+                )
+                .bind(&book)
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match target {
+                    Some((true, _)) | Some((_, None)) => return Err(ApiError::forbidden()),
+                    // Already expired or removed: suspending is idempotent, unsuspending reports changed state.
+                    _ if suspended => {}
+                    _ => return Err(ApiError::conflict("设备列表已变化，请刷新后重试。")),
+                }
             }
         }
         Request::Remove { id } if principal => {
             let deleted =
                 sqlx::query("DELETE FROM book_devices WHERE id=? AND book=? AND principal=0")
-                    .bind(id)
+                    .bind(&id)
                     .bind(&book)
                     .execute(&mut *tx)
                     .await?;
             if deleted.rows_affected() != 1 {
-                return Err(ApiError::forbidden());
+                let is_principal: Option<bool> =
+                    sqlx::query_scalar("SELECT principal FROM book_devices WHERE id=? AND book=?")
+                        .bind(&id)
+                        .bind(&book)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if is_principal == Some(true) {
+                    return Err(ApiError::forbidden());
+                }
+                // Already removed concurrently or via Leave: idempotent success.
+            } else {
+                distribution::remove_orphans(&mut tx, &book).await?;
             }
-            distribution::remove_orphans(&mut tx, &book).await?;
         }
         Request::Rename { name } => {
+            let next = label(&name)?;
+            // Release names held by already-expired devices just like Join does.
+            sqlx::query("UPDATE book_devices SET label='expired-device-'||id WHERE book=? AND deadline<=? AND label=?")
+                .bind(&book)
+                .bind(now)
+                .bind(next)
+                .execute(&mut *tx)
+                .await?;
             if sqlx::query("UPDATE OR IGNORE book_devices SET label=? WHERE id=?")
-                .bind(label(&name)?)
+                .bind(next)
                 .bind(&device)
                 .execute(&mut *tx)
                 .await?
@@ -652,19 +693,22 @@ pub async fn handle(
                     .await?;
             }
         }
-        Request::Claim { group } if registry.as_ref().is_some_and(|r| contains(r, &group)) => {
+        Request::Claim { group } => {
+            if !registry.as_ref().is_some_and(|r| contains(r, &group)) {
+                return Err(ApiError::conflict("认领数据已变化。"));
+            }
             let c = claims.entry(group).or_default();
             if c.pending.insert(device.clone()) {
                 c.log(now, "request", &device, None);
             }
         }
         Request::Retract { group } => {
-            let c = claims.get_mut(&group).ok_or_else(ApiError::forbidden)?;
-            if !c.pending.remove(&device) {
-                return Err(ApiError::forbidden());
+            if let Some(c) = claims.get_mut(&group) {
+                if c.pending.remove(&device) {
+                    c.approved.remove(&device);
+                    c.log(now, "cancel", &device, None);
+                }
             }
-            c.approved.remove(&device);
-            c.log(now, "cancel", &device, None);
         }
         Request::ClearClaims { group } if deadline.is_none() => {
             for (tag, c) in claims.iter_mut() {
@@ -680,22 +724,24 @@ pub async fn handle(
             }
         }
         Request::Review { group, id, approve } if deadline.is_none() && device != id => {
-            let c = claims.get_mut(&group).ok_or_else(ApiError::forbidden)?;
-            if !c.pending.contains(&id) {
-                return Err(ApiError::forbidden());
-            }
-            if approve {
-                c.approved.insert(id.clone());
+            if !approve {
+                if let Some(c) = claims.get_mut(&group) {
+                    if c.pending.remove(&id) {
+                        c.approved.remove(&id);
+                        c.log(now, "reject", &device, Some(&id));
+                    }
+                }
             } else {
-                c.pending.remove(&id);
-                c.approved.remove(&id);
+                let c = claims
+                    .get_mut(&group)
+                    .ok_or_else(|| ApiError::conflict("认领数据已变化。"))?;
+                if !c.pending.contains(&id) {
+                    return Err(ApiError::conflict("认领数据已变化。"));
+                }
+                if c.approved.insert(id.clone()) {
+                    c.log(now, "approve", &device, Some(&id));
+                }
             }
-            c.log(
-                now,
-                if approve { "approve" } else { "reject" },
-                &device,
-                Some(&id),
-            );
         }
         Request::Sync {
             version,
