@@ -262,6 +262,8 @@ export type FingerprintJob = {
 export interface Account {
   archivedAt?: number | null;
   archiveReason?: string | null;
+  archiveScope?: 'team' | 'readOnly';
+  teamArchived?: boolean;
   pendingEmail?:string;
   numberLocked?:boolean;
   deleteLocked?:boolean;
@@ -314,7 +316,7 @@ export interface Account {
   fingerprintHistory?: FingerprintRecord[] | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint' | 'fingerprintHistory' | 'archivedAt' | 'archiveReason'> & {
+export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint' | 'fingerprintHistory' | 'archivedAt' | 'archiveReason' | 'archiveScope' | 'teamArchived'> & {
   id: string | null;
   password?: string;
   totp?: string;

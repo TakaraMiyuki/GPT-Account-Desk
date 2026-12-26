@@ -530,7 +530,7 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
 
 export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, refreshSubscription, subscriptionQueryId, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
   {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt'> | null; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
-    archive: () => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
+    archive: (publish?:boolean) => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
     cancelLogin: () => void; copyLoginLink: () => void; fingerprintJob: FingerprintJob | null; fingerprintOtherBusy: boolean; fingerprintError: string;
@@ -785,9 +785,15 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
          </div>}
        </div>
        <div className="detail-section">
-         <Button onClick={archive} disabled={busyAny}>
+         {account.archiveScope === 'readOnly' ? <small>仅有管理权限的成员可以归档或恢复团队账号。</small> : <>
+         {account.archiveScope && <p>{account.archivedAt && !account.teamArchived
+           ? '这条归档仅在本机。同步前请重新填写要分享的原因。'
+           : '归档和恢复会同步给能查看此账号的团队成员。'}</p>}
+         {account.archiveScope && account.archivedAt && !account.teamArchived &&
+           <Button onClick={()=>archive(true)} disabled={busyAny}>同步归档到团队</Button>}
+         <Button onClick={()=>archive()} disabled={busyAny}>
            {account.archivedAt ? <><ArchiveRestore size={16}/> 恢复到账号列表</> : <><Archive size={16}/> 归档账号</>}
-         </Button>
+         </Button></>}
        </div>
       </article>
       </div>

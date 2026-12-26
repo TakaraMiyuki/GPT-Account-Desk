@@ -294,7 +294,20 @@ exercise: try{
     const peer = before.accounts.find(row => row.number === 'GPT-011');
     assert(local && peer && local.id !== peer.id && local.email === peer.email);
     assert(!before.devices.accounts[local.id] && before.devices.accounts[peer.id]);
-    await invoke(b, 'set_account_archived', {id:peer.id, archived:true, reason:'模拟归档', vaultGeneration:before.vaultGeneration});
+    async function setTeamArchive(archived) {
+      const owner = await snap(a);
+      const target = owner.accounts.find(row=>row.id===peer.id);
+      await invoke(a, 'set_account_archived', {
+        id:target.id, team:true, editVersion:target.editVersion, archived,
+        reason:archived ? '模拟归档' : null, vaultGeneration:owner.vaultGeneration,
+      });
+      await command(a,'sync');
+      await command(b,'sync');
+    }
+    await setTeamArchive(true);
+    const received = await snap(b);
+    assert.equal(received.accounts.find(row=>row.id===peer.id).archiveReason,'模拟归档');
+    assert.equal(received.accounts.find(row=>row.id===local.id).archivedAt,null);
     await b.reload();
     await b.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
     await nav(b,'账号枢纽');
@@ -331,7 +344,11 @@ exercise: try{
       assert.deepEqual(Object.keys(current.devices.accounts).sort(), Object.keys(before.devices.accounts).sort());
       assert.equal(current.accounts.find(row=>row.id===peer.id).number,peer.number);
     }
-    console.log('PASS: local number reusable after deletion, restart and resync, archived team peer untouched');
+    await setTeamArchive(false);
+    const restored = (await snap(b)).accounts.find(row=>row.id===peer.id);
+    assert.equal(restored.archivedAt,null);
+    assert.equal(restored.archiveReason,null);
+    console.log('PASS: local number reuse and team archive / restore across devices');
     break exercise;
   }
   if(process.env.QA_CONFLICT_ONLY==='1'){
@@ -1150,7 +1167,8 @@ exercise: try{
   assert(targetRow,'a manageable team account is required');
   await command(a,'renumber',{account:targetRow.id,number:'GPT-909'});
   const marked=await snap(a);
-  await invoke(a,'set_account_archived',{id:targetRow.id,archived:true,reason:'模拟归档原因',vaultGeneration:marked.vaultGeneration});
+  await invoke(a,'set_account_archived',{id:targetRow.id,team:true,editVersion:marked.accounts.find(row=>row.id===targetRow.id).editVersion,archived:true,reason:'模拟归档原因',vaultGeneration:marked.vaultGeneration});
+  await command(a,'sync');
   await invoke(a,'trust_device',{trusted:true});
   const aData=join(dir,'A');
   const runCli=apply=>promisify(execFile)(desktop,['--renumber-team','--data-dir',aData,...(apply?['--apply']:[])],{

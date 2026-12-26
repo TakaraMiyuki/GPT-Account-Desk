@@ -7,7 +7,7 @@ mod layout;
 pub(crate) mod monitor;
 use crate::account_activity::{combine, Event};
 use crate::{
-    model::{now, Account, AccountInfo, SubscriptionCheck, TeamSubscription},
+    model::{now, Account, AccountInfo, SubscriptionCheck, TeamArchive, TeamSubscription},
     quota::Quota,
     AppState, Vault, LOCKED,
 };
@@ -110,6 +110,8 @@ impl Portable {
         let mut info = a.info.clone();
         info.tracked_quota = None;
         info.team_fingerprint = a.fingerprint.clone();
+        // A newly published personal copy never contributes an old private reason.
+        info.team_archive = None;
         let mut reading = old
             .filter(|r| r.info.email.eq_ignore_ascii_case(&info.email))
             .and_then(|r| r.reading.clone());
@@ -156,8 +158,12 @@ impl Portable {
             password: self.password.clone(),
             totp: self.totp.clone(),
             link: None,
-            archived_at: None,
-            archive_reason: None,
+            archived_at: self.info.team_archive.as_ref().and_then(|m| m.archived_at),
+            archive_reason: self
+                .info
+                .team_archive
+                .as_ref()
+                .and_then(|m| m.reason.clone()),
             owner: None,
             desktop: None,
             desktop_windows: vec![],
@@ -166,7 +172,9 @@ impl Portable {
         }
     }
     fn same(&self, other: &Self) -> bool {
-        self.same_core(other) && self.info.team_fingerprint == other.info.team_fingerprint
+        self.same_core(other)
+            && self.info.team_archive == other.info.team_archive
+            && self.info.team_fingerprint == other.info.team_fingerprint
     }
     fn same_core(&self, other: &Self) -> bool {
         let mut mine = self.info.clone();
@@ -174,6 +182,7 @@ impl Portable {
         for info in [&mut mine, &mut theirs] {
             info.team_fingerprint = None;
             info.team_subscription = None;
+            info.team_archive = None;
         }
         self.password == other.password
             && self.totp == other.totp
@@ -458,6 +467,9 @@ impl Local {
 
     fn portable(&self, a: &Account, old: Option<&Portable>) -> Portable {
         let mut row = Portable::local(a, self.device, old);
+        if self.shared(&a.info.id) {
+            row.info.team_archive = a.info.team_archive.clone().filter(|m| m.book == self.book);
+        }
         let sample = self.subscription_sample(a);
         let prior = old
             .filter(|r| same_email(&row, r))
@@ -976,6 +988,20 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
             .and_then(|ds| ds.iter().find(|d| d["id"] == *id))
             .map_or(json!("—"), |d| d["name"].clone())
     };
+    if !entry.is_null() {
+        out["archiveScope"] = json!(
+            if entry["canManage"] == true && entry["pendingEmail"].is_null() {
+                "team"
+            } else {
+                "readOnly"
+            }
+        );
+        out["teamArchived"] = json!(account
+            .info
+            .team_archive
+            .as_ref()
+            .is_some_and(|m| m.archived_at.is_some()));
+    }
     if !entry.is_null() && devices["external"] == true {
         out["distributedReadOnly"] = json!(true);
     }
@@ -1601,6 +1627,10 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
     for (id, r) in remote {
         if r.info.id != *id
             || r.info.tracked_quota.is_some()
+            || r.info
+                .team_archive
+                .as_ref()
+                .is_some_and(|m| !m.valid_for(s.book))
             || !crate::model::validate_email(&r.info.email)
             || r.info.number.trim().is_empty()
             || r.info.number.chars().count() > 32
@@ -1640,6 +1670,14 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
         } else {
             other.clone()
         };
+        // Independent of profile edits. Revision wins, then a stable random
+        // change ID for simultaneous edits. Missing legacy fields never restore.
+        row.info.team_archive = [&mine.info.team_archive, &other.info.team_archive]
+            .into_iter()
+            .chain(old.map(|r| &r.info.team_archive))
+            .flatten()
+            .max()
+            .cloned();
         row.info.team_fingerprint =
             latest_fingerprint(&mine.info.team_fingerprint, &other.info.team_fingerprint);
         if protected.contains(id) && !row.info.email.eq_ignore_ascii_case(&mine.info.email) {
@@ -1831,6 +1869,8 @@ fn remap(items: Rows, map: &BTreeMap<Uuid, Uuid>) -> Result<Rows> {
 fn restore_profile(a: &mut Account, original: &Account) {
     let tracking = a.info.tracked_quota.take();
     a.info = original.info.clone();
+    a.archived_at = original.archived_at;
+    a.archive_reason = original.archive_reason.clone();
     a.info.tracked_quota = tracking;
     a.password = original.password.clone();
     a.totp = original.totp.clone();
@@ -1910,6 +1950,7 @@ fn resolve_rows(
     if !same_email(current, &selected) {
         return Err(CHANGED.into());
     }
+    selected.info.team_archive = merged.get(&keep).and_then(|r| r.info.team_archive.clone());
     selected.info.id = keep;
     selected.info.number = current.info.number.clone();
     selected.origin = current.origin;
@@ -2102,6 +2143,7 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             info.team_fingerprint = None;
             info.team_subscription = None;
             a.info = info;
+            apply_archive(a);
             if same {
                 a.info.tracked_quota = tracked;
             }
@@ -2152,6 +2194,12 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
     if !s.intents.is_empty() {
         let groups: HashSet<_> = merged.values().map(|r| s.group(r)).collect();
         s.intents.retain(|key, _| groups.contains(key));
+    }
+    for a in &mut book.accounts {
+        if !merged.contains_key(&a.info.id) && a.info.team_archive.take().is_some() {
+            // Detached rows retain their visible state locally, never a shareable marker.
+            changed = true;
+        }
     }
     s.update_alternatives(&merged, conflicts);
     s.base = merged;
@@ -2283,6 +2331,86 @@ pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
     }
     Ok(())
 }
+impl TeamArchive {
+    fn valid_for(&self, book: Uuid) -> bool {
+        self.book == book
+            && self.revision > 0
+            && self.archived_at != Some(0)
+            && self.reason.as_ref().is_none_or(|text| {
+                self.archived_at.is_some()
+                    && text.chars().count() <= 160
+                    && !text.chars().any(char::is_control)
+            })
+    }
+}
+
+fn apply_archive(a: &mut Account) {
+    if let Some(marker) = &a.info.team_archive {
+        a.archived_at = marker.archived_at;
+        a.archive_reason = marker.reason.clone();
+    }
+}
+
+pub fn archive_book(v: &Vault, path: &Path, id: Uuid, team: bool) -> Result<Option<Uuid>> {
+    let state = load(v, path)?;
+    archive_target(state.as_ref(), id, team)
+}
+
+fn archive_target(state: Option<&Local>, id: Uuid, team: bool) -> Result<Option<Uuid>> {
+    let shared = state.filter(|s| s.shared(&id));
+    if team != shared.is_some() {
+        return Err("账号共享范围已变化，请重新打开详情。".into());
+    }
+    if let Some(s) = shared {
+        if s.parked.is_some() || !s.can_manage(id) {
+            return Err("归档或恢复团队账号需要管理权限，请先核对认领和换绑状态。".into());
+        }
+        return Ok(Some(s.book));
+    }
+    Ok(None)
+}
+
+pub fn change_archive(
+    a: &mut Account,
+    book: Option<Uuid>,
+    archived: bool,
+    reason: Option<String>,
+) -> Result<bool> {
+    // Historical local archives require an explicit, newly entered shared reason.
+    let publish =
+        book.is_some() && archived && a.archived_at.is_some() && a.info.team_archive.is_none();
+    let previous = a.archived_at;
+    if publish {
+        a.archived_at = None;
+    }
+    if !a.set_archived(archived, reason)? {
+        return Ok(false);
+    }
+    if publish {
+        a.archived_at = previous;
+    }
+    a.info.team_archive = if let Some(book) = book {
+        let revision = a
+            .info
+            .team_archive
+            .as_ref()
+            .filter(|m| m.book == book)
+            .map_or(0, |m| m.revision)
+            .checked_add(1)
+            .ok_or(BAD)?;
+        Some(TeamArchive {
+            revision,
+            change: Uuid::new_v4(),
+            book,
+            archived_at: a.archived_at,
+            reason: a.archive_reason.clone(),
+        })
+    } else {
+        None
+    };
+    Ok(true)
+}
+
 pub fn guard_number(v: &Vault, path: &Path, id: Uuid, number: Option<&str>) -> Result<()> {
     let state = load(v, path)?;
     if let Some(s) = &state {
@@ -2378,6 +2506,7 @@ fn personal_book(s: &Local, original: &crate::model::Book) -> crate::model::Book
     let mut order: Vec<_> = book.accounts.iter_mut().collect();
     order.sort_by_key(|a| !s.base.contains_key(&a.info.id));
     for a in order {
+        a.info.team_archive = None;
         let number = &owned[&a.info.id];
         if used.insert(number.to_lowercase()) {
             a.info.number = number.clone();
@@ -2993,6 +3122,16 @@ async fn sync_inner(
         ))
     })?;
     let mut original = local.clone();
+    // Recheck the fresh team role before publishing an offline action.
+    for (id, r) in &remote {
+        if let Some(a) = local.get_mut(id) {
+            if a.info.team_archive != r.info.team_archive
+                && (!s.role_allows_account(r) || !s.can_manage(*id))
+            {
+                a.info.team_archive = r.info.team_archive.clone();
+            }
+        }
+    }
     if s.end().is_some() {
         // A change of access may have happened during an offline edit.
         for (id, r) in &remote {
@@ -3973,6 +4112,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         // Keep the verified owner and local UUID as historical anchors only.
                         updated.info = incoming.info.clone();
                         updated.info.team_subscription = None;
+                        apply_archive(updated);
                         updated.password = incoming.password.clone();
                         updated.totp = incoming.totp.clone();
                         updated.desktop = None;
@@ -6165,6 +6305,141 @@ pub(crate) mod tests {
         assert_eq!(s.alternatives.len(), 1);
         assert!(s.alternatives[&id].same(&remote[&id]));
         assert!(s.owned.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_sync_updates_existing_vault_without_touching_same_email_personal_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let mut s = test_local();
+        let mut a = subscription_account();
+        let id = a.info.id;
+        let mut personal = a.clone();
+        personal.info.id = Uuid::new_v4();
+        personal.info.number = "GPT-999".into();
+        personal.set_archived(true, Some("private".into())).unwrap();
+        s.base.insert(id, s.portable(&a, None));
+        let mut vault = Vault::new("archive-test").unwrap();
+        vault
+            .commit(
+                &state.path,
+                crate::model::Book {
+                    accounts: vec![a.clone(), personal],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store(&vault, &state.path, &s).unwrap();
+        for archived in [true, false] {
+            change_archive(&mut a, Some(s.book), archived, Some("shared".into())).unwrap();
+            let remote = Rows::from([(id, s.portable(&a, s.base.get(&id)))]);
+            let local = rows(&s, &vault.book.accounts, &BTreeMap::new());
+            let result = merge(&s, &local, &remote, &HashSet::new()).unwrap();
+            let version = s.version + 1;
+            apply(
+                &mut vault,
+                &state,
+                &mut s,
+                SyncResult {
+                    merged: result.shared,
+                    local,
+                    hidden: HashSet::new(),
+                    version,
+                    conflicts: result.conflicts,
+                },
+            )
+            .unwrap();
+            vault = Vault::from_file(&state.path, "archive-test").unwrap();
+            let saved = &vault.book.accounts;
+            assert_eq!(saved[0].archived_at, a.archived_at);
+            assert_eq!(saved[0].archive_reason, a.archive_reason);
+            assert_eq!(saved[1].archive_reason.as_deref(), Some("private"));
+            assert!(saved[1].info.team_archive.is_none());
+        }
+    }
+
+    #[test]
+    fn archive_roundtrip_preserves_profile_and_restore_beats_offline_archive() {
+        let mut s = test_local();
+        let (mut accounts, _) = crate::import::plan(
+            "sample@example.com----example----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let a = &mut accounts[0];
+        let id = a.info.id;
+        s.base.insert(id, s.portable(a, None));
+        let target = archive_target(Some(&s), id, true).unwrap();
+        change_archive(a, target, true, Some(" 复核 ".into())).unwrap();
+        let local = Rows::from([(id, s.portable(a, s.base.get(&id)))]);
+        let mut peer = s.base.clone();
+        peer.get_mut(&id).unwrap().info.notes = "independent".into();
+        let result = merge(&s, &local, &peer, &HashSet::new()).unwrap();
+        assert!(result.conflicts.is_empty());
+        let archived: Rows =
+            serde_json::from_slice(&serde_json::to_vec(&result.shared).unwrap()).unwrap();
+        let mut receiver = archived[&id].materialize();
+        assert_eq!(receiver.archived_at, a.archived_at);
+        assert_eq!(receiver.archive_reason.as_deref(), Some("复核"));
+        assert_eq!(receiver.info.notes, "independent");
+        s.base = archived.clone();
+        change_archive(&mut receiver, target, false, None).unwrap();
+        let restored = Rows::from([(id, s.portable(&receiver, s.base.get(&id)))]);
+        for (mine, other) in [
+            (&archived, &restored),
+            (&restored, &archived),
+            (&restored, &peer),
+        ] {
+            let result = merge(&s, mine, other, &HashSet::new()).unwrap().shared;
+            let r = result[&id].materialize();
+            assert!(r.archived_at.is_none() && r.archive_reason.is_none());
+            assert_eq!(r.info.team_archive.unwrap().revision, 2);
+        }
+    }
+
+    #[test]
+    fn archive_legacy_reasons_stay_private_and_permissions_are_checked() {
+        let mut s = test_local();
+        let (mut accounts, _) = crate::import::plan(
+            "sample@example.com----example----",
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let a = &mut accounts[0];
+        let id = a.info.id;
+        assert!(archive_target(Some(&s), id, true).is_err());
+        change_archive(a, None, true, Some("private".into())).unwrap();
+        let personal = a.clone();
+        s.base.insert(id, s.portable(a, None));
+        assert!(archive_target(Some(&s), id, false).is_err());
+        let legacy = s.portable(a, s.base.get(&id));
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("private"));
+        assert!(legacy.materialize().archived_at.is_none());
+        s.held.insert(id);
+        assert!(archive_target(Some(&s), id, true).is_err());
+        s.held.clear();
+        change_archive(a, Some(s.book), true, Some("public".into())).unwrap();
+        assert_eq!(a.archived_at, personal.archived_at);
+        let shared = s.portable(a, s.base.get(&id));
+        assert_eq!(
+            shared.materialize().archive_reason.as_deref(),
+            Some("public")
+        );
+        let mut foreign = test_local();
+        foreign.base.insert(id, legacy);
+        assert!(foreign.portable(a, None).info.team_archive.is_none());
+        assert!(merge(
+            &foreign,
+            &Rows::new(),
+            &Rows::from([(id, shared)]),
+            &HashSet::new()
+        )
+        .is_err());
+        restore_profile(a, &personal);
+        assert_eq!(a.archive_reason.as_deref(), Some("private"));
+        assert!(a.info.team_archive.is_none());
     }
 
     #[test]
