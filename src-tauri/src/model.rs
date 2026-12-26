@@ -509,18 +509,29 @@ impl Account {
         })
     }
 
-    // An expired managed CLI does not invalidate an independently verified
-    // desktop. Keep the CLI paused and use the desktop only for presentation.
-    pub fn desktop_after_cli_expiry(&self, current: bool, saved: bool) -> Option<&Observation> {
+    // An expired CLI or a verified link to the previous address can be stale.
+    // Only override the displayed sample. Never authorize the CLI with it.
+    pub fn desktop_over_stale_cli(&self, current: bool, saved: bool) -> Option<&Observation> {
         if !current && !saved {
             return None;
         }
         let link = self.link.as_ref()?;
         let local = self.desktop.as_ref()?;
         let owner = self.owner.as_ref()?;
+        let cli = &link.observation;
+        let previous = matches!(cli.state, ConnectionState::Connected)
+            && !link.email.trim().is_empty()
+            && link.email.eq_ignore_ascii_case(&self.info.previous_email)
+            && !link.email.eq_ignore_ascii_case(&self.info.email)
+            && !cli.identity_unverified
+            && cli.email.as_deref()?.eq_ignore_ascii_case(&link.email)
+            && !owner.user_id.trim().is_empty()
+            && cli.user_id.as_ref()? == &owner.user_id
+            && !owner.workspace_id.as_deref()?.trim().is_empty()
+            && cli.workspace_id == owner.workspace_id;
         if self.is_manually_unavailable()
             || self.pending_disconnect().is_some()
-            || !self.pinned_expired_cli()
+            || !(previous || self.pinned_expired_cli())
             || !matches!(local.state, ConnectionState::Connected)
             || local.identity_unverified
             || local.online_verified_at? <= link.observation.checked_at
@@ -1057,12 +1068,10 @@ mod tests {
             quota_history: vec![],
         });
         row.desktop = Some(local.clone());
-        assert!(row.desktop_after_cli_expiry(false, true).is_none());
+        assert!(row.desktop_over_stale_cli(false, true).is_none());
         crate::ownership::pin(&mut row, &local);
         assert_eq!(
-            row.desktop_after_cli_expiry(false, true)
-                .unwrap()
-                .checked_at,
+            row.desktop_over_stale_cli(false, true).unwrap().checked_at,
             20
         );
         let identity = crate::codex::Identity {
@@ -1080,6 +1089,35 @@ mod tests {
         stranger.link.as_mut().unwrap().email = "unrelated@example.com".into();
         assert!(crate::desktop_account(std::slice::from_ref(&stranger), &identity).is_err());
         assert_eq!(row.observation().unwrap().checked_at, 10);
+        let mut connected = row.clone();
+        let old = &mut connected.link.as_mut().unwrap().observation;
+        old.state = ConnectionState::Connected;
+        old.online_verified_at = Some(10);
+        assert_eq!(
+            connected
+                .desktop_over_stale_cli(false, true)
+                .unwrap()
+                .checked_at,
+            20
+        );
+        assert!(connected.desktop_over_stale_cli(false, false).is_none());
+        for case in 0..7 {
+            let mut bad = connected.clone();
+            let cli = &mut bad.link.as_mut().unwrap().observation;
+            match case {
+                0 => cli.email = Some("different@example.com".into()),
+                1 => cli.user_id = Some("other".into()),
+                2 => cli.workspace_id = Some("other".into()),
+                3 => cli.identity_unverified = true,
+                4 => cli.checked_at = 20,
+                5 => cli.state = ConnectionState::IdentityMismatch,
+                _ => cli.state = ConnectionState::Unreachable,
+            }
+            assert!(
+                bad.desktop_over_stale_cli(false, true).is_none(),
+                "connected case {case}"
+            );
+        }
         for case in 0..11 {
             let mut bad = row.clone();
             let obs = bad.desktop.as_mut().unwrap();
@@ -1098,7 +1136,7 @@ mod tests {
                 _ => obs.state = ConnectionState::Reauth,
             }
             assert!(
-                bad.desktop_after_cli_expiry(false, true).is_none(),
+                bad.desktop_over_stale_cli(false, true).is_none(),
                 "case {case}"
             );
         }
@@ -1227,29 +1265,25 @@ mod tests {
             quota_history: vec![],
         });
         row.desktop = Some(local.clone());
-        assert!(row.desktop_after_cli_expiry(true, false).is_none());
+        assert!(row.desktop_over_stale_cli(true, false).is_none());
         crate::ownership::pin(&mut row, &local);
         assert_eq!(
-            row.desktop_after_cli_expiry(true, false)
-                .unwrap()
-                .checked_at,
+            row.desktop_over_stale_cli(true, false).unwrap().checked_at,
             20
         );
         // Switching to another account keeps the verified sample, not the login badge.
         assert_eq!(
-            row.desktop_after_cli_expiry(false, true)
-                .unwrap()
-                .checked_at,
+            row.desktop_over_stale_cli(false, true).unwrap().checked_at,
             20
         );
-        assert!(row.desktop_after_cli_expiry(false, false).is_none());
+        assert!(row.desktop_over_stale_cli(false, false).is_none());
         assert_eq!(row.observation().unwrap().checked_at, 10);
         let mut stale = row.clone();
         stale.desktop.as_mut().unwrap().online_verified_at = Some(9);
-        assert!(stale.desktop_after_cli_expiry(false, true).is_none());
+        assert!(stale.desktop_over_stale_cli(false, true).is_none());
         let mut other = row.clone();
         other.desktop.as_mut().unwrap().workspace_id = Some("other".into());
-        assert!(other.desktop_after_cli_expiry(false, true).is_none());
+        assert!(other.desktop_over_stale_cli(false, true).is_none());
         let id = crate::codex::Identity {
             email: row.info.email.clone(),
             user_id: local.user_id.clone(),
@@ -1267,7 +1301,7 @@ mod tests {
         wrong.user_id = local.user_id.clone();
         row.link.as_mut().unwrap().observation.state = ConnectionState::IdentityMismatch;
         assert!(crate::desktop_account(std::slice::from_ref(&row), &wrong).is_err());
-        assert!(row.desktop_after_cli_expiry(true, false).is_none());
+        assert!(row.desktop_over_stale_cli(true, false).is_none());
     }
 
     #[test]
