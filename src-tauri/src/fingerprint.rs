@@ -312,16 +312,18 @@ fn parse_json_output(stdout: &str) -> Result<Value, String> {
         .map_err(|_| "无法解析 Dubias 返回结果。".to_string())
 }
 
+const LOGIN_REQUIRED: &str = "本次指纹测试使用的登录已失效。请为这个账号重新授权 Codex 后再试。";
+
 fn diagnostic(value: &str) -> String {
     let lower = value.to_ascii_lowercase();
-    if lower.contains("not logged in") || lower.contains("login did not make it") {
-        return "Codex 未能读取本次测试授权。请先刷新账号额度，核对登录状态后重试。".into();
-    }
-    if lower.contains("401 unauthorized")
+    if lower.contains("not logged in")
+        || lower.contains("login did not make it")
+        || lower.contains("401 unauthorized")
+        || lower.contains("refresh token was revoked")
         || lower.contains("token_revoked")
         || lower.contains("refresh_token_reused")
     {
-        return "Codex 拒绝了测试授权（401）。请检查对应账号的登录状态，必要时重新授权。".into();
+        return LOGIN_REQUIRED.into();
     }
     if lower.contains("access_token")
         || lower.contains("refresh_token")
@@ -488,6 +490,33 @@ pub fn cancel_fingerprint_test(state: State<'_, AppState>, id: Uuid) -> bool {
     state.cancel_fingerprint(Some(&[id]))
 }
 
+// Keep the original link for change detection even when sampling a desktop snapshot.
+// The snapshot is independently checked against email, user and workspace in fingerprint_home.
+fn use_desktop(row: &crate::model::Account, current: bool, saved: bool) -> Result<bool, String> {
+    use crate::model::ConnectionState;
+    let Some(link) = &row.link else {
+        return if current || saved {
+            Ok(true)
+        } else {
+            Err("请先授权 Codex，或核验本机当前登录。".into())
+        };
+    };
+    if row.desktop_over_stale_cli(current, saved).is_some() {
+        return Ok(true);
+    }
+    if !link.email.eq_ignore_ascii_case(&row.info.email)
+        || matches!(link.observation.state, ConnectionState::IdentityMismatch)
+    {
+        return Err(
+            "登录信息与账号不一致。请核验当前桌面登录，或用本账号的邮箱重新授权 Codex。".into(),
+        );
+    }
+    if matches!(link.observation.state, ConnectionState::Reauth) {
+        return Err(LOGIN_REQUIRED.into());
+    }
+    Ok(false)
+}
+
 #[tauri::command]
 pub async fn run_fingerprint_test(
     window: WebviewWindow,
@@ -554,32 +583,17 @@ pub async fn run_fingerprint_test(
         let _ = cancel.wait_for(|value| *value).await;
     };
     tokio::pin!(cancelled);
-    if let Some(profile) = profile {
-        if !state.profile(profile).is_dir() {
-            return Err("此账号的 Codex profile 不存在，请重新连接后再试。".into());
-        }
-    } else if !crate::quick_switch::has_saved(&state, id)
-        && !crate::quick_switch::has_instance(&state, id)
-        && state
-            .guard()?
-            .verified_desktop
-            .as_ref()
-            .and_then(|v| v.account(generation))
-            != Some(id)
-    {
-        return Err("请先授权 Codex，或核验本机当前登录。".into());
-    }
-    let runtime = tokio::select! {
-        biased;
-        _ = &mut cancelled => return Ok(None),
-        runtime = state.fingerprint_runtime.get_or_try_init(|| Runtime::install(proxy)) => runtime?,
-    };
-    {
+    let select_desktop = || -> Result<bool, String> {
         let mut inner = state.guard()?;
         inner.expire();
         if generation != inner.generation {
             return Err(crate::LOCKED.into());
         }
+        let current = inner
+            .verified_desktop
+            .as_ref()
+            .and_then(|v| v.account(generation))
+            == Some(id);
         let row = get_account(&inner.vault()?.book.accounts, id)?;
         if !row.info.email.eq_ignore_ascii_case(&email)
             || row.link.as_ref().map(|link| link.profile) != profile
@@ -589,12 +603,30 @@ pub async fn run_fingerprint_test(
             return Err("账号或 Codex 连接已变化，未启动指纹测试。".into());
         }
         row.require_stable_link()?;
-    }
+        use_desktop(
+            row,
+            current,
+            crate::quick_switch::has_saved(&state, id)
+                || crate::quick_switch::has_instance(&state, id),
+        )
+    };
+    // Reject missing or stale credentials before installing the test runtime.
+    // Recheck after installation in case a login changed while waiting.
+    select_desktop()?;
+    let runtime = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Ok(None),
+        runtime = state.fingerprint_runtime.get_or_try_init(|| Runtime::install(proxy)) => runtime?,
+    };
+    let desktop = select_desktop()?;
     let managed;
     let temporary;
-    let home = match profile {
+    let home = match profile.filter(|_| !desktop) {
         Some(profile) => {
             managed = state.profile(profile);
+            if !managed.is_dir() {
+                return Err("此账号的 Codex profile 不存在，请重新连接后再试。".into());
+            }
             managed.as_path()
         }
         None => {
@@ -633,12 +665,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fingerprint_uses_verified_desktop_without_replacing_the_link() {
+        use crate::model::{ConnectionState, Link};
+        let mut row =
+            crate::import::plan("new@example.com----example----", &[], &Default::default())
+                .unwrap()
+                .0
+                .remove(0);
+        assert!(use_desktop(&row, false, false).is_err());
+        assert!(use_desktop(&row, false, true).unwrap());
+        let mut local = crate::codex::initial_observation(&crate::codex::Identity {
+            email: row.info.email.clone(),
+            user_id: Some("verified".into()),
+            workspace_id: Some("personal".into()),
+            plan: None,
+        });
+        local.online_verified_at = Some(20);
+        local.checked_at = 20;
+        crate::ownership::pin(&mut row, &local);
+        row.desktop = Some(local.clone());
+        let profile = Uuid::new_v4();
+        local.checked_at = 10;
+        local.online_verified_at = Some(10);
+        row.link = Some(Link {
+            profile,
+            email: row.info.email.clone(),
+            pending_disconnect: None,
+            observation: local,
+            usage: None,
+            quota_history: vec![],
+        });
+        assert!(!use_desktop(&row, false, true).unwrap());
+        row.link.as_mut().unwrap().observation.state = ConnectionState::Reauth;
+        assert!(use_desktop(&row, false, true).unwrap());
+        assert!(use_desktop(&row, false, false).is_err());
+        row.info.previous_email = "old@example.com".into();
+        let link = row.link.as_mut().unwrap();
+        link.email = row.info.previous_email.clone();
+        link.observation.email = Some(link.email.clone());
+        link.observation.state = ConnectionState::Connected;
+        assert!(use_desktop(&row, true, false).unwrap());
+        assert_eq!(row.link.as_ref().unwrap().profile, profile);
+        assert!(use_desktop(&row, false, false).is_err());
+        row.desktop.as_mut().unwrap().workspace_id = Some("other".into());
+        assert!(use_desktop(&row, true, false).is_err());
+    }
+
+    #[test]
+    fn revoked_session_has_one_actionable_message() {
+        for error in [
+            "401 Unauthorized",
+            "refresh_token_reused",
+            "Your refresh token was revoked. Please log out and sign in again.",
+        ] {
+            assert_eq!(diagnostic(error), LOGIN_REQUIRED);
+        }
+    }
+
+    #[test]
     fn mixed_sample_errors_report_auth_before_noise() {
         let error="codex exec exited with status 1. Codex CLI returned no final agent message. Error: Not logged in. Run codex login";
         let item = serde_json::json!({"rounds":[{"samples":[{"error":error},{"error":error}]}]});
         let outcome = failure_from_json(&item, "fixture", "low", "fallback".into());
         assert_eq!(outcome.status, "failed");
-        assert!(outcome.reason.unwrap().contains("测试授权"));
+        assert_eq!(outcome.reason.unwrap(), LOGIN_REQUIRED);
         assert!(!diagnostic("Bearer secret").contains("secret"));
     }
 
