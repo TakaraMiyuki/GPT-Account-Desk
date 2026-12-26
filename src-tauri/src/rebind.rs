@@ -928,6 +928,8 @@ pub async fn copy_rebind_field(
         if account.archived_at.is_some() {
             return Err("账号已归档，请重新选择。".into());
         }
+        account.require_stable_link()?;
+        crate::device_book::guard_desktop(vault, &state.path, id)?;
         if target {
             validate_change(vault, &state.path, id, &edit_version, &email)?;
         }

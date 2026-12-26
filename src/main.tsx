@@ -1231,7 +1231,7 @@ function App() {
     let next = 0;
     const running = new Set<string>();
     const updateBatch = () => setFingerprintBatch(batch => fingerprintSessionActive(session) && batch ? {
-      ...batch, done, succeeded, failed, running: [...running],
+      ...batch, done, succeeded, failed, skipped, running: [...running],
     } : batch);
     setFingerprintBatch({total: eligible.length, done: 0, succeeded: 0, failed: 0, skipped, running: [], cancelling: false});
     try {
@@ -1479,7 +1479,6 @@ function App() {
         if(row.transferBlock)return reject(row.transferBlock);
         if(version!==space.version)return reject('团队数据已更新，请重新确认移交。');
         return deviceSync.run({op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}},reject).then(Boolean);
-        break;
       }
       case 'scan':
         if(fingerprintBlocked||row.scanBlock)return reject(fingerprintBlocked||row.scanBlock);

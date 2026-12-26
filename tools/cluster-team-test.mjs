@@ -65,6 +65,14 @@ function setup(mountScene, clusterModel, root) {
   };
   delete space.accounts.a47;
   const model = () => clusterModel({ accounts, space, now: 1790000000, jobs: {} });
+  // An external device may receive distributions, never management transfers.
+  const external = clusterModel({
+    accounts,
+    space: { ...space, devices: [...devices, { id: 'external', name: '外部设备', external: true }] },
+    now: 1790000000,
+    jobs: {},
+  }).hosts.find((host) => host.key === 'external');
+  window.externalRole = [external.rank, external.target];
   window.commands = [];
   let scene;
   window.expand = () => {
@@ -347,6 +355,7 @@ try {
     '<style>body{margin:0}main{position:relative;width:100vw;height:100vh}</style><main></main>',
   );
   await page.addScriptTag({ content: js.outputFiles[0].text });
+  assert.deepEqual(await page.evaluate(() => window.externalRole), ['K2', false]);
   page.setDefaultTimeout(3500);
   await page.waitForTimeout(600);
   await page.screenshot({ path: '.qa/cluster-test/team.png' });
