@@ -1045,10 +1045,36 @@ if (mode === 'rebind') {
   await button('发送指纹测试').waitFor();
   await button('换绑').click();
   const email = page.getByLabel('新邮箱',{exact:true});
+  // Invalid requests must reach the actual command and fail before any clipboard write.
+  const rejected = await page.evaluate(async () => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const snap = await invoke('snapshot');
+    const row = snap.accounts.find(a => a.number === 'GPT-001');
+    const args = {id:row.id,editVersion:row.editVersion,vaultGeneration:snap.vaultGeneration,
+      email:'second@icloud.com',field:'mailPassword'};
+    return Promise.all([args, {...args,editVersion:'stale'}, {...args,email:row.email}].map(async payload => {
+      try { await invoke('copy_rebind_field',payload); return 'unexpected copy'; }
+      catch (error) { return String(error); }
+    }));
+  });
+  assert.match(rejected[0],/四列凭据/);
+  assert.match(rejected[1],/账号已更新/);
+  assert.match(rejected[2],/已用于当前或历史登录邮箱/);
   await page.evaluate(() => {
     const fetch = window.fetch.bind(window);
     window.testPages = [];
+    window.rebindCopies = [];
     window.fetch = async (url, options) => {
+      if (String(url).endsWith('/copy_rebind_field') || String(url).endsWith('/prepare_rebind')) {
+        const args = JSON.parse(options.body);
+        window.rebindCopies.push(args);
+        return new Response(JSON.stringify(args.field !== 'refreshToken'),
+          {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+      }
+      if (String(url).endsWith('/check_rebind_mailbox') && JSON.parse(options.body).email === 'first@hotmail.com') {
+        return new Response(JSON.stringify({status:'ok',message:'模拟邮箱可收件。'}),
+          {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+      }
       if (String(url).endsWith('/check_rebind_mailbox') && JSON.parse(options.body).email === 'unverified@hotmail.com') {
         return new Response(JSON.stringify({status:'invalid',message:'无法通过收件箱核对所选地址，请使用邮箱主地址或选择手动换绑。'}),
           {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
@@ -1112,9 +1138,28 @@ if (mode === 'rebind') {
   await page.waitForFunction(() => document.querySelector('input[type="email"]')?.value === 'first@hotmail.com',null,{timeout:5000});
   assert.equal(await email.inputValue(),'first@hotmail.com');
   await screenshot('rebind.png');
+  const advanced = page.locator('.mail-advanced');
+  assert.equal(await advanced.evaluate(el => el.open), false);
+  await advanced.locator('summary').click();
+  await page.getByText('模拟邮箱可收件。').waitFor();
+  await screenshot('rebind-advanced.png');
+  for (const label of ['当前账号邮箱','当前账号密码','当前账号 2FA 密钥','目标新邮箱地址','目标新邮箱密码','目标新邮箱 clientId','目标新邮箱 refreshToken']) {
+    await button('复制'+label).click();
+    await button('复制当前账号邮箱').waitFor();
+  }
+  const copies = await page.evaluate(() => window.rebindCopies);
+  assert.deepEqual(copies.map(c => c.field), ['currentEmail','currentPassword','totpKey',undefined,'mailPassword','clientId','refreshToken']);
+  assert(copies.every(c => c.id === pages[0].id && c.editVersion === pages[0].editVersion && c.email === 'first@hotmail.com'));
+  assert(copies.every(c => !c.field || typeof c.vaultGeneration === 'number'));
+  assert.equal(await page.getByText(/refreshToken已复制/).count(),0);
   await button('随机').click();
   assert.equal(await email.inputValue(),'second@icloud.com');
   await page.getByText(/请确保能手动查收验证码/).waitFor();
+  assert(await button('复制目标新邮箱密码').isDisabled());
+  assert(await button('复制目标新邮箱 refreshToken').isDisabled());
+  await button('复制目标新邮箱地址').click();
+  assert.equal(await page.evaluate(() => window.rebindCopies.at(-1).email),'second@icloud.com');
+  await advanced.locator('summary').click();
   await check.check();
   await email.fill('third@example.com');
   assert(await save.isDisabled());
@@ -1134,7 +1179,7 @@ if (mode === 'rebind') {
   assert.equal(row.rebind,'changed');
   assert(row.hasTotp && row.hasPassword && row.rebindDate);
   await screenshot('updated.png');
-  console.log('PASS: inbox selector, email choice, cancel, explicit confirmation and vault update');
+  console.log('PASS: inbox selector, advanced copy controls, stale and missing credential rejection, cancel, explicit confirmation and vault update');
   await browser.close();
   process.exit(0);
 }

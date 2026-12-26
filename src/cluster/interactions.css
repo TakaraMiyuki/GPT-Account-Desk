@@ -1,0 +1,440 @@
+.glabel .counter:after {
+  content: attr(data-waiting);
+  color: #6d49b8;
+}
+#ordered [draggable] {
+  cursor: grab;
+}
+#stage [hidden] {
+  display: none !important;
+}
+#lenses {
+  margin-left: 16px;
+  border-radius: 10px;
+  background: var(--soft);
+  gap: 2px;
+}
+#lenses button {
+  padding: 0 13px;
+  border-radius: 7px;
+  color: var(--muted);
+}
+#lenses button[aria-pressed='true'] {
+  color: var(--blue);
+  background: white;
+}
+#stage #filter {
+  min-height: 35px;
+  padding: 0 10px;
+}
+#stage header .actions {
+  gap: 9px;
+}
+#stage #priority,
+.saved-filter,
+.history-link {
+  display: flex;
+  justify-content: flex-start;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 7px;
+  border-radius: 6px;
+  width: 100%;
+}
+#stage #priority:hover,
+.saved-filter:hover,
+.history-link:hover {
+  color: var(--blue);
+}
+#shortcuts {
+  max-height: 100px;
+  overflow: auto;
+}
+#stage #tree {
+  min-height: 65px;
+}
+#stage #side {
+  overflow: auto;
+}
+#stage #bubble:not(.drag),
+.lines {
+  white-space: pre-line;
+  line-height: 1.8;
+}
+#stage #bubble {
+  z-index: 22;
+  max-width: min(410px, 90%);
+  overflow-wrap: anywhere;
+}
+#stage #context {
+  max-height: 85%;
+  overflow: auto;
+}
+#stage #zoom {
+  z-index: 6;
+}
+#stage.picked #zoom {
+  bottom: var(--traySpace, 170px);
+}
+#stage.picked #dock {
+  max-height: calc(100% - var(--head) - var(--traySpace, 170px) - 80px);
+}
+#stage.multi #hud,
+#stage.multi #mini {
+  display: none;
+}
+#stage.multi #zoom {
+  bottom: 90px;
+}
+#stage #tray .tra {
+  flex-shrink: 0;
+}
+#stage [data-do='redo'] svg {
+  transform: scaleX(-1);
+}
+#bulk,
+#filterBar {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 9px;
+  z-index: 8;
+  gap: 6px;
+  white-space: nowrap;
+  border-radius: 12px;
+  font-size: 13px;
+  box-shadow: 0 6px 26px #152e5510;
+}
+#bulk {
+  bottom: 16px;
+}
+#filterBar {
+  top: calc(var(--head) + 10px);
+}
+#bulk b,
+#filterBar b {
+  padding: 0 8px;
+}
+#bulk button,
+#filterBar button {
+  padding: 0 10px;
+  min-height: 32px;
+  border-radius: 7px;
+}
+#filterBar button {
+  min-height: 27px;
+  font-size: 12px;
+}
+#bulk [data-do='enqueue'] {
+  color: var(--blue);
+}
+#lasso {
+  position: absolute;
+  border: 1px solid #4476dd;
+  background: #5682e51a;
+  pointer-events: none;
+  z-index: 6;
+}
+.orb.dimmed {
+  opacity: 0.17;
+}
+.orb.masked {
+  visibility: hidden;
+  pointer-events: none;
+}
+#stage .orb.marked:before {
+  box-shadow:
+    0 0 0 6px white,
+    0 0 0 12px #13796a,
+    0 0 0 24px #17997a20;
+}
+#stage .orb .orb-core {
+  cursor: pointer;
+}
+#stage .orb .pull {
+  cursor: grab;
+}
+.badge-task,
+.state-icon {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  top: 0;
+  right: -6px;
+  line-height: 1;
+  min-width: 38px;
+  height: 38px;
+  padding: 0 4px;
+  border-radius: 50%;
+  color: white;
+  background: #167968;
+  font-size: 23px;
+  box-shadow: 0 0 0 4px white;
+  pointer-events: none;
+  font-weight: 700;
+}
+.state-icon {
+  left: 0;
+  right: auto;
+  top: 4px;
+  background: #515e71;
+}
+[data-state='empty'] .state-icon,
+.badge-task[data-state='failed'] {
+  background: #b83a48;
+}
+.badge-task[data-state='scan'] {
+  background: #7553bd;
+}
+.badge-task[data-state='running'] {
+  background: #3167c4;
+}
+.badge-task:empty,
+.state-icon:empty {
+  display: none;
+}
+#stage[data-zoom='far'] :is(.values, .pull, .front, .back, .glabel, .emptytext),
+#stage[data-zoom='mid'] :is(.front small, .values) {
+  visibility: hidden;
+}
+#stage[data-zoom='far'] .orb:not(.marked) .orb-core {
+  cursor: zoom-in;
+}
+/* The far view hides numbers. Keep their intermediate size to avoid a
+   second text layout each time the overview reveals them. */
+#stage[data-zoom='far'] .front b,
+#stage[data-zoom='mid'] .front b {
+  font-size: 30px;
+}
+#summaries {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+#summaries button {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: auto;
+  white-space: pre-line;
+  font: 600 12px/1.5 var(--font);
+  background: var(--glass);
+  color: var(--ink);
+  border: 1px solid var(--soft);
+  border-radius: 9px;
+  padding: 5px 10px;
+  box-shadow: 0 3px 14px #20356813;
+}
+#stage #dock {
+  width: 222px;
+}
+#stage #dock.closed {
+  width: auto;
+  padding: 4px 9px;
+}
+#dock.closed #log {
+  display: none;
+}
+#dock .q-body {
+  display: block;
+  max-height: min(180px, 22vh);
+  overflow: auto;
+  scrollbar-width: thin;
+  min-height: 38px;
+  padding: 8px 4px;
+}
+#dock .q-body:has(.task-row) {
+  border: none;
+  padding: 0;
+}
+.task-row,
+.log-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+}
+.task-row small {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  font-size: 11px;
+  color: var(--muted);
+}
+.task-row .queued {
+  flex: none;
+}
+#dock .queued:hover b {
+  display: inline;
+}
+.remove-queue,
+.move-queue {
+  width: 22px;
+  height: 28px;
+  font-size: 17px;
+  border-radius: 6px;
+}
+.remove-queue:hover {
+  color: #c93243;
+  background: #fff1f1;
+}
+#stage .history-link {
+  justify-content: center;
+  margin-top: 6px;
+}
+.log-row {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--soft);
+  padding: 6px 0;
+  font-size: 13px;
+}
+.log-row div,
+.log-row span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.log-row small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+#stage dialog:has(.criteria, .menuGrid, .results) {
+  width: min(564px, 95vw);
+  max-height: 90vh;
+  overflow: auto;
+}
+#stage dialog summary {
+  font-size: 13px;
+  cursor: pointer;
+  padding: 9px 0;
+}
+#stage dialog .info {
+  margin: 7px 0;
+}
+#stage .results {
+  max-height: 48vh;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+#stage .results.compact {
+  max-height: 19vh;
+}
+.menuGrid,
+.criteria {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px 12px;
+  margin: 12px 0;
+}
+#stage .criteria label {
+  margin: 0;
+}
+#stage .criteria :is(input, select) {
+  padding: 6px 9px;
+  font-size: 13px;
+}
+.range,
+.inline {
+  display: flex !important;
+  gap: 8px;
+  align-items: center;
+}
+#stage .inline input {
+  width: auto;
+  margin: 0;
+}
+#stage .results .opt span {
+  flex: 1;
+}
+#stage .results .opt small {
+  max-width: 49%;
+  white-space: normal;
+}
+#stage dialog form:has(.criteria) .formfoot {
+  position: sticky;
+  bottom: 0;
+  background: var(--glass);
+  padding: 7px 0;
+}
+@media (max-width: 1260px) {
+  #lenses {
+    margin-left: 4px;
+  }
+  #lenses button {
+    padding: 0 9px;
+  }
+  #stage header {
+    padding-inline: 14px;
+  }
+  #stage header kbd {
+    display: none;
+  }
+  #stage #dock:not(.closed) {
+    width: 196px;
+  }
+}
+@media (max-width: 1130px) {
+  #stage header .overview {
+    display: none;
+  }
+  #stage header .brand {
+    gap: 4px;
+  }
+  #stage #tray {
+    width: min(94vw, 570px);
+  }
+  #stage .trayin {
+    flex-wrap: wrap;
+    justify-content: space-around;
+  }
+  #stage .trayin .tra {
+    width: 100%;
+    justify-content: center;
+  }
+  #stage .trayin s {
+    display: none;
+  }
+}
+@media (max-width: 960px) {
+  #stage #dock:not(.closed) {
+    width: 174px;
+  }
+  #stage #lenses button {
+    font-size: 12px;
+    padding: 0 7px;
+  }
+  #stage .brand h1 {
+    font-size: 15px;
+  }
+  #stage #filter span {
+    display: none;
+  }
+  #stage #tray {
+    width: min(94vw, 540px);
+  }
+  #stage #bulk button {
+    padding: 0 6px;
+  }
+}
+@media (max-height: 740px) {
+  #stage .legend {
+    display: none;
+  }
+  #stage #shortcuts {
+    max-height: 65px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #stage *,
+  #stage *::before,
+  #stage *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+  #depth {
+    display: none;
+  }
+}

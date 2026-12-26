@@ -193,6 +193,7 @@ export interface Machine {external?:boolean;login?:{account:string;at:number}|nu
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
   clusterLayouts?: boolean;
+  layoutState?: 'synced' | 'pending' | 'invalid' | 'clearing' | 'local';
   layouts?: Record<string, {
     groups: {name:string; rule:string; parent:number|null; xy:[number, number]}[];
     accounts: Record<string, {folder:number|null; group:number|null; xy:[number, number]}>;

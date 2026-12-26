@@ -11,6 +11,16 @@
 .mail-row select { max-width:100%; width:100%; text-overflow:ellipsis; border:1px solid var(--edge); border-radius:9px; padding:0 8px; color:var(--ink); background:var(--paper); }
 .mail-modal .mail-body,.mail-modal .mail-source strong,.mail-modal .mail-body .field { color:var(--ink); }
 .mail-row .button:first-child:nth-last-child(2) { flex:1; justify-content:flex-start; }
+.mail-advanced { border:1px solid var(--edge); border-radius:10px; padding:10px 12px; min-width:0; }
+.mail-advanced summary { cursor:pointer; font-weight:600; }
+.mail-advanced summary span { margin-left:10px; font-size:12px; color:var(--muted); font-weight:400; }
+.mail-copy-group { display:flex; flex-wrap:wrap; gap:6px 10px; align-items:baseline; padding:11px 0; }
+.mail-copy-group + .mail-copy-group { border-top:1px solid var(--edge); }
+.mail-copy-group strong { font-size:13px; }
+.mail-copy-group span { font-size:12px; overflow-wrap:anywhere; color:var(--muted); }
+.mail-copy-group > div { display:flex; flex-wrap:wrap; gap:6px; width:100%; }
+.mail-copy-group .button { flex:1 0 auto; min-height:32px; font-size:12px; padding:0 8px; gap:5px; }
+.mail-advanced > small { display:block; line-height:1.55; }
 .mail-confirm { display:flex; align-items:center; gap:9px; padding:12px 0 2px; border-top:1px solid var(--edge); cursor:pointer; }
 .mail-confirm input { width:18px; height:18px; flex:none; accent-color:var(--accent); }
 .mail-list { padding:4px; border:1px solid var(--edge); border-radius:8px; color:var(--ink); background:var(--paper); }

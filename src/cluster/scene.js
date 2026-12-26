@@ -1,12 +1,26 @@
+import { openSearch } from './filters';
+import {
+  lenses,
+  bucket,
+  taskBlock,
+  validPath,
+  family,
+  candidates,
+  matches,
+  filterRow,
+  summary,
+  spent,
+} from './rules';
 import { outline } from './outline';
 import { clamp, PI, tone, tintOf, remaining, sizeOf, marble, prepareTextures, ring, turn } from './material';
 import shell from './shell.html?raw';
 import styles from './canvas.css?inline';
+import interactions from './interactions.css?inline';
 
 // One scene per unlocked vault. The only bridge back to the app is the typed action object.
 export function mountScene(root, initial, saved, actions) {
   const sheet = new CSSStyleSheet();
-  sheet.replaceSync(styles);
+  sheet.replaceSync(styles + '\n' + interactions);
   root.adoptedStyleSheets = [sheet];
   root.innerHTML = shell;
   const $ = (id) => root.getElementById(id),
@@ -24,8 +38,30 @@ export function mountScene(root, initial, saved, actions) {
     raf = 0,
     ended = false,
     flushTimer;
-  const devices = initial.hosts.map((d) => d.name),
-    hosts = initial.hosts;
+  let source = initial,
+    hosts = initial.hosts,
+    devices = hosts.map((h) => h.name);
+  let lens = Object.hasOwn(lenses, saved?.lens) ? saved.lens : 'device';
+  const layouts = { ...saved?.views },
+    selected = new Set(),
+    priority = new Map(Object.entries(saved?.rankings || {}));
+  let filter = saved?.filter || {},
+    presets = saved?.presets || [],
+    timeline = saved?.timeline || [],
+    order = 0;
+  let deep = false,
+    previousView = null,
+    userPanned = false,
+    gallery = [],
+    syncDirty = false;
+  let cameraReady = false,
+    scaleMode = '';
+  const baseGroups = () => groups.filter((g) => !op(g.type));
+  const normal = () => lens === 'device';
+  const lookup = (uid) => byUid.get(uid);
+  const currentFilter = (a) => filterRow(a, filter, hosts[a.owner]);
+  const selectedRows = () => Array.from(selected, lookup).filter(Boolean);
+  const isRunning = (a) => a.job || a.waiting || a.transferring;
   let hand = false,
     space = false,
     chosen = null,
@@ -33,6 +69,7 @@ export function mountScene(root, initial, saved, actions) {
     gesture = null;
   const rowNode = (row, i) => ({ ...row, n: i + 1, angle: 0, x: 0, y: 0, queue: '', folder: '' });
   let accounts = initial.rows.map(rowNode);
+  let byUid = new Map(accounts.map(a => [a.uid, a]));
   let cancelTextures;
   const I = (n) => '<svg class="ic" aria-hidden="true"><use href="#i' + n + '"/></svg>';
   const esc = (t) =>
@@ -46,7 +83,9 @@ export function mountScene(root, initial, saved, actions) {
   const hostKey = (index) => (index === 0 ? 'local' : hosts[index]?.key);
   const storageKey = (z) => (z.dev ? 'device:' + hostKey(z.owner) : z.id);
   const allowed = (item) => (item.uid ? item.manage : item.owner == null || !!hosts[item.owner]?.writable);
-  const spent = (a) => a.empty || a.h === 0 || a.w === 0;
+  const keyFor = (a) => hostKey(a.owner);
+  const editable = (z) => allowed(z) && (normal() || (lens === 'purpose' && !z.synthetic));
+  const inView = (g) => normal() || (lens === 'purpose' && g.type === 'folder');
 
   const types = {
     live: ['可用账号', 'Orbit', '#5063e8', '可用且未冻结的账号。把冻结账号拖入可解冻，额度耗尽时无法接收。'],
@@ -122,7 +161,7 @@ export function mountScene(root, initial, saved, actions) {
   }
   // Shared subgroups are a read-only overlay. Position each relative to the
   // local device anchor, never import a teammate's camera or action queue.
-  const published = hosts.some((h) => h.layout);
+
   const foreign = (owner, i) => (i == null ? '' : 'g' + hosts[owner].key + '-' + i);
   function withShared(local) {
     const raw = local
@@ -139,34 +178,56 @@ export function mountScene(root, initial, saved, actions) {
         }),
       ),
     );
-    return published ? parseLayout({ version: 1, groups: raw }) : local;
+    return hosts.some((h) => h.layout) ? parseLayout({ version: 1, groups: raw }) : local;
   }
   let shareWith = saved?.shareWith;
   let groups = withShared(parseLayout(saved));
-  function restoreEntries(entries) {
+  function restoreEntries(entries, geometryOnly = false) {
     for (const a of accounts) {
       const shared = hosts[a.owner]?.layout;
       const folder = shared ? foreign(a.owner, shared.accounts[a.uid]?.folder) : entries?.[a.uid]?.folder;
       const p = entries?.[a.uid];
       a.folder = groups.find((g) => g.id === folder && g.type === 'folder' && g.owner === a.owner)?.id || '';
+      if (geometryOnly) continue;
+      a.order = Number(p?.order) || a.n;
+      order = Math.max(order, a.order);
+      a.seen = p?.seen || 0;
       const queue = group(p?.queue);
       const done = queue?.type === 'auth' ? a.auth : a.stamp > p?.stamp;
       a.queue = queue && op(queue.type) && allowed(a) && !done ? queue.id : '';
+      a.waiting = a.result?.state === 'pending';
+      if (a.result && a.result.id > a.seen && !a.waiting) {
+        const { id, kind, state, reason } = a.result;
+        a.seen = id;
+        if (state !== 'cancelled' && queue?.type === kind) a.queue = '';
+        record(a, kind, state, reason);
+      }
     }
   }
-  restoreEntries(saved?.entries);
+  // Local anchor metadata is deliberately outside the shared team projection.
+  const isPinned = (z) => z.anchor === 'pinned';
   function state() {
     const entries = {},
       positions = {};
     for (const a of accounts) {
-      entries[a.uid] = { folder: hosts[a.owner]?.layout ? '' : a.folder, queue: a.queue, stamp: a.stamp };
+      entries[a.uid] = {
+        folder: hosts[a.owner]?.layout ? '' : a.folder,
+        queue: a.queue,
+        stamp: a.stamp,
+        order: a.order,
+        seen: a.seen,
+      };
       if (hosts[a.owner]?.layout) continue;
       positions[a.uid] = [a.hx, a.hy, storageKey(a.z)];
     }
-    for (const z of zones) if (z.dev || !hosts[z.owner]?.layout) positions[storageKey(z)] = [z.x, z.y];
+    for (const z of zones) {
+      if (!z.dev && hosts[z.owner]?.layout) continue;
+      positions[storageKey(z)] = z.anchor ? [z.x, z.y, z.anchor] : [z.x, z.y];
+    }
     return {
       version: 1,
       shareWith,
+      rankings: Object.fromEntries(priority),
       groups: groups
         .filter((g) => !hosts[g.owner]?.layout)
         .map(({ owner, ...g }) => ({ ...g, host: hostKey(owner) })),
@@ -174,6 +235,69 @@ export function mountScene(root, initial, saved, actions) {
       dockClosed: $('dock').classList.contains('closed'),
       positions,
     };
+  }
+  function viewState() {
+    // React can dispose the scene after its host has been detached. Use the
+    // last measured viewport instead of reading a zero-sized detached board.
+    const rect = { x: innerWidth / 2, y: innerHeight / 2 };
+    const pose = view || { tx, ty, k };
+    return {
+      x: (rect.x - pose.tx) / pose.k,
+      y: (rect.y - pose.ty) / pose.k,
+      k: pose.k,
+      active,
+      chosen: chosen?.uid,
+      deep,
+      returnPose: returnView && {
+        x: (rect.x - returnView.tx) / returnView.k,
+        y: (rect.y - returnView.ty) / returnView.k,
+        k: returnView.k,
+      },
+    };
+  }
+  function restoreView(v) {
+    if (!v || ![v.x, v.y, v.k].every(Number.isFinite) || v.k <= 0) return fit(true);
+    active = zones.some((z) => z.key === v.active) ? v.active : '';
+    const rect = { x: innerWidth / 2, y: innerHeight / 2 },
+      pose = (p) => ({ tx: rect.x - p.x * p.k, ty: rect.y - p.y * p.k, k: p.k });
+    fly(pose(v), true);
+    tree();
+    const a = lookup(v.chosen);
+    if (a && (!filter.only || currentFilter(a))) {
+      select(a, !!v.deep, true);
+      if (v.returnPose) returnView = pose(v.returnPose);
+    }
+  }
+  function saveView() {
+    layouts[lens] = { positions: state().positions, camera: viewState() };
+  }
+  function stored() {
+    const current = state();
+    layouts[lens] = { positions: current.positions, camera: viewState() };
+    return {
+      ...current,
+      positions: layouts.device?.positions || {},
+      views: { ...layouts, device: { camera: layouts.device?.camera } },
+      folded: body.classList.contains('fold'),
+      lens,
+      filter,
+      presets,
+      timeline,
+    };
+  }
+  function changeLens(name) {
+    if (lens === name || !Object.hasOwn(lenses, name)) return;
+    finishMotion();
+    saveView();
+    select(null);
+    view = null;
+    selected.clear();
+    lens = name;
+    historyStack.length = redoStack.length = 0;
+    zones = [];
+    rebuild(true, null, layouts[lens]);
+    restoreView(layouts[lens]?.camera);
+    persist(false);
   }
   function loadPositions(layout) {
     const positions = layout?.positions || {};
@@ -184,10 +308,12 @@ export function mountScene(root, initial, saved, actions) {
     for (const z of zones) {
       if (!z.dev && hosts[z.owner]?.layout) continue;
       const p = positions[storageKey(z)];
-      if (valid(p)) displace(z, p[0] - z.x, p[1] - z.y);
+      if (valid(p)) {
+        displace(z, p[0] - z.x, p[1] - z.y);
+      }
     }
     hosts.forEach((h, i) => {
-      if (!h.layout) return;
+      if (!h.layout || !normal()) return;
       const anchor = zones.find((z) => z.dev && z.owner === i);
       for (const z of zones) {
         if (z.dev || z.owner !== i) continue;
@@ -220,86 +346,74 @@ export function mountScene(root, initial, saved, actions) {
   let manualLayout = !!saved;
   function store() {
     clearTimeout(flushTimer);
+    if (gesture && !ended) {
+      flushTimer = setTimeout(store, 540);
+      return;
+    }
     if (dirtyLayout) {
-      saved = state();
+      saved = stored();
       actions.save(saved);
       dirtyLayout = false;
     }
   }
   function persist(geometry = true) {
+    if (geometry && normal() && shareWith === hosts[0].key) {
+      syncDirty = true;
+      syncLabel();
+    }
     manualLayout ||= geometry;
     dirtyLayout = true;
     clearTimeout(flushTimer);
     flushTimer = setTimeout(store, 540);
   }
-  const historyStack = [];
-  function snapshot() {
-    historyStack.push(state());
+  const historyStack = [],
+    redoStack = [];
+  function snapshot(label = '布局修改', value = state()) {
+    historyStack.push({ label, value });
+    redoStack.length = 0;
     if (historyStack.length > 28) historyStack.shift();
     undoState();
   }
-  function undo() {
-    if (!historyStack.length || accounts.some((a) => a.job)) return;
-    const prev = historyStack.pop();
+  function undo(redo = false) {
+    const stack = redo ? redoStack : historyStack;
+    if (!stack.length || accounts.some(isRunning)) return;
+    finishMotion();
+    const { value: prev, label } = stack.pop();
+    (redo ? historyStack : redoStack).push({ value: state(), label });
     groups = withShared(parseLayout(prev));
-    restoreEntries(prev.entries);
+    priority.clear();
+    Object.entries(prev.rankings).forEach(([key, ranking]) => priority.set(key, ranking));
+    restoreEntries(prev.entries, true);
     rebuild(false, null, prev);
     persist();
-    toast('已撤销布局修改');
+    toast((redo ? '已重做' : '已撤销') + label);
   }
-
   function match(a, g) {
-    switch (g.type) {
-      case 'live':
-        return a.live && !spent(a) && !a.frozen;
-      case 'ice':
-        return a.frozen;
-      case 'empty':
-        return spent(a);
-      case 'astra':
-      case 'luna':
-        return a.fp.toLowerCase() === g.type;
-      case 'low':
-        return !spent(a) && remaining(a) >= 0 && remaining(a) <= 20;
-      case 'team':
-        return ['team', 'business'].includes(a.plan);
-      case 'free':
-        return a.plan === 'free';
-      case 'folder':
-        return lineage(group(a.folder)).includes(g);
-      default:
-        return a.queue === g.id;
-    }
+    return matches(a, g, groups);
   }
   function lineage(g) {
-    let list = [];
-    while (g) {
-      list.unshift(g);
-      g = group(g.parent);
-    }
-    return list;
+    return family(g, groups);
+  }
+  function ranked(a, list = groups) {
+    return candidates(a, list, !hosts[a.owner].layout && priority.get(keyFor(a)));
   }
   function classify(a) {
-    let winner = '',
-      score = -1;
-    for (const g of groups) {
-      if (op(g.type) || g.owner !== a.owner) continue;
-      const path = lineage(g);
-      if (!path.every((h) => match(a, h))) continue;
-      const p =
-        path.length * 100 +
-        (path.some((h) => h.type === 'folder') ? 50 : 0) +
-        (g.type === 'live' ? 0 : g.type === 'ice' ? 30 : g.type === 'empty' ? 20 : 10);
-      if (p >= score) {
-        winner = g.id;
-        score = p;
-      }
-    }
-    return winner || 'device' + a.owner;
+    if (lens === 'purpose') return group(a.folder)?.type === 'folder' ? a.folder : 'device' + a.owner;
+    if (!normal())
+      return gallery.find((g) => g.owner === a.owner && g.name === bucket(a, lens))?.id || 'device' + a.owner;
+    return ranked(a)[0]?.g.id || 'device' + a.owner;
   }
   function undoState() {
-    root.querySelector('[data-do=undo]').disabled = !historyStack.length || accounts.some((a) => a.job);
+    for (const [key, label, stack] of [
+      ['undo', '撤销', historyStack],
+      ['redo', '重做', redoStack],
+    ]) {
+      const btn = root.querySelector('[data-do=' + key + ']');
+      btn.disabled = !stack.length || accounts.some(isRunning);
+      btn.title = label + (stack.at(-1)?.label || '') + (key === 'undo' ? ' (Ctrl Z)' : ' (Ctrl Y)');
+    }
   }
+
   let notices;
   function toast(t, d = 2350) {
     clearTimeout(notices);
@@ -353,7 +467,7 @@ export function mountScene(root, initial, saved, actions) {
       for (let j = 0; j <= n; j++) pts.push([x + (j * span) / n, y, r]);
     };
     row(start, cy, z.label, z.dev ? 53 : 40);
-    const own = z.own.filter((a) => !a.queue && a !== preview?.a);
+    const own = z.own.filter((a) => a !== preview?.a);
     if (preview?.target === z) own.push(preview.a);
     for (const a of own) {
       const x = (preview ? a.x : a.hx) - z.x,
@@ -411,7 +525,7 @@ export function mountScene(root, initial, saved, actions) {
       h: 0,
       list: [],
       own: [],
-      label: dev ? 268 : Math.min(245, 100 + g.name.length * 17),
+      label: dev ? 310 : Math.min(285, 142 + g.name.length * 17),
     };
     zones.push(z);
     return z;
@@ -443,7 +557,7 @@ export function mountScene(root, initial, saved, actions) {
   }
   function pack(z, width) {
     const list = accounts.filter((a) => a.category === z.id);
-    const kids = children(z.dev ? '' : z.id).filter((g) => g.owner === z.owner);
+    const kids = gallery.filter((g) => g.parent === (z.dev ? '' : z.id) && g.owner === z.owner);
     if (!kids.length && !z.dev) width = Math.min(width, Math.max(247, z.label + 50, list.length * 152 + 26));
     // Stable scatter per account. Pick the clearest of several candidates
     // in an ellipse, then use the normal collision solver for final spacing.
@@ -514,6 +628,28 @@ export function mountScene(root, initial, saved, actions) {
   }
   function layout() {
     zones = [];
+    gallery = baseGroups()
+      .filter(inView)
+      .map((g) => {
+        if (normal()) return g;
+        const parent = lineage(group(g.parent))
+          .reverse()
+          .find((p) => p.type === 'folder');
+        return { ...g, parent: parent?.id || '' };
+      });
+    if (!normal() && lens !== 'purpose')
+      for (const a of accounts) {
+        const name = bucket(a, lens);
+        if (!gallery.some((g) => g.owner === a.owner && g.name === name))
+          gallery.push({
+            name,
+            owner: a.owner,
+            type: 'folder',
+            parent: '',
+            synthetic: true,
+            id: 'view-' + lens + '-' + a.owner + '-' + encodeURIComponent(name),
+          });
+      }
     accounts.forEach((a) => (a.category = classify(a)));
     const roots = devices.map((name, owner) => {
       const dev = makeZone({ id: 'device' + owner, name, type: 'device', owner });
@@ -542,16 +678,33 @@ export function mountScene(root, initial, saved, actions) {
   }
   function settings(id) {
     const g = group(id);
-    if (!g || !allowed(g)) return '';
+    if (!g || !allowed(g) || !inView(g)) return '';
     return (
       '<button class="ico" title="配置集群" data-do="cfg" data-id="' + id + '">' + I('Ellipsis') + '</button>'
+    );
+  }
+  function pinButton(z) {
+    if (!allowed(z)) return '';
+    const label = isPinned(z) ? '取消固定集群' : '固定集群';
+    return (
+      '<button class="ico pin" data-do="pin" data-id="' +
+      z.key +
+      '" title="' +
+      label +
+      '" aria-label="' +
+      label +
+      '" aria-pressed="' +
+      isPinned(z) +
+      '">' +
+      I('Pin') +
+      '</button>'
     );
   }
   function drawZones() {
     miniView = null;
     $('zones').innerHTML = zones
       .map((z) => {
-        const count = z.list.filter((a) => !a.queue).length;
+        const count = z.list.length;
         const empty =
           count || zones.some((child) => child.parent === z)
             ? ''
@@ -559,13 +712,15 @@ export function mountScene(root, initial, saved, actions) {
               (z.dev || z.type === 'folder' || z.type === 'ice' ? '拖入账号' : '暂无匹配账号') +
               '</div>';
         const more = z.dev
-          ? allowed(z)
-            ? '<button class="ico" title="在此设备新建集群" data-do="new" data-id="' +
-              z.owner +
-              '">' +
-              I('Plus') +
-              '</button>'
-            : I('LockKeyhole')
+          ? !normal() && lens !== 'purpose'
+            ? ''
+            : allowed(z)
+              ? '<button class="ico" title="在此设备新建集群" data-do="new" data-id="' +
+                z.owner +
+                '">' +
+                I('Plus') +
+                '</button>'
+              : I('LockKeyhole')
           : settings(z.id);
         const badge = z.dev
           ? '<span class="badge">' +
@@ -583,6 +738,7 @@ export function mountScene(root, initial, saved, actions) {
         return (
           '<div class="zone ' +
           (z.dev ? 'host' : 'subset') +
+          (isPinned(z) ? ' pinned' : '') +
           '" data-zone="' +
           z.key +
           '">' +
@@ -593,9 +749,11 @@ export function mountScene(root, initial, saved, actions) {
           '"/></svg>' +
           '<div class="glabel" data-z="' +
           z.key +
-          '"><span class="grip">' +
-          I('GripVertical') +
-          '</span><span class="icon">' +
+          '">' +
+          (allowed(z)
+            ? '<span class="grip" title="拖动手柄只调整标题">' + I('GripVertical') + '</span>'
+            : '') +
+          '<span class="icon">' +
           I(z.icon) +
           '</span><span class="name">' +
           esc(z.name) +
@@ -603,6 +761,7 @@ export function mountScene(root, initial, saved, actions) {
           count +
           '</span>' +
           badge +
+          pinButton(z) +
           more +
           '</div>' +
           empty +
@@ -631,7 +790,7 @@ export function mountScene(root, initial, saved, actions) {
       '<span>' +
       esc(z?.name || '全部账号') +
       '</span><b class="num">' +
-      (z ? z.list.filter((a) => !a.queue).length : accounts.length) +
+      (z ? z.list.length : accounts.length) +
       '</b></button>' +
       (z ? settings(z.id) : '') +
       '</div>';
@@ -647,7 +806,7 @@ export function mountScene(root, initial, saved, actions) {
     const total = accounts.filter((a) => a.live).length;
     $('summary').innerHTML =
       '<span>' +
-      hosts.filter((h) => !h.personal).length +
+      hosts.filter((h) => !h.personal && !h.idle).length +
       ' 台设备</span><span>' +
       accounts.length +
       ' 个账号</span><span class="ok">' +
@@ -660,8 +819,23 @@ export function mountScene(root, initial, saved, actions) {
     $('localName').textContent = devices[0];
     $('share').hidden = !hosts[0].sharing;
     $('share').setAttribute('aria-pressed', String(shareWith === hosts[0].key));
-    $('localName').nextElementSibling.textContent =
-      shareWith === hosts[0].key && hosts[0].sharing ? '布局随团队同步' : '布局保存在本机';
+    syncLabel();
+    $('lenses').innerHTML = Object.entries(lenses)
+      .map(
+        ([key, title]) =>
+          '<button data-do="lens" data-id="' +
+          key +
+          '" aria-pressed="' +
+          (key === lens) +
+          '">' +
+          title +
+          '</button>',
+      )
+      .join('');
+    $('priority').hidden = !normal();
+    $('tree').querySelector('[data-do=new]').hidden = !normal() && lens !== 'purpose';
+    root.querySelector('header .new').hidden = !normal() && lens !== 'purpose';
+    renderSelection();
     root
       .querySelectorAll('[data-depth]')
       .forEach((el) => (el.style.paddingLeft = 10 + Number(el.dataset.depth) * 14 + 'px'));
@@ -703,10 +877,8 @@ export function mountScene(root, initial, saved, actions) {
         ? '<b class="unknown">—</b>'
         : '<b class="' + (v === 0 ? 'zero' : c) + '">' + v + '<small>%</small></b>';
     el.querySelector('.values').innerHTML = (a.h === null ? '' : val(a.h, 'h') + '<i></i>') + val(a.w, 'w');
-    el.querySelector('.orb-core').setAttribute(
-      'aria-label',
-      a.id + ' ' + a.tag + ' ' + (a.h === null ? '' : '五小时 ' + a.h + '% ') + '每周 ' + a.w + '%',
-    );
+    el.querySelector('.pull').setAttribute('aria-label', '拖动 ' + a.id);
+    el.querySelector('.orb-core').setAttribute('aria-label', summary(a, devices[a.owner]));
     el.querySelector('.flag').title = a.current ? '当前账号' : '';
     el.querySelector('.flag').innerHTML = a.job ? I('LoaderCircle') : a.current ? I('Check') : '';
   }
@@ -718,7 +890,7 @@ export function mountScene(root, initial, saved, actions) {
       I('Fingerprint') +
       '<small></small></span></button><button class="pull" aria-label="拖动 ' +
       a.n +
-      '"><span></span></button><div class="values"></div><span class="flag"></span>';
+      '"><span></span></button><div class="values"></div><span class="flag"></span><span class="badge-task"></span><span class="state-icon"></span>';
     return el;
   }
 
@@ -781,7 +953,6 @@ export function mountScene(root, initial, saved, actions) {
       {
         const sig =
           z.own
-            .filter((a) => !a.queue)
             .map(
               (a) =>
                 Math.round((a.hx - z.x) * 10) +
@@ -810,11 +981,15 @@ export function mountScene(root, initial, saved, actions) {
     }
   }
   function finishMotion() {
+    if (recovery) settle(recovery.start + 430, 1);
     if (motion) interpolate(motion.start + motion.ms + 1);
-    recovery = null;
   }
   function transition(from, ms = 395) {
     wake();
+    if (reducedMotion.matches) {
+      redraw();
+      return;
+    }
     const to = capture();
     for (const z of zones) z.sig = null;
     // The topmost sample can jump across a wide contour when two peaks
@@ -888,6 +1063,10 @@ export function mountScene(root, initial, saved, actions) {
     hide();
     active = '';
     layout();
+    for (const z of zones) {
+      const mode = layoutState?.positions?.[storageKey(z)]?.[2];
+      if (mode === 'manual' || mode === 'pinned') z.anchor = mode;
+    }
     drawZones();
     connectScene();
     tree();
@@ -902,6 +1081,7 @@ export function mountScene(root, initial, saved, actions) {
     }
     if (added.childElementCount) {
       $('orbs').append(added);
+      cancelTextures?.();
       cancelTextures = prepareTextures(accounts, actions.textureWorker);
     }
     loadPositions(layoutState);
@@ -915,7 +1095,9 @@ export function mountScene(root, initial, saved, actions) {
   }
 
   function room() {
-    const l = body.matches('.fold,.full') ? 18 : $('side').getBoundingClientRect().right - bounds.left + 18;
+    // Layout offsets ignore the sidebar's animated transform.
+    const side = $('side');
+    const l = body.matches('.fold,.full') ? 18 : side.offsetLeft + side.offsetWidth + 18;
     const w = Math.max(
         150,
         innerWidth - l - 18 - ($('dock').classList.contains('closed') ? 0 : $('dock').offsetWidth + 16),
@@ -928,8 +1110,50 @@ export function mountScene(root, initial, saved, actions) {
       s = Math.min(r.w / z.w, r.h / z.h);
     return { k: s, tx: r.x - (z.x + z.w / 2) * s, ty: r.y - (z.y + z.h / 2) * s };
   }
-  function camera() {
+  let detailTimer, pendingDetail, lastWheel = 0;
+  function flushDetail() {
+    if (ended || !pendingDetail) return;
+    updateDetail(pendingDetail, false);
+    renderSummaries();
+    wake();
+  }
+  function updateDetail(mode, wheel) {
+    if (wheel) lastWheel = performance.now();
+    if (wheel && pendingDetail === mode) return;
+    clearTimeout(detailTimer);
+    pendingDetail = undefined;
+    if (mode === scaleMode) return;
+    // Transform each wheel step immediately. Reflow labels once the wheel
+    // settles, with a deadline for continuous scrolling across a threshold.
+    if (wheel && scaleMode && !reducedMotion.matches) {
+      pendingDetail = mode;
+      const deadline = lastWheel + 200;
+      const settle = () => {
+        if (ended || pendingDetail !== mode) return;
+        const wait = Math.min(deadline, lastWheel + 50) - performance.now();
+        if (wait > 2) detailTimer = setTimeout(settle, wait);
+        else flushDetail();
+      };
+      detailTimer = setTimeout(settle, 50);
+      return;
+    }
+    scaleMode = mode;
+    body.dataset.zoom = mode;
+  }
+  function camera(wheel = false) {
+    // Read panel dimensions before changing transforms and the zoom label.
     miniMap(true);
+    const size = k * 114;
+    const level = pendingDetail ?? scaleMode;
+    const mode =
+      size < (level === 'far' ? 38 : 34)
+        ? 'far'
+        : size < (level === 'mid' ? 66 : 62)
+          ? 'mid'
+          : 'near';
+    updateDetail(mode, wheel);
+    renderSummaries();
+    if (cameraReady && !gesture && !motion && !recovery && !view) persist(false);
     $('world').style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + k + ')';
     const gap = clamp(23 * k, 13, 50);
     $('dots').style.backgroundSize = gap + 'px ' + gap + 'px';
@@ -937,13 +1161,16 @@ export function mountScene(root, initial, saved, actions) {
     const label = Math.round((k / fitScale) * 100) + '%';
     if ($('scale').textContent !== label) $('scale').textContent = label;
   }
-  function fly(v, now = false, duration = 305) {
+  function placeCamera(v, wheel = false) {
+    view = null;
+    ({ tx, ty, k } = v);
+    camera(wheel);
     wake();
-    if (now) {
-      view = null;
-      ({ tx, ty, k } = v);
-      camera();
-    } else view = { ...v, start: performance.now(), x: tx, y: ty, s: k, duration };
+  }
+  function fly(v, now = false, duration = 305) {
+    if (now || reducedMotion.matches) return placeCamera(v);
+    view = { ...v, start: performance.now(), x: tx, y: ty, s: k, duration };
+    wake();
   }
   function fit(now = false) {
     const f = frame();
@@ -959,17 +1186,20 @@ export function mountScene(root, initial, saved, actions) {
     tree();
     fly(v);
   }
-  function zoom(f, x = room().x, y = room().y, instant = false) {
-    const src = view && !instant ? view : { k, tx, ty },
+  function zoom(f, x, y, wheel = false) {
+    if (x === undefined) ({ x, y } = chosen ? windowCenter() : room());
+    const src = view && !wheel ? view : { k, tx, ty },
       s = clamp(src.k * f, 0.38 * fitScale, Math.max(3.5, fitScale * 4.5));
-    fly({ tx: x - ((x - src.tx) * s) / src.k, ty: y - ((y - src.ty) * s) / src.k, k: s }, instant);
+    const next = { tx: x - ((x - src.tx) * s) / src.k, ty: y - ((y - src.ty) * s) / src.k, k: s };
+    if (wheel) placeCamera(next, true);
+    else fly(next);
   }
   const miniBase = document.createElement('canvas');
   function miniMap(cameraOnly = false) {
     const w = map.clientWidth, h = map.clientHeight;
     if (!w || !h) return;
     const r = room();
-    if (miniBase.width !== w * 2 || miniBase.height !== h * 2 || map.width !== w * 2 || map.height !== h * 2) {
+    if (map.width !== w * 2 || map.height !== h * 2) {
       map.width = miniBase.width = w * 2;
       map.height = miniBase.height = h * 2;
       miniView = null;
@@ -995,7 +1225,6 @@ export function mountScene(root, initial, saved, actions) {
       }
       base.globalAlpha = 0.7;
       for (const a of accounts) {
-        if (a.queue) continue;
         base.beginPath();
         base.fillStyle = tone(a)[0];
         base.arc(a.x, a.y, 29, 0, 2 * PI);
@@ -1015,6 +1244,7 @@ export function mountScene(root, initial, saved, actions) {
     mini.stroke();
   }
   function jump(e) {
+    manualCamera();
     if (!miniView) miniMap();
     if (!miniView) return;
     const { x, y, s } = miniView,
@@ -1038,6 +1268,7 @@ export function mountScene(root, initial, saved, actions) {
   board.onwheel = (e) => {
     e.preventDefault();
     if (!gesture) {
+      manualCamera();
       hide();
       bounds = body.getBoundingClientRect();
       zoom(
@@ -1050,32 +1281,67 @@ export function mountScene(root, initial, saved, actions) {
   };
 
   let returnView = null;
-  function centerAccount(a) {
-    const r = room(),
-      s = Math.max(k, clamp(fitScale * 1.58, 1.22, 1.72));
-    fly({ tx: r.x - a.hx * s, ty: r.y - a.hy * s, k: s }, false, 275);
+  // Fit uses the unobstructed workspace, but selection targets the window
+  // midpoint, including the desktop title bar and both floating panels.
+  function windowCenter() {
+    const rect = board.getBoundingClientRect();
+    return { x: window.innerWidth / 2 - rect.left, y: window.innerHeight / 2 - rect.top };
   }
-  function select(a) {
+  function centerAccount(a, scale = Math.max(k, clamp(fitScale * 1.58, 1.22, 1.72))) {
+    const r = windowCenter();
+    fly({ tx: r.x - a.hx * scale, ty: r.y - a.hy * scale, k: scale }, false, 275);
+  }
+  const depthLayer = $('depth');
+  function setDepth(amount) {
+    depthLayer.style.opacity = reducedMotion.matches ? '0' : String(amount);
+  }
+  function manualCamera() {
+    if (returnView) {
+      previousView = returnView;
+      returnView = null;
+      userPanned = true;
+      root.querySelector('[data-do=backView]').hidden = false;
+    }
+    setDepth(0);
+  }
+  function select(a, focusAccount = false, restore = false) {
     wake();
-    if (chosen === a) a = null;
     const old = chosen;
-    if (a && !old) returnView = { tx, ty, k };
+    if (a) selected.clear();
+    if (focusAccount && a && !deep) {
+      returnView = { tx, ty, k };
+      userPanned = false;
+    }
     chosen = a;
+    deep = !!a && focusAccount;
+    setDepth(deep ? 1 : 0);
     hide();
-    for (const item of [old, a])
+    for (const item of new Set([old, a]))
       if (item) {
-        item.flip = { from: item.angle, to: item === a ? PI : 0, start: performance.now() };
+        const angle = item === a && deep ? PI : 0;
+        if (item.angle !== angle || item.flip) {
+          if (reducedMotion.matches || restore) {
+            item.flip = null;
+            turn(item, angle);
+          } else item.flip = { from: item.angle, to: angle, start: performance.now() };
+        }
         item.el.style.zIndex = item === a ? 3 : 1;
         decorate(item);
       }
     tray();
-    if (a) centerAccount(a);
-    else if (returnView) {
-      fly(returnView, false, 265);
+    renderSelection();
+    if (deep && !restore) centerAccount(a);
+    else if (!deep && returnView) {
+      if (!a && !userPanned) fly(returnView, false, 265);
       returnView = null;
     }
+    if (cameraReady) persist(false);
   }
-
+  function locateBall(a) {
+    if (!a) return;
+    if (!currentFilter(a)) filter = {};
+    select(a, true);
+  }
   function tray() {
     const a = chosen;
     body.classList.toggle('picked', !!a);
@@ -1138,11 +1404,15 @@ export function mountScene(root, initial, saved, actions) {
       meter(a.h, '5 小时') +
       meter(a.w, '每周', 'week') +
       '<s></s><div class="tra row"><button data-do="edit" class="btn" ' +
-      (!allowed(a) || a.job ? 'disabled' : '') +
+      (!allowed(a) || isRunning(a) ? 'disabled' : '') +
       '>' +
       I('Pencil') +
-      '编辑</button><button data-do="switch" class="primary" ' +
-      (a.accessBlock || a.job || a.current || !allowed(a) ? 'disabled' : '') +
+      '编辑</button><button class="ico" title="更多账号操作" data-do="more" data-id="' +
+      a.n +
+      '">' +
+      I('Ellipsis') +
+      '</button><button data-do="switch" class="primary" ' +
+      (a.accessBlock || isRunning(a) || a.current || !allowed(a) ? 'disabled' : '') +
       '>' +
       I('ArrowLeftRight') +
       (a.current ? '当前账号' : a.auth ? '一键切换' : '授权登录') +
@@ -1150,64 +1420,119 @@ export function mountScene(root, initial, saved, actions) {
       I('X') +
       '</button></div></div>';
     marble($('tray').querySelector('canvas'), a, 0, 0, 0, 96);
+    body.style.setProperty('--traySpace', $('tray').offsetHeight + 30 + 'px');
+    $('tray').querySelector('.fp-result').title = summary(a, devices[a.owner]);
+  }
+  // A freshly deserialized snapshot has new tag arrays even when no label
+  // changed. Compare their contents before touching SVG and layout.
+  function unchanged(row, a) {
+    for (const key in row) {
+      if (row[key] === a[key]) continue;
+      if (key === 'tags' && row.tags.length === a.tags.length && row.tags.every((tag, i) => tag === a.tags[i]))
+        continue;
+      return false;
+    }
+    return true;
   }
   function refresh(data) {
     if (ended) return;
-    if (gesture || modal.open || motion || recovery) {
+    if (gesture || modal.open || motion || recovery || !menu.hidden) {
       pending = data;
       return;
     }
     pending = null;
+    const prevSource = source;
+    source = data;
+    if ((prevSource.syncing && !data.syncing) || data.layoutState !== prevSource.layoutState)
+      syncDirty = false;
+    const hostChanged = JSON.stringify(hosts) !== JSON.stringify(data.hosts);
     const rows = data.rows;
-    if (rows.length !== accounts.length || rows.some((row, i) => row.uid !== accounts[i].uid)) {
-      const layout = state();
-      chosen = null;
-      returnView = null;
-      historyStack.length = 0;
-      cancelTextures?.();
-      cancelTextures = undefined;
-      accounts = rows.map(rowNode);
-      restoreEntries(layout.entries);
-      $('orbs').replaceChildren();
-      zones = [];
-      rebuild(true, null, layout);
+    syncLabel();
+    if (
+      !hostChanged &&
+      rows.length === accounts.length &&
+      rows.every((row, i) => unchanged(row, accounts[i]))
+    )
       return;
-    }
-    // Clock and snapshot updates often leave every displayed field unchanged.
-    const changed = [];
-    for (const [i, row] of rows.entries()) {
-      if (Object.keys(row).some((key) => row[key] !== accounts[i][key])) changed.push(i);
-    }
-    if (!changed.length) return;
     wake();
+    if (
+      hostChanged ||
+      rows.length !== accounts.length ||
+      rows.some((row, i) => row.uid !== accounts[i].uid)
+    ) {
+      const layout = state(),
+        cameraState = viewState();
+      const membersChanged =
+        rows.length !== accounts.length || rows.some((row, i) => row.uid !== accounts[i]?.uid);
+      hosts = data.hosts;
+      devices = hosts.map((h) => h.name);
+      if (
+        membersChanged ||
+        JSON.stringify(hosts.map((h) => h.layout)) !== JSON.stringify(prevSource.hosts.map((h) => h.layout))
+      ) {
+        groups = withShared(parseLayout(layout));
+        historyStack.length = redoStack.length = 0;
+        accounts = rows.map(rowNode);
+        byUid = new Map(accounts.map(a => [a.uid, a]));
+        for (const uid of selected) if (!lookup(uid)) selected.delete(uid);
+        chosen = null;
+        deep = false;
+        setDepth(0);
+        returnView = null;
+        restoreEntries(layout.entries);
+        $('orbs').replaceChildren();
+        zones = [];
+        rebuild(false, null, layout);
+        restoreView(cameraState);
+        persist(false);
+        return;
+      }
+      for (const z of zones) if (z.dev) z.name = devices[z.owner];
+      drawZones();
+      connectScene();
+      tree();
+      tray();
+    }
     const before = capture(),
       auto = nearOverview();
-    let moved = false;
-    for (const i of changed) {
-      const a = accounts[i], row = rows[i];
-      const queued = group(a.queue)?.type,
-        previousQueue = a.queue;
-      if (
-        !row.manage ||
-        row.owner !== a.owner ||
-        (queued && a.job === queued && !row.job) ||
-        (queued === 'scan' && row.stamp > a.stamp) ||
-        (queued === 'auth' && row.auth && !a.auth)
-      )
+    let moved = false,
+      changed = false;
+    for (const [i, row] of rows.entries()) {
+      const a = accounts[i];
+      if (unchanged(row, a)) continue;
+      changed = true;
+      const queued = group(a.queue)?.type;
+      const result = row.result;
+      if (result && result.id > a.seen) {
+        a.seen = result.id;
+        a.waiting = result.state === 'pending';
+        if (!a.waiting) {
+          record(a, result.kind, result.state, result.reason);
+          if (result.kind === queued && result.state !== 'cancelled') a.queue = '';
+        }
+      } else if (
+        queued &&
+        !a.waiting &&
+        ((queued === 'auth' && row.auth && !a.auth) || (queued === 'scan' && row.stamp > a.stamp))
+      ) {
+        const success = queued === 'auth' || ['luna', 'astra', 'other'].includes(row.fp);
+        record(a, queued, success ? 'success' : 'failed', queued === 'auth' ? '本机已授权' : row.fpName);
         a.queue = '';
-      if (previousQueue !== a.queue) {
-        moved = true;
-        persist();
+      }
+      if (!row.manage || row.owner !== a.owner) {
+        if (a.queue) record(a, queued, 'skipped', '管理权已变化');
+        a.queue = '';
       }
       if (row.owner !== a.owner) {
+        if (chosen === a) toast(a.id + ' 已移至 ' + devices[row.owner]);
         a.folder = '';
-        historyStack.length = 0;
+        historyStack.length = redoStack.length = 0;
       }
       const stop = a.job && !row.job;
       Object.assign(a, row);
       a.category = classify(a);
       const dest = zones.find((z) => z.id === a.category);
-      if (dest !== a.z) {
+      if (dest && dest !== a.z) {
         sendTo(a, dest);
         moved = true;
       }
@@ -1218,14 +1543,23 @@ export function mountScene(root, initial, saved, actions) {
       decorate(a);
       if (stop) turn(a, a.angle);
     }
+    if (changed && !normal() && lens !== 'purpose') {
+      const expected = new Set(accounts.map((a) => a.owner + '/' + bucket(a, lens)));
+      if (expected.size !== gallery.length || gallery.some((g) => !expected.has(g.owner + '/' + g.name))) {
+        const keep = state();
+        rebuild(false, before, keep);
+        persist(false);
+        return;
+      }
+    }
     if (moved && !manualLayout && !chosen && (auto || !!view)) {
       rebuild(true);
       if (saved || dirtyLayout) persist(false);
     } else if (moved) {
       arrangeTransferred(before, auto, null);
       persist();
-      if (chosen) centerAccount(chosen);
-    } else {
+      if (deep && !userPanned) centerAccount(chosen);
+    } else if (changed) {
       drawZones();
       connectScene();
       miniMap();
@@ -1234,52 +1568,156 @@ export function mountScene(root, initial, saved, actions) {
       undoState();
     }
   }
-  function dispatch(command, list, target) {
+  function stale(a) {
+    if (!pending) return false;
+    const latest = pending.rows.find((row) => row.uid === a.uid);
+    return (
+      !latest ||
+      [
+        'manage',
+        'owner',
+        'frozen',
+        'plan',
+        'h',
+        'w',
+        'fp',
+        'auth',
+        'accessBlock',
+        'scanBlock',
+        'job',
+        'email',
+      ].some((k) => latest[k] !== a[k]) ||
+      pending.hosts[a.owner]?.writable !== hosts[a.owner].writable
+    );
+  }
+  function dispatch(command, list, target, version) {
+    if (command !== 'detail' && list.some(stale)) return toast('数据已更新，请重新核对');
     if (actions.blocked()) return toast('请先完成当前操作');
     if (list.some((a) => !allowed(a)) && command !== 'detail') return toast('当前设备无权管理这些账号');
-    actions.dispatch(
+    return actions.dispatch(
       command,
       list.map((a) => a.uid),
       target,
+      version,
     );
   }
   function run(list) {
     const a = list[0];
-    if (a.scanBlock) return toast(a.scanBlock);
+    if (taskBlock(a, 'scan')) return toast(taskBlock(a, 'scan'));
     dispatch('scan', list);
   }
   let queues = [];
   const dock = $('dock');
-  dock.classList.toggle('closed', !!saved?.dockClosed);
+  dock.classList.toggle('closed', saved?.dockClosed ?? !accounts.some((a) => a.queue));
+  const taskNames = {
+    success: '已完成',
+    failed: '失败',
+    cancelled: '已取消',
+    skipped: '跳过',
+    pending: '等待执行',
+  };
+  const rowButton = (cmd, id, title, disabled = '', cls = 'btn') =>
+    '<button type="button" class="' +
+    cls +
+    '" data-do="' +
+    cmd +
+    '" data-id="' +
+    esc(id) +
+    '" ' +
+    (disabled ? 'disabled title="' + esc(disabled) + '"' : '') +
+    '>' +
+    esc(title) +
+    '</button>';
+  function record(a, kind, state, reason) {
+    if (!op(kind)) return;
+    timeline.unshift({ uid: a.uid, kind, state, reason: String(reason || '').slice(0, 90), at: Date.now() });
+    timeline = timeline.slice(0, 160);
+    persist(false);
+  }
+  function paintTask(a) {
+    const last = timeline.find((t) => t.uid === a.uid);
+    const type = a.job || group(a.queue)?.type;
+    const badge = a.el.querySelector('.badge-task');
+    a.el.dataset.queue = group(a.queue)?.type || '';
+    badge.textContent = a.transferring
+      ? '移'
+      : type
+        ? type === 'auth'
+          ? '授'
+          : '测'
+        : last?.state === 'failed'
+          ? '!'
+          : last?.state === 'success' && Date.now() - last.at < 4000
+            ? '✓'
+            : '';
+    badge.title = a.transferring
+      ? '正在移交'
+      : type
+        ? types[type][0] + ' · ' + (a.job ? '执行中' : '排队中')
+        : last?.reason || '';
+    badge.dataset.state = a.job ? 'running' : type || last?.state || '';
+    clearTimeout(a.badgeTimer);
+    if (badge.textContent === '✓')
+      a.badgeTimer = setTimeout(
+        () => {
+          if (!ended && badge.textContent === '✓') badge.textContent = '';
+        },
+        Math.max(0, last.at + 4000 - Date.now()),
+      );
+    a.el.querySelector('.state-icon').textContent = a.frozen
+      ? '❄'
+      : a.disabled
+        ? '停'
+        : spent(a)
+          ? '尽'
+          : !a.manage
+            ? '阅'
+            : '';
+  }
   function renderDock() {
     const scroll = $('queues').scrollTop;
-    $('pendingCount').textContent = accounts.filter((a) => a.queue).length || '';
     const closed = dock.classList.contains('closed');
+    const queued = accounts.filter((a) => a.queue);
+    $('pendingCount').textContent = queued.length || '';
     dock.firstElementChild.setAttribute('aria-expanded', String(!closed));
     dock.firstElementChild.lastElementChild.outerHTML = I(closed ? 'Plus' : 'Minus');
     queues = groups
       .filter((g) => op(g.type))
-      .map((g) => ({ ...g, op: true, list: accounts.filter((a) => a.queue === g.id) }));
+      .map((g) => ({
+        ...g,
+        op: true,
+        list: queued.filter((a) => a.queue === g.id).sort((a, b) => a.order - b.order),
+      }));
     $('queues').innerHTML = queues
       .map((q) => {
-        const running = q.list.some((a) => a.job);
+        const running = q.list.some(isRunning);
         const chips = q.list
-          .map(
-            (a) =>
-              '<button class="queued" data-do="unqueue" data-id="' +
+          .map((a, i) => {
+            const reason = taskBlock(a, q.type);
+            const line = a.job
+              ? '执行中'
+              : a.waiting
+                ? '等待执行'
+                : reason ||
+                  devices[a.owner] + (a.plan === 'free' ? ' · Free' : remaining(a) < 0 ? ' · 额度未知' : '');
+            return (
+              '<div class="task-row" title="' +
+              esc(a.id + ' · ' + line) +
+              '"><button class="queued" data-do="result" data-id="' +
               a.n +
-              '" title="' +
-              (a.job ? '执行中 · ' : '移出队列 · ') +
-              esc(a.id) +
-              '" ' +
-              (a.job ? 'disabled' : '') +
-              '>' +
-              '<b>' +
+              '"><b>' +
               esc(a.id.replace(/^GPT-/i, '')) +
-              '</b>' +
-              I('X') +
-              '</button>',
-          )
+              '</b></button>' +
+              '<small>' +
+              esc(line) +
+              '</small>' +
+              (q.type === 'auth' && i
+                ? rowButton('earlier', a.n, '↑', running ? '授权中' : '', 'move-queue')
+                : '') +
+              rowButton('unqueue', a.n, '×', running ? '执行中' : '', 'remove-queue') +
+              '</div>'
+            );
+          })
           .join('');
         return (
           '<section class="queue" data-type="' +
@@ -1291,15 +1729,16 @@ export function mountScene(root, initial, saved, actions) {
           '</b><span class="counter">' +
           q.list.length +
           '</span></div><div class="q-body">' +
-          (chips || '拖入账号球') +
-          '</div><button class="q-start" data-do="start" data-id="' +
-          q.id +
-          '" ' +
-          (running || !q.list.length ? 'disabled' : '') +
-          '>' +
-          I(running ? 'LoaderCircle' : 'Play') +
-          (running ? '执行中' : '启动') +
-          '</button></section>'
+          (chips || '拖入账号或多选加入') +
+          '</div>' +
+          rowButton(
+            'start',
+            q.id,
+            running ? '执行中' : q.type === 'scan' ? '核对测试清单' : '核对授权顺序',
+            running || !q.list.length ? '暂无可启动的任务' : '',
+            'q-start',
+          ) +
+          '</section>'
         );
       })
       .join('');
@@ -1309,9 +1748,179 @@ export function mountScene(root, initial, saved, actions) {
       chip.style.setProperty('--base-ball', fill);
     }
     $('queues').scrollTop = scroll;
+    for (const z of zones)
+      if (z.dev) {
+        const count = z.list.filter((a) => a.queue).length;
+        const badge = z.el.querySelector('.glabel .counter');
+        badge.title = '管理 ' + z.list.length + ' 个 · 排队 ' + count + ' 个';
+        badge.dataset.waiting = count ? ' · 排队 ' + count : '';
+      }
     queues.forEach((q, i) => (q.el = $('queues').children[i]));
-    for (const a of accounts) if (a.el) a.el.dataset.queue = group(a.queue)?.type || '';
+    const records = timeline.filter((t) => lookup(t.uid));
+    $('log').innerHTML = records.length
+      ? rowButton(
+          'history',
+          '',
+          '任务记录 · ' + records.length + '　失败 ' + records.filter((t) => t.state === 'failed').length,
+          '',
+          'history-link',
+        )
+      : '';
+    for (const a of accounts) if (a.el) paintTask(a);
   }
+  listen(root, 'focusin', (e) => {
+    const el = e.target.closest('.orb');
+    if (!el || !e.target.matches(':focus-visible')) return;
+    const a = accounts[+el.dataset.n - 1];
+    hint(summary(a, devices[a.owner]), tx + a.x * k, board.offsetTop + ty + a.y * k + 36);
+    bubble.style.top =
+      Math.max(6, Math.min(parseFloat(bubble.style.top), innerHeight - bubble.offsetHeight - 8)) + 'px';
+  });
+  listen(root, 'focusout', () => {
+    if (!gesture) hide();
+  });
+  function historyPanel() {
+    const records = timeline.filter((t) => lookup(t.uid));
+    const failed = records.filter(
+      (t) => t.state === 'failed' && records.find((v) => v.uid === t.uid && v.kind === t.kind) === t,
+    );
+    popup(
+      '本机任务记录',
+      'Layers3',
+      '<p class="info">保留最近 160 条。重试只加入队列，需要重新确认。</p>' +
+        (failed.length ? rowButton('retry', 'all', '仅重试失败项 · ' + failed.length) : '') +
+        '<div class="results">' +
+        records
+          .map((t) => {
+            const a = lookup(t.uid);
+            return (
+              '<div class="log-row">' +
+              rowButton('result', a.n, a.id) +
+              '<div><b>' +
+              esc(types[t.kind]?.[0]) +
+              ' · ' +
+              esc(taskNames[t.state]) +
+              '</b><small>' +
+              esc(new Date(t.at).toLocaleString() + ' · ' + t.reason) +
+              '</small></div>' +
+              (failed.includes(t) ? rowButton('retry', timeline.indexOf(t), '重试') : '') +
+              '</div>'
+            );
+          })
+          .join('') +
+        '</div>' +
+        rowButton('clear-log', '', '清空记录'),
+    );
+  }
+  function enqueue(list, type) {
+    const q = queues.find((q) => q.type === type);
+    if (!q || q.list.some(isRunning)) return toast('请等待当前任务结束');
+    const skipped = [];
+    let n = 0;
+    for (const a of list) {
+      const why = taskBlock(a, type) || (a.queue ? '已入队' : '');
+      if (why) {
+        skipped.push(a.id + ' · ' + why);
+        continue;
+      }
+      a.order = ++order;
+      a.queue = q.id;
+      n++;
+    }
+    if (n) {
+      dock.classList.remove('closed');
+      selected.clear();
+      tree();
+      persist(false);
+    }
+    if (skipped.length)
+      popup(
+        '加入 ' + n + ' 个 · 跳过 ' + skipped.length + ' 个',
+        'Layers3',
+        '<div class="results">' +
+          skipped.map((s) => '<p class="info">' + esc(s) + '</p>').join('') +
+          '</div>',
+      );
+    else toast('已加入' + types[type][0] + ' · ' + n + ' 个');
+  }
+  function start(z) {
+    if (!z?.list.length || z.list.some(isRunning)) return;
+    const eligible = z.list.filter((a) => !taskBlock(a, z.type));
+    const next = () => {
+      if (
+        !eligible.length ||
+        eligible.some((a) => a !== lookup(a.uid) || a.queue !== z.id || taskBlock(a, z.type))
+      )
+        return toast('任务状态已变化，请重新核对');
+      if (z.type === 'scan') dispatch('batch', eligible);
+      else
+        popup(
+          '依次授权 ' + eligible.length + ' 个账号',
+          'KeyRound',
+          '<p class="info">按下列顺序逐个打开官方登录窗口。取消后停止，未处理项保留在本机队列。</p><div class="results">' +
+            eligible
+              .map((a, i) => '<p>' + (i + 1) + '　' + esc(a.id + ' · ' + devices[a.owner]) + '</p>')
+              .join('') +
+            '</div>',
+          () => {
+            setTimeout(() => {
+              if (!ended) dispatch('auth', eligible);
+            }, 0);
+          },
+          '开始授权',
+        );
+    };
+    if (eligible.length === z.list.length) return next();
+    const blocked = z.list.filter((a) => taskBlock(a, z.type));
+    popup(
+      '有 ' + blocked.length + ' 个账号暂不可执行',
+      'Layers3',
+      '<div class="results">' +
+        blocked.map((a) => '<p>' + esc(a.id + ' · ' + taskBlock(a, z.type)) + '</p>').join('') +
+        '</div>',
+      eligible.length
+        ? () => {
+            setTimeout(() => {
+              if (!ended) next();
+            }, 0);
+          }
+        : null,
+      '继续核对 ' + eligible.length + ' 个',
+    );
+  }
+  function transfer(a, owner) {
+    const target = hosts[owner],
+      version = source.version;
+    const err = check(
+      a,
+      zones.find((z) => z.dev && z.owner === owner),
+    )?.error;
+    if (err) return toast(err);
+    if (!target?.target || a.owner === owner) return toast('请选择其他可接收的设备');
+    confirmBox(
+      '确认移交 ' + a.id + '？',
+      devices[a.owner] +
+        ' → ' +
+        target.name +
+        '。保留团队编号与资料，按新归属重新归类。本机登录授权不会转移。' +
+        (hosts[0].rank === 'K6' ? '移交后本机将失去该账号的管理权限。' : ''),
+      () => {
+        if (pending?.version !== undefined && pending.version !== version)
+          return toast('团队数据已变化，请重新核对');
+        a.transferring = true;
+        paintTask(a);
+        const response = dispatch('transfer', [a], target.key, version);
+        Promise.resolve(response).then((ok) => {
+          if (ended) return;
+          a.transferring = false;
+          paintTask(a);
+          if (ok === false) toast('移交未完成，请核对最新归属后重试');
+        });
+      },
+      '确认移交',
+    );
+  }
+
   function queueAt(g) {
     const x = g.mx + bounds.left,
       y = g.my + bounds.top;
@@ -1326,50 +1935,39 @@ export function mountScene(root, initial, saved, actions) {
       queues.find((q) => inside(q.el.getBoundingClientRect())) || { op: true, placeholder: true, el: dock }
     );
   }
-  function start(z) {
-    if (!z.list.length) return;
-    if (z.type === 'scan') dispatch('batch', z.list);
-    else
-      confirmBox(
-        '依次授权 ' + z.list.length + ' 个账号？',
-        '每个账号会使用官方登录窗口。完成一个后继续下一个，取消将停止队列。已有本机授权的账号会跳过。',
-        () => {
-          setTimeout(() => {
-            if (!ended) dispatch('auth', z.list);
-          }, 0);
-        },
-        '开始授权',
-      );
-  }
-
   function check(a, z) {
     if (z?.placeholder) return { error: '请拖到下方对应操作区' };
     if (!allowed(a)) return { error: '无权管理其他设备的账号' };
+    if (isRunning(a)) return { error: '账号操作执行中' };
+    if (!normal() && lens !== 'purpose' && !z?.op && z !== a.z && (!z || z.owner === a.owner))
+      return { error: '此视图按属性分类，请切回设备视图管理归属' };
     if (!z && hosts[a.owner]?.layout) return { error: '已共享的布局由所属设备调整' };
     if (!z)
-      return a.queue || a.folder
-        ? { patch: { queue: '', folder: '' }, text: '移出集群，恢复自动归类' }
+      return a.folder
+        ? { patch: { folder: '' }, text: '移出手动分组，恢复自动归类' }
         : { error: '请拖入集群' };
-    if (z.op && a.queue === z.id) return { error: '账号已在队列中' };
+    if (z.op && a.queue) return { error: '账号已在队列中' };
     if (z === a.z && hosts[a.owner]?.layout) return { error: '已共享的布局由所属设备调整' };
-    if (z === a.z) return { text: '调整账号位置', local: true };
-    if (z.op && z.list.some((b) => b.job)) return { error: '当前集群正在执行' };
-    const patch = { queue: z.op ? z.id : '', folder: z.op ? a.folder : '', owner: z.owner ?? a.owner };
+    if (z === a.z) return { text: '只调整位置', local: true };
+    if (z.op && z.list.some(isRunning)) return { error: '当前集群正在执行' };
+    const patch = { folder: a.folder, owner: z.owner ?? a.owner };
     let info = [];
     if (patch.owner !== a.owner) {
       if (a.transferBlock) return { error: a.transferBlock };
       if (!hosts[patch.owner]?.target) return { error: '目标设备不可接管' };
-      if (!z.dev) return { error: '请先拖到目标设备的空白处移交' };
+      if (a.queue) return { error: '请先将账号移出队列' };
+      if (!z.dev) info.push('仅移交设备，按目标规则归类');
       info.push('移交给' + devices[patch.owner]);
+      return { patch, text: info.join(' · ') };
     }
     if (z.op) {
-      if (z.type === 'scan' && a.scanBlock) return { error: a.scanBlock };
-      if (z.type === 'auth' && (a.accessBlock || a.auth)) return { error: a.accessBlock || '已有本机授权' };
+      const error = taskBlock(a, z.type);
+      if (error) return { error };
       info.push('加入' + z.name);
     } else if (z.dev) {
-      if (a.frozen && a.owner === z.owner && !a.queue) {
-        patch.frozen = false;
-        info.push('解冻账号');
+      if (a.owner === z.owner) {
+        if (a.frozen) return { error: '保留冻结状态 · 右键账号可解冻' };
+        patch.folder = '';
       }
     } else {
       if (!allowed(z)) return { error: '目标设备的子集群只读，请移交到设备空白处' };
@@ -1382,6 +1980,14 @@ export function mountScene(root, initial, saved, actions) {
       const next = { ...a, ...patch, live: a.live || (a.frozen && patch.frozen === false) };
       if (!path.every((g) => match(next, g))) return { error: '不符合「' + z.name + '」的归类条件' };
       if (next.frozen !== a.frozen) info.push(next.frozen ? '冻结账号' : '解冻账号');
+      if (
+        !info.length &&
+        normal() &&
+        ranked(next)[0]?.g.id !== z.id &&
+        !path.some((p) => p.type === 'folder')
+      )
+        return { error: '更高优先级规则已匹配，可查看归类原因' };
+      if (!a.frozen && next.frozen && a.queue) return { error: '请先将账号移出队列' };
       if (!info.length) info.push('移入' + z.name);
     }
     return { patch, text: info.join(' · ') || '恢复自动归类' };
@@ -1460,15 +2066,23 @@ export function mountScene(root, initial, saved, actions) {
     displace(a.obj, x, y);
   }
   // Position projection propagates through neighbouring accounts, subgroups and devices.
-  // Only the pointer's target is pinned. A contact never blocks cursor travel.
+  // Locked contacts keep their world position while movable neighbours yield.
   function contact(a, b, gap, soft) {
-    const dx = b.x - a.x,
-      dy = b.y - a.y,
-      w = a.w + b.w + gap,
-      h = a.h + b.h + gap;
-    const px = w - Math.abs(dx),
-      py = h - Math.abs(dy);
-    if (px <= 0 || py <= 0 || (a.locked && b.locked)) return;
+    const dx = b.x - a.x, px = a.w + b.w + gap - Math.abs(dx);
+    if (px <= 0) return;
+    const dy = b.y - a.y, py = a.h + b.h + gap - Math.abs(dy);
+    if (py <= 0) return;
+    // Under pointer pressure, deform a pinned group around its title.
+    // On release keep loose neighbours outside the whole silhouette, including
+    // the bridges between its parts where a caption could otherwise be hidden.
+    if (a.locked && b.locked && (a.flex || b.flex)) {
+      let moved = false;
+      for (const first of a.flex || [a])
+        for (const second of b.flex || [b])
+          if (contact(first, second, gap + 6, soft)) moved = true;
+      return moved;
+    }
+    if (a.locked && b.locked) return;
     const r = a.r + b.r + gap,
       rx = Math.max(0, r - px),
       ry = Math.max(0, r - py);
@@ -1505,14 +2119,21 @@ export function mountScene(root, initial, saved, actions) {
   }
   function solve(fixed, iters = 5) {
     const fixedZones = new Set();
-    for (let z = fixed?.own ? fixed : fixed?.z; z; z = z.parent) fixedZones.add(z);
-    function visit(z, inside = false) {
-      const locked = fixedZones.has(z);
-      const parts = [caption(z)];
-      for (const a of z.own) if (!a.queue) parts.push(disk(a, a === fixed));
-      for (const child of z.kids) parts.push(visit(child, inside || z === fixed));
-      if (parts.length === 1) return box(z.x, z.y, z.label + 90, 133, 38, z, locked);
-      if (!inside && z !== fixed) {
+    const title = fixed?.captionOf;
+    for (let z = title || (fixed?.own ? fixed : fixed?.z); z; z = z.parent) fixedZones.add(z);
+    function visit(z, carried = false) {
+      const moving = z === fixed || (carried && !isPinned(z));
+      const parts = [caption(z, moving || isPinned(z) || z === title)];
+      for (const a of z.own) parts.push(disk(a, moving || a === fixed));
+      let anchored = isPinned(z);
+      for (const child of z.kids) {
+        const part = visit(child, moving);
+        parts.push(part);
+        anchored ||= part.anchored;
+      }
+      const locked = moving || anchored || fixedZones.has(z);
+      if (parts.length === 1) return { ...box(z.x, z.y, z.label + 90, 133, 38, z, locked), anchored };
+      if (!moving || anchored) {
         // Keep a displaced title near its members after a long drag.
         const label = parts[0];
         let gap = Infinity,
@@ -1530,7 +2151,7 @@ export function mountScene(root, initial, saved, actions) {
             dy = v;
           }
         }
-        if (gap > 28 && Number.isFinite(gap)) {
+        if (!z.anchor && !label.locked && gap > 28 && Number.isFinite(gap)) {
           const f = (gap - 28) / gap;
           z.x += dx * f;
           z.y += dy * f;
@@ -1538,7 +2159,10 @@ export function mountScene(root, initial, saved, actions) {
         }
         resolve(parts, 6, iters);
       }
-      return combined(z, parts, locked);
+      const shape = combined(z, parts, locked);
+      shape.anchored = anchored;
+      if (anchored) shape.flex = parts;
+      return shape;
     }
     resolve(
       zones.filter((z) => !z.parent).map((z) => visit(z)),
@@ -1560,6 +2184,29 @@ export function mountScene(root, initial, saved, actions) {
     }
     redraw();
   }
+  // Neighbours can compress the members during a drag, but a pinned
+  // subtree has a rest position. Only an explicit edit can change it.
+  function restorePinned(g) {
+    const restore = (z) => {
+      if (!g.family.has(z)) {
+        const home = g.base.shapes.get(z.key);
+        z.x = home.x;
+        z.y = home.y;
+      }
+      for (const a of z.own)
+        if (!g.carried.has(a)) {
+          const home = g.base.balls[a.n - 1];
+          a.hx = home.x;
+          a.hy = home.y;
+        }
+      z.kids.forEach(restore);
+    };
+    for (const z of zones) if (isPinned(z) && !insidePin(z.parent)) restore(z);
+  }
+  function insidePin(z) {
+    for (; z; z = z.parent) if (isPinned(z)) return true;
+    return false;
+  }
   function springHome(g, strength) {
     for (const z of zones) {
       if (g.family.has(z)) continue;
@@ -1568,7 +2215,7 @@ export function mountScene(root, initial, saved, actions) {
       z.y += (target.y - z.y) * strength;
     }
     for (const a of accounts) {
-      if (g.family.has(a.z)) continue;
+      if (g.carried.has(a)) continue;
       const b = g.base.balls[a.n - 1];
       a.hx += (b.x - a.hx) * strength;
       a.hy += (b.y - a.hy) * strength;
@@ -1582,18 +2229,21 @@ export function mountScene(root, initial, saved, actions) {
         toast('该设备的集群只读');
         return;
       }
+      g.history = state();
       g.moving = true;
-      g.auto = nearOverview();
+      g.fixed = g.handle ? { captionOf: z } : z;
+      g.auto = !g.handle && nearOverview();
       g.base = capture();
       g.family = new Set();
       const add = (v) => {
         g.family.add(v);
-        v.kids.forEach(add);
+        if (!g.handle) for (const child of v.kids) if (!isPinned(child)) add(child);
       };
       add(z);
+      g.carried = new Set(g.handle ? [] : z.list.filter((a) => g.family.has(a.z)));
       z.el.classList.add('lifting');
       body.classList.add('dragging');
-      z.list.forEach((a) => a.el.classList.add('carried'));
+      g.carried.forEach((a) => a.el.classList.add('carried'));
       g.lastX = g.lastY = 0;
     }
     const dx = g.p.x - g.from.x,
@@ -1611,7 +2261,7 @@ export function mountScene(root, initial, saved, actions) {
         v.x = p.x + x;
         v.y = p.y + y;
       }
-      for (const a of z.list) {
+      for (const a of g.carried) {
         const b = g.base.balls[a.n - 1],
           lag = stop
             ? 0
@@ -1620,7 +2270,7 @@ export function mountScene(root, initial, saved, actions) {
         a.hx = b.x + x - (dx - g.lastX) * lag;
         a.hy = b.y + y - (dy - g.lastY) * lag;
       }
-      solve(z, step === steps ? 9 : 3);
+      solve(g.fixed, step === steps ? 9 : 3);
     }
     g.lastX = dx;
     g.lastY = dy;
@@ -1630,14 +2280,18 @@ export function mountScene(root, initial, saved, actions) {
     if (!g.moving) return;
     const z = g.z;
     z.el.classList.remove('lifting');
-    z.list.forEach((a) => a.el.classList.remove('carried'));
+    g.carried.forEach((a) => a.el.classList.remove('carried'));
     if (cancel) {
       const before = capture();
       homeScene(g.base);
+
+      undoState();
       transition(before, 250);
       return;
     }
+    snapshot('移动 ' + g.z.name, g.history);
     shiftGroup(g, 1, true);
+    if (g.handle && !isPinned(z)) z.anchor = 'manual';
     recovery = { g, start: performance.now() };
     persist();
     miniMap();
@@ -1646,23 +2300,28 @@ export function mountScene(root, initial, saved, actions) {
     const { g, start } = recovery,
       p = clamp((t - start) / 430);
     springHome(g, (1 - p) ** 2 * (1 - Math.exp(-0.27 * dt)));
-    solve(g.z, p === 1 ? 24 : 7);
+    // Ease out of any remaining contact with a fixed anchor.
+    const release = p === 1 && zones.some(isPinned) ? capture() : null;
+    if (release) restorePinned(g);
+    solve(release ? null : g.fixed, p === 1 ? 24 : 7);
     redraw();
     if (p === 1) {
       recovery = null;
       containScene(g.auto);
       persist();
+      if (release) transition(release, 175);
     }
   }
   function beginBall(g) {
     const a = g.a;
-    if (!allowed(a) || a.job) {
+    if (!allowed(a) || isRunning(a)) {
       g.type = 'blocked';
-      toast(a.job ? '操作执行中' : '当前权限仅可移动本机账号');
+      toast(isRunning(a) ? '操作执行中' : '当前权限仅可移动本机账号');
       return;
     }
     g.type = 'drag';
     g.auto = nearOverview();
+    g.layout = state();
     g.base = capture();
     g.hit = zones.map((z) => ({ z, path: z.path, x: z.x, y: z.y }));
     g.gripX = g.from.x - a.hx;
@@ -1710,7 +2369,7 @@ export function mountScene(root, initial, saved, actions) {
     a.y += (py - a.y) * f;
     // Rubber clearance while hovering. The original paths stay available for reliable drops.
     for (const b of accounts)
-      if (b !== a && !b.queue) {
+      if (b !== a) {
         const home = g.base.balls[b.n - 1];
         const dx = home.x - a.x,
           dy = home.y - a.y,
@@ -1752,7 +2411,7 @@ export function mountScene(root, initial, saved, actions) {
       dest.own.push(a);
       a.z = dest;
     }
-    const center = dest.own.filter((b) => b !== a && !b.queue);
+    const center = dest.own.filter((b) => b !== a);
     const avg = (key) => center.reduce((s, b) => s + b[key], 0) / center.length;
     a.hx = end?.x ?? (center.length ? avg('hx') : dest.x + Math.min(dest.w, 300) * 0.5);
     a.hy = end?.y ?? (center.length ? avg('hy') + 32 : dest.y + 125);
@@ -1783,6 +2442,19 @@ export function mountScene(root, initial, saved, actions) {
       homeScene(g.base);
       transition(before, 295);
     };
+    if (pending) {
+      const latest = pending.rows.find((row) => row.uid === a.uid);
+      if (
+        !latest?.manage ||
+        stale(a) ||
+        pending.version !== source.version ||
+        pending.hosts[z?.owner]?.writable !== hosts[z?.owner]?.writable
+      ) {
+        restore();
+        toast('账号或团队信息变化，请重新操作');
+        return;
+      }
+    }
     if (cancel || r.error) {
       restore();
       if (!cancel) toast(r.error);
@@ -1792,20 +2464,16 @@ export function mountScene(root, initial, saved, actions) {
       if (a.queue !== z.id) {
         const before = capture();
         homeScene(g.base);
-        snapshot();
-        if (chosen === a) select(null);
-        a.queue = z.id;
-        arrangeTransferred(before, false, null);
-        persist();
-        toast(a.id + ' · 已加入' + z.name);
+        enqueue([a], z.type);
+        transition(before, 250);
       }
       return;
     }
     const apply = () => {
       const before = capture();
       homeScene(g.base);
+      snapshot('移动 ' + a.id, g.layout);
       if (!r.local) {
-        snapshot();
         Object.assign(a, r.patch);
         a.category = classify(a);
       }
@@ -1825,14 +2493,8 @@ export function mountScene(root, initial, saved, actions) {
       if (!r.local) toast(a.id + ' · ' + r.text);
     };
     if (r.patch?.owner !== undefined && r.patch.owner !== a.owner) {
-      const target = hosts[r.patch.owner];
       restore();
-      confirmBox(
-        '确认移交 ' + a.id + '？',
-        r.text + '。同步完成后该账号将按新归属重新分组，保留团队编号。',
-        () => dispatch('transfer', [a], target.key),
-        '确认移交',
-      );
+      transfer(a, r.patch.owner);
     } else if (r.patch?.frozen !== undefined && r.patch.frozen !== a.frozen) {
       restore();
       if (r.patch.frozen) dispatch('freeze', [a]);
@@ -1858,12 +2520,16 @@ export function mountScene(root, initial, saved, actions) {
   function dismissMenu() {
     menu.hidden = true;
     placement = null;
+    if (pending) wake();
   }
   listen(
     window,
     'pointerdown',
     (e) => {
-      if (!menu.hidden && !e.composedPath().includes(menu)) dismissMenu();
+      const path = e.composedPath();
+      if (!menu.hidden && !path.includes(menu)) dismissMenu();
+      if (chosen && (!path.includes(board) || e.button === 2 || path.some((node) => node.dataset?.do)))
+        setDepth(0);
     },
     { capture: true },
   );
@@ -1873,8 +2539,14 @@ export function mountScene(root, initial, saved, actions) {
     e.preventDefault();
     dismissMenu();
     if (gesture || modal.open || actions.blocked()) return;
+    flushDetail();
     bounds = body.getBoundingClientRect();
     const point = target(e);
+    const orb = accounts[Number(e.target.closest('.orb')?.dataset.n) - 1];
+    if (orb && scaleMode !== 'far') {
+      accountMenu(orb);
+      return;
+    }
     const label = e.target.closest('.glabel');
     const z = label
       ? zones.find((v) => v.key === label.dataset.z)
@@ -1882,8 +2554,10 @@ export function mountScene(root, initial, saved, actions) {
     if (!z) return;
     clearTimeout(hover);
     hide();
-    placement = { point, parent: z.dev ? '' : z.id, owner: z.owner };
-    const writable = allowed(z);
+    // The title is occupied. Use the usual space below the parent when
+    // opened from its title, and honor explicit positions on the canvas.
+    placement = { point: label ? null : point, parent: z.dev ? '' : z.id, owner: z.owner };
+    const writable = editable(z);
     const tooDeep = !z.dev && lineage(group(z.id)).length >= 4;
     menu.innerHTML =
       '<small>' +
@@ -1901,7 +2575,21 @@ export function mountScene(root, initial, saved, actions) {
       z.key +
       '">' +
       I('Scan') +
-      '聚焦集群</button>';
+      '聚焦集群</button>' +
+      rowButton('pickZone', z.key, '选择本组及下级 · ' + z.list.filter(currentFilter).length, '', '') +
+      (z.kids.length
+        ? rowButton('pickOwn', z.key, '仅选直属账号 · ' + z.own.filter(currentFilter).length, '', '')
+        : '') +
+      (z.list.some((a) => !currentFilter(a))
+        ? rowButton('pickHidden', z.key, '包括隐藏项 · ' + z.list.length, '', '')
+        : '') +
+      rowButton('zoneScan', z.key, '加入指纹测试队列', '', '') +
+      rowButton('zoneAuth', z.key, '加入账号授权队列', '', '') +
+      (allowed(z)
+        ? rowButton('zoneLayout', z.key, '整理本组布局', '', '') +
+          rowButton('pin', z.key, isPinned(z) ? '取消固定集群' : '固定集群', '', '')
+        : '') +
+      (writable && !z.dev ? rowButton('remove', z.id, '删除集群', '', '') : '');
     menu.hidden = false;
     menu.style.left = clamp(e.clientX - bounds.left, 8, bounds.width - menu.offsetWidth - 8) + 'px';
     menu.style.top = clamp(e.clientY - bounds.top, 8, bounds.height - menu.offsetHeight - 8) + 'px';
@@ -1909,6 +2597,7 @@ export function mountScene(root, initial, saved, actions) {
   });
   board.onpointerdown = (e) => {
     if (gesture || e.button === 2 || e.target.closest('[data-do]')) return;
+    flushDetail();
     wake();
     bounds = body.getBoundingClientRect();
     clearTimeout(hover);
@@ -1931,11 +2620,25 @@ export function mountScene(root, initial, saved, actions) {
       tx,
       ty,
       when: performance.now(),
+      depth: chosen && depthLayer.style.opacity === '1',
       type: 'pan',
     });
     board.setPointerCapture(e.pointerId);
     if (!space && !hand && e.button === 0) {
+      if (e.shiftKey && !a && !label) {
+        g.type = 'lasso';
+        g.append = e.ctrlKey || e.metaKey;
+        return;
+      }
       if (a) {
+        if (scaleMode === 'far') {
+          g.type = 'overview';
+          return;
+        }
+        if (e.ctrlKey || e.metaKey) {
+          g.type = 'toggle';
+          return;
+        }
         g.loop = !!e.target.closest('.pull');
         if (g.loop) {
           g.type = 'pull';
@@ -1943,15 +2646,21 @@ export function mountScene(root, initial, saved, actions) {
           g.timer = setTimeout(() => {
             if (gesture === g && g.type === 'pull') beginBall(g);
           }, 155);
-        } else g.type = chosen === a ? 'hold' : 'tap';
+        } else g.type = chosen === a && deep ? 'hold' : 'tap';
         return;
       }
       const z = label ? zones.find((z) => z.key === label.dataset.z) : at(p.x, p.y);
       if (z) {
         g.z = z;
         g.title = !!label;
-        g.type = 'group';
-        return;
+        if (allowed(z) && label) {
+          g.grip = !!e.target.closest('.grip');
+          g.handle = g.grip;
+          if (!isPinned(z) || g.grip) {
+            g.type = 'group';
+            return;
+          }
+        }
       }
     }
     board.classList.add('grabbing');
@@ -1979,13 +2688,40 @@ export function mountScene(root, initial, saved, actions) {
     g.p = target(e);
     const dx = g.mx - g.x,
       dy = g.my - g.y;
-    g.moved ||= Math.hypot(dx, dy) > (g.type === 'pull' ? 2 : 5);
-    if (g.type === 'pan') {
+    const distance = Math.hypot(dx, dy);
+    g.moved ||= distance > (g.type === 'pull' ? 2 : 5);
+    if (g.depth && g.moved) {
+      const t = clamp(distance / 85);
+      setDepth(1 - t * t * (3 - 2 * t));
+    }
+    if (g.type === 'lasso' && g.moved) {
+      const l = $('lasso');
+      l.hidden = false;
+      Object.assign(l.style, {
+        left: Math.min(g.x, g.mx) + 'px',
+        top: Math.min(g.y, g.my) - board.offsetTop + 'px',
+        width: Math.abs(dx) + 'px',
+        height: Math.abs(dy) + 'px',
+      });
+    }
+    if (g.type === 'pan' && g.moved) {
+      if (returnView) {
+        previousView = returnView;
+        returnView = null;
+        userPanned = true;
+        root.querySelector('[data-do=backView]').hidden = false;
+      }
+      clearTimeout(g.timer);
+      board.classList.add('grabbing');
       tx = g.tx + dx;
       ty = g.ty + dy;
       camera();
     }
-    if (g.moved && ['pull', 'tap', 'hold'].includes(g.type)) {
+    if (g.moved && ['tap', 'hold'].includes(g.type)) {
+      g.type = 'pan';
+      turn(g.a, g.a.angle);
+    }
+    if (g.moved && g.type === 'pull') {
       clearTimeout(g.timer);
       if (g.type === 'hold') turn(g.a, g.a.angle);
       beginBall(g);
@@ -1997,15 +2733,35 @@ export function mountScene(root, initial, saved, actions) {
     litZone?.el.classList.remove('warm');
     litZone = null;
   };
+  let lastTap = null;
   function release(e, cancel = false) {
     const g = gesture;
     if (!g || (e && e.pointerId !== g.id)) return;
     wake();
     clearTimeout(g.timer);
+    if (g.depth) setDepth(0);
     gesture = null;
     hide();
+    if (g.type === 'lasso') {
+      $('lasso').hidden = true;
+      if (!cancel && g.moved)
+        pick(
+          accounts.filter(
+            (a) =>
+              currentFilter(a) &&
+              (a.x - g.from.x) * (a.x - g.p.x) <= 0 &&
+              (a.y - g.from.y) * (a.y - g.p.y) <= 0,
+          ),
+          g.append,
+        );
+      return;
+    }
     if (g.type === 'group' && g.moved && !g.moving && !cancel) shiftGroup(g);
-    if (g.type === 'group') finishGroup(g, cancel);
+    if (g.type === 'group') {
+      g.z.el.classList.remove('lifting');
+      if (e && g.moved && !cancel) g.p = target(e);
+      finishGroup(g, cancel);
+    }
     litZone?.el.classList.remove('warm');
     litZone = null;
     board.classList.remove('grabbing');
@@ -2032,10 +2788,27 @@ export function mountScene(root, initial, saved, actions) {
       return;
     }
     if (cancel) return;
+    if (g.type === 'pan' && g.moved) persist(false);
     if (!g.moved) {
-      if (g.type === 'tap' || (g.type === 'hold' && performance.now() - g.when < 330)) select(a);
-      if ((g.type === 'pan' || (g.type === 'group' && !g.title)) && chosen) select(null);
-      if (g.type === 'group' && g.title) {
+      if (g.type === 'overview') focus(zones.find((z) => z.dev && z.owner === a.owner));
+      if (g.type === 'toggle') toggle(a);
+      if (g.type === 'tap') {
+        const now = performance.now();
+        if (lastTap?.a === a && now - lastTap.at < 420) {
+          select(a, true);
+          lastTap = null;
+        } else {
+          select(a);
+          lastTap = { a, at: now };
+        }
+      }
+      if (g.type === 'hold' && performance.now() - g.when < 330) select(null);
+      if ((g.type === 'pan' || g.type === 'group') && !g.title) {
+        if (chosen) select(null);
+        selected.clear();
+        renderSelection();
+      }
+      if (g.title && !g.grip) {
         select(null);
         focus(g.z);
       }
@@ -2060,16 +2833,15 @@ export function mountScene(root, initial, saved, actions) {
       loop = e.target.closest('.pull');
     clearTimeout(hover);
     hover = setTimeout(() => {
-      if (gesture || a.job || modal.open || !el.matches(':hover')) return;
+      if (gesture || modal.open || !el.matches(':hover')) return;
       const t = loop
         ? '拖动拉环移动账号'
-        : chosen === a
-          ? allowed(a)
-            ? a.scanBlock || '长按 1.2 秒测试，会消耗账号额度'
-            : '其他设备 · 只读'
-          : a.id + ' · ' + a.plan + ' · ' + a.fpName + ' · ' + devices[a.owner];
+        : summary(a, devices[a.owner]) +
+          (deep && chosen === a ? '\n' + (taskBlock(a, 'scan') || '长按 1.2 秒测试 · 消耗额度') : '');
       hint(t, tx + a.x * k, board.offsetTop + ty + (a.y + 107 * a.s) * k);
-    }, 480);
+      bubble.style.top =
+        Math.max(6, Math.min(parseFloat(bubble.style.top), innerHeight - bubble.offsetHeight - 8)) + 'px';
+    }, 250);
   };
   board.onpointerout = () => {
     clearTimeout(hover);
@@ -2080,7 +2852,7 @@ export function mountScene(root, initial, saved, actions) {
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   let lastWave = 0;
   function ripple(t) {
-    if (t - lastWave < 50 || reducedMotion.matches || document.hidden) return;
+    if (scaleMode === 'far' || t - lastWave < 50 || reducedMotion.matches || document.hidden) return;
     lastWave = t;
     for (const z of zones) {
       const points = z.points,
@@ -2112,14 +2884,15 @@ export function mountScene(root, initial, saved, actions) {
       z.el.querySelectorAll('path.edge').forEach((el) => el.setAttribute('d', path));
     }
   }
-  // When the scene is still only the decorative outline needs a 50 ms timer.
+  // Idle overview needs no animation loop. At closer zoom only the
+  // decorative outline moves, at its existing 50 ms cadence.
   let waveTimer;
   function wake() {
     clearTimeout(waveTimer);
     if (!raf && !ended && !document.hidden) raf = requestAnimationFrame(tick);
   }
   function rest() {
-    if (ended || document.hidden || modal.open || reducedMotion.matches) return;
+    if (ended || document.hidden || modal.open || scaleMode === 'far' || reducedMotion.matches) return;
     waveTimer = setTimeout(() => {
       waveTimer = undefined;
       if (!ended && !document.hidden && !modal.open) {
@@ -2134,7 +2907,7 @@ export function mountScene(root, initial, saved, actions) {
   function tick(t) {
     raf = 0;
     if (ended) return;
-    if (pending && !gesture && !modal.open && !motion && !recovery) {
+    if (pending && !gesture && !modal.open && menu.hidden && !motion && !recovery) {
       const next = pending;
       pending = null;
       refresh(next);
@@ -2158,14 +2931,14 @@ export function mountScene(root, initial, saved, actions) {
       camera();
     }
     if (motion) interpolate(t);
-    if (recovery) settle(t, dt);
+    if (recovery) settle(reducedMotion.matches ? recovery.start + 500 : t, dt);
     if (g?.type === 'group' && g.moved) shiftGroup(g, dt);
     if (drag) moveBall(g, dt);
     if (!g && !motion && !recovery && !view && !modal.open) ripple(t);
-    if (chosen) {
+    if (chosen && depthLayer.style.opacity !== '0') {
       const pos = Math.round(tx + chosen.x * k) + 'px ' + Math.round(ty + chosen.y * k) + 'px';
-      if ($('depth').style.getPropertyValue('--focus') !== pos) {
-        $('depth').style.setProperty('--focus', pos);
+      if (depthLayer.style.getPropertyValue('--focus') !== pos) {
+        depthLayer.style.setProperty('--focus', pos);
       }
     }
     let animating = false;
@@ -2181,19 +2954,19 @@ export function mountScene(root, initial, saved, actions) {
         }
         dirty = true;
       }
-      if (g?.type === 'hold' && g.a === a && !g.moved && !a.job && allowed(a)) {
-        pulse = clamp((t - g.when - 120) / 1200);
+      if (g?.type === 'hold' && g.a === a && !g.moved && !taskBlock(a, 'scan') && !actions.blocked()) {
+        pulse = clamp((t - g.when) / 1200);
         if (pulse === 1) {
           g.type = 'done';
           turn(a, a.angle);
           run([a], 'scan');
         }
       }
-      if (!a.queue && (dirty || ((a.job || pulse) && t - (a.paint || 0) > 42))) {
+      if (dirty || ((a.job || pulse) && t - (a.paint || 0) > 42)) {
         turn(a, a.angle, a.job ? 1 : pulse, a.job ? t / 1000 : 0);
         a.paint = t;
       }
-      if (a.flip || (a.job && !a.queue)) animating = true;
+      if (a.flip || a.job) animating = true;
       const s = (a.renderSize || a.s) * (a === chosen ? 1.025 : 1);
       if (a.paintedX !== a.x || a.paintedY !== a.y || a.paintedScale !== s) {
         a.el.style.transform = 'translate(' + (a.x - 70) + 'px,' + (a.y - 70) + 'px) scale(' + s + ')';
@@ -2228,19 +3001,28 @@ export function mountScene(root, initial, saved, actions) {
       miniMap();
       lastMap = t;
     }
-    if (animating || gesture || motion || recovery || view || (pending && !modal.open)) wake();
+    if (animating || gesture || motion || recovery || view || (pending && !modal.open && menu.hidden)) wake();
     else if (!raf) rest();
   }
-  body.classList.toggle('fold', innerWidth < 960);
-  rebuild(true, null, saved);
-  fit(true);
+  body.classList.toggle('fold', saved?.folded ?? innerWidth < 960);
+  restoreEntries(saved?.entries);
+  layouts.device = { ...layouts.device, positions: saved?.positions || {} };
+  rebuild(true, null, layouts[lens]);
+  restoreView(layouts[lens]?.camera);
+  cameraReady = true;
+  wake();
   const resize = new ResizeObserver(() => {
     bounds = body.getBoundingClientRect();
     if (innerWidth === bounds.width && innerHeight === bounds.height) return;
+    const dx = bounds.width - innerWidth,
+      dy = bounds.height - innerHeight;
     innerWidth = bounds.width;
     innerHeight = bounds.height;
-    if (chosen) centerAccount(chosen);
-    else fit(true);
+    view = null;
+    fitScale = frame().k;
+    if (deep && !userPanned) centerAccount(chosen, k);
+    else fly({ tx: tx + dx / 2, ty: ty + dy / 2, k }, true);
+    tray();
   });
   resize.observe(body);
   listen(window, 'scroll', () => (bounds = body.getBoundingClientRect()), { capture: true });
@@ -2283,12 +3065,12 @@ export function mountScene(root, initial, saved, actions) {
     popup(label, 'CircleCheck', '<p>' + esc(desc) + '</p>', yes, caption);
   }
   function configure(id, initial = 'folder', preset = 0, placement = null) {
-    if (accounts.some((a) => a.job)) return toast('请等待当前操作完成');
+    if (accounts.some(isRunning)) return toast('请等待当前操作完成');
     const old = group(id),
       type = old?.type || initial;
     if (old && !allowed(old)) return toast('当前设备无权管理这个集群');
     const opts = Object.entries(types)
-      .filter(([t]) => !op(t))
+      .filter(([t]) => !op(t) && (normal() || t === 'folder'))
       .map(
         ([t, [label]]) =>
           '<option value="' +
@@ -2344,7 +3126,7 @@ export function mountScene(root, initial, saved, actions) {
       opts +
       '</select></label><div class="twice"><label id="deviceField">管理设备<select id="who" name="owner">' +
       hosts +
-      '</select></label><label id="parentField">上级集群<select name="parent" id="parent"></select></label></div><p class="info" id="note"></p>';
+      '</select></label><label id="parentField">上级集群<select name="parent" id="parent"></select></label></div><p class="info" id="note"></p><details id="ruleDetails"><summary id="coverage"></summary><div id="ruleResults" class="results compact"></div></details>';
 
     popup(
       old ? '配置集群' : '新建集群',
@@ -2360,17 +3142,9 @@ export function mountScene(root, initial, saved, actions) {
           $('note').textContent = '请输入集群名称';
           return false;
         }
-        const test = [...lineage(group(parent)).map((g) => g.type), type];
-        if (
-          (test.includes('live') && (test.includes('empty') || test.includes('ice'))) ||
-          (test.includes('luna') && test.includes('astra')) ||
-          (test.includes('team') && test.includes('free'))
-        ) {
-          $('note').textContent = '这组上下级条件无法同时满足，请更换上级集群。';
-          return false;
-        }
+        if (!previewRule()) return false;
         finishMotion();
-        snapshot();
+        snapshot((old ? '更新' : '创建') + name);
         const keep = state(),
           before = capture();
         const key = old?.id || 'g' + crypto.randomUUID();
@@ -2379,7 +3153,7 @@ export function mountScene(root, initial, saved, actions) {
           const rect = sceneRect(container);
           const point =
             placement && placement.owner === owner && placement.parent === parent ? placement.point : null;
-          const label = Math.min(245, 100 + name.length * 17);
+          const label = Math.min(285, 142 + name.length * 17);
           keep.positions[key] = point
             ? [point.x - label / 2 - 30, point.y - 58]
             : [rect.x + rect.w / 2 - label / 2 - 30, rect.y + rect.h + 12];
@@ -2410,16 +3184,53 @@ export function mountScene(root, initial, saved, actions) {
         : '',
     );
     const input = modal.querySelector('input');
+    function previewRule() {
+      const item = {
+        id: old?.id || 'preview',
+        parent: $('parent').value,
+        type: $('rule').value,
+        owner: +$('who').value,
+      };
+      const list = old ? groups.map((g) => (g === old ? item : g)) : [...groups, item];
+      const valid = list.every((g) => {
+        const path = family(g, list);
+        return !path.includes(item) || validPath(path);
+      });
+      const rows = accounts
+        .filter((a) => a.owner === item.owner)
+        .map((a) => ({ a, lines: ranked(a, list) }))
+        .filter((row) => row.lines.some((l) => l.g === item));
+      $('coverage').textContent = valid
+        ? '匹配 ' +
+          rows.length +
+          ' 个 · 直接落入 ' +
+          rows.filter((r) => r.lines[0].g === item).length +
+          ' 个 · 查看去向'
+        : '条件冲突或超过四层，请检查上级和下级规则';
+      $('ruleResults').innerHTML = rows
+        .map(
+          ({ a, lines }) =>
+            '<p>' + esc(a.id + ' → ' + (lines[0].g === item ? '当前分组' : lines[0].g.name)) + '</p>',
+        )
+        .join('');
+      modal.querySelector('.primary').disabled = !valid;
+      return valid;
+    }
     function refresh() {
       const t = $('rule').value;
       $('note').textContent = types[t][3] + (op(t) ? '' : ' 满足多个条件时，优先放入更深的子集群。');
+      previewRule();
       $('parentField').hidden = op(t);
       $('deviceField').hidden = op(t);
       if (!old && ['新分组', ...Object.values(types).map((v) => v[0])].includes(input.value))
         input.value = types[t][0];
     }
     $('rule').onchange = refresh;
-    $('who').onchange = parents;
+    $('who').onchange = () => {
+      parents();
+      refresh();
+    };
+    $('parent').onchange = refresh;
     parents();
     refresh();
     input.focus();
@@ -2429,10 +3240,14 @@ export function mountScene(root, initial, saved, actions) {
     if (!allowed(g)) return;
     confirmBox(
       '删除「' + g.name + '」？',
-      '保留所有账号和下级集群，重排后可撤销。',
+      '保留所有账号，直属 ' +
+        accounts.filter((a) => classify(a) === g.id).length +
+        ' 个将重新匹配，' +
+        children(g.id).length +
+        ' 个子集群上移一级。可撤销。',
       () => {
         finishMotion();
-        snapshot();
+        snapshot('删除 ' + g.name);
         const keep = state(),
           before = capture();
         for (const child of children(g.id)) child.parent = g.parent;
@@ -2449,44 +3264,374 @@ export function mountScene(root, initial, saved, actions) {
     );
   }
 
-  function search() {
-    popup(
-      '查找账号',
-      'Search',
-      '<input autofocus id="query" placeholder="编号、标签、设备或指纹"><div id="matches"></div>',
+  function syncLabel() {
+    const on = shareWith === hosts[0].key,
+      status = source.layoutState;
+    $('localName').nextElementSibling.textContent = !hosts[0].sharing
+      ? '布局保存在本机'
+      : source.syncError
+        ? '同步失败 · 等待重试'
+        : source.syncing
+          ? '正在同步'
+          : !on
+            ? status === 'clearing' || syncDirty
+              ? '等待移除共享副本'
+              : '布局保存在本机'
+            : status === 'invalid'
+              ? '布局过大或无效'
+              : syncDirty || status !== 'synced'
+                ? '布局等待同步'
+                : '布局已同步';
+  }
+  function renderSummaries() {
+    const panel = $('summaries');
+    if (scaleMode !== 'far') {
+      if (panel.childElementCount) panel.replaceChildren();
+      return;
+    }
+    const roots = zones.filter((z) => z.dev);
+    if (panel.childElementCount !== roots.length)
+      panel.innerHTML = roots
+        .map((z) => '<button data-do="locate" data-id="' + z.key + '"></button>')
+        .join('');
+    roots.forEach((z, i) => {
+      const btn = panel.children[i];
+      const x = tx + (z.x + z.w / 2) * k,
+        y = ty + z.y * k;
+      btn.style.transform =
+        'translate(' + Math.round(x) + 'px,' + Math.round(y - 4) + 'px) translate(-50%,-100%)';
+      const label =
+        z.name +
+        ' · ' +
+        z.list.length +
+        '\n可用 ' +
+        z.list.filter((a) => a.live).length +
+        '　冻结 ' +
+        z.list.filter((a) => a.frozen).length +
+        '　耗尽 ' +
+        z.list.filter(spent).length;
+      if (btn.textContent !== label) btn.textContent = label;
+    });
+  }
+  function renderSelection() {
+    const list = selectedRows(),
+      bulk = $('bulk');
+    const filtered = Object.values(filter).some(Boolean);
+    bulk.hidden = !list.length;
+    body.classList.toggle('multi', !!list.length);
+    if (list.length)
+      bulk.innerHTML =
+        '<b>已选 ' +
+        list.length +
+        ' 个</b>' +
+        rowButton('enqueue', 'scan', '指纹测试') +
+        rowButton('enqueue', 'auth', '账号授权') +
+        rowButton('assign', '', '加入分组', normal() || lens === 'purpose' ? '' : '请切回设备视图') +
+        rowButton('deselect', '', '清空');
+    let count = 0;
+    for (const a of accounts) {
+      const match = currentFilter(a);
+      if (match) count++;
+      a.el?.classList.toggle('marked', selected.has(a.uid));
+      a.el?.classList.toggle('dimmed', !match);
+      a.el?.classList.toggle('masked', !match && !!filter.only);
+      a.el
+        ?.querySelector('.orb-core')
+        .setAttribute('aria-pressed', String(selected.has(a.uid) || chosen === a));
+    }
+    $('filterBar').hidden = !filtered;
+    if (filtered)
+      $('filterBar').innerHTML =
+        '<b>匹配 ' +
+        count +
+        ' / ' +
+        accounts.length +
+        '</b>' +
+        rowButton('pickMatches', '', '选择匹配') +
+        rowButton('filter', '', '修改') +
+        rowButton('clearFilter', '', '清除');
+    $('shortcuts').innerHTML = presets
+      .map(
+        (f, i) =>
+          '<div class="row">' +
+          rowButton('preset', i, '☆ ' + f.name, '', 'saved-filter') +
+          '<button class="ico" data-do="removePreset" data-id="' +
+          i +
+          '" title="删除常用筛选">×</button></div>',
+      )
+      .join('');
+    renderSummaries();
+  }
+  function pick(list, append = false) {
+    select(null);
+    if (!append) selected.clear();
+    for (const a of list) selected.add(a.uid);
+    renderSelection();
+  }
+  function toggle(a) {
+    select(null);
+    if (selected.has(a.uid)) selected.delete(a.uid);
+    else selected.add(a.uid);
+    renderSelection();
+  }
+  function assign(list) {
+    const folders = baseGroups().filter(
+      (g) => g.type === 'folder' && allowed(g) && list.some((a) => a.owner === g.owner),
     );
-    function results() {
-      const q = $('query').value.trim().toLowerCase();
-      $('matches').innerHTML =
-        accounts
-          .filter((a) =>
-            [a.id, a.tag, a.fp, a.plan, devices[a.owner], a.email].join(' ').toLowerCase().includes(q),
-          )
+    if (!folders.length) return toast('请在所属设备先创建手动分组');
+    const choices = folders
+      .map(
+        (g) =>
+          '<option value="' +
+          g.id +
+          '">' +
+          esc(
+            devices[g.owner] +
+              ' / ' +
+              lineage(g)
+                .map((h) => h.name)
+                .join(' / '),
+          ) +
+          '</option>',
+      )
+      .join('');
+    popup(
+      '加入手动分组',
+      'Layers3',
+      '<label>目标分组<select name="destination" id="destination">' +
+        choices +
+        '</select></label><div id="coverage" class="info"></div>',
+      (data) => {
+        if (list.some(stale)) {
+          toast('数据已变化，请重新选择');
+          return;
+        }
+        const target = group(data.get('destination'));
+        const ok = list.filter((a) => canAssign(a, target));
+        if (!ok.length) return false;
+        snapshot('加入 ' + target.name);
+        const keep = state();
+        for (const a of ok) a.folder = target.id;
+        selected.clear();
+        select(null);
+        rebuild(false, null, keep);
+        persist();
+        toast('已加入 ' + ok.length + ' 个账号');
+      },
+      '确认加入',
+    );
+    function canAssign(a, g) {
+      return (
+        a.owner === g.owner &&
+        a.manage &&
+        !isRunning(a) &&
+        lineage(g).every((p) => match({ ...a, folder: g.id }, p))
+      );
+    }
+    function preview() {
+      const g = group($('destination').value);
+      const blocked = list.filter((a) => !canAssign(a, g));
+      $('coverage').textContent =
+        '可加入 ' +
+        (list.length - blocked.length) +
+        ' 个。' +
+        blocked
           .map(
             (a) =>
-              '<button class="opt" data-do="result" data-id="' +
-              a.n +
-              '"><strong>' +
-              esc(a.id) +
-              '</strong><span>' +
-              esc(a.tag) +
-              '</span><span><small>' +
-              esc(devices[a.owner]) +
-              ' · ' +
-              esc(a.fpName) +
-              '</small></span>' +
-              I('ArrowUpRight') +
-              '</button>',
+              a.id +
+              ' ' +
+              (a.owner !== g.owner
+                ? '其他设备'
+                : !a.manage
+                  ? '只读'
+                  : isRunning(a)
+                    ? '执行中'
+                    : '不符合上级规则'),
           )
-          .join('') || '<p>没有匹配的账号</p>';
+          .join('，');
+      modal.querySelector('.primary').disabled = blocked.length === list.length;
     }
-    $('query').oninput = results;
-    $('query').onkeydown = (e) => {
-      if (e.key === 'Enter') $('matches').querySelector('button')?.click();
-    };
-    results();
+    $('destination').onchange = preview;
+    preview();
   }
-
+  function accountMenu(a) {
+    const why = !a.manage ? '无管理权限' : isRunning(a) ? '正在执行' : '';
+    const lines = ranked(a);
+    const owner = hosts[a.owner];
+    const controls = [
+      ['result', '聚焦账号', ''],
+      ['inspect', '账号详情', ''],
+      ['refresh', '刷新额度', why || (a.frozen && '冻结中')],
+      ['scanNow', '测试指纹', taskBlock(a, 'scan')],
+      ['queueOne', '加入测试', taskBlock(a, 'scan') || (a.queue && '已入队')],
+      ['authOne', '加入授权', taskBlock(a, 'auth') || (a.queue && '已入队')],
+      ['folderOne', '手动分组', why || (owner.layout && '共享布局只读')],
+      ['releaseFolder', '移出手动组', why || ((!a.folder || owner.layout) && '无可移出分组')],
+      [a.frozen ? 'thaw' : 'freeze', a.frozen ? '解除冻结' : '冻结账号', why],
+      ['moveTo', '移交账号', why || a.transferBlock || (a.queue && '请先移出队列')],
+      ['coords', '调整位置', why || (owner.layout && '共享布局只读')],
+    ];
+    popup(
+      a.id + ' · ' + devices[a.owner],
+      'Orbit',
+      '<p class="info lines">' +
+        esc(summary(a, devices[a.owner])) +
+        '</p><p class="info">账号' +
+        (a.manage ? '可管理' : '只读') +
+        ' · ' +
+        (owner.layout ? '共享布局由所属设备维护' : owner.writable ? '本机可整理布局' : '布局只读') +
+        '</p>' +
+        '<div class="menuGrid">' +
+        controls.map(([cmd, title, block]) => rowButton(cmd, a.n, title, block)).join('') +
+        '</div>' +
+        '<p class="info">当前视图 · ' +
+        esc(a.z.name) +
+        '<br>设备视图归类依据 · ' +
+        (lines.length
+          ? lines
+              .map(
+                ({ path }, i) =>
+                  (i ? '同时符合 ' : '优先命中 ') +
+                  esc(path.map((g) => g.name + '（' + types[g.type][0] + '）').join(' / ')),
+              )
+              .join('<br>')
+          : '未命中规则，直属设备') +
+        '</p>',
+    );
+  }
+  function setPriority(owner = 0) {
+    const options = hosts
+      .map((h, i) =>
+        h.writable
+          ? '<option value="' + i + '" ' + (i === owner ? 'selected' : '') + '>' + esc(h.name) + '</option>'
+          : '',
+      )
+      .join('');
+    popup(
+      '自动归类优先级',
+      'Layers3',
+      '<label>设备<select id="priorityOwner">' +
+        options +
+        '</select></label><p class="info">深层优先。同层从上往下匹配。此顺序用于本机，团队仍共享原有规则。</p><div id="ordered" class="results"></div>',
+      () => {
+        const key = hostKey(owner);
+        snapshot('调整归类优先级');
+        const keep = state();
+        priority.set(
+          key,
+          ordered.map((g) => g.id),
+        );
+        rebuild(false, null, keep);
+        persist();
+      },
+      '保存顺序',
+      rowButton('resetRank', '', '使用默认'),
+    );
+    let ordered;
+    function draw() {
+      $('ordered').innerHTML =
+        ordered
+          .map(
+            (g, i) =>
+              '<div draggable="true" data-index="' +
+              i +
+              '" class="log-row"><span>⠿　' +
+              esc(
+                lineage(g)
+                  .map((h) => h.name)
+                  .join(' / '),
+              ) +
+              '</span>' +
+              rowButton('up', i, '↑', i ? '' : '已到顶部') +
+              rowButton('down', i, '↓', i === ordered.length - 1 ? '已到底部' : '') +
+              '</div>',
+          )
+          .join('') || '<p>此设备没有自定义集群</p>';
+    }
+    const choose = () => {
+      owner = Number($('priorityOwner').value);
+      ordered = baseGroups()
+        .filter((g) => g.owner === owner)
+        .reverse();
+      const order = priority.get(hostKey(owner));
+      if (order) {
+        const index = (g) => (order.includes(g.id) ? order.indexOf(g.id) : Infinity);
+        ordered.sort((a, b) => index(a) - index(b));
+      } else {
+        const score = (g) =>
+          (lineage(g).some((p) => p.type === 'folder') ? 50 : 0) +
+          ({ live: 0, ice: 30, empty: 20 }[g.type] ?? 10);
+        ordered.sort((a, b) => score(b) - score(a));
+      }
+      draw();
+    };
+    $('priorityOwner').onchange = choose;
+    let dragged = null;
+    $('ordered').ondragstart = (e) => {
+      dragged = Number(e.target.closest('[data-index]').dataset.index);
+      e.dataTransfer.setData('text/plain', String(dragged));
+    };
+    $('ordered').ondragend = () => {
+      dragged = null;
+    };
+    $('ordered').ondragover = (e) => {
+      if (dragged != null) e.preventDefault();
+    };
+    $('ordered').ondrop = (e) => {
+      e.preventDefault();
+      const row = e.target.closest('[data-index]');
+      if (row && dragged != null) {
+        ordered.splice(+row.dataset.index, 0, ordered.splice(dragged, 1)[0]);
+        draw();
+      }
+      dragged = null;
+    };
+    $('ordered').onclick = (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const i = +btn.dataset.id,
+        j = i + (btn.dataset.do === 'up' ? -1 : 1);
+      [ordered[i], ordered[j]] = [ordered[j], ordered[i]];
+      draw();
+    };
+    modal.querySelector('[data-do=resetRank]').onclick = () => {
+      snapshot('恢复默认优先级');
+      priority.delete(hostKey(owner));
+      const keep = state();
+      modal.close();
+      rebuild(false, null, keep);
+      persist();
+    };
+    choose();
+  }
+  function applyFilter(f) {
+    modal.close();
+    select(null);
+    selected.clear();
+    filter = f;
+    renderSelection();
+    persist(false);
+  }
+  function search(advanced = false) {
+    openSearch(
+      {
+        $,
+        I,
+        popup,
+        esc,
+        rowButton,
+        accounts,
+        hosts,
+        devices,
+        filter,
+        applyFilter,
+        savePreset(name, filter) {
+          presets = [{ name, filter }, ...presets.filter((p) => p.name !== name)].slice(0, 10);
+        },
+      },
+      advanced,
+    );
+  }
   function help() {
     popup(
       '探索账号集群',
@@ -2500,22 +3645,22 @@ export function mountScene(root, initial, saved, actions) {
         [
           'Fingerprint',
           '翻面与测试',
-          '点击球体居中查看，再点恢复原视角，按住背面指纹 1.2 秒。浅色光波扩散完毕后开始测试，会消耗账号额度。',
+          '悬停速览，单击比较。双击或 Enter 聚焦，按住背面指纹 1.2 秒会消耗额度。右键或 Shift+F10 打开账号菜单。',
         ],
         [
           'Move',
           '拖动顶端拉环',
-          '拖入冻结中即可冻结，拖回本设备空白处即可解冻。其他自动集群只接收符合规则的账号。',
+          '拖入冻结中需确认。右键账号可解冻。Ctrl 点击增减选择，Shift 拖空白框选，方向键切换账号。',
         ],
         [
           'Layers3',
           '调整集群',
-          '点标题定位。拖动标题或集群内空白处，周围账号会自动让位。点省略号修改规则和上级。用 Ctrl Z 撤销布局修改。',
+          '拖标题移动整组，点状手柄只调标题。图钉固定整组，空白始终平移。Ctrl Z 撤销、Ctrl Y 重做。',
         ],
         [
           'Play',
           '批量执行',
-          '将球拖到右上角对应队列，再点启动。点击队列内编号可移除。拖到另一台设备可移交归属，需有账号管理权限。',
+          '多选或拖入任务中心后核对清单，点编号定位，× 移出。跨设备拖动仅移交管理权，登录授权留在本机。',
         ],
       ]
         .map(
@@ -2523,7 +3668,7 @@ export function mountScene(root, initial, saved, actions) {
             '<div class="how">' + I(icon) + '<div><b>' + title + '</b>' + text + '</div></div>',
         )
         .join('') +
-        '<br><p class="info">规则和布局仅保存在本机。撤销只影响布局，不会回滚账号状态、移交或已启动的操作。</p>',
+        '<br><p class="info">默认本机保存。可选共享设备分组和团队账号相对坐标，筛选、视角、任务与优先级仅在本机。撤销只影响布局，不会回滚账号状态、移交或已启动的操作。</p>',
     );
   }
   function action(cmd, id) {
@@ -2544,6 +3689,7 @@ export function mountScene(root, initial, saved, actions) {
             : '团队成员将看到本机的集群名称、规则和名下团队账号的相对位置。个人账号、批量队列和视角仅保存在本机。',
           () => {
             shareWith = enabled ? undefined : hosts[0].key;
+            syncDirty = true;
             tree();
             persist();
             toast('将在下次团队同步时更新');
@@ -2552,26 +3698,207 @@ export function mountScene(root, initial, saved, actions) {
         );
         break;
       }
+      case 'lens':
+        changeLens(id);
+        break;
+      case 'redo':
+        undo(true);
+        break;
+      case 'backView':
+        if (previousView) {
+          select(null);
+          fly(previousView);
+          previousView = null;
+          root.querySelector('[data-do=backView]').hidden = true;
+        }
+        break;
+      case 'filter':
+        search(true);
+        break;
+      case 'clearFilter':
+        applyFilter({});
+        break;
+      case 'removePreset':
+        presets.splice(+id, 1);
+        renderSelection();
+        persist(false);
+        break;
+      case 'preset':
+        applyFilter(presets[+id].filter);
+        break;
+      case 'priority':
+        setPriority();
+        break;
+      case 'pickMatches':
+        pick(accounts.filter(currentFilter));
+        break;
+      case 'selectAll':
+      case 'pickZone':
+      case 'pickOwn':
+      case 'pickHidden':
+      case 'zoneScan':
+      case 'zoneAuth': {
+        const z = zones.find((g) => g.key === id);
+        const list = (cmd === 'selectAll' ? accounts : cmd === 'pickOwn' ? z.own : z.list).filter(
+          (a) => cmd === 'pickHidden' || currentFilter(a),
+        );
+        if (cmd === 'zoneScan' || cmd === 'zoneAuth') enqueue(list, cmd === 'zoneScan' ? 'scan' : 'auth');
+        else pick(list);
+        break;
+      }
+      case 'deselect':
+        selected.clear();
+        renderSelection();
+        break;
+      case 'enqueue':
+        enqueue(selectedRows(), id);
+        break;
+      case 'assign':
+        assign(selectedRows());
+        break;
+      case 'history':
+        historyPanel();
+        break;
+      case 'clear-log':
+        timeline = [];
+        modal.close();
+        renderDock();
+        persist(false);
+        break;
+      case 'retry': {
+        const items =
+          id === 'all'
+            ? timeline.filter(
+                (t) =>
+                  t.state === 'failed' && timeline.find((v) => v.uid === t.uid && v.kind === t.kind) === t,
+              )
+            : [timeline[+id]];
+        modal.close();
+        for (const kind of ['scan', 'auth']) {
+          const list = items
+            .filter((t) => t?.kind === kind)
+            .map((t) => lookup(t.uid))
+            .filter(Boolean);
+          if (list.length) enqueue(list, kind);
+        }
+        break;
+      }
+      case 'earlier': {
+        const a = accounts[+id - 1],
+          q = queues.find((q) => q.id === a.queue);
+        const prev = q?.list[q.list.indexOf(a) - 1];
+        if (prev && !q.list.some(isRunning)) {
+          [prev.order, a.order] = [a.order, prev.order];
+          renderDock();
+          persist(false);
+        }
+        break;
+      }
+      case 'more':
+        accountMenu(accounts[+id - 1]);
+        break;
+      case 'inspect':
+      case 'refresh':
+      case 'queueOne':
+      case 'authOne':
+      case 'folderOne':
+      case 'releaseFolder':
+      case 'coords':
+      case 'scanNow':
+      case 'freeze':
+      case 'thaw':
+      case 'moveTo': {
+        const a = accounts[+id - 1];
+        modal.close();
+        if (!a) break;
+        if (cmd !== 'inspect' && stale(a)) {
+          toast('账号状态已更新，请重试');
+          break;
+        }
+        if (cmd === 'inspect' || cmd === 'freeze' || cmd === 'refresh')
+          dispatch(cmd === 'inspect' ? 'detail' : cmd, [a]);
+        if (cmd === 'thaw')
+          confirmBox(
+            '解冻 ' + a.id + '？',
+            '解除人工冻结并按实时数据重新归类。',
+            () => dispatch('thaw', [a]),
+            '确认解冻',
+          );
+        if (cmd === 'scanNow')
+          confirmBox(
+            '测试 ' + a.id + '？',
+            '使用快捷设置发起指纹测试，会消耗账号额度。',
+            () => run([a]),
+            '确认测试',
+          );
+        if (cmd === 'queueOne' || cmd === 'authOne') enqueue([a], cmd === 'queueOne' ? 'scan' : 'auth');
+        if (cmd === 'folderOne') assign([a]);
+        if (cmd === 'releaseFolder' && a.manage && !hosts[a.owner].layout) {
+          snapshot('移出手动分组');
+          a.folder = '';
+          const keep = state();
+          rebuild(false, null, keep);
+          persist();
+        }
+        if (cmd === 'coords')
+          popup(
+            '调整 ' + a.id + ' 的位置',
+            'Move',
+            '<p class="info">相对当前位置偏移，正数向右或向下</p><div class="twice"><label>横向<input type="number" min="-2000" max="2000" name="dx" value="0"></label><label>纵向<input type="number" min="-2000" max="2000" name="dy" value="0"></label></div>',
+            (data) => {
+              if (stale(a)) return toast('数据已变化，请重试');
+              snapshot('移动 ' + a.id);
+              const before = capture();
+              a.hx += Number(data.get('dx'));
+              a.hy += Number(data.get('dy'));
+              arrangeTransferred(before, false, a);
+              persist();
+            },
+          );
+        if (cmd === 'moveTo')
+          popup(
+            '选择移交目标',
+            'Monitor',
+            '<div class="results">' +
+              hosts
+                .map((h, i) => (i !== a.owner && h.target ? rowButton('toHost', a.n + '-' + i, h.name) : ''))
+                .join('') +
+              '</div>',
+          );
+        break;
+      }
+      case 'toHost': {
+        const [n, i] = id.split('-').map(Number);
+        modal.close();
+        transfer(accounts[n - 1], i);
+        break;
+      }
+
       case 'start':
         start(queues.find((z) => z.id === id));
         break;
       case 'dock': {
-        const overview = nearOverview();
         dock.classList.toggle('closed');
         renderDock();
-        if (chosen) centerAccount(chosen);
-        else if (overview) fit();
         persist(false);
         break;
       }
       case 'unqueue': {
         const a = accounts[Number(id) - 1];
-        if (!a?.queue || a.job) break;
-        finishMotion();
-        snapshot();
-        const before = capture();
+        if (!a?.queue || isRunning(a)) break;
         a.queue = '';
-        arrangeTransferred(before, false, null);
+        tree();
+        persist(false);
+        break;
+      }
+      case 'pin': {
+        const z = zones.find((v) => v.key === id);
+        if (!z || !allowed(z)) break;
+        finishMotion();
+        snapshot('固定状态 · ' + z.name);
+        z.anchor = isPinned(z) ? 'manual' : 'pinned';
+        z.el.classList.toggle('pinned', isPinned(z));
+        z.el.querySelector('.pin').outerHTML = pinButton(z);
         persist();
         break;
       }
@@ -2587,7 +3914,7 @@ export function mountScene(root, initial, saved, actions) {
       case 'detail':
       case 'switch':
       case 'edit':
-        if (chosen) dispatch(cmd === 'switch' && !chosen.auth ? 'auth' : cmd, [chosen]);
+        if (chosen && !isRunning(chosen)) dispatch(cmd === 'switch' && !chosen.auth ? 'auth' : cmd, [chosen]);
         break;
       case 'close':
         select(null);
@@ -2601,15 +3928,7 @@ export function mountScene(root, initial, saved, actions) {
       case 'result': {
         modal.close();
         const a = accounts[id - 1];
-        if (a.queue) {
-          if (dock.classList.contains('closed')) action('dock');
-          const chip = dock.querySelector('.queued[data-id="' + a.n + '"]');
-          chip?.scrollIntoView({ block: 'nearest' });
-          chip?.focus();
-          break;
-        }
-        if (chosen !== a) select(a);
-        centerAccount(a);
+        locateBall(a);
         break;
       }
 
@@ -2626,12 +3945,10 @@ export function mountScene(root, initial, saved, actions) {
         root.querySelector('[data-do=focus]').innerHTML = I(
           body.classList.contains('full') ? 'Minimize2' : 'Maximize2',
         );
-        fit();
         break;
       case 'fold':
         body.classList.toggle('fold');
-        if (body.classList.contains('fold')) fit();
-        else setTimeout(() => fit(), 260);
+        persist(false);
         break;
       case 'in':
       case 'out':
@@ -2647,13 +3964,38 @@ export function mountScene(root, initial, saved, actions) {
       case 'undo':
         undo();
         break;
-      case 'auto':
-        snapshot();
-        select(null);
-        rebuild(true);
+      case 'zoneLayout': {
+        const z = zones.find((z) => z.key === id);
+        if (!z || !allowed(z)) break;
+        finishMotion();
+        snapshot('整理 ' + z.name);
+        const keep = state();
+        const clear = (v) => {
+          if (v !== z && isPinned(v)) return;
+          if (v !== z) delete keep.positions[storageKey(v)];
+          for (const a of v.own) delete keep.positions[a.uid];
+          v.kids.forEach(clear);
+        };
+        clear(z);
+        rebuild(false, null, keep);
         persist();
-        toast('已整理集群与账号位置');
         break;
+      }
+      case 'auto': {
+        finishMotion();
+        snapshot('整理布局');
+        const { positions } = state();
+        for (const z of zones)
+          if (!insidePin(z)) {
+            delete positions[storageKey(z)];
+            for (const a of z.own) delete positions[a.uid];
+          }
+        select(null);
+        rebuild(true, null, { positions });
+        persist();
+        toast('已整理布局，保留固定集群');
+        break;
+      }
       case 'help':
         help();
         break;
@@ -2663,7 +4005,7 @@ export function mountScene(root, initial, saved, actions) {
     const button = e.target.closest('button');
     if (button?.dataset.do) action(button.dataset.do, button.dataset.id);
     else if (e.detail === 0 && button?.classList.contains('orb-core'))
-      select(accounts[button.parentElement.dataset.n - 1]);
+      locateBall(accounts[button.parentElement.dataset.n - 1]);
   });
   listen(window, 'keydown', (e) => {
     if (
@@ -2678,18 +4020,66 @@ export function mountScene(root, initial, saved, actions) {
     if (e.key === 'Escape') {
       if (!menu.hidden) dismissMenu();
       else if (gesture) release(null, true);
-      else if (chosen) select(null);
+      else if (selected.size) {
+        selected.clear();
+        renderSelection();
+      } else if (chosen) select(null);
       else if (body.classList.contains('full')) action('focus');
       return;
     }
-    if (e.code === 'Space' && !e.target.closest?.('button,input,select')) {
+    const orb = root.activeElement?.closest('.orb');
+    const cursor = (orb && accounts[orb.dataset.n - 1]) || chosen;
+    if (cursor && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) {
+      e.preventDefault();
+      accountMenu(cursor);
+      return;
+    }
+    if (cursor && e.key === 'Enter' && (!root.activeElement || orb)) {
+      e.preventDefault();
+      locateBall(cursor);
+      return;
+    }
+    if (orb && e.code === 'Space') {
+      e.preventDefault();
+      toggle(cursor);
+      return;
+    }
+    if (e.key.startsWith('Arrow') && (!root.activeElement || orb)) {
+      e.preventDefault();
+      const dx = +(e.key === 'ArrowRight') - +(e.key === 'ArrowLeft'),
+        dy = +(e.key === 'ArrowDown') - +(e.key === 'ArrowUp');
+      const choices = accounts.filter(currentFilter);
+      function score(a) {
+        const x = a.x - cursor.x,
+          y = a.y - cursor.y;
+        return Math.hypot(x, y) + Math.abs(x * dy - y * dx) * 2;
+      }
+      const a = cursor
+        ? choices
+            .filter((a) => (a.x - cursor.x) * dx + (a.y - cursor.y) * dy > 0)
+            .sort((a, b) => score(a) - score(b))[0]
+        : choices[0];
+      if (a) {
+        a.el.querySelector('.orb-core').focus({ preventScroll: true });
+        select(a);
+        if (
+          k * a.x + tx < 100 ||
+          k * a.x + tx > innerWidth - 180 ||
+          k * a.y + ty < 40 ||
+          k * a.y + ty > innerHeight - 205
+        )
+          centerAccount(a, k);
+      }
+      return;
+    }
+    if (e.code === 'Space' && !root.activeElement?.closest('button,input,select')) {
       e.preventDefault();
       space = true;
       return;
     }
     const cmd = (
       e.ctrlKey || e.metaKey
-        ? { z: 'undo', k: 'find' }
+        ? { z: e.shiftKey ? 'redo' : 'undo', y: 'redo', k: 'find', a: 'selectAll' }
         : { 0: 'fit', '+': 'in', '-': 'out', h: 'pan', v: 'select', f: 'focus', '?': 'help' }
     )[e.key.toLowerCase()];
     if (cmd) {
@@ -2705,14 +4095,18 @@ export function mountScene(root, initial, saved, actions) {
     dispose() {
       ended = true;
       cancelTextures?.();
-      clearTimeout(waveTimer);
       listeners.abort();
       resize.disconnect();
+      for (const a of accounts) clearTimeout(a.badgeTimer);
       clearTimeout(gesture?.timer);
       clearTimeout(hover);
       clearTimeout(notices);
+      clearTimeout(waveTimer);
+      clearTimeout(detailTimer);
       cancelAnimationFrame(raf);
       if (gesture?.base) homeScene(gesture.base);
+      else finishMotion();
+      dirtyLayout = true;
       store();
       modal.close();
       root.replaceChildren();

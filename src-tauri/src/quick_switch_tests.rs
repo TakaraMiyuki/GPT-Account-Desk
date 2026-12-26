@@ -732,6 +732,21 @@ fn fingerprint_home_has_no_renewal_secret_and_disappears_after_use() {
     assert!(!path.exists());
 }
 
+#[tokio::test]
+async fn fingerprint_home_uses_saved_login_without_online_quota_check() {
+    let f = Fixture::new("offline");
+    let request = f.request(1);
+    let test = fingerprint_home(&f.state, f.ids[1], 0, request.edit_version)
+        .await
+        .expect("a valid saved login should be enough to prepare fingerprint testing");
+    assert_eq!(
+        identify(&read(&test.path().join("auth.json")).unwrap())
+            .unwrap()
+            .email,
+        "bob@example.com"
+    );
+}
+
 #[test]
 fn fingerprint_preserves_source_date_without_copying_extra_fields() {
     let parent = tempfile::tempdir().unwrap();

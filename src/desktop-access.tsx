@@ -15,10 +15,11 @@ type Access = {
 type Action = 'authorize' | 'switch' | 'instance' | 'forget' | 'forgetInstance' | 'revoke';
 type Step = {attempt:string; stage:string};
 
-export function SwitchPrompt({target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus}: {
+export function SwitchPrompt({target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed}: {
   target: Account; generation:number; dismiss: () => void; confirm: (acknowledged: boolean) => void;
   recordStatus:RecordStatus;
   perform: (key:string, action:()=>Promise<DesktopReply>)=>Promise<DesktopReply|undefined>;
+  failed?:()=>void;
   direct:'switch'|'authorize'|'revoke'|false; updated:()=>void; switched: (message:string,changed:boolean)=>void;
 }) {
   const [access,setAccess] = useState<Access>();
@@ -98,6 +99,7 @@ export function SwitchPrompt({target, generation, dismiss, confirm, perform, swi
       }
     }catch(e){
       if(mounted.current){
+        if(action==='authorize') failed?.();
         recordStatus(action==='switch'?'桌面换号':'本机授权','已停止',reasonFor(String(e)));
         setError(String(e));
       }

@@ -1044,6 +1044,9 @@ pub fn summary(v: &Vault, p: &Path) -> Value {
             if s.parked.is_some() {
                 return view;
             }
+            if s.cluster_layouts {
+                view["layoutState"] = json!(layout::status(&s, v.book.cluster_layout.as_ref()));
+            }
             for account in &v.book.accounts {
                 if let Some(subscription) = s.subscription_view(account) {
                     view["accounts"][account.info.id.to_string()]["subscription"] = subscription;
@@ -2229,6 +2232,15 @@ pub(crate) fn guard_desktop(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
         if s.shared(&id) {
             let row = crate::get_account(&v.book.accounts, id)?;
             check_shared_access(&s, id, &row.info.email, crate::model::now())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn guard_rebind_key(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
+    if let Some(s) = load(v, path)? {
+        if s.shared(&id) && !s.can_manage(id) {
+            return Err("请先核对该账号的管理权限和团队认领状态。".into());
         }
     }
     Ok(())
@@ -5769,6 +5781,8 @@ pub(crate) mod tests {
         assert_eq!(decoded["accounts"][wire.to_string()]["xy"], json!([22, 32]));
         assert!(!decoded.to_string().contains("queue"));
         s.layouts.insert(s.device, cipher);
+        assert_eq!(layout::status(&s, Some(&v)), "synced");
+        assert_eq!(layout::status(&s, None), "clearing");
         assert_eq!(layout::offer(&s, Some(&v)), json!({}));
         assert_eq!(layout::offer(&s, None)["clear"], true);
     }
