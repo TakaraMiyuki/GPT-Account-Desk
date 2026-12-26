@@ -7,6 +7,7 @@ import {Button,Modal} from './ui';
 import {TeamInvites} from './team-invites';
 import {MemberPass} from './member-pass';
 import {badgeNo,contract,date,directory,grades,held,live,numberOf,rank,type Act,type Directory,type Member,type Resource} from './grades';
+import {normalizeServerInput} from './server-input';
 import './team-view.css';
 import './team-desk.css';
 
@@ -26,13 +27,15 @@ function Connection({p,act}:{p:Props;act:Act}) {
   const [deviceLabel,setLabel]=useState(t.deviceLabel);
   const [token,setToken]=useState('');
   const save=async(enabled:boolean)=>{
-    const updated=await p.save({enabled,serverUrl:serverUrl.trim(),teamId:teamId.trim(),deviceLabel:deviceLabel.trim(),token:token.trim()||null,
+    const normalized = normalizeServerInput(serverUrl, {allowLoopbackHttp: true});
+    if (normalized !== serverUrl) setUrl(normalized);
+    const updated=await p.save({enabled,serverUrl:normalized,teamId:teamId.trim(),deviceLabel:deviceLabel.trim(),token:token.trim()||null,
       keyVersion:t.keyVersion||1,shareAll:true,shareUsage:false,uploadSecrets:false,autoImport:false,credentialConsent:false,excluded:t.excluded});
     if(updated)setToken('');
   };
   return <section className="k-panel"><h3><Cable size={18}/>连接设置</h3>
     <form className="k-stack" onSubmit={e=>{e.preventDefault();void save(true);}}>
-      <label>服务地址<input required value={serverUrl} placeholder="https://" onChange={e=>setUrl(e.target.value)}/></label>
+      <label>服务地址<input type="text" inputMode="url" spellCheck={false} autoCapitalize="off" required value={serverUrl} placeholder="https://" onChange={e=>setUrl(e.target.value)} onBlur={()=>setUrl(v=>normalizeServerInput(v,{allowLoopbackHttp:true}))}/></label>
       <label>团队 ID<input required value={teamId} onChange={e=>setTeam(e.target.value)}/></label>
       <label>设备名称<input value={deviceLabel} maxLength={80} onChange={e=>setLabel(e.target.value)}/></label>
       <label>设备令牌<input type="password" autoComplete="new-password" value={token} required={!t.configured} placeholder={t.configured?'留空沿用当前令牌':''} onChange={e=>setToken(e.target.value)}/></label>

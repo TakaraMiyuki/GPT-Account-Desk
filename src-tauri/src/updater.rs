@@ -163,7 +163,10 @@ fn https_proxy(servers: &str) -> Option<String> {
 
 fn system_proxy() -> Option<String> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
-    if std::env::var_os("HTTPS_PROXY").is_some() {
+    if ["HTTPS_PROXY", "https_proxy"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))
+    {
         return None;
     }
     let settings = RegKey::predef(HKEY_CURRENT_USER)
@@ -189,6 +192,13 @@ fn gh_failure(code: Option<i32>, stderr: &[u8]) -> &'static str {
         "timed out",
         "eof",
         "connection reset",
+        "connection refused",
+        "proxyconnect",
+        "tls:",
+        "x509",
+        "wsarecv",
+        "wsasend",
+        "network is unreachable",
         "connectex",
         "http 502",
         "http 503",
@@ -823,6 +833,20 @@ mod tests {
         assert_eq!(gh_failure(Some(1), b"HTTP 403"), ACCESS_ERROR);
         assert_eq!(
             gh_failure(Some(1), b"Get signed-url?secret=fixture: EOF"),
+            NETWORK_ERROR
+        );
+        assert_eq!(
+            gh_failure(
+                Some(1),
+                b"proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused"
+            ),
+            NETWORK_ERROR
+        );
+        assert_eq!(
+            gh_failure(
+                Some(1),
+                b"tls: first record does not look like a TLS handshake"
+            ),
             NETWORK_ERROR
         );
         assert_eq!(gh_failure(Some(1), b"secret=fixture"), CLI_ERROR);

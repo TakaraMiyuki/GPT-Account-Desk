@@ -714,7 +714,47 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
+fn authenticator_uri(input: &str) -> Result<Zeroizing<String>, String> {
+    let uri = url::Url::parse(input).map_err(|_| "2FA 链接的格式无效。")?;
+    if !uri
+        .host_str()
+        .is_some_and(|v| v.eq_ignore_ascii_case("totp"))
+        || !uri.username().is_empty()
+        || uri.password().is_some()
+        || uri.port().is_some()
+    {
+        return Err("只支持 TOTP 验证器链接。".into());
+    }
+    let mut secret = None;
+    for (key, value) in uri.query_pairs() {
+        match key.to_ascii_lowercase().as_str() {
+            "secret" if secret.is_none() => secret = Some(Zeroizing::new(value.into_owned())),
+            "secret" => return Err("2FA 链接包含重复密钥。".into()),
+            "algorithm" if !value.eq_ignore_ascii_case("SHA1") => {
+                return Err("只支持 SHA1 验证器。".into())
+            }
+            "digits" if value != "6" => return Err("只支持六位验证码。".into()),
+            "period" if value != "30" => return Err("只支持 30 秒更新的验证码。".into()),
+            _ => {}
+        }
+    }
+    secret
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "2FA 链接缺少密钥。".into())
+}
+
 pub fn totp_seed(text: &str) -> Result<Zeroizing<String>, String> {
+    let text = text.trim();
+    let parsed;
+    let text = if text
+        .get(..10)
+        .is_some_and(|v| v.eq_ignore_ascii_case("otpauth://"))
+    {
+        parsed = authenticator_uri(text)?;
+        parsed.as_str()
+    } else {
+        text
+    };
     let seed = Zeroizing::new(
         text.chars()
             .filter(|c| !c.is_ascii_whitespace() && *c != '-')
@@ -1311,5 +1351,16 @@ mod tests {
         assert_eq!(totp_code(&seed, 1_111_111_109).unwrap(), "081804");
         assert!(totp_seed("JBSWY3").is_err());
         assert!(totp_seed("THIS IS INVALID!").is_err());
+        let uri = "OTPAUTH://totp/test?SECRET=JBSWY3DPEHPK3PXP";
+        assert_eq!(totp_seed(uri).unwrap().as_str(), "JBSWY3DPEHPK3PXP");
+        assert!(totp_seed(&uri.replace("totp", "hotp")).is_err());
+        for param in [
+            "digits=8",
+            "algorithm=SHA256",
+            "period=60",
+            "secret=JBSWY3DPEHPK3PXP",
+        ] {
+            assert!(totp_seed(&format!("{uri}&{param}")).is_err());
+        }
     }
 }

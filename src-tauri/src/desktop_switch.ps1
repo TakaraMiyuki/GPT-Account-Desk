@@ -139,9 +139,9 @@ function Test-AuthorizationLink([string]$value) {
     ($uri.IdnHost -in @('auth.openai.com', 'auth0.openai.com') -and $uri.AbsolutePath -ceq '/oauth/authorize') -or
         ($uri.IdnHost -eq 'chatgpt.com' -and $uri.AbsolutePath -ceq '/codex/desktop-auth')
 }
-# Edge adds the number of open InPrivate windows to the chrome label.
+# Browsers (Edge/Chrome/Brave) may append the number of open private windows to the chrome label.
 function Test-PrivateMarker([string]$name) {
-    $name.Trim() -match '^(InPrivate(?:\s*\([1-9][0-9]*\))?(?:\s*(?:Browsing|浏览|瀏覽))?|Incognito|Private Browsing|Private Window|无痕浏览|无痕模式|无痕式窗口|隐身模式|隐身浏览|隐私浏览|私密浏览)$'
+    $name.Trim() -match '^(?:InPrivate(?:\s*\([1-9][0-9]*\))?(?:\s*(?:Browsing|浏览|瀏覽))?|(?:Incognito|Private(?:\s+(?:Browsing|Window))?|无痕(?:浏览|模式|式窗口)?|無痕(?:瀏覽|浏览|模式|式(?:視窗|窗口))?|隐身(?:模式|浏览)?|隱身(?:模式|瀏覽)?|隐私(?:浏览)?|隱私(?:瀏覽)?|私密(?:浏览|瀏覽)?)(?:\s*\([1-9][0-9]*\))?)$'
 }
 function Test-PrivateWindow($root) {
     # Firefox exposes no chrome control carrying the private marker; the window title does.
@@ -418,11 +418,11 @@ function Submit-LoginEmail($action) {
                 $current.Values[0].SetValue([string]$target.email)
                 continue
             }
-            if ($inputValue -ine $target.email) { return 'email-conflict' }
+            if ($inputValue.Trim() -ine ([string]$target.email).Trim()) { return 'email-conflict' }
             if (!$stable) { $stable = $true; continue }
             $failure = 'email-submit'
             $next = Find-LoginSubmit $current.View.Root 'email'
-            if (!$next -or $current.Values[0].Current.Value -ine $target.email) { continue }
+            if (!$next -or ([string]$current.Values[0].Current.Value).Trim() -ine ([string]$target.email).Trim()) { continue }
         } catch [System.Windows.Automation.ElementNotAvailableException] {
             $stable = $false
             continue

@@ -479,13 +479,47 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     read_limited(path, MAX_BYTES)
 }
 
+pub(crate) fn is_windows_sharing_error(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+pub(crate) fn retry_windows_io<T, F: FnMut() -> std::io::Result<T>>(
+    mut op: F,
+) -> std::io::Result<T> {
+    let mut delays = [10u64, 25, 50, 100].into_iter();
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_windows_sharing_error(&error) => {
+                if let Some(ms) = delays.next() {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    continue;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(crate) fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    retry_windows_io(|| match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    })
+}
+
+fn read_limited_raw(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    retry_windows_io(|| {
+        let mut file = File::open(path)?;
+        let mut bytes = Vec::new();
+        (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let mut file = File::open(path).map_err(|_| "无法读取加密文件。")?;
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "无法读取加密文件。")?;
+    let bytes = read_limited_raw(path, limit).map_err(|_| "无法读取加密文件。")?;
     if bytes.len() as u64 > limit {
         return Err("加密文件超过大小上限。".into());
     }

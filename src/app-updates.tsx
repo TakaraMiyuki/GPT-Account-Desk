@@ -30,6 +30,7 @@ export function useAppUpdates(enabled: boolean) {
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState('');
+  const [linkError, setLinkError] = useState('');
   const [dismissed, setDismissed] = useState<Dismissal|undefined>(() => {
     try { return JSON.parse(localStorage.getItem(dismissedUpdateKey) ?? 'null') ?? undefined; } catch { return undefined; }
   });
@@ -41,11 +42,11 @@ export function useAppUpdates(enabled: boolean) {
     lastCheckAt.current = Date.now();
     setChecking(true);
     setError('');
+    setLinkError('');
     try {
       setInfo(await invoke<UpdateInfo>('check_update', {includeBeta}));
       setError('');
     } catch (reason) {
-      setInfo(undefined);
       setError(errorText(reason));
     } finally {
       setChecking(false);
@@ -92,7 +93,10 @@ export function useAppUpdates(enabled: boolean) {
       setInstalling(false);
     }
   };
-  const openReleasePage = () => void invoke('open_update_page', {version:info?.available?.version??null, includeBeta}).catch(reason => setError(errorText(reason)));
+  const openReleasePage = () => {
+    setLinkError('');
+    void invoke('open_update_page', {version:info?.available?.version??null, includeBeta}).catch(reason => setLinkError(errorText(reason)));
+  };
   const reminder = enabled && info?.available && !updateHidden(dismissed,info.available.version,Date.now()) ? info?.available : null;
   const dismissReminder = (skip=false) => {
     if (!info?.available) return;
@@ -100,7 +104,7 @@ export function useAppUpdates(enabled: boolean) {
     setDismissed(next);
     try { localStorage.setItem(dismissedUpdateKey, JSON.stringify(next)); } catch {}
   };
-  return {includeBeta, changeBeta, preferenceWarning, info, checking, installing, error, check, install, openReleasePage, reminder, dismissReminder};
+  return {includeBeta, changeBeta, preferenceWarning, info, checking, installing, error, linkError, check, install, openReleasePage, reminder, dismissReminder};
 }
 
 export function UpdateReminder({update, view}: {update: ReturnType<typeof useAppUpdates>; view: () => void}) {
@@ -147,6 +151,7 @@ export function AppUpdateCard({update, busy}: {update: ReturnType<typeof useAppU
     </div>
     {available?.notes && <details className="update-notes"><summary>版本说明</summary><p>{available.notes}</p></details>}
     {update.error && <p className="usage-note text-bad" role="alert">{update.error}</p>}
+    {update.linkError && <p className="usage-note text-bad" role="alert">{update.linkError}</p>}
     <div className="settings-row update-actions">
       <Button className="release-link" onClick={update.openReleasePage}>打开 GitHub 发布页</Button>
       {available?.canInstall && <Button kind="primary" disabled={busy || update.checking || update.installing}

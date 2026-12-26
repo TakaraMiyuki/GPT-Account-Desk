@@ -87,7 +87,7 @@ export function QuickImport({busy, close, inspect, commit, updateBatch}: {
             maxLength={512 * 1024} value={input} onChange={event => {setInput(event.target.value); setPreview(undefined); setError('');}}
             placeholder="name@example.com----你的密码----" disabled={busy}/>
         </div>
-        <p className="intake-help">每行一个账号。2FA 支持 Base32 密钥或验证器链接。没有 2FA 时，保留行末的四个连字符。</p></>}
+        <p className="intake-help">每行一个账号。2FA 支持 Base32 密钥或验证器链接。没有 2FA 时可只填邮箱和密码。密码含四个连字符时，请保留行末分隔符。</p></>}
       {batch && <><div className="intake-heading"><h3>导入清单</h3><span>{batch.ids.length} 个账号</span></div>
         <ul className="intake-manifest">{manifest?.map(row=><li key={row.id}><Check size={14}/><b>{row.number}</b><span>{row.email}</span></li>)}</ul></>}
       </section>

@@ -26,11 +26,19 @@ impl TeamKey {
         if version == 0 {
             return Err("团队密钥版本必须大于 0。".into());
         }
-        let bytes = Zeroizing::new(
-            BASE64
-                .decode(encoded.trim().as_bytes())
-                .map_err(|_| "团队密钥必须是 base64。".to_string())?,
+        let cleaned = Zeroizing::new(
+            encoded
+                .chars()
+                .filter(|c| {
+                    !c.is_whitespace() && !matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}')
+                })
+                .collect::<String>(),
         );
+        let decoded = BASE64
+            .decode(cleaned.as_bytes())
+            .or_else(|_| data_encoding::BASE64_NOPAD.decode(cleaned.as_bytes()))
+            .map_err(|_| "团队密钥必须是 base64。".to_string())?;
+        let bytes = Zeroizing::new(decoded);
         if bytes.len() != 32 {
             return Err("团队密钥必须是 32 字节。".into());
         }

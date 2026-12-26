@@ -83,11 +83,20 @@ impl RadarStore {
         let cached = self.read();
         let time = now();
         if let Some((at, failure)) = attempt.as_ref() {
-            if time.saturating_sub(*at) < minimum {
-                return match failure {
-                    Some(error) => Err(error.clone()),
-                    None => cached.ok_or_else(|| "暂无重置雷达缓存。".into()),
-                };
+            let cooldown = if manual && (failure.is_some() || cached.is_none()) {
+                3
+            } else {
+                minimum
+            };
+            if time.saturating_sub(*at) < cooldown {
+                match failure {
+                    Some(error) => return Err(error.clone()),
+                    None => {
+                        if let Some(snapshot) = cached {
+                            return Ok(snapshot);
+                        }
+                    }
+                }
             }
         }
         if let Some(snapshot) = cached {

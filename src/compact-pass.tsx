@@ -15,7 +15,8 @@ type Props = {
 export function CompactPass({accounts, now, selectedId, select, locked, refreshing, refresh, expand, error, cliReady}: Props) {
   const {ordered, index, account, awaitingScore} = usePassDeck(accounts, now, selectedId, refreshing);
   const local = useContext(LocalAccount);
-  const canRefresh = account && (account.linkProfile ? cliReady : account.id === local);
+  const canRefresh = !!account && !isManuallyUnavailable(account) && !account.pendingDisconnect && !account.pendingEmail &&
+    (!!account.desktopSaved || !!account.instanceReady || account.id === local || (!!account.linkProfile && cliReady));
   const observation = account && displayObservation(account, now);
   const verified = observation?.onlineVerifiedAt;
   const stale = observation && quotaStale(observation, now);
@@ -52,7 +53,7 @@ export function CompactPass({accounts, now, selectedId, select, locked, refreshi
     </section>
     <footer className="compact-foot">
       <button className="compact-status" type="button" data-fresh={!!verified && !stale} aria-label="刷新当前账号额度"
-        disabled={!canRefresh || !observation || account?.observed?.state === 'reauth' || !refresh || refreshing} onClick={() => account && refresh?.(account.id)} title={!canRefresh ? "返回完整工作台，连接 Codex 或检测本机登录" : "刷新当前账号额度"}>
+        disabled={!canRefresh || account?.observed?.state === 'reauth' || !refresh || refreshing} onClick={() => account && refresh?.(account.id)} title={!canRefresh ? "返回完整工作台，连接 Codex 或检测本机登录" : "刷新当前账号额度"}>
         <RefreshCw className={refreshing ? 'spin' : undefined} size={11}/>{error || (locked ? '已锁定' : account ? status : '等待账号')}
       </button>
       <div className="compact-pager">

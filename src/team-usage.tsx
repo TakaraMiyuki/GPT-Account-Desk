@@ -83,7 +83,7 @@ export function accountQuickState(
   }
   if (!obs || obs.state !== 'connected' || obs.availability !== 'available' ||
       !obs.onlineVerifiedAt || !obs.quota?.windows.length || obs.quota.status === 'unknown' ||
-      obs.quota.windows.some(w => !w.resetsAt || w.resetsAt <= now)) {
+      obs.quota.windows.some(w => (w.resetsAt != null && w.resetsAt <= now) || (w.usedPercent > 0 && !w.resetsAt))) {
     return {label: '待核验', tone: 'neutral', usable: false, score: -150};
   }
   if (obs.quota.status === 'limitReached' || obs.quota.status === 'workspaceLimited' ||

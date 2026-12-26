@@ -74,10 +74,10 @@ function Assert-Equal($actual, $expected, $message) {
     if ($actual -cne $expected) { throw "$message. Expected '$expected', got '$actual'." }
 }
 
-foreach ($label in @('InPrivate 浏览','InPrivate (2)浏览','InPrivate (12) Browsing','InPrivate (3)','InPrivate (2)瀏覽')) {
+foreach ($label in @('InPrivate 浏览','InPrivate (2)浏览','InPrivate (12) Browsing','InPrivate (3)','InPrivate (2)瀏覽','Incognito (2)','無痕 (2)','无痕 (12)','Private Window (2)')) {
     Assert-Equal (Test-PrivateMarker $label) $true 'Recognize private window counts'
 }
-foreach ($label in @('InPrivate (0)浏览','InPrivate (other)浏览','关闭 InPrivate (2)浏览','InPrivate (2)浏览 - page','普通窗口')) {
+foreach ($label in @('InPrivate (0)浏览','InPrivate (other)浏览','关闭 InPrivate (2)浏览','InPrivate (2)浏览 - page','普通窗口','Incognito (0)','Page - Incognito (2)','Private Window (2) page')) {
     Assert-Equal (Test-PrivateMarker $label) $false 'Require a complete private marker'
 }
 $radio='radio'

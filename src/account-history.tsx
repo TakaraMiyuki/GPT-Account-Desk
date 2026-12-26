@@ -42,10 +42,13 @@ export function AccountHistory({account,book}:{account:Account;book:Unlocked}){
     let active=true;
     invoke<{switches:SwitchRow[]}>('read_history',{generation:book.vaultGeneration,includeLogs:false})
       .then(data=>{
-        if(active)setSwitches(data.switches.filter(row=>row.target===account.id).map(row=>({
-          at:row.at,kind:row.result==='verified'?'verified':'switch',
-          detail:row.result==='success'?'邮箱已确认':row.result==='failed'?'未完成':undefined,
-        })));
+        if(active){
+          setSwitchError(false);
+          setSwitches(data.switches.filter(row=>row.target===account.id).map(row=>({
+            at:row.at,kind:row.result==='verified'?'verified':'switch',
+            detail:row.result==='success'?'邮箱已确认':row.result==='failed'?'未完成':undefined,
+          })));
+        }
       }).catch(()=>{if(active)setSwitchError(true);});
     return ()=>{active=false;};
   },[account.id,book.vaultGeneration]);
@@ -117,7 +120,7 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
   const transfer=allowed&&(entry.canManage||space.primary);
   const changed=confirm==='number'?number.trim()!==account.number:target!==entry.manager;
   const blocked=dirty||sync.busy;
-  const editingNumber=number!==account.number;
+  const editingNumber=number.trim()!==account.number;
   const editingManager=target!==entry.manager;
   const drafting=editingNumber||editingManager||!!confirm;
   useEffect(()=>{onDraft(drafting);return ()=>onDraft(false);},[drafting,onDraft]);

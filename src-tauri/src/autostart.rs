@@ -9,6 +9,16 @@ use winreg::{
 const RUN_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const ENTRY: &str = "Account Desk";
 
+fn same_windows_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
 fn supported(window: &WebviewWindow) -> Result<bool, String> {
     if window.label() != "main" {
         return Err("请在设置中修改开机自启动。".into());
@@ -18,8 +28,11 @@ fn supported(window: &WebviewWindow) -> Result<bool, String> {
     let default_dir = window
         .path()
         .app_local_data_dir()
-        .map_err(|err| err.to_string())?;
-    Ok(state.path.parent() == Some(default_dir.as_path()))
+        .map_err(|_| "无法定位默认数据目录。".to_string())?;
+    Ok(state
+        .path
+        .parent()
+        .is_some_and(|parent| same_windows_path(parent, &default_dir)))
 }
 
 fn command(executable: &Path) -> OsString {

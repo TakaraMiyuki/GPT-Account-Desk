@@ -33,6 +33,7 @@ const CHANGED: &str = "账号簿有新改动，将在下一轮重新合并。";
 const LOCAL_EDIT: &str = "同步期间本机共享资料发生编辑，已保留新改动。";
 const REVISION_CONFLICT: &str = "另一台设备刚完成同步，团队数据版本已更新。请重新同步。";
 const PAIR_CHECKPOINT: &str = "配对前需要合并增量记录。";
+const SERVICE_BUSY: &str = "同步服务繁忙，请稍后重试。";
 const BUSY: &str = "同步操作太频繁，请稍后重试。";
 const CONFLICT_LIMIT: &str = "团队版本持续变化，本轮同步未完成，本机改动已保留。";
 const PREPARE_STALE: &str = "排队期间团队数据已更新，本次尚未上传。请同步后重试。";
@@ -335,7 +336,7 @@ fn retry_kind(reason: &str) -> Option<&'static str> {
     match reason {
         PUSH_TIMEOUT | INTERRUPTED => Some("receipt"),
         OFFLINE | CONNECT_FAILED | PULL_TIMEOUT | GATEWAY_FAILED => Some("network"),
-        BUSY => Some("throttled"),
+        BUSY | SERVICE_BUSY => Some("throttled"),
         LOCAL_EDIT | CHANGED | CONFLICT_LIMIT => Some("rebase"),
         _ => None,
     }
@@ -1415,7 +1416,16 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         409 => return Err(conflict_message(control_reply(res).await.as_ref()).into()),
         413 => return Err("账号簿超过同步容量。".into()),
         429 => return Err(BUSY.into()),
-        502..=504 if is_sync => return Err(GATEWAY_FAILED.into()),
+        503 => {
+            if control_reply(res)
+                .await
+                .is_some_and(|v| v["error"]["code"] == "busy")
+            {
+                return Err(SERVICE_BUSY.into());
+            }
+            return Err(GATEWAY_FAILED.into());
+        }
+        500 | 502 | 504 | 520..=530 => return Err(GATEWAY_FAILED.into()),
         _ => return Err("服务未开通设备同步或请求无效，请检查地址和输入。".into()),
     }
     let mut bytes = vec![];
@@ -2473,14 +2483,22 @@ fn expire_on_error<T>(state: &AppState, g: u64, s: &mut Local, result: Result<T>
             let mut current = unlocked(state, g, |v| load(v, &state.path))?.ok_or(BAD)?;
             park(state, g, &mut current, true)?;
         }
-        if (s.device_roles_v2 || !s.primary)
-            && (reason == REMOVED
-                || reason == EXPIRED
-                || ((reason == OFFLINE || transport_error(reason))
-                    && s.end().is_some_and(|end| end <= now())))
-        {
+        if (s.device_roles_v2 || !s.primary) && matches!(reason.as_str(), REMOVED | EXPIRED) {
             disconnect(state, g, s)?;
             return Err(if reason == REMOVED { REMOVED } else { EXPIRED }.into());
+        }
+        if (s.device_roles_v2 || !s.primary)
+            && (reason == OFFLINE || transport_error(reason))
+            && s.end().is_some_and(|end| end <= now())
+        {
+            // Never irreversibly disconnect on transient offline/gateway errors:
+            // an admin may have extended the contract while this device was offline.
+            let mut current = unlocked(state, g, |v| load(v, &state.path))?.ok_or(BAD)?;
+            park(state, g, &mut current, true)?;
+            return Err(
+                "网络异常且本机缓存的设备合同已到期，已暂停团队访问。请联网后同步以确认最新期限。"
+                    .into(),
+            );
         }
     }
     result
@@ -2497,6 +2515,7 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
         let local_edit = matches!(&result, Err(reason) if reason == LOCAL_EDIT);
         let stale = matches!(&result, Err(reason) if reason == PREPARE_STALE);
         let interrupted = matches!(&result, Err(reason) if transport_error(reason));
+        let busy = matches!(&result, Err(reason) if reason == SERVICE_BUSY);
         if interrupted {
             // A missing acknowledgement is not proof of a failed write. Pull
             // from the persisted revision on a fresh connection before merging.
@@ -2508,6 +2527,13 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
             }
             reconnected = true;
             let _ = ROUND.try_with(|r| r.borrow_mut().reconnects += 1);
+        } else if busy {
+            if retries > 0
+                || background
+                || started.elapsed().as_secs() >= CONFLICT_RETRY_WINDOW_SECS
+            {
+                return result;
+            }
         } else if stale || local_edit {
             let _ = ROUND.try_with(|r| r.borrow_mut().rebases += 1);
         } else if !matches!(&result, Err(reason) if reason == REVISION_CONFLICT) {
@@ -2526,7 +2552,7 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
         // Recalculate from the committed local baseline. A failed proposal may
         // already have changed the in-memory wire mapping, claims or held rows.
         // Never replay its encrypted payload against a newer revision.
-        let delay = if interrupted {
+        let delay = if interrupted || busy {
             1000
         } else if stale || local_edit {
             // The other writer has already finished. Pull its new baseline now.
@@ -2535,7 +2561,7 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
             let step = CONFLICT_BACKOFF_BASE_MS.saturating_mul(1u64 << retries.min(4));
             (step + rand::random::<u64>() % step).min(CONFLICT_BACKOFF_CAP_MS)
         };
-        if !interrupted {
+        if !interrupted && !busy {
             let _ = ROUND.try_with(|r| r.borrow_mut().conflict_wait_ms += delay);
         }
         retries += 1;
@@ -3694,6 +3720,11 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
     if let Action::Heartbeat { cursor } = action {
         return heartbeat(state, generation, cursor).await;
     }
+    if let Action::ChangeServer { server } = &action {
+        replacement_server(server)?;
+        unlocked(state, generation, |_| Ok(()))?;
+        state.cancel_background_sync.notify_waiters();
+    }
     let _guard = state.devices.lock().await;
     let current = unlocked(state, generation, |v| load(v, &state.path))?;
     let create = matches!(action, Action::Create { .. });
@@ -3735,7 +3766,21 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 return Err("请输入设备同步服务地址。".into());
             }
             let name = device_name(&name)?;
-            let code = code.trim();
+            let cleaned_code: String = code
+                .chars()
+                .filter(|c| {
+                    !c.is_whitespace() && !matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}')
+                })
+                .collect();
+            let normalized_code = if create {
+                cleaned_code.to_ascii_lowercase()
+            } else {
+                cleaned_code
+                    .strip_suffix('=')
+                    .unwrap_or(&cleaned_code)
+                    .to_owned()
+            };
+            let code = normalized_code.as_str();
             let body = if create {
                 if HEXLOWER
                     .decode(code.as_bytes())
@@ -4236,23 +4281,50 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 Action::Color { color } => {
                     let color = match color.map(|value| value.trim().to_ascii_lowercase()) {
                         Some(value) if !value.is_empty() => {
-                            if value.len() != 7
-                                || !value.starts_with('#')
-                                || !value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                            let raw = value.strip_prefix('#').unwrap_or(&value);
+                            let normalized = if raw.len() == 6
+                                && raw.bytes().all(|b| b.is_ascii_hexdigit())
                             {
+                                format!("#{raw}")
+                            } else if raw.len() == 3 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                let mut expanded = String::with_capacity(7);
+                                expanded.push('#');
+                                for ch in raw.chars() {
+                                    expanded.push(ch);
+                                    expanded.push(ch);
+                                }
+                                expanded
+                            } else {
                                 return Err("颜色格式应为 #RRGGBB。".into());
-                            }
-                            Some(value)
+                            };
+                            Some(normalized)
                         }
                         _ => None,
                     };
                     Some(json!({"op":"color","color":color}))
                 }
                 Action::Sync { background } => {
-                    sync_round(state, generation, &mut s, background).await?;
+                    // Cancel the whole scheduled round, including backoff. A manual sync or
+                    // explicit user write must still finish before the address can change.
+                    tokio::select! {
+                        biased;
+                        _ = state.cancel_background_sync.notified(), if background => return Err(CHANGED.into()),
+                        result = sync_round(state, generation, &mut s, background) => result?,
+                    }
                     return Ok(s.view());
                 }
-                _ => return Err("只有主设备可以管理配对。".into()),
+                Action::Pair { .. }
+                | Action::Access { .. }
+                | Action::Cancel
+                | Action::Remove { .. } => return Err("只有主设备可以管理配对。".into()),
+                Action::Suspend { .. } => return Err("仅管理设备可冻结或恢复其他设备访问。".into()),
+                Action::Claim { .. }
+                | Action::SubmitApproval { .. }
+                | Action::Retract { .. }
+                | Action::Review { .. } => {
+                    return Err("账号状态或认领权限已变化，请先刷新同步状态。".into())
+                }
+                _ => return Err("当前设备状态不支持此操作，请刷新后重试。".into()),
             };
             if let Some(body) = body {
                 let mut response = request(&s.server, &s.token, body.clone()).await;
@@ -5629,6 +5701,96 @@ pub(crate) mod tests {
         s.base.remove(&id);
         v.book.accounts.retain(|r| r.info.id != id);
         store(v, path, &s).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_cache_is_parked_offline_until_the_server_confirms() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let mut s = test_local();
+        s.primary = false;
+        s.devices = serde_json::from_value(
+            json!([{"id":s.device,"name":"QA","primary":false,"seen":1,"end":301}]),
+        )
+        .unwrap();
+        let mut vault = Vault::new("qa-only-offline").unwrap();
+        vault
+            .commit(&state.path, crate::model::Book::default())
+            .unwrap();
+        store(&vault, &state.path, &s).unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(vault);
+            inner.generation
+        };
+        let result = expire_on_error::<()>(&state, g, &mut s, Err(GATEWAY_FAILED.into()));
+        assert!(result.unwrap_err().contains("已暂停"));
+        let mut current = unlocked(&state, g, |v| load(v, &state.path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.device, s.device);
+        assert!(current.parked.is_some());
+        let result = expire_on_error::<()>(&state, g, &mut current, Err(EXPIRED.into()));
+        assert_eq!(result.unwrap_err(), EXPIRED);
+        assert!(load(state.guard().unwrap().vault().unwrap(), &state.path)
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn change_server_cancels_background_sync_without_reconnecting() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let mut s = test_local();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        s.server = format!("http://{}", listener.local_addr().unwrap());
+        let mut vault = Vault::new("qa-only-pr63").unwrap();
+        vault
+            .commit(&state.path, crate::model::Book::default())
+            .unwrap();
+        store(&vault, &state.path, &s).unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(vault);
+            inner.generation
+        };
+        let wait = || async {
+            loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    return stream;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let sync = process(&state, Action::Sync { background: true }, g);
+        tokio::pin!(sync);
+        let _first = tokio::select! {
+            result=&mut sync=> panic!("unexpected sync completion {result:?}"),
+            stream=tokio::time::timeout(Duration::from_secs(5),wait())=>stream.unwrap(),
+        };
+        {
+            // Poll the change until queued behind the sync. Never poll it again
+            // after the lock is released, so no connection to the new host occurs.
+            let change = process(
+                &state,
+                Action::ChangeServer {
+                    server: "https://new.invalid".into(),
+                },
+                g,
+            );
+            tokio::pin!(change);
+            tokio::select! {
+                biased;
+                _=&mut change=>panic!("expected synchronization lock to be held initially"),
+                result=&mut sync=>assert_eq!(result.unwrap_err(),CHANGED),
+                _=tokio::time::sleep(Duration::from_secs(2))=>panic!("background sync did not yield"),
+            }
+        } // Dropping the queued waiter returns its reserved mutex permit.
+        assert!(state.devices.try_lock().is_ok());
+        assert!(listener.accept().is_err());
     }
 
     fn test_local() -> Local {

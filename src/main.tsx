@@ -661,7 +661,7 @@ function App() {
   const localActiveId = localLogin.accountId && accountById.get(localLogin.accountId)?.id;
   const activeRow = localActiveId ? accountById.get(localActiveId) : undefined;
   const refreshDesktop = activeRow && !activeRow.pendingEmail && !activeRow.pendingDisconnect
-    && !isManuallyUnavailable(activeRow) && (!activeRow.linkProfile || cliPaused(activeRow));
+    && !isManuallyUnavailable(activeRow) && (!installReady || !activeRow.linkProfile || cliPaused(activeRow));
   const manualRefreshing = refreshing || (!!refreshDesktop && localLogin.checking);
   const savedRows = useMemo(() => accounts.filter(row =>
     (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row)
@@ -688,8 +688,12 @@ function App() {
           done++;
         }catch(e){
           if(start!==epoch.current)return;
-          failure=errText(e);
-          const issue = failure;
+          const issue = errText(e);
+          if(!manual && issue === '监控分配已变化，等待下一轮同步。'){
+            savedChecks.current.set(row.id,seconds()+30);
+            continue;
+          }
+          failure=issue;
           recordStatus('额度检查','待核对',reasonFor(issue));
           if(!busyRef.current)setDesktopIssues(prev=>({...prev,[row.id]:issue}));
           savedChecks.current.set(row.id,seconds()+900);
@@ -741,11 +745,11 @@ function App() {
     const timer=setInterval(()=>checkSaved.current(),5000);
     return ()=>clearInterval(timer);
   },[current?.vaultGeneration,current?.settings.desktopMonitor]);
-  const manualDisabled = sampling || (!hasLinked && !refreshDesktop && !savedRows.length) || !!busy || manualRefreshing;
+  const manualDisabled = sampling || (!(hasLinked && installReady) && !refreshDesktop && !savedRows.length) || !!busy || manualRefreshing;
   function refreshManual() {
     if (refreshDesktop && localActiveId) localLogin.refresh(localActiveId);
-    if(hasLinked)void refresh();
-    void sampleSaved(savedRows.filter(row=>!row.linkProfile || cliPaused(row)),true);
+    if(hasLinked && installReady)void refresh();
+    void sampleSaved(savedRows.filter(row=>!installReady || !row.linkProfile || cliPaused(row)),true);
   }
 
   function refreshOne(id:string) {
@@ -754,6 +758,7 @@ function App() {
     if (localActiveId === id && refreshDesktop) {
       localLogin.refresh(id);
     } else if (installReady) void refresh([id]);
+    else setNotice({text:'未检测到可用的桌面授权，请先连接 Codex CLI。',error:true});
   }
 
   async function refresh(ids?: string[], automatic = false) {

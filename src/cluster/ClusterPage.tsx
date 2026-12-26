@@ -30,16 +30,25 @@ export default function ClusterPage(props: Props) {
     const el = host.current!;
     const root = el.shadowRoot ?? el.attachShadow({ mode: 'open' });
     setLoading(true);
+    setError('');
     const read = async () => {
       await pendingWrite;
       if (!alive) return;
-      const saved = await invoke<unknown>('account_cluster_layout', { generation, layout: null });
+      let canSave = true;
+      let saved: unknown = null;
+      try {
+        saved = await invoke<unknown>('account_cluster_layout', { generation, layout: null });
+      } catch {
+        canSave = false;
+        if (alive) setError('无法读取本地布局，暂用默认布局。请重新进入集群后再保存布局。');
+      }
       if (!alive) return;
       scene.current = mountScene(root, latest.current.data, saved, {
         textureWorker: () => new Worker(new URL('./texture-worker.js', import.meta.url), {type:'module'}),
         dispatch: (...args) => latest.current.props.dispatch(...args),
         blocked: () => latest.current.props.blocked,
         save(layout) {
+          if (!canSave) return;
           pendingWrite = pendingWrite
             .then(() => invoke('account_cluster_layout', { generation, layout }))
             .then(
@@ -79,7 +88,8 @@ export default function ClusterPage(props: Props) {
       )}
       {error && (
         <div className="cluster-message" role="alert">
-          {error}
+          <span>{error}</span>
+          <button type="button" style={{marginLeft: 8}} onClick={() => setError('')}>关闭</button>
         </div>
       )}
     </section>

@@ -121,6 +121,7 @@ struct AppState {
     team: team::TeamSync,
     devices: tokio::sync::Mutex<()>,
     device_revoked: tokio::sync::Notify,
+    cancel_background_sync: tokio::sync::Notify,
     clipboard: Mutex<Clipboard>,
     _instance: File,
 }
@@ -209,6 +210,7 @@ impl AppState {
             team: team::TeamSync::new(directory),
             devices: tokio::sync::Mutex::new(()),
             device_revoked: tokio::sync::Notify::new(),
+            cancel_background_sync: tokio::sync::Notify::new(),
             clipboard: Mutex::new(Clipboard::default()),
             _instance: file,
         })
@@ -820,8 +822,8 @@ fn keep_active(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn save_account(
-    state: State<AppState>,
+async fn save_account(
+    state: State<'_, AppState>,
     account: AccountInput,
     edit_version: Option<String>,
     editor: Option<account_activity::EditorOptions>,
@@ -829,9 +831,8 @@ fn save_account(
     let personal = editor.as_ref().filter(|e| e.personal_number.is_some());
     let _devices = if personal.is_some() {
         Some(
-            state
-                .devices
-                .try_lock()
+            tokio::time::timeout(Duration::from_secs(3), state.devices.lock())
+                .await
                 .map_err(|_| "团队正在同步，请稍后保存个人编号。")?,
         )
     } else {
@@ -1227,11 +1228,17 @@ fn copy_mail_code(
     if window.label() != "main" {
         return Err("请在账号簿主窗口复制验证码。".into());
     }
-    let code = code.trim();
-    if code.is_empty() || code.len() > 12 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+    let cleaned: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '－')
+        .collect();
+    if cleaned.is_empty()
+        || cleaned.len() > 12
+        || !cleaned.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return Err("验证码格式无效。".into());
     }
-    copy_and_clear(app, &code)
+    copy_and_clear(app, &cleaned)
 }
 
 fn copy_and_clear(app: AppHandle, value: &str) -> Result<(), String> {
@@ -1323,7 +1330,7 @@ async fn choose_codex(app: AppHandle) -> Result<Option<Value>, String> {
         }
         let mut inner = state.guard()?;
         inner.vault()?.activity();
-        fs::write(&state.executable_config, path.to_string_lossy().as_bytes())
+        vault::write_atomic(&state.executable_config, path.to_string_lossy().as_bytes())
             .map_err(|_| "无法保存 CLI 路径。")?;
         inner.codex_exe = Some(path);
         Ok(Some(state.view(&inner)))

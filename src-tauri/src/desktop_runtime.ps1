@@ -140,12 +140,17 @@ function Test-DesktopPackage($proc) {
     return [DeskRuntime]::PackageName($proc.Id) -eq $package.PackageFullName
 }
 function Get-SelectedRuntime {
-    $found = @(Find-DesktopRuntime)
-    # A notification activation can briefly overlap the existing owner before
-    # it hands off. Only proceed if the next scan identifies a unique process.
-    if ($found.Count -gt 1) {
-        Start-Sleep -Milliseconds 350
+    try {
         $found = @(Find-DesktopRuntime)
+        # A notification activation can briefly overlap the existing owner before
+        # it hands off. Only proceed if the next scan identifies a unique process.
+        if ($found.Count -gt 1) {
+            Start-Sleep -Milliseconds 350
+            $found = @(Find-DesktopRuntime)
+        }
+    } catch {
+        if ($_.Exception.Message -eq 'client updated') { Send-Step 'client-updated'; exit }
+        throw
     }
     if ($found.Count -gt 1) { Send-Step 'ambiguous'; exit }
     if ($found.Count -eq 1) { $found[0] }
@@ -179,7 +184,7 @@ if ($target.operation -eq 'stop') {
     # Request exit only once. Trust two clean scans, never a return code.
     try { [void](Request-DesktopExit $desktop) } catch { }
     $empty = 0
-    for ($poll=0; $poll -le 8; $poll++) {
+    for ($poll=0; $poll -le 36; $poll++) {
         if ($poll) { Start-Sleep -Milliseconds 150 }
         try { $owner = Get-SelectedRuntime } catch { Send-Step 'unknown'; exit }
         if (!$owner) {
@@ -189,6 +194,13 @@ if ($target.operation -eq 'stop') {
             if ($owner.Id -ne $target.pid) { Send-Step 'changed'; exit }
             $empty = 0
         }
+    }
+    if ($empty -eq 1) {
+        Start-Sleep -Milliseconds 150
+        try {
+            $owner = Get-SelectedRuntime
+            if (!$owner) { Send-Step 'closed'; exit }
+        } catch { Send-Step 'unknown'; exit }
     }
     if ($owner) { Send-Step 'still-running' } else { Send-Step 'unknown' }
     exit

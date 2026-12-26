@@ -103,8 +103,9 @@ impl ProfileConfigGuard {
             Err(_) => return Err("无法读取 Codex profile 配置。".into()),
         };
         let invalid = || "无法解析 Codex profile 配置。".to_string();
-        let text =
-            std::str::from_utf8(original.as_deref().unwrap_or_default()).map_err(|_| invalid())?;
+        let raw_bytes = original.as_deref().unwrap_or_default();
+        let stripped = raw_bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw_bytes);
+        let text = std::str::from_utf8(stripped).map_err(|_| invalid())?;
         let mut config: toml::Table = toml::from_str(text).map_err(|_| invalid())?;
         let mut changed = false;
         if !config.contains_key("cli_auth_credentials_store") {
@@ -640,6 +641,21 @@ mod tests {
         assert_eq!(outcome.status, "failed");
         assert!(outcome.reason.unwrap().contains("测试授权"));
         assert!(!diagnostic("Bearer secret").contains("secret"));
+    }
+
+    #[test]
+    fn temporary_profile_config_restores_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "\u{feff}model = \"example\"\n";
+        std::fs::write(&path, original).unwrap();
+        {
+            let _guard = ProfileConfigGuard::apply(dir.path(), false).unwrap();
+            assert!(std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("model = \"example\""));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]
