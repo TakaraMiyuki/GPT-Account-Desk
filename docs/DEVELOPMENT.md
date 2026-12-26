@@ -151,7 +151,7 @@ foreach ($case in 'Inherited','Missing','Override','Empty') {
 - 冷启动脚本使用从指定端口开始的 5 个端口。它只中断自己启动的测试进程，验证注销前、注销中、清理完成后和写回前的恢复。保留目录时只允许明确清理本地关联。
 - 更新脚本在模拟安装目录中替换程序。`Inherited` 保留调用者的环境，`Missing` 删除四项进程变量，`Override` 模拟部分覆盖，`Empty` 模拟显式空值。每组均由模拟 CLI 核对自动、关闭、进程与用户四种模式。只输出来源、字段数量与相等性。普通终端继承测试无法证明其父进程是 Explorer，复核启动链时应另行记录父进程。
 
-设置 `$env:QA_LEGACY_CONFLICT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，验证旧版同步冲突副本能关联到同邮箱的已归档团队记录，且查看提示不会改变账号 ID 或团队成员关系。运行完毕后清除该变量。`node tools/observation-test.mjs` 还会验证同邮箱匹配不唯一、没有标签、待核对邮箱或暂停同步时不作推断。
+设置 `$env:QA_LEGACY_CONFLICT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，验证旧版同步冲突副本能关联到同邮箱的已归档团队记录，且查看提示不会改变账号 ID 或团队成员关系。测试接着只删除模拟的个人副本，重启模拟客户端并再次同步，核对原个人编号可复用、团队账号及本机归档状态未变。运行完毕后清除该变量。`node tools/observation-test.mjs` 还会验证同邮箱匹配不唯一、没有标签、待核对邮箱或暂停同步时不作推断。
 
 设置 `$env:QA_CONFLICT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，验证两台模拟设备并发修改同一账号的备注后不会增加个人记录，并检查团队详情中的冲突资料仅在本机可见。运行其他场景前清除该变量。
 

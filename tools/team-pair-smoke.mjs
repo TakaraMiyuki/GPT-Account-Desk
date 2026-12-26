@@ -307,6 +307,31 @@ exercise: try{
     assert.deepEqual(after.accounts.map(row=>row.id).sort(),before.accounts.map(row=>row.id).sort());
     assert(!after.devices.accounts[local.id] && after.devices.accounts[peer.id]);
     console.log('PASS: local 066 identifies archived team 011 without changing membership or account IDs');
+    const spare = after.accounts.find(row=>row.id !== local.id && !after.devices.accounts[row.id]);
+    assert(spare && !local.linkProfile);
+    const reuse = () => command(b,'localNumber',{account:spare.id,number:local.number});
+    await assert.rejects(reuse, /已被占用|已被保留/);
+    const deleted = await invoke(b,'remove_account',{id:local.id});
+    assert.equal(deleted.warning,null);
+    await command(b,'sync');
+    await browsers.pop().close();
+    await stop(children.pop());
+    b=await start('B',true);
+    await command(b,'sync');
+    await reuse();
+    await command(b,'sync');
+    await command(a,'sync');
+    const final = await snap(b);
+    assert.equal(final.accounts.length, after.accounts.length - 1);
+    assert(!final.accounts.some(row=>row.id===local.id));
+    assert.equal(final.accounts.find(row=>row.id===spare.id).number, local.number);
+    const archived = final.accounts.find(row=>row.id===peer.id);
+    assert(archived.archivedAt && archived.number===peer.number);
+    for (const current of [final,await snap(a)]) {
+      assert.deepEqual(Object.keys(current.devices.accounts).sort(), Object.keys(before.devices.accounts).sort());
+      assert.equal(current.accounts.find(row=>row.id===peer.id).number,peer.number);
+    }
+    console.log('PASS: local number reusable after deletion, restart and resync, archived team peer untouched');
     break exercise;
   }
   if(process.env.QA_CONFLICT_ONLY==='1'){
