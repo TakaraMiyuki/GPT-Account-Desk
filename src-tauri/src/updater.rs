@@ -10,13 +10,16 @@ use std::{
 use tauri::State;
 
 const RELEASES: &str = "https://github.com/TakaraMiyuki/GPT-Account-Desk/releases";
+const ATOM: &str = "https://github.com/TakaraMiyuki/GPT-Account-Desk/releases.atom";
 const API: &str = "repos/TakaraMiyuki/GPT-Account-Desk/releases";
 const MISSING_CLI: &str =
     "未找到 GitHub CLI。请安装 gh 并运行 gh auth login --hostname github.com，然后重新检查更新。";
 const LOGIN_REQUIRED: &str =
     "请运行 gh auth login --hostname github.com 登录有仓库访问权限的 GitHub 账号。";
-const ACCESS_ERROR: &str = "无法访问私有发布。请确认已接受仓库邀请，使用 gh auth status 检查当前账号，并确认仓库已有正式版。";
+const ACCESS_ERROR: &str =
+    "无法访问 GitHub 发布。请确认仓库为公开，或运行 gh auth login --hostname github.com 登录有权限的账号。";
 const NETWORK_ERROR: &str = "连接 GitHub 超时或中断，请检查网络和系统代理后重试。";
+const RATE_LIMIT: &str = "GitHub 请求次数已达上限，请稍后重试。";
 const CLI_ERROR: &str = "GitHub CLI 请求失败。请运行 gh auth status 检查登录状态，或稍后重试。";
 const TOO_LARGE: &str = "下载内容超过预期大小。";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -45,6 +48,10 @@ struct Asset {
     state: String,
     size: usize,
     digest: Option<String>,
+    #[serde(default)]
+    browser_download_url: Option<String>,
+    #[serde(skip)]
+    direct: bool,
 }
 
 #[derive(Serialize)]
@@ -174,7 +181,7 @@ fn gh_failure(code: Option<i32>, stderr: &[u8]) -> &'static str {
     if code == Some(4) || message.contains("gh auth login") || message.contains("http 401") {
         LOGIN_REQUIRED
     } else if message.contains("http 429") || message.contains("rate limit") {
-        "GitHub 请求次数已达上限，请稍后重试。"
+        RATE_LIMIT
     } else if message.contains("http 403") || message.contains("http 404") {
         ACCESS_ERROR
     } else if [
@@ -308,6 +315,214 @@ async fn gh_get(
     unreachable!()
 }
 
+fn web_client(seconds: u64, bypass_proxy: bool) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(seconds))
+        .user_agent(format!("AccountDesk/{}", CURRENT));
+    let builder = if bypass_proxy {
+        builder.no_proxy()
+    } else {
+        crate::codex_proxy::Mode::Auto
+            .quota_client(builder)
+            .map_err(|_| NETWORK_ERROR.to_owned())?
+    };
+    builder.build().map_err(|_| NETWORK_ERROR.to_owned())
+}
+
+async fn read_limited_response(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(TOO_LARGE.to_owned());
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| NETWORK_ERROR.to_owned())?
+    {
+        if data.len().saturating_add(chunk.len()) > limit {
+            return Err(TOO_LARGE.to_owned());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+async fn web_get(url: &str, accept: &str, limit: usize, seconds: u64) -> Result<Vec<u8>, String> {
+    for attempt in 0..2 {
+        let direct = attempt == 1
+            && std::env::var_os("ALL_PROXY").is_none()
+            && std::env::var_os("HTTP_PROXY").is_none()
+            && system_proxy().is_some_and(|proxy| retry_no_proxy(&proxy, "").is_some());
+        let client = web_client(seconds, direct)?;
+        let response = match client
+            .get(url)
+            .header(reqwest::header::ACCEPT, accept)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) if attempt == 0 => continue,
+            Err(_) => return Err(NETWORK_ERROR.to_owned()),
+        };
+        let status = response.status();
+        if status.is_success() {
+            return read_limited_response(response, limit).await;
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(RATE_LIMIT.to_owned());
+        }
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::NOT_FOUND
+        ) {
+            return Err(ACCESS_ERROR.to_owned());
+        }
+        if status.is_server_error() && attempt == 0 {
+            continue;
+        }
+        return Err(NETWORK_ERROR.to_owned());
+    }
+    Err(NETWORK_ERROR.to_owned())
+}
+
+fn decode_entities(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&amp;", "&")
+}
+
+fn html_to_text(html: &str) -> String {
+    let block = regex::Regex::new(r"(?i)</(?:p|div|h[1-6]|li|ul|ol|tr|pre|blockquote)>|<br\s*/?>")
+        .expect("valid block regex");
+    let spaced = block.replace_all(html, "\n");
+    let tags = regex::Regex::new(r"(?is)<[^>]*>").expect("valid tag regex");
+    let text = tags.replace_all(&spaced, "");
+    let text = decode_entities(&text);
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// The repository is public. If the GitHub CLI is missing, logged out, or
+// fails, read the public releases Atom feed and download assets from
+// github.com directly so anonymous API rate limits cannot block updates.
+async fn web_releases() -> Result<Vec<Release>, String> {
+    let body = web_get(
+        ATOM,
+        "application/atom+xml, application/xml;q=0.9, */*;q=0.8",
+        4 * 1024 * 1024,
+        20,
+    )
+    .await?;
+    let xml = String::from_utf8(body).map_err(|_| "无法识别 GitHub 发布信息。")?;
+    parse_feed(&xml)
+}
+
+fn parse_feed(xml: &str) -> Result<Vec<Release>, String> {
+    let entry =
+        regex::Regex::new(r"(?s)<entry>(.*?)</entry>").map_err(|_| "无法识别 GitHub 发布信息。")?;
+    let id = regex::Regex::new(r"<id>tag:github\.com,2008:Repository/\d+/([^<]+)</id>")
+        .map_err(|_| "无法识别 GitHub 发布信息。")?;
+    let content = regex::Regex::new(r"(?s)<content[^>]*>(.*?)</content>")
+        .map_err(|_| "无法识别 GitHub 发布信息。")?;
+    let mut releases = Vec::new();
+    for item in entry.captures_iter(xml) {
+        let block = &item[1];
+        let Some(tag) = id
+            .captures(block)
+            .and_then(|capture| capture.get(1))
+            .map(|capture| capture.as_str().trim())
+        else {
+            continue;
+        };
+        let Some(version) = tag
+            .strip_prefix('v')
+            .and_then(|value| Version::parse(value).ok())
+        else {
+            continue;
+        };
+        let body = content
+            .captures(block)
+            .and_then(|capture| capture.get(1))
+            .map(|capture| html_to_text(&decode_entities(capture.as_str())))
+            .filter(|text| !text.is_empty());
+        releases.push(Release {
+            tag_name: tag.to_owned(),
+            prerelease: !version.pre.is_empty(),
+            draft: false,
+            body,
+            assets: Vec::new(),
+        });
+    }
+    if releases.is_empty() {
+        return Err("无法识别 GitHub 发布信息。".into());
+    }
+    Ok(releases)
+}
+
+async fn attach_web_asset(release: &mut Release) -> Result<(), String> {
+    let tag = release.tag_name.clone();
+    let name = format!("Account-Desk-{tag}-windows-x64.zip");
+    let sums = web_get(
+        &format!("{RELEASES}/download/{tag}/SHA256SUMS-{tag}.txt"),
+        "text/plain, */*",
+        64 * 1024,
+        15,
+    )
+    .await?;
+    let sums = String::from_utf8(sums).map_err(|_| "无法识别发布校验信息。")?;
+    let digest = package_digest(&sums, &name)?;
+    release.assets.push(Asset {
+        id: 1,
+        name: name.clone(),
+        state: "uploaded".into(),
+        size: MAX_ZIP,
+        digest: Some(digest),
+        browser_download_url: Some(format!("{RELEASES}/download/{tag}/{name}")),
+        direct: true,
+    });
+    Ok(())
+}
+
+fn package_digest(sums: &str, name: &str) -> Result<String, String> {
+    let mut digest = None;
+    for line in sums.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(hash), Some(file)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if file.strip_prefix('*').unwrap_or(file) != name {
+            continue;
+        }
+        if fields.next().is_some()
+            || hash.len() != 64
+            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || digest.is_some()
+        {
+            return Err("发布校验文件中的安装包摘要无效或重复。".into());
+        }
+        digest = Some(format!("sha256:{hash}"));
+    }
+    digest.ok_or_else(|| "发布校验文件缺少 Windows 安装包摘要。".to_string())
+}
+
 async fn latest() -> Result<Release, String> {
     let body = gh_get(
         &format!("{API}/latest"),
@@ -319,7 +534,7 @@ async fn latest() -> Result<Release, String> {
     serde_json::from_slice(&body).map_err(|_| "无法识别 GitHub 发布信息。".into())
 }
 
-async fn candidate(
+async fn candidate_gh(
     current: &Version,
     include_beta: bool,
 ) -> Result<Option<(Version, Release)>, String> {
@@ -338,15 +553,52 @@ async fn candidate(
     Ok(newest(releases, current, include_beta))
 }
 
+async fn candidate(
+    current: &Version,
+    include_beta: bool,
+) -> Result<Option<(Version, Release)>, String> {
+    match candidate_gh(current, include_beta).await {
+        Ok(found) => Ok(found),
+        Err(_) => {
+            let releases = web_releases().await?;
+            let Some((version, mut release)) = newest(releases, current, include_beta) else {
+                return Ok(None);
+            };
+            let _ = attach_web_asset(&mut release).await;
+            Ok(Some((version, release)))
+        }
+    }
+}
+
 async fn download_package(asset: &Asset, digest: &str) -> Result<Vec<u8>, String> {
-    let data = gh_get(
-        &format!("{API}/assets/{}", asset.id),
-        "Accept: application/octet-stream",
-        asset.size,
-        90,
-    )
-    .await?;
-    if data.len() != asset.size
+    let accept = "application/octet-stream, */*";
+    let data = if asset.direct {
+        let url = asset
+            .browser_download_url
+            .as_deref()
+            .ok_or("发布包缺少下载地址。")?;
+        web_get(url, accept, MAX_ZIP, 90).await?
+    } else {
+        match gh_get(
+            &format!("{API}/assets/{}", asset.id),
+            "Accept: application/octet-stream",
+            asset.size,
+            90,
+        )
+        .await
+        {
+            Ok(data) => data,
+            Err(_) => {
+                let url = asset
+                    .browser_download_url
+                    .as_deref()
+                    .ok_or_else(|| NETWORK_ERROR.to_owned())?;
+                web_get(url, accept, MAX_ZIP, 90).await?
+            }
+        }
+    };
+    if data.len() > MAX_ZIP
+        || (!asset.direct && data.len() != asset.size)
         || !format!("{:x}", Sha256::digest(&data)).eq_ignore_ascii_case(digest)
     {
         return Err("更新包 SHA-256 校验失败，现有程序未替换。".into());
@@ -515,6 +767,56 @@ fn launch_helper(_: &Path, _: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_filters_other_products_and_respects_beta_preference() {
+        let xml = r#"<feed>
+            <entry><id>tag:github.com,2008:Repository/1/server-v9.0.0</id></entry>
+            <entry><id>tag:github.com,2008:Repository/1/v2.3.6-beta.1</id></entry>
+            <entry><id>tag:github.com,2008:Repository/1/v2.3.5</id><content type="html">&lt;p&gt;更新说明&lt;/p&gt;</content></entry></feed>"#;
+        let current = Version::parse("2.3.4").unwrap();
+        let (_, stable) = newest(parse_feed(xml).unwrap(), &current, false).unwrap();
+        assert_eq!(stable.tag_name, "v2.3.5");
+        assert_eq!(stable.body.as_deref(), Some("更新说明"));
+        assert_eq!(
+            newest(parse_feed(xml).unwrap(), &current, true)
+                .unwrap()
+                .1
+                .tag_name,
+            "v2.3.6-beta.1"
+        );
+        assert!(parse_feed("<feed/>").is_err());
+    }
+
+    #[test]
+    fn checksum_requires_the_exact_archive_name() {
+        let hash = "a".repeat(64);
+        let sums = format!("{hash} *other.zip\n{hash}  app.zip\n");
+        assert_eq!(
+            package_digest(&sums, "app.zip").unwrap(),
+            format!("sha256:{hash}")
+        );
+        assert!(package_digest(&sums, "missing.zip").is_err());
+        assert!(package_digest("bad app.zip", "app.zip").is_err());
+        for malformed in [
+            format!("{hash} app.zip trailing"),
+            format!("{hash} **app.zip"),
+            format!("{hash} app.zip\n{} *app.zip", "b".repeat(64)),
+        ] {
+            assert!(package_digest(&malformed, "app.zip").is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "downloads a public release into a temporary directory"]
+    async fn verifies_public_package_without_gh() {
+        let (_, mut release) =
+            newest(web_releases().await.unwrap(), &Version::new(0, 0, 0), false).unwrap();
+        attach_web_asset(&mut release).await.unwrap();
+        let (asset, digest) = update_asset(&release).unwrap();
+        let bytes = download_package(asset, digest).await.unwrap();
+        stage_package(bytes, tempfile::tempdir().unwrap().path()).unwrap();
+    }
 
     #[test]
     fn private_release_failures_hide_cli_output() {

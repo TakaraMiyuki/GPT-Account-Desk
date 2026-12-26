@@ -61,6 +61,8 @@ export function ConnectionPill({account}: {account: Account}) {
   if (account.pendingEmail) return <Pill tone="warm">换绑待核对</Pill>;
   if (account.pendingDisconnect) return <Pill tone="warm">断开待核对</Pill>;
   const status = connectionState(account);
+  if (account.cliNeedsLogin && account.desktopCurrent && status === 'connected')
+    return <span className="plain-indicator text-good" title="本机桌面登录已核验，独立 CLI 需重新登录"><i/>本机登录中</span>;
   if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm">身份待核对</Pill>;
   if(!local && (account.desktopSaved || account.instanceReady) && !isManuallyUnavailable(account)){
     if(account.desktopIssue)return <span className="plain-indicator text-warm" title={account.desktopIssue}><i/>额度待核验</span>;
@@ -514,8 +516,8 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
   return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
 }
 
-export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, refreshSubscription, subscriptionQueryId, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
-  {account: Account; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
+export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, refreshSubscription, subscriptionQueryId, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
+  {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt'> | null; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     archive: () => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
@@ -580,7 +582,12 @@ export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, 
           </div></div>
       </div>
       <div className="id-file-content">
-      <section className="dossier-cover"><div className="detail-section"><div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
+      <section className="dossier-cover"><div className="detail-section">
+        {conflictPeer && <p className="connection-note text-warm" role="note">
+          这条本地记录带有“同步冲突”标签，可能是旧版同步生成的副本。同邮箱的团队账号为 {conflictPeer.number}
+          {conflictPeer.archivedAt ? '（已在本机归档）' : ''}。两条记录彼此独立，请核对后再处理。
+        </p>}
+        <div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
         <Button onClick={() => {setError(''); void pin().catch(reason => setError(String(reason)));}}><Pin size={15}/> 置顶登录凭据</Button></div>
         <div className="credential-item"><div><span>邮箱</span><strong>{account.email}</strong></div><div className="icon-group">
           <Button disabled={busyAny||account.distributedReadOnly} onClick={rebind}><MailCheck size={15}/>换绑</Button>
@@ -654,6 +661,8 @@ export function Detail({account, acceptEmail, syncBusy, syncError, autoRefresh, 
           <details className="cli-options" open={cliOpen || signingIn} onToggle={event=>setCliOpen(event.currentTarget.open)}>
           <summary>高级 · 独立 CLI 连接</summary>
           <p className="connection-note">仅在需要单独管理 CLI 登录时连接。桌面授权已支持指纹测试、额度查询和换号。</p>
+          {account.cliNeedsLogin && <p className="connection-note">当前状态和额度来自最近一次桌面核验。{account.linkedEmail?.toLowerCase() !== account.email.toLowerCase()
+            ? '独立 CLI 仍关联改绑前的邮箱，请重新连接。' : '独立 CLI 已暂停，如需使用请重新连接。'}</p>}
           {codexReady && !signingIn && !unavailable && <label className="checkbox-text browser-preference">
             <input type="checkbox" checked={privateWindow} disabled={busyAny} onChange={event => setPrivateWindow(event.target.checked)}/>
             用无痕窗口打开授权

@@ -2,7 +2,7 @@
 
 ## 在本机开始
 
-主工作目录为 `F:\GPT-Account-Desk`，初始分支为 `main`。项目用 React、TypeScript 和 Vite 构建界面，通过 Tauri 2 调用 Rust 后端。
+本机主工作目录为 `F:\GPT-Account-Desk`。开始前用 `git worktree list` 核对任务所在目录和分支。项目用 React、TypeScript 和 Vite 构建界面，通过 Tauri 2 调用 Rust 后端。
 
 Windows x64 验证环境为 Node.js 24.20.0、Rust 1.100.0、MinGW-w64 与 Edge WebView2 Runtime。Node 的 `argon2Sync` 用于生成测试库。主工作目录已有独立的 `.toolchain`，同一 Git 仓库的 worktree 会自动找到它。在另一台机器上可安装 Rust、rustfmt、Windows C++ 构建工具和 WebView2 Runtime，或者将 `ACCOUNT_DESK_TOOLCHAIN` 指向已有的便携工具链。这个目录应包含 `cargo\bin`、`rustup`、`mingw64\bin`。Node、Git 和 PowerShell 需可在终端中调用。
 
@@ -16,15 +16,29 @@ cd F:\GPT-Account-Desk
 
 ## 并行工作
 
-为不同任务建立独立 worktree，用不同端口启动。示例目录和分支名可按任务修改。
+本机所有附加工作树统一放在 `F:\GPT-Account-Desk\.worktrees\<任务名>`。发布、修复、评审和临时验证都遵守此规则。即使当前位于其他工作树，也要回到主仓库创建，避免在子工作树内再建一层 `.worktrees`。不要在盘符根目录或其他盘另建工作树。
+
+先查看已有工作树、目标分支和 F 盘可用空间。已有对应工作树时，确认无人占用后直接复用。空间不足时先告知用户，未经同意不要改用其他位置或清理已有工作树。
 
 ```powershell
-git worktree add -b feature/example F:\GPT-Account-Desk-example main
-cd F:\GPT-Account-Desk-example
+Set-Location -LiteralPath 'F:\GPT-Account-Desk'
+git worktree list
+Get-PSDrive -Name F
+git check-ignore -v -- .worktrees/example
+```
+
+确认目标目录受 Git 忽略后再创建。以下示例从本地记录的 `origin/main` 创建新分支。按任务替换短目录名、分支名、基准提交和端口。
+
+```powershell
+git worktree add --no-track -b feature/example .worktrees/example origin/main
+Set-Location -LiteralPath '.worktrees\example'
+git status --short --branch
+git log -1 --oneline
+./tools/dev.ps1 -Task Setup
 ./tools/dev.ps1 -Task Dev -Port 1421
 ```
 
-每个工作目录各自保存 `node_modules`、构建结果和测试数据。对同一个 worktree 修改代码前，先确认其他 Agent 是否正在使用它。
+并行任务各用独立的工作树和 Vite 端口。依赖、构建产物和 `.qa` 测试数据保留在各自的工作树内。主仓库中的 `.worktrees` 包含独立的 Git 工作树，清理构建缓存时不要删除该目录。
 
 ## 运行验证
 
@@ -121,6 +135,8 @@ foreach ($case in 'Inherited','Missing','Override','Empty') {
 - 冷启动脚本使用从指定端口开始的 5 个端口。它只中断自己启动的测试进程，验证注销前、注销中、清理完成后和写回前的恢复。保留目录时只允许明确清理本地关联。
 - 更新脚本在模拟安装目录中替换程序。`Inherited` 保留调用者的环境，`Missing` 删除四项进程变量，`Override` 模拟部分覆盖，`Empty` 模拟显式空值。每组均由模拟 CLI 核对自动、关闭、进程与用户四种模式。只输出来源、字段数量与相等性。普通终端继承测试无法证明其父进程是 Explorer，复核启动链时应另行记录父进程。
 
+设置 `$env:QA_LEGACY_CONFLICT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，验证旧版同步冲突副本能关联到同邮箱的已归档团队记录，且查看提示不会改变账号 ID 或团队成员关系。运行完毕后清除该变量。`node tools/observation-test.mjs` 还会验证同邮箱匹配不唯一、没有标签、待核对邮箱或暂停同步时不作推断。
+
 设置 `$env:QA_CONFLICT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，验证两台模拟设备并发修改同一账号的备注后不会增加个人记录，并检查团队详情中的冲突资料仅在本机可见。运行其他场景前清除该变量。
 
 设置 `$env:QA_ANNOUNCEMENT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，在隔离双端模拟库测试公告预览、K8 权限、自动弹窗、本机关闭、重新查看与重连收取最新公告。运行其他场景前清除该变量。
@@ -144,7 +160,7 @@ node ./tools/team-pair-smoke.mjs
 
 为双客户端脚本设置 `QA_LOST_REPLIES=1` 可在本机模拟服务提交后丢失响应，检查创建、加入、首次同步和主设备退出能否恢复。
 
-`Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，使用当前用户已登录的 gh 验证真实的后台版本检查，不执行安装。实际请求调用已登录的 `gh.exe api --hostname github.com`，只访问固定仓库的版本信息和附件。「接收 Beta 版本更新」由本机偏好控制，未选择时沿用当前安装版本的通道。关闭时使用最新正式发布，开启时从最近 50 条发布中按 SemVer 选择更高的正式版或标记为预发布的 `vX.Y.Z-beta.N`，忽略草稿、服务端标签和其他预发布类型。安装时重新检查版本并校验附件 SHA-256。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理。如果 Windows 手动代理指向回环地址，遇到临时网络错误时，第一次重试仅让 api.github.com 直连，附件重定向仍走代理。最后一次重试恢复原路由。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。
+`Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，验证真实的后台版本检查，不执行安装。有 gh 时实际请求调用 `gh.exe api --hostname github.com`；缺少 gh、未登录或调用失败时回退为匿名 HTTPS 读取公开仓库的 `releases.atom`，并从 `github.com` 下载发布附件（不经过匿名 GitHub API 限额）。「接收 Beta 版本更新」由本机偏好控制，未选择时沿用当前安装版本的通道。关闭时使用最新正式发布，开启时从最近 50 条发布中按 SemVer 选择更高的正式版或标记为预发布的 `vX.Y.Z-beta.N`，忽略草稿、服务端标签和其他预发布类型。安装时重新检查版本并校验附件 SHA-256。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理；仅在本机回环代理下尝试直连重试。公开源仅在订阅列出的版本中选择，使用随版本发布的 SHA256SUMS-vX.Y.Z.txt 验证安装包。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。
 
 通过 `gh auth login --hostname github.com` 登录有私有仓库访问权限的账号后，可运行以下真实网络测试。它们读取最新版本、下载附件，并在临时目录校验解压，不会安装或重启客户端。
 

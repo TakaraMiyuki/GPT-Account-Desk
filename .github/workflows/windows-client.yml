@@ -1,0 +1,47 @@
+name: Windows client
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-client.yml'
+      - '.cargo/**'
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'tools/**'
+      - 'package*.json'
+      - 'index.html'
+      - 'vite.config.ts'
+      - 'tsconfig*.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-client-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: npm.cmd ci
+      - name: Build frontend and run Windows Rust tests
+        run: ./tools/dev.ps1 -Task Check
+      - name: Test desktop selection and switching with mock controls
+        run: |
+          ./tools/desktop-runtime-test.ps1
+          ./tools/desktop-switch-smoke.ps1
+          ./tools/switch-guard-test.ps1

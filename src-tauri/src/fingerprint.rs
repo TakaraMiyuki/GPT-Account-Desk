@@ -91,48 +91,61 @@ pub struct FingerprintSaveResult {
 struct ProfileConfigGuard {
     path: PathBuf,
     original: Option<Vec<u8>>,
-    changed: bool,
+    written: Option<String>,
 }
 
 impl ProfileConfigGuard {
-    fn apply(home: &Path) -> Result<Self, String> {
+    fn apply(home: &Path, system_proxy: bool) -> Result<Self, String> {
         let path = home.join("config.toml");
         let original = match std::fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return Err("无法读取 Codex profile 配置。".into()),
         };
-        let already_configured = original
-            .as_deref()
-            .map(|bytes| {
-                String::from_utf8_lossy(bytes)
-                    .lines()
-                    .any(|line| line.trim_start().starts_with("cli_auth_credentials_store"))
-            })
-            .unwrap_or(false);
-        if already_configured {
+        let invalid = || "无法解析 Codex profile 配置。".to_string();
+        let text =
+            std::str::from_utf8(original.as_deref().unwrap_or_default()).map_err(|_| invalid())?;
+        let mut config: toml::Table = toml::from_str(text).map_err(|_| invalid())?;
+        let mut changed = false;
+        if !config.contains_key("cli_auth_credentials_store") {
+            config.insert("cli_auth_credentials_store".into(), "keyring".into());
+            changed = true;
+        }
+        if system_proxy {
+            let features = config
+                .entry("features")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or_else(invalid)?;
+            if !features.contains_key("respect_system_proxy") {
+                features.insert("respect_system_proxy".into(), true.into());
+                changed = true;
+            }
+        }
+        if !changed {
             return Ok(Self {
                 path,
                 original,
-                changed: false,
+                written: None,
             });
         }
-        let mut content = b"cli_auth_credentials_store = \"keyring\"\n".to_vec();
-        if let Some(bytes) = &original {
-            content.extend_from_slice(bytes);
-        }
-        std::fs::write(&path, content).map_err(|_| "无法准备 Codex profile 配置。".to_string())?;
+        let content = toml::to_string(&config).map_err(|_| invalid())?;
+        std::fs::write(&path, &content).map_err(|_| "无法准备 Codex profile 配置。".to_string())?;
         Ok(Self {
             path,
             original,
-            changed: true,
+            written: Some(content),
         })
     }
 }
 
 impl Drop for ProfileConfigGuard {
     fn drop(&mut self) {
-        if !self.changed {
+        let Some(written) = self.written.as_ref() else {
+            return;
+        };
+        // Preserve edits made by another process while the test was running.
+        if std::fs::read(&self.path).as_deref().ok() != Some(written.as_bytes()) {
             return;
         }
         match &self.original {
@@ -579,11 +592,9 @@ pub async fn run_fingerprint_test(
     }
     let managed;
     let temporary;
-    let _config;
     let home = match profile {
         Some(profile) => {
             managed = state.profile(profile);
-            _config = ProfileConfigGuard::apply(&managed)?;
             managed.as_path()
         }
         None => {
@@ -595,6 +606,7 @@ pub async fn run_fingerprint_test(
             temporary.path()
         }
     };
+    let _config = ProfileConfigGuard::apply(home, proxy.uses_system_proxy())?;
     let command = sample_command(runtime, &executable, home, proxy, &model, &effort)?;
     let record = tokio::select! {
         biased;
@@ -636,7 +648,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "model = \"example\"\n").unwrap();
         {
-            let _guard = ProfileConfigGuard::apply(dir.path()).unwrap();
+            let _guard = ProfileConfigGuard::apply(dir.path(), false).unwrap();
             let content = std::fs::read_to_string(&path).unwrap();
             assert!(content.starts_with("cli_auth_credentials_store = \"keyring\"\n"));
             assert!(content.contains("model = \"example\""));
@@ -647,10 +659,55 @@ mod tests {
         );
         std::fs::remove_file(&path).unwrap();
         {
-            let _guard = ProfileConfigGuard::apply(dir.path()).unwrap();
+            let _guard = ProfileConfigGuard::apply(dir.path(), false).unwrap();
             assert!(path.is_file());
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn proxy_feature_is_temporary_and_respects_explicit_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for store in ["file", "keyring"] {
+            for (system, setting, expected) in [
+                (true, "", Some(true)),
+                (false, "", None),
+                (true, "respect_system_proxy=false", Some(false)),
+            ] {
+                let original = format!("cli_auth_credentials_store='{store}'\r\n[features] # keep\r\nother=true\r\n{setting}");
+                std::fs::write(&path, &original).unwrap();
+                {
+                    let _guard = ProfileConfigGuard::apply(dir.path(), system).unwrap();
+                    let config: toml::Table =
+                        toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                    assert_eq!(config["cli_auth_credentials_store"].as_str(), Some(store));
+                    assert_eq!(config["features"]["other"].as_bool(), Some(true));
+                    assert_eq!(
+                        config["features"]
+                            .get("respect_system_proxy")
+                            .and_then(toml::Value::as_bool),
+                        expected
+                    );
+                }
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn guard_keeps_external_edits_even_if_the_profile_started_empty() {
+        for original in [None, Some("model='before'")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            if let Some(text) = original {
+                std::fs::write(&path, text).unwrap();
+            }
+            let guard = ProfileConfigGuard::apply(dir.path(), true).unwrap();
+            std::fs::write(&path, "model='after'").unwrap();
+            drop(guard);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "model='after'");
+        }
     }
 
     #[test]

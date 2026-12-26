@@ -289,6 +289,26 @@ exercise: try{
   const before=await snap(b);
   assert.equal(before.accounts.length,second.accounts.length+2);
   assert.equal(Object.keys(before.devices.accounts).length,2);
+  if (process.env.QA_LEGACY_CONFLICT_ONLY === '1') {
+    const local = before.accounts.find(row => row.number === 'GPT-066');
+    const peer = before.accounts.find(row => row.number === 'GPT-011');
+    assert(local && peer && local.id !== peer.id && local.email === peer.email);
+    assert(!before.devices.accounts[local.id] && before.devices.accounts[peer.id]);
+    await invoke(b, 'set_account_archived', {id:peer.id, archived:true, reason:'模拟归档', vaultGeneration:before.vaultGeneration});
+    await b.reload();
+    await b.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
+    await nav(b,'账号枢纽');
+    assert.equal(await b.locator('tr[data-row="'+peer.id+'"]').count(),0);
+    await b.locator('tr[data-row="'+local.id+'"] .detail-col button').click();
+    const note = b.getByRole('dialog',{name:'账号详情'}).getByRole('note').filter({hasText:'旧版同步'});
+    await note.waitFor();
+    assert.match(await note.innerText(), /GPT-011（已在本机归档）/);
+    const after = await snap(b);
+    assert.deepEqual(after.accounts.map(row=>row.id).sort(),before.accounts.map(row=>row.id).sort());
+    assert(!after.devices.accounts[local.id] && after.devices.accounts[peer.id]);
+    console.log('PASS: local 066 identifies archived team 011 without changing membership or account IDs');
+    break exercise;
+  }
   if(process.env.QA_CONFLICT_ONLY==='1'){
     const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
     const initial=await Promise.all([snap(a),snap(b)]);

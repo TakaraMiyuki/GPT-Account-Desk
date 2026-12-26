@@ -260,6 +260,16 @@ impl AppState {
                         inner
                             .monitor
                             .annotate(&devices, account.info.id, &mut value);
+                        if value["pendingEmail"].is_null() {
+                            if let Some(sample) = account.desktop_over_stale_cli(
+                                active == Some(account.info.id),
+                                saved || instance,
+                            ) {
+                                value["observed"] = json!(sample);
+                                value["observedOnDesktop"] = Value::Bool(true);
+                                value["cliNeedsLogin"] = Value::Bool(true);
+                            }
+                        }
                         value
                     })
                     .collect();
@@ -410,11 +420,12 @@ fn desktop_account<'a>(
     if row.is_manually_unavailable()
         || row.pending_disconnect().is_some()
         || row.link.as_ref().is_some_and(|link| {
-            !link.email.eq_ignore_ascii_case(&id.email)
-                || matches!(
-                    link.observation.state,
-                    ConnectionState::IdentityMismatch | ConnectionState::Reauth
-                )
+            match link.observation.state {
+                ConnectionState::IdentityMismatch => true,
+                // ownership::validate above checks the actual user and workspace.
+                ConnectionState::Reauth => !row.pinned_expired_cli(),
+                _ => !link.email.eq_ignore_ascii_case(&id.email),
+            }
         })
     {
         return Err("台账中的授权待核对，请先检查账号详情。");
@@ -1593,6 +1604,10 @@ async fn refresh_accounts(
         inner.expire();
         let exe = inner.codex_exe.clone();
         let generation = inner.generation;
+        let active = inner
+            .verified_desktop
+            .as_ref()
+            .and_then(|v| v.account(generation));
         let vault = inner.vault()?;
         if automatic && device_book::configured(vault, &state.path) {
             return Ok(state.view(&inner));
@@ -1608,6 +1623,19 @@ async fn refresh_accounts(
             .filter(|row| !row.is_manually_unavailable())
             .filter_map(|row| {
                 let link = row.link.as_ref()?;
+                // An old-email CLI cannot verify the new address. Rechecking it
+                // would turn a verified desktop rebind into IdentityMismatch.
+                if !link.email.eq_ignore_ascii_case(&row.info.email)
+                    && row
+                        .desktop_over_stale_cli(
+                            active == Some(row.info.id),
+                            quick_switch::has_saved(&state, row.info.id)
+                                || quick_switch::has_instance(&state, row.info.id),
+                        )
+                        .is_some()
+                {
+                    return None;
+                }
                 if link.pending_disconnect.is_some() {
                     return None;
                 }

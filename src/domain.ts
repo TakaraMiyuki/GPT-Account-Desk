@@ -297,6 +297,7 @@ export interface Account {
   observed: Observation | null;
   observedOnDesktop?: boolean;
   desktopCurrent?:boolean;
+  cliNeedsLogin?: boolean;
   desktopRevokePending?:boolean;
   subscriptionCheckedAt?:number;
   subscriptionDevice?:string;
@@ -482,8 +483,25 @@ const additionalPlans: Record<string, {label: string; group: Plan}> = {
   sci: {label: 'Science', group: 'other'}, sci_plus: {label: 'Science Plus', group: 'other'},
 };
 
+// Older builds could materialize the losing edit as a personal record.
+// A tag can also be user-created, so this is a display hint only.
+export function legacyConflictPeer(row: Account, book: Unlocked): Pick<Account, 'number' | 'archivedAt'> | null {
+  const space = book.devices;
+  if (!space?.enabled || space.suspended || !space.accounts || space.accounts[row.id]
+      || !row.tags.includes('同步冲突') || !row.email.trim()) return null;
+  const email = row.email.trim().toLowerCase();
+  // Include archived matches. Never infer a single owner from ambiguous matches.
+  const peers = book.accounts.filter(other => other.id !== row.id && space.accounts[other.id]
+    && other.email.trim().toLowerCase() === email);
+  if (peers.length !== 1 || peers[0].pendingEmail) return null;
+  const {number, archivedAt} = peers[0];
+  return {number, archivedAt};
+}
+
 export function connectionState(account: Account): ConnectionState | undefined {
   if (!account.observed) return;
+  if (account.cliNeedsLogin && account.observedOnDesktop && account.observed.state === 'connected'
+    && account.observed.email?.toLowerCase() === account.email.toLowerCase()) return 'connected';
   return account.linkedEmail && account.email.toLowerCase() !== account.linkedEmail.toLowerCase()
     ? 'identityMismatch' : account.observed.state;
 }

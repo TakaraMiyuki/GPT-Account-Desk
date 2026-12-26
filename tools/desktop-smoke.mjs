@@ -200,6 +200,12 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     candidate.notes='仅在辅助设备留存的原始备注';
     candidate.password='fixture-local-only';
   }
+  if (process.env.QA_LEGACY_CONFLICT_ONLY === '1' && process.env.TEAM_JOIN_FIXTURE === '1') {
+    const row = accounts.find(a => a.email === 'haven@example.com');
+    const personal = process.env.QA_SECOND_DEVICE === '1';
+    row.number = personal ? 'GPT-066' : 'GPT-011';
+    if (personal) row.tags.push('同步冲突');
+  }
   const linked = join(data, 'fixture-sessions-atlas');
   const mixed = join(data, 'fixture-sessions-mixed');
   for (const folder of [linked,mixed]) await mkdir(folder,{recursive:true});
@@ -550,10 +556,24 @@ if (mode === 'compact') {
 }
 await heading('解锁账号库').waitFor();
 if (mode === 'fingerprint') {
-  await page.evaluate(()=>localStorage.setItem('accountdesk.accountGrouping','owner'));
-  await page.reload();
-  await heading('解锁账号库').waitFor();
-  await page.waitForFunction(()=>localStorage.getItem('accountdesk.accountGrouping')==='plan');
+  // An older client writes only the legacy key. Migrate its saved preference
+  // on first use, then keep the owner-aware preference across downgrades.
+  for (const [legacy, saved, expected] of [
+    ['number', null, 'number'],
+    ['plan', null, 'plan'],
+    ['plan', 'owner', 'owner'],
+  ]) {
+    await page.evaluate(({legacy, saved}) => {
+      localStorage.setItem('accountdesk.accountGrouping', legacy);
+      if (saved) localStorage.setItem('accountdesk.ownerAwareGrouping.v1', saved);
+      else localStorage.removeItem('accountdesk.ownerAwareGrouping.v1');
+    }, {legacy, saved});
+    await page.reload();
+    await heading('解锁账号库').waitFor();
+    await page.waitForFunction(value =>
+      localStorage.getItem('accountdesk.accountGrouping') === value &&
+      localStorage.getItem('accountdesk.ownerAwareGrouping.v1') === value, expected);
+  }
 }
 await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
@@ -826,7 +846,7 @@ if (mode === 'fingerprint') {
   // Pro plan only after the asynchronous fixture refresh has completed.
   await page.locator('tr[data-row]').filter({hasText:'atlas@example.com'}).locator('.pill.plan-pro200').waitFor();
   const saved=(await snapshot()).accounts.find(row=>row.number==='GPT-005');
-  assert.equal(await page.getByLabel('分组方式',{exact:true}).inputValue(),'plan');
+  assert.equal(await page.getByLabel('分组方式',{exact:true}).inputValue(),'owner');
   assert(!saved.linkProfile && saved.desktopSaved);
   const calendar=button('刷新订阅 GPT-005');
   const tones=['warning','warning','critical','expired','healthy'];
@@ -1183,8 +1203,10 @@ if (mode === 'team') {
   await page.screenshot({path:join(output,'personal-refresh.png'),animations:'disabled'});
   const initialSize=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
   const grouping=page.getByLabel('分组方式',{exact:true});
-  assert.equal(await grouping.inputValue(),'plan');
-  assert.deepEqual(await grouping.locator('option').allTextContents(),['按套餐分组','按编号排序']);
+  assert.equal(await grouping.inputValue(),'owner');
+  assert(await page.locator('tbody[data-owner-group]').count()>0);
+  await grouping.selectOption('plan');
+  assert.deepEqual(await grouping.locator('option').allTextContents(),['归属 → 套餐','按套餐分组','按编号排序']);
   const listRows=page.locator('tr[data-row]');
   assert.equal(await listRows.count(),localRows.length);
   assert(await page.locator('.account-plan-heading').count()>1);
@@ -1626,7 +1648,8 @@ if (mode === 'update') {
   await button('设置').click();
   const panel = page.getByRole('region',{name:'应用更新',exact:true});
   await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
-  await panel.getByText('已通过 GitHub CLI 检查发布版本。',{exact:true}).waitFor();
+  await panel.getByText('已检查 GitHub 发布版本。',{exact:true}).waitFor();
+  await panel.screenshot({path:join(output,'public-update.png')});
   assert.equal(await panel.locator('code').count(),0);
   const beta = panel.getByRole('switch',{name:'接收 Beta 版本更新'});
   const defaultBeta = (await panel.getByText(/^当前版本 v/).innerText()).includes('-beta.');
@@ -1637,7 +1660,7 @@ if (mode === 'update') {
   await panel.getByRole('button',{name:'检查更新'}).click();
   await panel.getByRole('status').filter({hasText:'未能确认最新版本'}).waitFor();
   await panel.getByRole('alert').filter({hasText:'gh auth status'}).waitFor();
-  await panel.getByText('gh auth login --hostname github.com',{exact:true}).waitFor();
+  await panel.getByText('请检查网络连接或稍后重试。',{exact:true}).waitFor();
   assert.equal(await panel.getByText('已是最新版本',{exact:true}).count(),0);
   await page.evaluate(() => { window.fixtureCheckFails = false; });
   await panel.getByRole('button',{name:'检查更新'}).click();
@@ -2376,6 +2399,21 @@ const recordIds = () => accountRows.evaluateAll(rows => rows.map(row => row.data
 assert.equal(await asCards.getAttribute('aria-pressed'),'true');
 await accountRows.first().waitFor();
 const initialIds = await recordIds();
+const ownerGrouping = page.locator('select.group-control, .group-control select').first();
+const previousGrouping = await ownerGrouping.inputValue();
+await ownerGrouping.selectOption('owner');
+await page.locator('tbody[data-owner-group]').first().waitFor();
+const groupButtons = page.locator('.account-owner-toggle, .account-plan-toggle');
+assert.equal(await groupButtons.count(), 0);
+await screenshot('owner-cards.png');
+assert.deepEqual((await recordIds()).sort(), [...initialIds].sort());
+await asTable.click();
+assert(await groupButtons.count() > 0);
+await screenshot('owner-table.png');
+await asCards.click();
+assert.equal(await groupButtons.count(), 0);
+await ownerGrouping.selectOption(previousGrouping);
+console.log('PASS: flat owner cards preserve all accounts and table-only group toggles');
 await asTable.click();
 assert.equal(await accountRows.first().evaluate(row => getComputedStyle(row).display),'table-row');
 assert.deepEqual(await recordIds(),initialIds);
