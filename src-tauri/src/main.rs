@@ -911,6 +911,8 @@ fn set_account_archived(
     id: Uuid,
     archived: bool,
     reason: Option<String>,
+    team: bool,
+    edit_version: Option<String>,
     vault_generation: u64,
 ) -> Result<Value, String> {
     let mut inner = state.guard()?;
@@ -921,7 +923,9 @@ fn set_account_archived(
     let vault = inner.vault()?;
     let mut book = vault.book.clone();
     let row = get_account_mut(&mut book.accounts, id)?;
-    if row.set_archived(archived, reason)? {
+    vault.check_edit_version(row, edit_version.as_deref())?;
+    let target = device_book::archive_book(vault, &state.path, id, team)?;
+    if device_book::change_archive(row, target, archived, reason)? {
         book.log_change(
             vault,
             &state.path,

@@ -28,10 +28,12 @@ export function ArchivePrompt({account,busy,close,confirm}:{
       </div>
       <input type="text" className="archive-note" aria-label="其他归档原因" maxLength={80} disabled={busy}
         value={note} onChange={e=>setNote(e.target.value)} placeholder="其他原因或补充说明"/>
-      <p>归档原因仅保存在本机。账号可在「归档账号」中恢复。</p>
+      <p>{account.archiveScope
+        ? '归档时间和本次填写的原因将同步给能查看此账号的团队成员。请勿填写密码或验证码。'
+        : '归档原因仅保存在本机。账号可在「归档账号」中恢复。'}</p>
     </div>
     <div className="modal-footer"><Button onClick={close} disabled={busy}>取消</Button>
-      <Button kind="primary" disabled={busy||!reason} onClick={()=>confirm(reason)}>确认归档</Button></div>
+      <Button kind="primary" disabled={busy||!reason||account.archiveScope==='readOnly'} onClick={()=>confirm(reason)}>确认归档</Button></div>
   </Modal>;
 }
 
@@ -61,7 +63,7 @@ export const ArchivedAccounts = memo(function ArchivedAccounts({accounts, label,
     <header className="page-header"><h1>归档账号</h1></header>
     <section className="table-card archive-table" aria-label="归档账号列表">
       <header className="table-heading">
-        <div><h2>归档列表 <span>{archived.length}</span></h2><p>归档状态保存在本机。打开详情即可恢复账号。</p></div>
+        <div><h2>归档列表 <span>{archived.length}</span></h2><p>团队归档随账号同步。个人账号和未分享的旧归档仅在本机可见。</p></div>
         <div className="archive-filters">
           <select aria-label="筛选归档原因" value={filter} onChange={e=>setFilter(e.target.value)}>
             <option value="">全部归档原因</option>
@@ -76,7 +78,7 @@ export const ArchivedAccounts = memo(function ArchivedAccounts({accounts, label,
           <td><span className="table-id"><strong>{account.email}</strong><AccountLabels login={logins.get(account.id)} account={account} owner={label(account)} color={color(account)}/></span></td>
           <td><PlanPill account={account}/></td>
           <td className="fingerprint-column"><FingerprintPill fingerprint={account.fingerprint}/></td>
-          <td className="archive-reason">{account.archiveReason||'未记录'}</td>
+          <td className="archive-reason"><small>{account.teamArchived ? '团队' : '本机'}</small> · <span>{account.archiveReason||'未记录'}</span></td>
           <td>{formatDate(account.archivedAt!, true)}</td>
           <td><Button kind="ghost" aria-label={`查看归档 ${account.number} 详情`} onClick={() => open(account.id)}>查看详情<ChevronRight size={15}/></Button></td>
         </tr>)}</tbody>

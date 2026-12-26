@@ -111,6 +111,18 @@ pub struct Link {
     pub quota_history: Vec<crate::quota::QuotaSample>,
 }
 
+// Only explicit actions on an already shared row create this marker.
+// A restore must survive a later sync from an offline or older client.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamArchive {
+    pub revision: u64,
+    pub change: Uuid,
+    pub book: Uuid,
+    pub archived_at: Option<u64>,
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountInfo {
@@ -148,6 +160,8 @@ pub struct AccountInfo {
     // Wire-only, like team_fingerprint. A peer's check never grants local access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_subscription: Option<TeamSubscription>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_archive: Option<TeamArchive>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -160,7 +174,6 @@ pub struct Account {
     pub link: Option<Link>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<u64>,
-    // Local only, like archived_at. Never include in shared AccountInfo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -970,6 +983,7 @@ impl AccountInput {
                 tracked_quota,
                 team_fingerprint: None,
                 team_subscription: None,
+                team_archive: existing.and_then(|a| a.info.team_archive.clone()),
             },
             password,
             totp,
