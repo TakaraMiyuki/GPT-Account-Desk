@@ -415,6 +415,24 @@ async fn k2_withdrawn_desktop_can_only_switch_out_without_caching() {
 }
 
 #[tokio::test]
+async fn switch_protects_the_outgoing_cache_before_stopping_the_desktop() {
+    let f = Fixture::new("ok");
+    let deleting = f
+        .state
+        .codex_jobs
+        .start(crate::CodexJob::Remove(f.ids[0]))
+        .unwrap();
+    let before = f.current();
+    let error = f.job(&f.request(1)).run().await.unwrap_err();
+    assert!(error.contains("正在删除"));
+    assert_eq!(f.current(), before);
+    assert!(f.mock.events.lock().unwrap().is_empty());
+    drop(deleting);
+    f.job(&f.request(1)).run().await.unwrap();
+    assert_eq!(f.current(), session("bob", "w2"));
+}
+
+#[tokio::test]
 async fn switches_back_using_protected_cache() {
     let f = Fixture::new("ok");
     f.job(&f.request(1)).run().await.unwrap();

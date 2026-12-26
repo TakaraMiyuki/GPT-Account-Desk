@@ -758,7 +758,7 @@ function App() {
     const started = epoch.current;
     if(!automatic && !ids)setReport(null);
     try {
-      const result = await invoke<Snapshot & {checkedProfiles?:[string,string][]}>('refresh_accounts', {ids: ids ?? null, automatic});
+      const result = await invoke<Snapshot & {checkedProfiles?:[string,string][]; skippedBusy?:number}>('refresh_accounts', {ids: ids ?? null, automatic});
       if (started !== epoch.current || result.phase !== 'unlocked') return;
       const completed=new Map(result.checkedProfiles??[]);
       const checked=result.accounts.filter(row=>row.linkProfile && completed.get(row.id)===row.linkProfile);
@@ -793,7 +793,8 @@ function App() {
           review?review+' 个账号的身份待核对。':'',
           failed?failed+' 个账号检查失败，请在详情查看原因。':'',
           paused?paused+' 个账号需重新登录。':'',
-          checked.length===0?'未检查任何账号，请确认本机绑定和停用状态。':'',
+          result.skippedBusy ? '跳过了 '+result.skippedBusy+' 个正在执行其他任务的账号。'
+            : checked.length===0?'未检查任何账号，请确认本机绑定和停用状态。':'',
           full>1&&!used?'所有有效读数均为零消耗，可在刷新结果中核对各周期。':'',
         ].join('');
         setNotice({text: summary+'。'+detail,error:failed+review>0});

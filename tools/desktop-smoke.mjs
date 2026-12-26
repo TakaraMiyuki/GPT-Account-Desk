@@ -3513,6 +3513,16 @@ for (let i=0; i<100; i++) {
 }
 assert((await readdir(slowDir)).includes('profile-running'));
 assert.equal(await deniedState(),'reauth');
+// Exercise real Tauri commands while the mock CLI is blocked, without retries.
+const localOnly = original.find(row=>row.email==='batch-first@example.test');
+assert(localOnly && !localOnly.linkProfile);
+const removeDuringCheck = id => page.evaluate(id=>window.__TAURI_INTERNALS__.invoke('remove_account',{id})
+  .then(result=>result.warning,error=>String(error)),id);
+assert.match(await removeDuringCheck(slow.id),/此账号正在检查额度/);
+assert.equal(await removeDuringCheck(localOnly.id),null);
+assert(!(await snapshot()).accounts.some(row=>row.id===localOnly.id));
+assert((await snapshot()).accounts.some(row=>row.id===slow.id && row.linkProfile===slow.linkProfile));
+console.log('PASS: an active CLI check protects only its own account and allows unrelated local deletion');
 await button('锁定账号库').click();
 await page.getByLabel('主密码',{exact:true}).waitFor();
 await writeFile(join(slowDir,'release-profile'),'1');
@@ -3521,9 +3531,10 @@ await page.getByLabel('主密码',{exact:true}).fill(master);
 await button('解锁').click();
 await localStatus.getByText('点击检测',{exact:true}).waitFor();
 assert.equal(await deniedState(),'reauth');
+assert(!(await snapshot()).accounts.some(row=>row.id===localOnly.id));
 // Unlock may already be refreshing other profiles. Wait only for that job.
 let batchError = await runBatch([denied.id]);
-for (let i=0; i<50 && batchError==='已有 Codex 操作，请稍候。'; i++) {
+for (let i=0; i<50 && batchError==='已有额度检查正在进行，请稍后再试。'; i++) {
   await page.waitForTimeout(100);
   batchError = await runBatch([denied.id]);
 }

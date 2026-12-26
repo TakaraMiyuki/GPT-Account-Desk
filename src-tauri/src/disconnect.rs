@@ -190,10 +190,7 @@ pub async fn disconnect_codex(
     recovery: Option<Uuid>,
     blocked_only: Option<bool>,
 ) -> Result<Value, String> {
-    let _job = state
-        .codex_jobs
-        .try_write()
-        .map_err(|_| "已有 Codex 操作，请稍候。")?;
+    let _job = state.codex_jobs.start(crate::CodexJob::Disconnect(id))?;
     let (exe, intent, proxy) = {
         let mut inner = state.guard()?;
         let exe = inner.codex_exe.clone();

@@ -6,7 +6,7 @@ use crate::{
     codex_proxy::Mode,
     desktop_monitor::{file_identity, preflight},
     desktop_switch::{self, DesktopProfile, LoginSource, LoginTarget},
-    device, device_book, get_account, login, ownership, vault, AppState, PendingLogin,
+    device, device_book, get_account, login, ownership, vault, AppState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1265,6 +1265,15 @@ impl<D: Desktop> Job<'_, D> {
         let auth = runtime.auth();
         let before = optional_read(&auth)?;
         let previous = before.as_deref().map(|d| self.outgoing(d)).transpose()?;
+        // Switching may write the outgoing account's cache as well.
+        let _outgoing = match previous {
+            Some(SwitchSource::Known(source)) if source.id != self.req.id => Some(
+                self.state
+                    .codex_jobs
+                    .start(crate::CodexJob::Outgoing(source.id))?,
+            ),
+            _ => None,
+        };
         let already_active = matches!(previous,Some(SwitchSource::Known(m)) if m.id == self.req.id && !m.stale_email);
         if already_active {
             let current = before.as_deref().ok_or(CHANGED)?;
@@ -1713,26 +1722,26 @@ pub async fn quick_desktop(
     let _desktop = tokio::time::timeout(Duration::from_secs(3), state.desktop_job.lock())
         .await
         .map_err(|_| "另一个桌面操作仍在进行，请稍后再试。")?;
+    let _job = state.codex_jobs.start(match request.action {
+        Action::Forget | Action::ForgetInstance | Action::Revoke | Action::RevokeFrozen => {
+            crate::CodexJob::Cleanup(request.id)
+        }
+        Action::Authorize | Action::Instance | Action::Switch => {
+            crate::CodexJob::Desktop(request.id)
+        }
+    })?;
     if request.action == Action::Switch {
         state.guard()?.verified_desktop = None;
     }
     if request.action != Action::RevokeFrozen {
         state.guard()?.vault()?.activity();
     }
-    let _jobs = state
-        .codex_jobs
-        .try_write()
-        .map_err(|_| "已有 Codex 操作，请稍后再试。")?;
     let target = request.check(&state, None)?;
     let directory = root(&state);
     fs::create_dir_all(&directory).map_err(|_| "无法打开本机授权目录。")?;
     let _lock = exclusive(&directory.join("switch.lock"))?;
     let attempt = Arc::new(login::Attempt::new());
-    *state.login_attempt.lock().map_err(|_| crate::LOCKED)? = Some(PendingLogin {
-        id: request.attempt,
-        account: request.id,
-        attempt: attempt.clone(),
-    });
+    let _registration = state.register_login(request.attempt, request.id, attempt.clone())?;
     let job = Job {
         state: &state,
         window: &window,
@@ -1757,9 +1766,6 @@ pub async fn quick_desktop(
                 let _ = window.emit("personal-changed", ());
             }
         }
-    }
-    if let Ok(mut slot) = state.login_attempt.lock() {
-        *slot = None
     }
     if record.is_some() {
         crate::health::finish_switch_as(&state, request.vault_generation, record, outcome)

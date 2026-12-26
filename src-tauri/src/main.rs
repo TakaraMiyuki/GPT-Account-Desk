@@ -7,6 +7,8 @@ mod browser;
 mod cli;
 mod clipboard;
 mod codex;
+mod codex_jobs;
+use codex_jobs::Job as CodexJob;
 mod codex_proxy;
 mod compact_window;
 mod credential_window;
@@ -106,9 +108,9 @@ struct AppState {
     executable_config: PathBuf,
     device_token: PathBuf,
     inner: Mutex<Inner>,
-    codex_jobs: tokio::sync::RwLock<()>,
+    codex_jobs: codex_jobs::Jobs,
     desktop_job: tokio::sync::Mutex<()>,
-    login_attempt: Mutex<Option<PendingLogin>>,
+    login_attempts: Mutex<HashMap<Uuid, PendingLogin>>,
     fingerprint_jobs: Mutex<HashMap<Uuid, fingerprint::FingerprintJob>>,
     fingerprint_runtime: tokio::sync::OnceCell<fingerprint::Runtime>,
     usage_cache: Mutex<Option<usage_commands::Cache>>,
@@ -124,9 +126,23 @@ struct AppState {
 }
 
 struct PendingLogin {
-    id: Uuid,
     account: Uuid,
     attempt: Arc<login::Attempt>,
+}
+
+// A desktop cleanup and another account's CLI login can have independent
+// cancellation handles. A dropped command must retire only its own handle.
+struct LoginRegistration<'a> {
+    attempts: &'a Mutex<HashMap<Uuid, PendingLogin>>,
+    id: Uuid,
+}
+
+impl Drop for LoginRegistration<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut attempts) = self.attempts.lock() {
+            attempts.remove(&self.id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -180,9 +196,9 @@ impl AppState {
                 notify_lock: false,
                 codex_exe,
             }),
-            codex_jobs: tokio::sync::RwLock::new(()),
+            codex_jobs: Default::default(),
             desktop_job: tokio::sync::Mutex::new(()),
-            login_attempt: Mutex::new(None),
+            login_attempts: Default::default(),
             fingerprint_jobs: Mutex::new(HashMap::new()),
             fingerprint_runtime: tokio::sync::OnceCell::new(),
             usage_cache: Mutex::new(None),
@@ -299,22 +315,40 @@ impl AppState {
         }
     }
 
+    fn register_login(
+        &self,
+        id: Uuid,
+        account: Uuid,
+        attempt: Arc<login::Attempt>,
+    ) -> Result<LoginRegistration<'_>, &'static str> {
+        let mut attempts = self
+            .login_attempts
+            .lock()
+            .map_err(|_| "无法登记授权任务。")?;
+        let std::collections::hash_map::Entry::Vacant(entry) = attempts.entry(id) else {
+            return Err("此授权任务已经在运行。");
+        };
+        entry.insert(PendingLogin { account, attempt });
+        Ok(LoginRegistration {
+            attempts: &self.login_attempts,
+            id,
+        })
+    }
+
     fn pending_login(&self, attempt: Uuid) -> Option<Arc<login::Attempt>> {
-        self.login_attempt
+        self.login_attempts
             .lock()
             .ok()?
-            .as_ref()
-            .filter(|login| login.id == attempt)
+            .get(&attempt)
             .map(|login| Arc::clone(&login.attempt))
     }
 
     fn cancel_active_login(&self, accounts: Option<&[Uuid]>) {
-        if let Ok(slot) = self.login_attempt.lock() {
-            if let Some(login) = slot
-                .as_ref()
-                .filter(|login| accounts.is_none_or(|ids| ids.contains(&login.account)))
-            {
-                login.attempt.cancel();
+        if let Ok(attempts) = self.login_attempts.lock() {
+            for login in attempts.values() {
+                if accounts.is_none_or(|ids| ids.contains(&login.account)) {
+                    login.attempt.cancel();
+                }
             }
         }
     }
@@ -982,10 +1016,11 @@ async fn release_profile(
 
 #[tauri::command]
 async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, String> {
-    let _job = state
-        .codex_jobs
-        .try_write()
-        .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
+    remove_from_book(&state, id).await
+}
+
+async fn remove_from_book(state: &AppState, id: Uuid) -> Result<Value, String> {
+    let _job = state.codex_jobs.start(CodexJob::Remove(id))?;
     let (profile, exe, proxy) = {
         let mut inner = state.guard()?;
         let exe = inner.codex_exe.clone();
@@ -1003,7 +1038,7 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         if profile.is_some() && exe.as_ref().is_none_or(|path| !path.is_file()) {
             return Err("请先恢复 Codex CLI 路径，以便移除此账号的本地授权。".into());
         }
-        if quick_switch::has_instance(&state, id) {
+        if quick_switch::has_instance(state, id) {
             return Err("请先在本机授权中解除该账号的独立实例，保留会话后再删除。".into());
         }
         book.accounts.retain(|row| row.info.id != id);
@@ -1023,9 +1058,9 @@ async fn remove_account(state: State<'_, AppState>, id: Uuid) -> Result<Value, S
         vault.activity();
         (profile, exe, vault.book.settings.codex_proxy)
     };
-    let cleanup = quick_switch::discard_cache(&state, id);
+    let cleanup = quick_switch::discard_cache(state, id);
     let warning = match profile {
-        Some(profile) if !release_profile(&state, exe.as_deref(), profile, proxy).await => {
+        Some(profile) if !release_profile(state, exe.as_deref(), profile, proxy).await => {
             Some("记录已删除，但 Codex 本地授权清理失败。")
         }
         _ if cleanup.is_err() => Some("记录已删除，但本机快速换号缓存清理失败。"),
@@ -1330,10 +1365,6 @@ async fn restore_backup(
 ) -> Result<Option<Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let _job = state
-            .codex_jobs
-            .try_write()
-            .map_err(|_| "Codex 操作正在进行，请稍后再试。")?;
         let generation = state.guard()?.generation;
         let selection = selected_path(
             app.dialog()
@@ -1346,6 +1377,8 @@ async fn restore_backup(
             return Ok(None);
         };
         let (mut incoming, history) = Vault::open_backup(&path, &password)?;
+        // Selecting and decrypting a file does not touch the current book.
+        let _job = state.codex_jobs.start(CodexJob::Restore)?;
         let _devices = state
             .devices
             .try_lock()
@@ -1428,11 +1461,9 @@ async fn connect_codex(
     // Automatic credential filling always uses a fresh private window; the
     // checkbox only applies to manual authorization.
     let private_window = private_window || automatic;
-    let _job = state
-        .codex_jobs
-        .try_write()
-        .map_err(|_| "已有 Codex 操作，请稍候。")?;
+    let _job = state.codex_jobs.start(CodexJob::Connect(id))?;
     let pending = Arc::new(login::Attempt::new());
+    let _registration;
     let (exe, expected_email, generation, old_profile, browser, proxy) = {
         let mut inner = state.guard()?;
         inner.expire();
@@ -1455,14 +1486,7 @@ async fn connect_codex(
         if automatic && row.password.is_empty() {
             return Err("请先保存目标账号的登录密码。".into());
         }
-        *state
-            .login_attempt
-            .lock()
-            .map_err(|_| "无法开始 Codex 登录。")? = Some(PendingLogin {
-            id: attempt,
-            account: id,
-            attempt: Arc::clone(&pending),
-        });
+        _registration = state.register_login(attempt, id, Arc::clone(&pending))?;
         (
             exe,
             row.info.email.clone(),
@@ -1579,9 +1603,6 @@ async fn connect_codex(
             }
         }
     };
-    if let Ok(mut slot) = state.login_attempt.lock() {
-        *slot = None;
-    }
     let (cancelled, warning) = response?;
     let inner = state.guard()?;
     Ok(json!({ "snapshot": state.view(&inner), "warning": warning, "cancelled": cancelled }))
@@ -1594,10 +1615,8 @@ async fn refresh_accounts(
     automatic: Option<bool>,
 ) -> Result<Value, String> {
     let automatic = automatic.unwrap_or(false);
-    let _job = state
-        .codex_jobs
-        .try_write()
-        .map_err(|_| "已有 Codex 操作，请稍候。")?;
+    let _batch = state.codex_jobs.start(CodexJob::RefreshBatch)?;
+    let single = !automatic && ids.as_ref().is_some_and(|ids| ids.len() == 1);
     let include_archived = !automatic && ids.is_some();
     let (exe, connections, generation, proxy) = {
         let mut inner = state.guard()?;
@@ -1673,11 +1692,22 @@ async fn refresh_accounts(
     let mut tasks = tokio::task::JoinSet::new();
     let mut results = HashMap::new();
     let mut checked = Vec::new();
+    let mut skipped_busy = 0;
     loop {
         // Each CLI also opens several connections for workspace and model discovery.
         while tasks.len() < 3 {
             let Some((id, email, link)) = connections.next() else {
                 break;
+            };
+            // Queued rows are not in use yet. Reserve before checking the live
+            // link so a deletion cannot race between validation and spawn.
+            let job = match state.codex_jobs.start(CodexJob::Refresh(id)) {
+                Ok(job) => job,
+                Err(reason) if single => return Err(reason.into()),
+                Err(_) => {
+                    skipped_busy += 1;
+                    continue;
+                }
             };
             // Do not launch an excluded or changed profile from an older queue.
             {
@@ -1726,13 +1756,13 @@ async fn refresh_accounts(
                     Some(&email),
                 )
                 .await;
-                (id, email, link.profile, observation)
+                (id, email, link.profile, observation, job)
             });
         }
         let Some(result) = tasks.join_next().await else {
             break;
         };
-        let (id, email, profile, observation) = result.map_err(|_| "Codex 检查进程中断。")?;
+        let (id, email, profile, observation, _job) = result.map_err(|_| "Codex 检查进程中断。")?;
         checked.push((id, profile));
         let rejected = matches!(observation.state, ConnectionState::Reauth);
         let mut inner = state.guard()?;
@@ -1764,6 +1794,7 @@ async fn refresh_accounts(
     // also contains paused, desktop-only and unrequested records.
     let mut snapshot = state.view(&inner);
     snapshot["checkedProfiles"] = json!(checked);
+    snapshot["skippedBusy"] = json!(skipped_busy);
     Ok(snapshot)
 }
 
@@ -1775,7 +1806,21 @@ fn commit_refresh_results(
     if !results.is_empty() {
         let mut book = vault.book.clone();
         let mut counts = HashMap::<String, usize>::new();
-        for (_, _, observation) in results.values() {
+        // A finished profile may have been removed or replaced while other
+        // checks ran. It must not count as a duplicate of a still-live row.
+        for row in &book.accounts {
+            let Some((email, profile, observation)) = results.get(&row.info.id) else {
+                continue;
+            };
+            if row.is_manually_unavailable()
+                || !row.info.email.eq_ignore_ascii_case(email)
+                || row.link.as_ref().is_none_or(|link| {
+                    link.profile != *profile || link.pending_disconnect.is_some()
+                })
+            {
+                results.remove(&row.info.id);
+                continue;
+            }
             if matches!(observation.state, ConnectionState::Connected) {
                 if let Some(user) = &observation.user_id {
                     *counts.entry(user.clone()).or_default() += 1;
@@ -1783,19 +1828,9 @@ fn commit_refresh_results(
             }
         }
         for row in &mut book.accounts {
-            let Some((email, profile, observation)) = results.remove(&row.info.id) else {
+            let Some((_, _, observation)) = results.remove(&row.info.id) else {
                 continue;
             };
-            if row.is_manually_unavailable() || !row.info.email.eq_ignore_ascii_case(&email) {
-                continue;
-            }
-            if row
-                .link
-                .as_ref()
-                .is_none_or(|link| link.profile != profile || link.pending_disconnect.is_some())
-            {
-                continue;
-            }
             if matches!(observation.state, ConnectionState::Connected) {
                 let user = observation.user_id.as_deref();
                 let validation = if user.is_some_and(|id| counts.get(id).copied().unwrap_or(0) > 1)
