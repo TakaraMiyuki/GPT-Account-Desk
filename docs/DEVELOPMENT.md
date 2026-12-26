@@ -1,5 +1,7 @@
 # 账号簿开发与交接
 
+[PR #63 的 106 项复核与回归记录](PR63_REVIEW.md) 说明 beta.4 已有保护、采纳范围及验证结果。
+
 ## 在本机开始
 
 本机主工作目录为 `F:\GPT-Account-Desk`。开始前用 `git worktree list` 核对任务所在目录和分支。项目用 React、TypeScript 和 Vite 构建界面，通过 Tauri 2 调用 Rust 后端。
