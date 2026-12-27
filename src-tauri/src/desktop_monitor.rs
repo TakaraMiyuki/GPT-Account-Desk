@@ -166,6 +166,7 @@ fn measurement(v: &Value, id: &Identity, time: u64) -> Result<Quota, &'static st
             return Err(FAILED);
         };
     Ok(Quota {
+        skydive: None,
         windows,
         status,
         reset_cards: None,

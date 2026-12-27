@@ -1288,6 +1288,7 @@ mod tests {
             plan: Some("go".into()),
             detail: None,
             quota: Some(quota::Quota {
+                skydive: None,
                 windows: vec![],
                 reset_cards: Some(7),
                 cards_checked_at: None,

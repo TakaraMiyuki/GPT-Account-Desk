@@ -89,6 +89,10 @@ impl Reading {
         newest
             .quota
             .retain_card_inventory(newest.at, &older.quota, older.at);
+        // A Codex-only refresh has no information about the Skydive extension.
+        if newest.quota.skydive.is_none() {
+            newest.quota.skydive = older.quota.skydive;
+        }
         newest
     }
 }
@@ -4669,6 +4673,16 @@ pub(crate) mod tests {
             a.info.notes = "fixture".repeat(100);
             s.base.insert(a.info.id, s.portable(&a, None));
         }
+        // Replay an extended snapshot even on a peer that only reads Codex quotas.
+        let quota: Quota = serde_json::from_str(
+            r#"{"skydive":{"kind":"fixture","windows":[{"z":1.00,"a":true}]},"windows":[],"resetCards":null,"nextCardExpiry":null,"cardExpiries":[],"status":"available"}"#,
+        ).unwrap();
+        assert!(quota.skydive.is_some());
+        s.base.values_mut().next().unwrap().reading = Some(Reading {
+            device: s.device,
+            at: 10,
+            quota,
+        });
         let before = s.base.clone();
         let plain = serde_json::to_vec(&before).unwrap();
         let full = seal(&s.key, &format!("book/1/{}/1", s.book), &plain).unwrap();
@@ -4806,6 +4820,7 @@ pub(crate) mod tests {
             device: s.device,
             at: 100,
             quota: crate::quota::Quota {
+                skydive: None,
                 windows: vec![],
                 reset_cards: Some(1),
                 cards_checked_at: Some(100),
@@ -5398,6 +5413,7 @@ pub(crate) mod tests {
             device: Uuid::new_v4(),
             at,
             quota: Quota {
+                skydive: None,
                 windows: vec![],
                 reset_cards: cards,
                 cards_checked_at: None,
@@ -5406,6 +5422,14 @@ pub(crate) mod tests {
                 status: crate::quota::QuotaStatus::Available,
             },
         };
+        let mut extended = reading(10, None);
+        extended.quota.skydive =
+            Some(serde_json::value::RawValue::from_string(r#"{"kind":"fixture"}"#.into()).unwrap());
+        let updated = extended.merge(reading(20, None));
+        assert_eq!(
+            updated.quota.skydive.unwrap().get(),
+            r#"{"kind":"fixture"}"#
+        );
         // A legacy reading has no separate verification time for cards.
         let old: Reading =
             serde_json::from_value(serde_json::to_value(reading(10, Some(2))).unwrap()).unwrap();
