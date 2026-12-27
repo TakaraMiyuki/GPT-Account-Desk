@@ -3311,9 +3311,12 @@ async fn sync_inner(
         if (data.len() + 28).saturating_mul(4).div_ceil(3) > 4 * 1024 * 1024 {
             return Err("账号簿超出同步容量，已保留本机记录。".into());
         }
-        let patch = if let Some(h) =
-            head.filter(|_| !checkpoint && resolution.is_none() && res.registry.is_some())
-        {
+        let patch = if let Some(h) = head.filter(|h| {
+            !checkpoint
+                && resolution.is_none()
+                && res.registry.is_some()
+                && !h.needs_snapshot(&wire_remote, &wire)
+        }) {
             h.encode(s, res.version, &wire_remote, &wire, data.len())?
         } else {
             None
@@ -4894,6 +4897,84 @@ pub(crate) mod tests {
         assert!(wire_rows(&peer, &tail).is_err());
         assert!(wire_rows(&s, &reply(json!([[1, 1, second], [2, 2, first]]), None)).is_err());
         assert!(wire_rows(&s, &reply(json!([[1, 1, first], [1, 1, first]]), None)).is_err());
+    }
+
+    #[test]
+    fn legacy_exact_deltas_preserve_extensions_and_reject_unrelated_changes() {
+        let mut s = test_local();
+        s.version = 1;
+        let a = subscription_account();
+        let id = a.info.id;
+        let mut row = s.portable(&a, None);
+        row.info.notes = "fixture".repeat(1000);
+        row.reading = Some(Reading {
+            device: s.device,
+            at: 1,
+            quota: serde_json::from_str(
+                r#"{"windows":[],"status":"available","resetCards":null,"nextCardExpiry":null}"#,
+            )
+            .unwrap(),
+        });
+        let legacy = Rows::from([(id, row)]);
+        let mut extended = legacy.clone();
+        let r = extended.get_mut(&id).unwrap();
+        r.info.team_archive = Some(crate::model::TeamArchive {
+            book: s.book,
+            revision: 3,
+            change: Uuid::new_v4(),
+            archived_at: Some(100),
+            reason: None,
+        });
+        r.reading.as_mut().unwrap().quota.skydive = Some(
+            serde_json::value::RawValue::from_string(r#"{"kind":"fixture","value":1.00}"#.into())
+                .unwrap(),
+        );
+        let head = |n| {
+            serde_json::from_value::<delta::Head>(json!({"snapshot":1,"count":n,"entries":[],"samples":false,"mixed":false,"remaining":500000,"checkpoint":false})).unwrap()
+        };
+        assert!(head(0).needs_snapshot(&legacy, &extended));
+        assert!(head(0).needs_snapshot(&extended, &legacy));
+        assert!(!head(0).needs_snapshot(&legacy, &legacy));
+        let mut after = legacy.clone();
+        after.get_mut(&id).unwrap().activity.insert(s.device, 20);
+        let mut last = after.clone();
+        last.get_mut(&id).unwrap().reading.as_mut().unwrap().at = 30;
+        let first = head(0)
+            .encode(&s, 1, &legacy, &after, 60000)
+            .unwrap()
+            .unwrap();
+        let second = head(1)
+            .encode(&s, 2, &after, &last, 60000)
+            .unwrap()
+            .unwrap();
+        let reply:Response=serde_json::from_value(json!({"book":s.book,"device":s.device,"primary":true,"devices":[],"claims":{},"version":3,"registry":s.registry(&last),"deltaSync":{"snapshot":1,"count":2,"entries":[[1,1,first],[2,2,second]],"samples":false,"mixed":false,"remaining":400000,"checkpoint":false}})).unwrap();
+        for (sky, archive) in [(true, true), (true, false), (false, true)] {
+            s.base = extended.clone();
+            let r = s.base.get_mut(&id).unwrap();
+            if !sky {
+                r.reading.as_mut().unwrap().quota.skydive = None;
+            }
+            if !archive {
+                r.info.team_archive = None;
+            }
+            let replay = wire_rows(&s, &reply).unwrap();
+            let v = &replay[&id];
+            assert_eq!(v.activity[&s.device], 20);
+            assert_eq!(v.reading.as_ref().unwrap().at, 30);
+            assert!(v.info.team_archive == s.base[&id].info.team_archive);
+            assert_eq!(
+                v.reading
+                    .as_ref()
+                    .unwrap()
+                    .quota
+                    .skydive
+                    .as_ref()
+                    .map(|v| v.get()),
+                sky.then_some(r#"{"kind":"fixture","value":1.00}"#)
+            );
+            s.base.get_mut(&id).unwrap().info.notes.push('!');
+            assert!(wire_rows(&s, &reply).is_err());
+        }
     }
 
     #[test]

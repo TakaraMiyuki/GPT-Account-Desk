@@ -61,6 +61,66 @@ struct Patch {
     observations: BTreeMap<Uuid, Sample>,
 }
 
+// Older clients read a snapshot without one or both optional extensions.
+// Only accept a whole, known wire schema. Never skip either exact root check.
+#[derive(Default)]
+struct Extensions {
+    archive: Option<crate::model::TeamArchive>,
+    sky: Option<Box<serde_json::value::RawValue>>,
+}
+
+fn has_extensions(rows: &Rows) -> bool {
+    rows.values().any(|r| {
+        r.info.team_archive.is_some()
+            || r.reading
+                .as_ref()
+                .is_some_and(|v| v.quota.skydive.is_some())
+    })
+}
+
+fn match_schema(
+    rows: &mut Rows,
+    before: [u8; 32],
+    saved: &mut BTreeMap<Uuid, Extensions>,
+) -> Result<()> {
+    if digest(rows)? == before {
+        return Ok(());
+    }
+    if !has_extensions(rows) {
+        return Err(BAD.into());
+    }
+    for (archive, sky) in [(true, true), (true, false), (false, true)] {
+        let mut legacy = rows.clone();
+        let mut extras = BTreeMap::new();
+        for (id, row) in &mut legacy {
+            let mut ext = Extensions::default();
+            if archive {
+                ext.archive = row.info.team_archive.take();
+            }
+            if sky {
+                ext.sky = row.reading.as_mut().and_then(|r| r.quota.skydive.take());
+            }
+            if ext.archive.is_some() || ext.sky.is_some() {
+                extras.insert(*id, ext);
+            }
+        }
+        if !extras.is_empty() && digest(&legacy)? == before {
+            *rows = legacy;
+            for (id, ext) in extras {
+                let keep = saved.entry(id).or_default();
+                if ext.archive.is_some() {
+                    keep.archive = ext.archive;
+                }
+                if ext.sky.is_some() {
+                    keep.sky = ext.sky;
+                }
+            }
+            return Ok(());
+        }
+    }
+    Err(BAD.into())
+}
+
 impl Patch {
     fn between(s: &Local, old: &Rows, new: &Rows, samples: bool) -> Result<Option<Self>> {
         let mut patch = Self {
@@ -123,23 +183,39 @@ impl Patch {
         Ok(Some(patch))
     }
 
-    fn apply(self, s: &Local, rows: &mut Rows, samples: bool) -> Result<()> {
+    fn apply(
+        self,
+        s: &Local,
+        rows: &mut Rows,
+        samples: bool,
+        saved: &mut BTreeMap<Uuid, Extensions>,
+    ) -> Result<()> {
         if samples != self.roots.is_none()
             || samples && (!self.put.is_empty() || !self.remove.is_empty())
         {
             return Err(BAD.into());
         }
         if let Some((before, _)) = self.roots {
-            if digest(rows)? != before {
-                return Err(BAD.into());
-            }
+            match_schema(rows, before, saved)?;
         }
         for id in self.remove {
+            saved.remove(&id);
             rows.remove(&id).ok_or(BAD)?;
         }
         for (id, row) in self.put {
             if row.info.id != id {
                 return Err(BAD.into());
+            }
+            // A deleted or rebound account must never inherit old metadata.
+            if !rows
+                .get(&id)
+                .is_some_and(|r| r.info.email.eq_ignore_ascii_case(&row.info.email))
+            {
+                saved.remove(&id);
+            } else if row.reading.is_none() {
+                if let Some(ext) = saved.get_mut(&id) {
+                    ext.sky = None;
+                }
             }
             rows.insert(id, row);
         }
@@ -214,6 +290,7 @@ impl Head {
         if !(0..=self.count).contains(&cursor) || self.entries.len() as i64 != self.count - cursor {
             return Err(BAD.into());
         }
+        let mut saved = BTreeMap::new();
         for (seq, base, cipher) in &self.entries {
             cursor += 1;
             if *seq != cursor
@@ -225,9 +302,28 @@ impl Head {
             }
             let plain = open(&s.key, &aad(s.book, *base, *seq, self.samples), cipher)?;
             let patch: Patch = serde_json::from_slice(&plain).map_err(|_| BAD)?;
-            patch.apply(s, &mut rows, self.samples)?;
+            patch.apply(s, &mut rows, self.samples, &mut saved)?;
+        }
+        // Reattach only after replay. A newer explicit value always wins.
+        for (id, ext) in saved {
+            if let Some(row) = rows.get_mut(&id) {
+                if row.info.team_archive.is_none() {
+                    row.info.team_archive = ext.archive.filter(|m| m.book == s.book);
+                }
+                if let Some(v) = &mut row.reading {
+                    if v.quota.skydive.is_none() {
+                        v.quota.skydive = ext.sky;
+                    }
+                }
+            }
         }
         Ok(rows)
+    }
+
+    // Exact roots written with extensions cannot be replayed by beta.4.
+    // Keep the codec available for existing chains and mixed sample deltas.
+    pub fn needs_snapshot(&self, old: &Rows, new: &Rows) -> bool {
+        !self.mixed && (has_extensions(old) || has_extensions(new))
     }
 
     pub fn encode(
