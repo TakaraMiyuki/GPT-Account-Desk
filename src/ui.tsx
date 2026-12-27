@@ -19,7 +19,7 @@ import {
 } from './domain';
 import { AccountAvatar } from './account-avatar';
 import { AccountDeck } from './access-pass';
-import { QuotaMeter, ResetCard } from './quota-ui';
+import { QuotaMeter, ResetCard, SkyMeter } from './quota-ui';
 import { parseTheme, themes, type Theme } from './theme';
 
 export function Brand() {
@@ -528,10 +528,10 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
   return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
 }
 
-export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, refreshSubscription, subscriptionQueryId, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
+export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, connect, disconnect, refresh, refreshSky, skyBusy, skyError, refreshSubscription, subscriptionQueryId, jumpSettings, busy, refreshing, codexReady, quotaNow, privateWindow, setPrivateWindow, loginStage, automaticLogin, cancelLogin, copyLoginLink, fingerprintJob, fingerprintOtherBusy, fingerprintError, startFingerprint, cancelFingerprint}:
   {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt'> | null; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     archive: () => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
-    connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
+    connect: (automatic: boolean) => void; disconnect: () => void; refresh: () => void; refreshSky:()=>void; skyBusy:string|null; skyError?:string; refreshSubscription:()=>void; subscriptionQueryId:string|null; jumpSettings: () => void; busy: string; refreshing: boolean; codexReady: boolean; quotaNow: number;
     privateWindow: boolean; setPrivateWindow: (value: boolean) => void; loginStage: LoginStage | null; automaticLogin: boolean;
     cancelLogin: () => void; copyLoginLink: () => void; fingerprintJob: FingerprintJob | null; fingerprintOtherBusy: boolean; fingerprintError: string;
     startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void;}) {
@@ -663,6 +663,13 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           {!unavailable && observation?.detail && <p className="connection-note">{observation.detail}</p>}
           {!unavailable && observation?.state === 'unreachable' && <p className="connection-note">{autoRefresh ? '自动重试至少间隔 15 分钟。' : '已关闭自动刷新。'}网络恢复后可手动刷新。</p>}
           {!unavailable && observation && <div className="detail-quota"><QuotaMeter account={account} now={quotaNow}/></div>}
+          {!unavailable && !account.pendingEmail && !account.pendingDisconnect && <div className="sky-panel">
+            <SkyMeter account={account} now={quotaNow} detail/>
+            {(savedDesktop || desktopLogin) && !account.archivedAt && !signingIn
+              ? <Button disabled={busyAny || refreshing || !!skyBusy} onClick={refreshSky}><RefreshCw size={14}/>{skyBusy===account.id?'查询中…':'刷新 Skydive'}</Button>
+              : !account.archivedAt && <small>本机授权后可刷新</small>}
+            {skyError && <small role="status" className="text-warm">{skyError}</small>}
+          </div>}
           {savedDesktop && !desktopLogin && account.desktopIssue && <p className="connection-note" role="status">{account.desktopIssue} 显示上次成功核验的数据。</p>}
           {(account.subscriptionUntil || account.subscriptionSource==='free') && <p title={account.subscriptionCheckedAt?'订阅查询于 '+formatDate(account.subscriptionCheckedAt,true):'来自上次登录授权'}>
             {account.subscriptionSource==='free'?'当前无有效付费订阅':`订阅有效至 ${formatDate(account.subscriptionUntil,true)} · ${subscriptionLabel}`}</p>}

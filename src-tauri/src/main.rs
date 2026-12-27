@@ -275,6 +275,24 @@ impl AppState {
                                 json!(desktop.and_then(|obs| obs.subscription_until));
                         }
                         device_book::annotate(&devices, account, &mut value);
+                        if value["pendingEmail"].is_null() && !account.is_manually_unavailable() {
+                            let reading =
+                                &devices["accounts"][account.info.id.to_string()]["reading"];
+                            let shared = &reading["quota"]["skydive"];
+                            let checked = desktop.and_then(|o| o.skydive_checked_at);
+                            let local = desktop
+                                .and_then(|o| o.quota.as_ref())
+                                .and_then(|q| q.skydive.as_ref());
+                            if let Some(sky) = local
+                                .filter(|_| shared.is_null() || checked >= reading["at"].as_u64())
+                            {
+                                value["skyLimit"] = json!(sky);
+                            } else if !shared.is_null() {
+                                value["skyLimit"] = shared.clone();
+                                value["skyTeam"] = json!(true);
+                            }
+                            value["skyCheckedAt"] = json!(checked);
+                        }
                         inner
                             .monitor
                             .annotate(&devices, account.info.id, &mut value);

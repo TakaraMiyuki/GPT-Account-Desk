@@ -6,7 +6,7 @@ import type { Account, Availability } from './domain';
 import type { LoginMark } from './local-login';
 import { teamNumberStyle } from './owner-colors';
 import { QuickFingerprint, fingerprintBlock, type QuickDefaults } from './quick-fingerprint';
-import { QuotaMeter } from './quota-ui';
+import { QuotaMeter, SkyMeter } from './quota-ui';
 import { Button, ConnectionPill, FingerprintPill, PlanPill, RebindPill, StatusPill, SubscriptionButton } from './ui';
 
 type RowActions = {
@@ -124,7 +124,7 @@ export const AccountRow = memo(function AccountRow({
       <Button disabled={busy} onClick={() => actions.current.mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
       <Button disabled={busy} onClick={() => actions.current.mark([row.id], 'frozen')}>冻结账号</Button>
       <Button disabled={busy} onClick={() => actions.current.mark([row.id], 'unavailable')}>标记不可用</Button>
-    </div></td> : <td className="quota-column"><RowQuota account={row} now={now} compact/></td>}
+    </div></td> : <td className="quota-column"><RowQuota account={row} now={now} compact/><SkyMeter account={row} now={now}/></td>}
     <td className="detail-col"><button type="button" aria-label={'查看 ' + row.number + ' 详情'}
       onClick={() => actions.current.open(row.id)}><ChevronRight size={17}/></button></td>
   </tr>;

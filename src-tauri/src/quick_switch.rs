@@ -1671,6 +1671,7 @@ pub(crate) async fn fingerprint_home(
 #[tauri::command]
 pub async fn refresh_saved_desktop(
     window: WebviewWindow,
+    skydive: Option<bool>,
     state: State<'_, AppState>,
     id: Uuid,
     edit_version: String,
@@ -1688,6 +1689,11 @@ pub async fn refresh_saved_desktop(
     let data = desktop_snapshot(&state, id, vault_generation)?;
     let target = req.check(&state, Some(&identify(&data)?))?;
     let result = preflight(target.proxy, &data).await;
+    if skydive == Some(true) {
+        let (identity, mut obs) = result?;
+        crate::desktop_monitor::query_skydive(target.proxy, &data, &identity, &mut obs).await?;
+        return finish_saved_sample(&state, &req, &data, Ok((identity, obs)));
+    }
     finish_saved_sample(&state, &req, &data, result)
 }
 

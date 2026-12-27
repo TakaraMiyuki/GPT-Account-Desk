@@ -712,6 +712,7 @@ async fn observe_authorized(
 
 pub(crate) fn initial_observation(identity: &Identity) -> Observation {
     Observation {
+        skydive_checked_at: None,
         subscription_until: None,
         subscription_check: None,
         state: ConnectionState::Connected,
@@ -1275,6 +1276,7 @@ mod tests {
             std::fs::write(home.join("app-server"), mock).unwrap();
         }
         let prior = Observation {
+            skydive_checked_at: None,
             subscription_until: None,
             subscription_check: None,
             user_id: None,

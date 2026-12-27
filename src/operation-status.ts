@@ -13,7 +13,7 @@ export const reasons = {
   confirmed: '已同步最新记录',
 } as const;
 export type Reason = keyof typeof reasons;
-export type Source = '桌面换号'|'本机授权'|'设备同步'|'团队操作'|'后台联机检查'|'额度检查'|'订阅检查'|'账号簿';
+export type Source = '桌面换号'|'本机授权'|'设备同步'|'团队操作'|'后台联机检查'|'额度检查'|'Skydive 额度'|'订阅检查'|'账号簿';
 export type Stage = '等待重试'|'已恢复'|'待核对'|'已停止'|'已完成';
 export type RecordStatus = (source:Source, stage:Stage, code:Reason)=>void;
 export type Entry = {source:Source;stage:Stage;code:Reason;at:number;count:number};

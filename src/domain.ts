@@ -34,7 +34,9 @@ export interface QuotaWindow {
   resetsAt: number | null;
 }
 
+export type SkyLimit = {kind:'shared'} | {kind:'separate'; windows:QuotaWindow[]; trial?:boolean; willReset?:boolean};
 export interface Quota {
+  skydive?:SkyLimit;
   windows: QuotaWindow[];
   resetCards: number | null;
   cardsCheckedAt?: number;
@@ -260,6 +262,9 @@ export type FingerprintJob = {
 };
 
 export interface Account {
+  skyLimit?: SkyLimit;
+  skyCheckedAt?: number | null;
+  skyTeam?: boolean;
   archivedAt?: number | null;
   archiveReason?: string | null;
   pendingEmail?:string;
@@ -314,7 +319,7 @@ export interface Account {
   fingerprintHistory?: FingerprintRecord[] | null;
 }
 
-export type AccountInput = Omit<Account, 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint' | 'fingerprintHistory' | 'archivedAt' | 'archiveReason'> & {
+export type AccountInput = Omit<Account, 'skyLimit' | 'skyCheckedAt' | 'skyTeam' | 'id' | 'updatedAt' | 'hasPassword' | 'hasTotp' | 'observed' | 'linkedEmail' | 'linkProfile' | 'quotaHistory' | 'quotaConsumption' | 'reviewConfirmed' | 'unavailableSince' | 'fingerprint' | 'fingerprintHistory' | 'archivedAt' | 'archiveReason'> & {
   id: string | null;
   password?: string;
   totp?: string;

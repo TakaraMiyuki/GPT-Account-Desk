@@ -251,6 +251,71 @@ async fn usage_response(proxy: crate::codex_proxy::Mode, auth: &Tokens) -> Resul
     read_account(proxy, auth, "wham/usage", &[]).await
 }
 
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum SkyLimit {
+    Shared,
+    Separate {
+        windows: Vec<QuotaWindow>,
+        trial: bool,
+        #[serde(rename = "willReset", skip_serializing_if = "Option::is_none")]
+        will_reset: Option<bool>,
+    },
+}
+
+fn sky_limit(
+    value: &Value,
+    id: &Identity,
+    time: u64,
+    normal: &Quota,
+) -> Result<SkyLimit, &'static str> {
+    let sky = measurement(value, id, time)?;
+    let primary = &value["rate_limit"]["primary_window"];
+    let trial = primary["is_trial"].as_bool().unwrap_or(false);
+    let will_reset = primary["will_reset"].as_bool();
+    let same = sky.windows.len() == normal.windows.len()
+        && sky.windows.iter().zip(&normal.windows).all(|(a, b)| {
+            a.duration_minutes == b.duration_minutes
+                && a.resets_at == b.resets_at
+                && a.used_percent == b.used_percent
+        });
+    if !trial && same && will_reset != Some(false) {
+        return Ok(SkyLimit::Shared);
+    }
+    Ok(SkyLimit::Separate {
+        windows: sky.windows,
+        trial,
+        will_reset,
+    })
+}
+
+pub(crate) async fn query_skydive(
+    proxy: crate::codex_proxy::Mode,
+    raw: &[u8],
+    id: &Identity,
+    obs: &mut crate::model::Observation,
+) -> Result<(), String> {
+    let doc: Auth = serde_json::from_slice(raw).map_err(|_| CHANGED)?;
+    let quota = obs
+        .quota
+        .as_mut()
+        .ok_or("未获取到 Codex 额度，无法核对 Skydive。")?;
+    let value = read_account(proxy, &doc.tokens, "wham/usage", &[("source", "skydive")])
+        .await
+        .map_err(|e| {
+            if e == REAUTH {
+                "Skydive 查询未获授权，已保留原记录。".to_string()
+            } else {
+                e
+            }
+        })?;
+    let at = now();
+    let limit = sky_limit(&value, id, at, quota)?;
+    quota.skydive = Some(serde_json::value::to_raw_value(&limit).map_err(|_| FAILED)?);
+    obs.skydive_checked_at = Some(at);
+    Ok(())
+}
+
 async fn read_account(
     proxy: crate::codex_proxy::Mode,
     auth: &Tokens,
@@ -268,8 +333,11 @@ async fn read_account(
     if !params.is_empty() {
         url.query_pairs_mut().extend_pairs(params.iter().copied());
     }
-    let mut response = client
-        .get(url)
+    let mut request = client.get(url);
+    if params.contains(&("source", "skydive")) {
+        request = request.header("x-openai-codex-pricing-chooser", "1");
+    }
+    let mut response = request
         .bearer_auth(auth.access_token.as_str())
         .header("ChatGPT-Account-Id", &auth.account_id)
         .send()
@@ -633,6 +701,21 @@ mod tests {
         assert_eq!(q.windows[0].duration_minutes, Some(300));
         assert_eq!(q.windows[1].duration_minutes, Some(10080));
         assert!(measurement(&data, &id, 410).is_err());
+        assert_eq!(
+            json!(sky_limit(&data, &id, 1, &q).unwrap()),
+            json!({"kind":"shared"})
+        );
+        let mut trial = data.clone();
+        trial["rate_limit"]["secondary_window"] = Value::Null;
+        trial["rate_limit"]["primary_window"] = json!({"used_percent":60,"limit_window_seconds":604800,"reset_at":600,"is_trial":true,"will_reset":false});
+        assert_eq!(
+            json!(sky_limit(&trial, &id, 1, &q).unwrap()),
+            json!({"kind":"separate","windows":[{"usedPercent":60.0,"durationMinutes":10080,"resetsAt":600}],"trial":true,"willReset":false})
+        );
+        trial["rate_limit"]["primary_window"]["used_percent"] = json!(110);
+        assert!(sky_limit(&trial, &id, 1, &q).is_err());
+        trial["account_id"] = json!("wrong");
+        assert!(matches!(sky_limit(&trial, &id, 1, &q), Err(CHANGED)));
         data["user_id"] = json!("other");
         assert!(measurement(&data, &id, 1).is_err());
     }

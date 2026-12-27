@@ -776,3 +776,18 @@ button.radar-day:hover, button.radar-day[aria-pressed="true"] { outline: 1px sol
 .freeze-alert {align-self:stretch}
 .freeze-alert button {display:flex;justify-content:center;align-items:center;gap:5px;width:100%;padding:8px 2px;border:none;border-radius:7px;font-size:12px;font-weight:600;color:var(--ink);background:color-mix(in srgb,#f5a623 24%,transparent);cursor:pointer}
 .freeze-alert button:hover {background:color-mix(in srgb,#f5a623 38%,transparent)}
+
+.sky-meter,.sky-heading,.sky-reading,.sky-panel {display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;}
+.sky-meter {font-variant-numeric:tabular-nums;color:var(--ink);line-height:1.45;}
+.sky-meter small,.sky-empty,.sky-panel>small:not(.text-warm) {color:var(--muted);font-size:11px;}
+.sky-mini {margin-top:4px;--sky-fill:#ab94e1;--sky-text:#7654ab;}
+:root[data-theme="night"] .sky-mini {--sky-fill:#c2a6ff;--sky-text:#d2baff;}
+:root .quota-meter.sky-mini .quota-line .quota-duration {color:var(--sky-text);}
+:root .quota-meter.sky-mini .quota-line progress::-webkit-progress-value {background:var(--sky-fill);}
+.sky-mini .quota-line .quota-reset[data-resets="false"]::before {content:"◷ ";}
+.sky-mini .sky-note {grid-column:2/-1;font-size:10px;color:var(--muted);}
+.sky-panel {margin:9px 0;padding:10px 0;border-block:1px solid var(--edge);justify-content:space-between;gap:10px;}
+.sky-detail {flex:1 1 230px;display:grid;gap:6px;font-size:12px;}
+.sky-detail .sky-heading {justify-content:space-between;}
+.sky-detail progress {min-width:40px;flex:1;width:65px;height:6px;accent-color:#438d82;}
+.sky-panel>small[role=status] {flex-basis:100%;}

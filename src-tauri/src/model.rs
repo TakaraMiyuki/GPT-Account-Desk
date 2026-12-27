@@ -76,6 +76,8 @@ pub struct TeamSubscription {
 #[serde(rename_all = "camelCase")]
 pub struct Observation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skydive_checked_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_check: Option<SubscriptionCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_until: Option<u64>,
@@ -577,6 +579,12 @@ impl Account {
                     .zip(observation.email.as_deref())
                     .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         }) {
+            if let (Some(new), Some(old)) = (&mut observation.quota, &prior.quota) {
+                if new.skydive.is_none() && old.skydive.is_some() {
+                    new.skydive = old.skydive.clone();
+                    observation.skydive_checked_at = prior.skydive_checked_at;
+                }
+            }
             if observation.subscription_check.is_none() {
                 // A previous Free result must not mask a newly paid plan.
                 observation.subscription_check = prior

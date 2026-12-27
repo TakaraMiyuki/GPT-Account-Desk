@@ -31,6 +31,48 @@ export function remainingPercent(used: number) {
   return remaining>99.9 && remaining<100 ? '>99.9' : remaining>0 && remaining<.1 ? '<0.1' : String(Math.round(remaining*10)/10);
 }
 
+export function SkyMeter({account,now,detail=false}:{account:Account;now:number;detail?:boolean}) {
+  if(isManuallyUnavailable(account) || account.pendingEmail || account.pendingDisconnect) return null;
+  const sky=account.skyLimit ?? displayObservation(account,now)?.quota?.skydive;
+  const source=account.skyTeam?'团队同步记录':account.skyCheckedAt?'本机查询 '+formatDate(account.skyCheckedAt,true):'上次记录';
+  const shared=sky?.kind==='shared';
+  const windows=sky?.kind==='separate' && Array.isArray(sky.windows)
+    ? sky.windows.filter(w=>w && Number.isFinite(w.usedPercent) && w.usedPercent>=0 && w.usedPercent<=100
+      && Number.isFinite(w.resetsAt) && Number.isFinite(w.durationMinutes)) : [];
+  const trial=sky?.kind==='separate' && sky.trial===true;
+  const reset=sky?.kind==='separate'?sky.willReset:undefined;
+  const endLabel=reset===false?'到期不重置':reset===true?'重置':'周期结束';
+  if(!shared && !windows.length) return detail?<small className="sky-empty">暂无 Skydive 额度记录</small>:null;
+  if (!detail && shared) return <span className="quota-meter quota-compact sky-mini" title={'Skydive 与 Codex 共用额度 · '+source}>
+    <span className="quota-line"><span className="quota-duration">Sky</span><span className="sky-note">共用</span></span>
+  </span>;
+  return <span className={detail?'sky-meter sky-detail':'quota-meter quota-compact sky-mini'} title={source}>
+    {detail && <span className="sky-heading"><b>Skydive{trial?' · 试用':''}</b><small>{source}</small></span>}
+    {shared ? <span>与 Codex 共用</span> : windows.map((w,i)=>{
+      const ended=windowEnded(w.resetsAt,now);
+      const percent=remainingPercent(w.usedPercent);
+      const label=duration(w.durationMinutes,i,false);
+      const time=formatDate(w.resetsAt,true);
+      const status=reset===false?'已到期':'待刷新';
+      const title=['Skydive',trial?'试用':'',label,ended?status:'剩余 '+percent+'%',time+' '+endLabel,source].filter(Boolean).join(' · ');
+      const bar=<progress aria-label={'Skydive '+label+'剩余 '+percent+'%'} max={100} value={100-w.usedPercent}/>;
+      if (!detail) return <span className="quota-line" key={i} title={title}>
+        <span className="quota-duration">Sky</span>
+        {ended ? <span className="sky-note">{status}</span> : <>
+          {bar}<strong>{percent}%</strong>
+          <span className="quota-reset" data-resets={reset===true}>{until(w.resetsAt,now,true)}</span>
+        </>}
+      </span>;
+      return <span className="sky-reading" key={i} title={title}>
+        <span>{label}</span>
+        {!ended && bar}
+        <strong>{ended?status:'剩余 '+percent+'%'}</strong>
+        {!ended && <small>{time} {endLabel}</small>}
+      </span>;
+    })}
+  </span>;
+}
+
 export function QuotaMeter({account, now, compact = false, dashboard=false}: {account: Account; now: number; compact?: boolean;dashboard?:boolean}) {
   if (isManuallyUnavailable(account)) return <span className="quota-empty">—</span>;
   const observation = displayObservation(account,now);

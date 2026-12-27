@@ -704,6 +704,39 @@ function App() {
       if(manual && start===epoch.current)setNotice({text:failure || (done ? `已更新 ${done} 个本机授权账号。` : '本机授权正在使用或已变化，请稍后刷新。'),error:!!failure});
     }finally{samplePending.current=false;if(manual)setSampling(false);}
   }
+  const skyAttempts=useRef(new Map<string,number>());
+  const skyRunning=useRef<string|null>(null);
+  const [skyBusy,setSkyBusy]=useState<string|null>(null);
+  const [skyErrors,setSkyErrors]=useState<Record<string,string>>({});
+  async function checkSky(row:Account,manual=false){
+    if(!current || !row.editVersion || (!manual && skyRunning.current))return;
+    if(manual && skyRunning.current===row.id){
+      setNotice({text:'正在后台查询该账号的 Skydive 额度。'});
+      return;
+    }
+    const start=epoch.current;
+    if(!manual)skyRunning.current=row.id;
+    skyAttempts.current.set(row.id,seconds());
+    if(manual)setSkyBusy(row.id);
+    setSkyErrors(prev=>({...prev,[row.id]:''}));
+    try {
+      const applied=await invoke<boolean>('refresh_saved_desktop',{id:row.id,skydive:true,automatic:!manual,
+        editVersion:row.editVersion,vaultGeneration:current.vaultGeneration});
+      if(start!==epoch.current)return;
+      if(!applied)throw new Error('授权正在使用或已变化，请稍后刷新。');
+      await refreshSnapshot();
+      if(manual && start===epoch.current)setNotice({text:'已更新 Skydive 额度。'});
+    } catch(e) {
+      if(start===epoch.current){
+        const message=errText(e);
+        setSkyErrors(prev=>({...prev,[row.id]:message}));
+        recordStatus('Skydive 额度','待核对',reasonFor(message));
+      }
+    } finally {
+      if(!manual)skyRunning.current=null;
+      if(manual)setSkyBusy(null);
+    }
+  }
   const subscriptionAttempts=useRef(new Map<string,number>());
   const subscriptionBusy=useRef(false);
   const [subscriptionQueryId,setSubscriptionQueryId]=useState<string | null>(null);
@@ -738,9 +771,17 @@ function App() {
       && monitorPlan(a,current,now).canPoll
       && now-Math.max(subscriptionAttempts.current.get(a.id)??0,a.subscriptionCheckedAt??0)>=3600);
     if(subscription)void checkSubscription(subscription);
+    if(!skyRunning.current && !skyBusy){
+      const sky=accounts.find(a=>(a.desktopCurrent||a.desktopSaved||a.instanceReady)
+        && !!a.editVersion && monitorPlan(a,current,now).canPoll
+        && a.id!==row?.id && a.id!==subscription?.id
+        && now-Math.max(skyAttempts.current.get(a.id)??0,a.skyCheckedAt??0)>=1800);
+      if(sky)void checkSky(sky);
+    }
   };
   useEffect(()=>{
     savedChecks.current.clear();subscriptionAttempts.current.clear();setDesktopIssues({});
+    skyAttempts.current.clear();setSkyErrors({});
     if(!current?.settings.desktopMonitor)return;
     const timer=setInterval(()=>checkSaved.current(),5000);
     return ()=>clearInterval(timer);
@@ -1777,7 +1818,7 @@ function App() {
       privateWindow={privateWindow} setPrivateWindow={setPrivateWindow}
       loginStage={login?.account === active.id ? login.stage : null} automaticLogin={login?.account === active.id && login.automatic}
       cancelLogin={() => void cancelLogin()} copyLoginLink={() => void copyLoginLink()}
-      refresh={() => refreshOne(active.id)} refreshSubscription={()=>void checkSubscription(active,true)} subscriptionQueryId={subscriptionQueryId} jumpSettings={() => go('settings')} busy={busy} refreshing={sampling || refreshing || localLogin.checking} codexReady={installReady} quotaNow={quotaNow}
+      refresh={() => refreshOne(active.id)} refreshSky={()=>void checkSky(active,true)} skyBusy={skyBusy} skyError={skyErrors[active.id]} refreshSubscription={()=>void checkSubscription(active,true)} subscriptionQueryId={subscriptionQueryId} jumpSettings={() => go('settings')} busy={busy} refreshing={sampling || refreshing || localLogin.checking} codexReady={installReady} quotaNow={quotaNow}
       fingerprintJob={fingerprintJobs[active.id] ?? null}
       fingerprintOtherBusy={Object.keys(fingerprintJobs).some(id => id !== active.id) || (!!fingerprintBatch && !fingerprintJobs[active.id])}
       fingerprintError={fingerprintErrors[active.id] ?? ''}
