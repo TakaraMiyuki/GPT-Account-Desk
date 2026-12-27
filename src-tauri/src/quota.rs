@@ -21,6 +21,10 @@ pub struct QuotaWindow {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Quota {
+    // Team deltas compare serialized bytes. Keep this extension first and
+    // preserve its original key order and number representations verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skydive: Option<Box<serde_json::value::RawValue>>,
     pub windows: Vec<QuotaWindow>,
     pub reset_cards: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,6 +320,7 @@ pub fn read(response: &Value) -> Option<QuotaReport> {
     Some(QuotaReport {
         plan,
         quota: Quota {
+            skydive: None,
             windows,
             reset_cards,
             cards_checked_at: None,
@@ -330,6 +335,16 @@ pub fn read(response: &Value) -> Option<QuotaReport> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn team_quota_preserves_skydive_wire_format() {
+        let legacy = r#"{"windows":[],"resetCards":null,"nextCardExpiry":null,"cardExpiries":[],"status":"available"}"#;
+        let extended = r#"{"skydive":{"kind":"fixture","windows":[{"z":1.00,"a":true}],"trial":false,"willReset":true},"windows":[],"resetCards":null,"nextCardExpiry":null,"cardExpiries":[],"status":"available"}"#;
+        for packet in [legacy, extended] {
+            let quota: Quota = serde_json::from_str(packet).unwrap();
+            assert_eq!(serde_json::to_string(&quota).unwrap(), packet);
+        }
+    }
 
     #[test]
     fn distinguish_missing_ambiguous_and_valid_full_windows() {
