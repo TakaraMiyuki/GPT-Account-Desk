@@ -3,6 +3,7 @@
 mod announcement;
 mod delta;
 mod distribution;
+mod duplicates;
 mod layout;
 pub(crate) mod monitor;
 use crate::account_activity::{combine, Event};
@@ -303,7 +304,7 @@ struct Local {
     sample_count: i64,
     base: Rows,
     // A restored personal record can have the same UUID as an existing
-    // remote row. Keep both independent until explicit enrollment.
+    // remote row. Never collapse unresolved legacy collisions by email.
     #[serde(default)]
     private_collisions: HashSet<Uuid>,
     #[serde(default)]
@@ -2080,7 +2081,7 @@ struct SyncResult {
 
 fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> Result<()> {
     let SyncResult {
-        merged,
+        mut merged,
         local,
         hidden,
         version,
@@ -2157,6 +2158,9 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             changed = true;
         }
     }
+    // Only reattach newly received, identical originals before materializing
+    // temporary rows. Existing duplicates always require a reviewed selection.
+    changed |= duplicates::reattach(s, &mut book, &mut merged, &conflicts)?;
     // A previous receive may have committed the vault before its final sync
     // state. Replaying it must not append the same ID twice.
     let present: HashSet<_> = book.accounts.iter().map(|a| a.info.id).collect();
@@ -3083,8 +3087,8 @@ async fn sync_inner(
                 && (!s.base.contains_key(&id) || s.private_collisions.contains(&id))
                 && !s.receiving.contains(&id)
             {
-                // A restored vault may already have the server UUID. Stage the team
-                // record under a fresh local ID until the user explicitly claims it.
+                // Stage a collision separately. On re-pair, apply() can prove
+                // exact continuity against the latest locked vault.
                 let mut team = remote.remove(&id).ok_or(BAD)?;
                 let temp = Uuid::new_v4();
                 team.info.id = temp;
@@ -3585,6 +3589,10 @@ pub enum Action {
         account: Uuid,
         number: String,
     },
+    ScanDuplicates,
+    MergeDuplicates {
+        selection: BTreeMap<Uuid, String>,
+    },
     AdoptTeam {
         account: Uuid,
         team: Uuid,
@@ -3867,6 +3875,13 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
         state.cancel_background_sync.notify_waiters();
     }
     let _guard = state.devices.lock().await;
+    match &action {
+        Action::ScanDuplicates => return duplicates::run(state, generation, None),
+        Action::MergeDuplicates { selection } => {
+            return duplicates::run(state, generation, Some(selection))
+        }
+        _ => {}
+    }
     let current = unlocked(state, generation, |v| load(v, &state.path))?;
     let create = matches!(action, Action::Create { .. });
     let mut issued = None;
@@ -4193,8 +4208,19 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                             .find(|a| a.info.id == account)
                             .cloned()
                             .ok_or(CHANGED)?;
-                        if protected(&local) {
-                            return Err("此记录与本机登录关联，请在认领清单中确认合并。".into());
+                        if protected(&local)
+                            || crate::quick_switch::has_local_files(state, account)
+                            || book.account_identity.contains_key(&account)
+                            || book.account_egress.contains_key(&account)
+                            || book
+                                .usage_sources
+                                .iter()
+                                .any(|source| source.account_id == Some(account))
+                        {
+                            return Err(
+                                "此记录有本机关联，请先尝试批量安全合并，或在认领清单中核对。"
+                                    .into(),
+                            );
                         }
                         let shared = book
                             .accounts
@@ -5368,7 +5394,7 @@ pub(crate) mod tests {
         assert!(decoded.login.is_some() && decoded.usage.as_ref() == Some(&usage));
     }
 
-    fn subscription_account() -> Account {
+    pub(super) fn subscription_account() -> Account {
         let mut a = crate::import::plan("sub@example.com----example----", &[], &Default::default())
             .unwrap()
             .0
@@ -5937,7 +5963,7 @@ pub(crate) mod tests {
         assert!(listener.accept().is_err());
     }
 
-    fn test_local() -> Local {
+    pub(super) fn test_local() -> Local {
         Local {
             distribution: false,
             external_devices: false,

@@ -60,6 +60,11 @@ window.calls=[];
 window.setClearClaims = enabled => {space.clearClaims=enabled;render()};
 const sync={busy:false,error:'',run:async action=>{
   calls.push(action);
+  if(action.op==='scanDuplicates')return {duplicates:Array.from({length:112},(_,i)=>({
+    id:'copy-'+i,number:'GPT-'+i,email:'simulated-'+i+'@example.com',teamNumbers:['GPT-'+i],
+    archived:i%4===1,linked:i%3===1,reason:i<104?null:'登录资料不同',version:i<104?'review-'+i:null
+  }))};
+  if(action.op==='mergeDuplicates')return {merged:Object.keys(action.selection).length};
   if(action.op==='suspend'){devices.find(d=>d.id===action.id).suspended=action.suspended;render();}
   if(action.op==='resolve'&&space.accounts[action.decision.account].candidate){
     space.version++;
@@ -171,6 +176,33 @@ for(const grade of [8,7,6,2]){
    assert.equal(await btn('处理同名账号').count(),0);
  }else{
  await btn('同步本地账号').click();
+ if(grade>=7){
+   await btn('批量安全合并').click();
+   await btn('可自动合并 104').waitFor();
+   await shot('duplicates');
+   assert.equal(await page.locator('.dup-row').count(),104);
+   const field=page.getByLabel('搜索合并清单');
+   await field.fill('simulated-91@');
+   assert.equal(await page.locator('.dup-row').count(),1);
+   await page.getByLabel('选择 GPT-91',{exact:true}).uncheck();
+   await btn('需人工核对 8').click();
+   assert.equal(await page.locator('.dup-row input').count(),0);
+   await btn('可自动合并 104').click();
+   await btn('核对所选 (103)').click();
+   await btn('返回清单').click();
+   assert.deepEqual(await call(),{op:'scanDuplicates'});
+   await btn('核对所选 (103)').click();
+   await btn('确认合并所选').click();
+   await page.getByText(/已合并 103 条/).waitFor();
+   const request=await call();
+   assert.equal(request.op,'mergeDuplicates');
+   assert.equal(Object.keys(request.selection).length,103);
+   assert.equal(request.selection['copy-91'],undefined);
+   assert.equal(request.selection['copy-104'],undefined);
+   await btn('去核对').first().click();
+   assert.equal(await page.getByLabel('工作台搜索').inputValue(),'simulated-104@example.com');
+   await page.getByLabel('工作台搜索').fill('');
+ }
  assert.equal(await page.locator('.wb-item').count(),1);
  await page.getByRole('checkbox',{name:/选择同步/}).check();
  await shot('publish');

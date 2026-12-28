@@ -196,6 +196,11 @@ impl Request {
 pub(crate) fn discard_cache(state: &AppState, id: Uuid) -> Result<(), String> {
     remove(&cache(state, id))
 }
+pub(crate) fn has_local_files(state: &AppState, id: Uuid) -> bool {
+    cache(state, id).try_exists().unwrap_or(true)
+        || instance(state, id).try_exists().unwrap_or(true)
+}
+
 pub(crate) fn has_saved(state: &AppState, id: Uuid) -> bool {
     cache(state, id).is_file()
 }

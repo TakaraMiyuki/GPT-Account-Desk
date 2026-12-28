@@ -1,0 +1,593 @@
+//! Restore the link between a personal UUID and its own team record.
+//! The server ID, manager, payload and ledger stay unchanged.
+use super::*;
+use crate::model::Book;
+
+const RESCAN: &str = "账号或团队状态已变化，未合并任何记录。请重新扫描。";
+const BUSY: &str = "账号任务或用量扫描正在进行，请稍后再合并。";
+
+fn eligible_device(s: &Local) -> bool {
+    s.protocol >= 2
+        && s.owned.is_some()
+        && !s.external()
+        && s.end().is_none()
+        && s.parked.is_none()
+        && !s.leaving
+        && !s.leave_requested
+}
+
+fn key(a: &Account) -> String {
+    a.info.email.trim().to_lowercase()
+}
+
+// Ignore only volatile observations and storage IDs. A new business field
+// participates in the comparison by default.
+fn difference(s: &Local, a: &Account, remote: &Portable) -> Option<&'static str> {
+    let id = a.info.id;
+    let team = remote.info.id;
+    let group = s.group(remote);
+    if !eligible_device(s) {
+        return Some("当前设备需走认领审批");
+    }
+    if s.held.contains(&team)
+        || a.pending_disconnect().is_some()
+        || s.intents.contains_key(&group)
+        || s.alternatives.contains_key(&team)
+        || s.claims[&group]["pending"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty())
+        || !s
+            .owned
+            .as_ref()
+            .is_some_and(|owned| owned.contains_key(&id))
+        || s.saved.contains_key(&id)
+        || s.saved.contains_key(&team)
+        || [id, team].iter().any(|k| {
+            s.publishing.contains_key(k)
+                || s.receiving.contains(k)
+                || s.private_collisions.contains(k)
+        })
+    {
+        return Some("有认领、换绑或同步冲突待处理");
+    }
+    if a.password != remote.password || a.totp != remote.totp {
+        return Some("登录资料不同");
+    }
+    if s.wire.get(&team) != Some(&id)
+        || s.base.contains_key(&id)
+        || s.wire.contains_key(&id)
+        || s.wire.values().filter(|v| **v == id).count() != 1
+    {
+        return Some("原始标识不同，请核对账号来源");
+    }
+    if !crate::model::validate_email(&a.info.email)
+        || !a.info.email.eq_ignore_ascii_case(&remote.info.email)
+        || a.info.number != remote.info.number
+    {
+        return Some("邮箱或编号不同");
+    }
+    if a.info.tags.iter().any(|tag| tag == "同步冲突") {
+        return Some("旧版冲突副本");
+    }
+    let peer = remote.materialize();
+    if a.archived_at.is_some() != peer.archived_at.is_some()
+        || a.archive_reason != peer.archive_reason
+    {
+        return Some("归档状态或原因不同");
+    }
+    if a.info.plan != peer.info.plan {
+        return Some("套餐不同");
+    }
+    if a.info.notes != peer.info.notes || a.info.tags != peer.info.tags {
+        return Some("备注或标签不同");
+    }
+    let mut mine = a.info.clone();
+    mine.id = team;
+    mine.updated_at = peer.info.updated_at;
+    mine.verified_at = peer.info.verified_at;
+    mine.tracked_quota = None;
+    mine.team_archive = peer.info.team_archive.clone();
+    mine.team_subscription = None;
+    mine.team_fingerprint = None;
+    if !matches!((digest(&mine),digest(&peer.info)),(Ok(left),Ok(right)) if left==right) {
+        return Some("账号状态、改绑或其他资料不同");
+    }
+    None
+}
+
+fn attach(s: &mut Local, a: &mut Account, mut remote: Portable) -> Portable {
+    let id = a.info.id;
+    s.saved.insert(id, a.clone());
+    s.wire.remove(&remote.info.id);
+    remote.info.id = id;
+    let peer = remote.materialize();
+    let tracked = a.info.tracked_quota.take();
+    a.info = peer.info;
+    a.info.tracked_quota = tracked;
+    a.archived_at = peer.archived_at;
+    a.archive_reason = peer.archive_reason;
+    if a.fingerprint.is_none() {
+        a.fingerprint = peer.fingerprint;
+    }
+    remote
+}
+
+// The temporary UUID has never existed on disk. Never attach a different
+// server identity just because its email or display number matches.
+pub(super) fn reattach(
+    s: &mut Local,
+    book: &mut Book,
+    merged: &mut Rows,
+    conflicts: &Rows,
+) -> Result<bool> {
+    if !eligible_device(s) || s.wire.is_empty() || s.version != 0 || !s.base.is_empty() {
+        return Ok(false);
+    }
+    let mut local_count = BTreeMap::new();
+    let mut remote_count = BTreeMap::new();
+    for a in &book.accounts {
+        *local_count.entry(key(a)).or_insert(0usize) += 1;
+    }
+    for r in merged.values() {
+        *remote_count
+            .entry(r.info.email.trim().to_lowercase())
+            .or_insert(0usize) += 1;
+    }
+    let present: HashSet<_> = book.accounts.iter().map(|a| a.info.id).collect();
+    let incoming: BTreeMap<_, _> = s
+        .wire
+        .iter()
+        .filter(|(team, _)| {
+            !present.contains(team) && !s.base.contains_key(team) && !conflicts.contains_key(team)
+        })
+        .map(|(team, id)| (*id, *team))
+        .collect();
+    let mut changed = false;
+    for a in &mut book.accounts {
+        let id = a.info.id;
+        let Some(team) = incoming.get(&id) else {
+            continue;
+        };
+        let Some(remote) = merged.get(team) else {
+            continue;
+        };
+        let email = key(a);
+        if merged.contains_key(&id)
+            || local_count.get(&email) != Some(&1)
+            || remote_count.get(&email) != Some(&1)
+            || difference(s, a, remote).is_some()
+        {
+            continue;
+        }
+        let r = merged.remove(team).ok_or(BAD)?;
+        merged.insert(id, attach(s, a, r));
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn team_data(
+    state: &AppState,
+    book: &Book,
+    s: &Local,
+    team: &Account,
+    usage: &HashSet<Uuid>,
+) -> bool {
+    let id = team.info.id;
+    protected(team)
+        || team.info.tracked_quota.is_some()
+        || !team.fingerprint_history.is_empty()
+        || book.account_identity.contains_key(&id)
+        || book.account_egress.contains_key(&id)
+        || book.history.get(&id).is_some_and(|h| !h.is_empty())
+        || book.last_desktop == Some(id)
+        || book
+            .usage_sources
+            .iter()
+            .any(|source| source.account_id == Some(id))
+        || usage.contains(&id)
+        || crate::quick_switch::has_local_files(state, id)
+        || s.owned
+            .as_ref()
+            .is_some_and(|owned| owned.contains_key(&id))
+        || s.pending.contains_key(&id)
+}
+
+fn review(
+    state: &AppState,
+    v: &Vault,
+    s: &Local,
+    g: u64,
+) -> Result<(Vec<Value>, BTreeMap<Uuid, (Uuid, String)>)> {
+    let (k, file) = v.ledger_store(&state.path)?;
+    let mut usage = crate::usage::Ledger::load(&k, &file)?.assigned_accounts();
+    if let Some(cache) = state.usage_cache.lock().map_err(|_| BUSY)?.as_ref() {
+        if let Some(activity) = cache.activity(g) {
+            usage.extend(activity.into_keys())
+        }
+        if let Some(ledger) = cache.ledger(g) {
+            usage.extend(ledger.assigned_accounts())
+        }
+    }
+    let mut counts = BTreeMap::<String, usize>::new();
+    for r in s.base.values() {
+        *counts
+            .entry(r.info.email.trim().to_lowercase())
+            .or_default() += 1
+    }
+    let mut groups = BTreeMap::<String, (Vec<&Account>, Vec<&Account>)>::new();
+    for a in &v.book.accounts {
+        let pair = groups.entry(key(a)).or_default();
+        if s.shared(&a.info.id) {
+            pair.1.push(a)
+        } else {
+            pair.0.push(a)
+        }
+    }
+    let mut list = vec![];
+    let mut approved = BTreeMap::new();
+    for (email, (local, team)) in groups {
+        if local.is_empty() || team.is_empty() {
+            continue;
+        }
+        for a in &local {
+            let id = a.info.id;
+            let t = team[0];
+            let tid = t.info.id;
+            let remote = s.base.get(&tid).ok_or(BAD)?;
+            let reason = if local.len() != 1 || team.len() != 1 || counts.get(&email) != Some(&1) {
+                Some("存在多条同名记录")
+            } else if !s.portable(t, Some(remote)).same(remote)
+                || t.archived_at != remote.materialize().archived_at
+                || t.archive_reason != remote.materialize().archive_reason
+            {
+                Some("团队记录有尚未同步的改动")
+            } else if team_data(state, &v.book, s, t, &usage) {
+                Some("团队副本另有本机授权、配置或用量")
+            } else {
+                difference(s, a, remote)
+            };
+            let version = if reason.is_none() {
+                let token = HEXLOWER.encode(&digest(&(
+                    s.book,
+                    s.device,
+                    id,
+                    tid,
+                    v.edit_version(a)?,
+                    v.edit_version(t)?,
+                    a.archived_at,
+                    &a.archive_reason,
+                    s.manager(remote),
+                ))?);
+                approved.insert(id, (tid, token.clone()));
+                Some(token)
+            } else {
+                None
+            };
+            list.push(json!({"id":id,"number":a.info.number,"email":a.info.email,
+                "teamNumbers":team.iter().map(|t|&t.info.number).collect::<Vec<_>>(),
+                "archived":a.archived_at.is_some(),"linked":protected(a)||crate::quick_switch::has_local_files(state,id),
+                "reason":reason,"version":version}));
+        }
+    }
+    Ok((list, approved))
+}
+
+// Called under state.devices. Both the preview and confirmation read the
+// live vault. No RPC, auth-file move, ledger rewrite or new team claim.
+pub(super) fn run(
+    state: &AppState,
+    g: u64,
+    selection: Option<&BTreeMap<Uuid, String>>,
+) -> Result<Value> {
+    let _scan = state.usage_scan.try_lock().map_err(|_| BUSY)?;
+    let _desktop = if selection.is_some() {
+        Some(state.desktop_job.try_lock().map_err(|_| BUSY)?)
+    } else {
+        None
+    };
+    unlocked(state, g, |v| {
+        let mut s = load(v, &state.path)?.ok_or("请先连接团队空间。")?;
+        if s.parked.is_some() || s.external() || s.leaving || s.leave_requested {
+            return Err("设备访问受限，暂时无法核对。".into());
+        }
+        let (list, allowed) = review(state, v, &s, g)?;
+        let Some(selected) = selection else {
+            return Ok(json!({"duplicates":list}));
+        };
+        if selected.is_empty() || !eligible_device(&s) {
+            return Err(RESCAN.into());
+        }
+        let mut guards = Vec::new();
+        let mut removed = HashSet::new();
+        for (id, token) in selected {
+            let (team, expected) = allowed.get(id).ok_or(RESCAN)?;
+            if expected != token || !removed.insert(*team) {
+                return Err(RESCAN.into());
+            }
+            for key in [*id, *team] {
+                guards.push(
+                    state
+                        .codex_jobs
+                        .start(crate::CodexJob::Remove(key))
+                        .map_err(|_| BUSY)?,
+                );
+            }
+        }
+        let mut book = v.book.clone();
+        let mut previous = s.clone();
+        book.accounts.retain(|a| !removed.contains(&a.info.id));
+        for a in &mut book.accounts {
+            let id = a.info.id;
+            if !selected.contains_key(&id) {
+                continue;
+            }
+            let tid = allowed[&id].0;
+            let remote = s.base.remove(&tid).ok_or(RESCAN)?;
+            let mapped = attach(&mut s, a, remote);
+            if s.base.insert(id, mapped).is_some() {
+                return Err(RESCAN.into());
+            }
+            if let Some(ids) = book.settings.auto_refresh_accounts.as_mut() {
+                if ids.remove(&tid) {
+                    ids.insert(id);
+                }
+            }
+        }
+        // The remapping must leave every wire record byte-for-byte identical.
+        if digest(&previous.on_wire(&previous.base)?)? != digest(&s.on_wire(&s.base)?)? {
+            return Err(RESCAN.into());
+        }
+        previous.journal = Some((digest(&book.accounts)?, Box::new(s.clone())));
+        store(v, &state.path, &previous)?;
+        v.commit(&state.path, book)?;
+        // load() also resolves the journal if compacting the cache fails.
+        let _ = store(v, &state.path, &s);
+        Ok(json!({"merged":selected.len()}))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{subscription_account, test_local};
+    use super::*;
+
+    fn fixture(n: usize) -> (Local, Book) {
+        let mut s = test_local();
+        s.protocol = 2;
+        let mut book = Book::default();
+        for i in 0..n {
+            let mut a = subscription_account();
+            let id = a.info.id;
+            a.info.number = format!("GPT-{i:03}");
+            a.info.email = format!("test{i}@example.com");
+            let obs = a.desktop.as_mut().unwrap();
+            obs.email = Some(a.info.email.clone());
+            obs.user_id = Some(format!("fixture-user-{i}"));
+            let obs = obs.clone();
+            crate::ownership::pin(&mut a, &obs);
+            let mut remote = s.portable(&a, None);
+            let tid = Uuid::new_v4();
+            remote.info.id = tid;
+            s.wire.insert(tid, id);
+            book.accounts.push(a);
+            book.accounts.push(remote.materialize());
+            s.base.insert(tid, remote);
+        }
+        remember_local(&mut s, &book.accounts);
+        (s, book)
+    }
+
+    #[test]
+    fn only_exact_pinned_workspace_can_disambiguate_desktop() {
+        let (_, mut book) = fixture(1);
+        let a = &book.accounts[0];
+        let local = a.info.id;
+        let mut id = crate::codex::Identity {
+            email: a.info.email.clone(),
+            user_id: a.desktop.as_ref().unwrap().user_id.clone(),
+            workspace_id: Some("private-workspace".into()),
+            plan: None,
+        };
+        book.accounts.reverse();
+        assert_eq!(
+            crate::desktop_account(&book.accounts, &id)
+                .unwrap()
+                .unwrap()
+                .info
+                .id,
+            local
+        );
+        id.workspace_id = Some("wrong".into());
+        assert!(crate::desktop_account(&book.accounts, &id).is_err());
+        id.workspace_id = Some("private-workspace".into());
+        book.accounts[0].owner = book.accounts[1].owner.clone();
+        assert!(crate::desktop_account(&book.accounts, &id).is_err());
+        book.accounts[0].owner = None;
+        book.accounts[1].archived_at = Some(101);
+        assert!(crate::desktop_account(&book.accounts, &id).is_err());
+        book.accounts[1].owner = None;
+        assert!(crate::desktop_account(&book.accounts, &id).is_err());
+    }
+
+    #[test]
+    fn rejoin_attaches_only_new_identical_originals() {
+        let (mut s, mut book) = fixture(5);
+        s.version = 0;
+        let mut remote = std::mem::take(&mut s.base);
+        let original = digest(&s.on_wire(&remote).unwrap()).unwrap();
+        let id = book.accounts[0].info.id;
+        book.accounts.retain(|a| !remote.contains_key(&a.info.id));
+        book.accounts[1].info.notes = "pending change".into();
+        book.accounts[2].archived_at = Some(42);
+        book.accounts[3].totp = Secret::new("changed".into());
+        book.accounts[4].info.number = "local".into();
+        assert!(reattach(&mut s, &mut book, &mut remote, &Rows::new()).unwrap());
+        assert_eq!(s.saved.len(), 1);
+        assert!(remote.contains_key(&id));
+        assert_eq!(digest(&s.on_wire(&remote).unwrap()).unwrap(), original);
+        assert!(!reattach(&mut s, &mut book, &mut remote, &Rows::new()).unwrap());
+        assert!(book.accounts[0].desktop.is_some());
+        s.base = remote;
+        assert_eq!(personal_book(&s, &book).accounts.len(), 5);
+    }
+
+    #[test]
+    fn pairing_commit_reuses_the_original_and_replays_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let (mut s, mut book) = fixture(2);
+        let id = book.accounts[0].info.id;
+        s.version = 0;
+        let remote = std::mem::take(&mut s.base);
+        book.accounts.retain(|a| !remote.contains_key(&a.info.id));
+        book.accounts[1].info.notes = "private-only".into();
+        let mut vault = Vault::new("qa-only-pair").unwrap();
+        vault.commit(&state.path, book).unwrap();
+        store(&vault, &state.path, &s).unwrap();
+        let expected = digest(&s.on_wire(&remote).unwrap()).unwrap();
+        apply(
+            &mut vault,
+            &state,
+            &mut s,
+            SyncResult {
+                merged: remote,
+                local: Rows::new(),
+                hidden: HashSet::new(),
+                version: 10,
+                conflicts: Rows::new(),
+            },
+        )
+        .unwrap();
+        let mut loaded = load(&vault, &state.path).unwrap().unwrap();
+        assert!(loaded.shared(&id));
+        assert_eq!(vault.book.accounts.len(), 3);
+        assert_eq!(
+            digest(&loaded.on_wire(&loaded.base).unwrap()).unwrap(),
+            expected
+        );
+        let next = SyncResult {
+            merged: loaded.base.clone(),
+            local: loaded.base.clone(),
+            hidden: HashSet::new(),
+            version: 10,
+            conflicts: Rows::new(),
+        };
+        apply(&mut vault, &state, &mut loaded, next).unwrap();
+        assert_eq!(vault.book.accounts.len(), 3);
+        assert_eq!(personal_book(&loaded, &vault.book).accounts.len(), 2);
+        assert!(crate::get_account(&vault.book.accounts, id)
+            .unwrap()
+            .owner
+            .is_some());
+    }
+
+    #[test]
+    fn reviewed_batch_keeps_local_id_login_ledger_and_team_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let (mut s, mut book) = fixture(112);
+        let local = book.accounts[0].info.id;
+        let team = book.accounts[1].info.id;
+        let profile = Uuid::new_v4();
+        book.accounts[0].link = Some(crate::model::Link {
+            profile,
+            email: book.accounts[0].info.email.clone(),
+            observation: book.accounts[0].desktop.clone().unwrap(),
+            pending_disconnect: None,
+            usage: None,
+            quota_history: vec![],
+        });
+        book.account_identity.insert(
+            local,
+            crate::identity::AccountIdentity {
+                enabled: true,
+                installation_id: Some("qa-only".into()),
+                updated_at: Some(1),
+            },
+        );
+        book.last_desktop = Some(local);
+        book.accounts[2].info.notes = "personal".into();
+        book.accounts[4].password = Secret::new("other".into());
+        book.accounts[7].owner = book.accounts[6].owner.clone();
+        let charged = book.accounts[9].info.id;
+        s.held.insert(book.accounts[11].info.id);
+        s.wire.remove(&book.accounts[13].info.id);
+        book.accounts[14].archived_at = Some(10);
+        let saved = state.path.with_file_name("desktop-local");
+        std::fs::create_dir_all(&saved).unwrap();
+        let cache = saved.join(format!("{local}.dpapi"));
+        std::fs::write(&cache, b"mock-only").unwrap();
+        let other = saved.join(format!("{}.dpapi", book.accounts[17].info.id));
+        std::fs::write(other, b"mock-only").unwrap();
+        let baseline = digest(&s.on_wire(&s.base).unwrap()).unwrap();
+        let mut vault = Vault::new("qa-only-merge").unwrap();
+        vault.commit(&state.path, book).unwrap();
+        let (key, path) = vault.ledger_store(&state.path).unwrap();
+        key.write(
+            &path,
+            &json!({"charges":{"qa":[local,1,7,0,2,1],"peer":[charged,2,3,0,1,1]}}),
+        )
+        .unwrap();
+        let ledger = std::fs::read(&path).unwrap();
+        store(&vault, &state.path, &s).unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(vault);
+            inner.generation
+        };
+        let before = std::fs::read(&state.path).unwrap();
+        let plan = run(&state, g, None).unwrap();
+        assert_eq!(std::fs::read(&state.path).unwrap(), before);
+        assert!(!plan.to_string().contains("fixture-user"));
+        let rows = plan["duplicates"].as_array().unwrap();
+        assert_eq!(rows.len(), 112);
+        let selected: BTreeMap<Uuid, String> = rows
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r["id"].as_str()?.parse().ok()?,
+                    r["version"].as_str()?.into(),
+                ))
+            })
+            .collect();
+        assert_eq!(selected.len(), 104);
+        let mut forged = selected.clone();
+        forged.insert(local, "stale".into());
+        assert!(run(&state, g, Some(&forged)).is_err());
+        let job = state
+            .codex_jobs
+            .start(crate::CodexJob::Desktop(team))
+            .unwrap();
+        assert!(run(&state, g, Some(&selected)).is_err());
+        drop(job);
+        assert_eq!(std::fs::read(&state.path).unwrap(), before);
+        assert_eq!(run(&state, g, Some(&selected)).unwrap()["merged"], 104);
+        assert!(run(&state, g, Some(&selected)).is_err());
+        assert_eq!(
+            run(&state, g, None).unwrap()["duplicates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), ledger);
+        assert_eq!(std::fs::read(cache).unwrap(), b"mock-only");
+        unlocked(&state, g, |v| {
+            let post = load(v, &state.path)?.unwrap();
+            assert!(post.shared(&local) && !post.shared(&team));
+            assert_eq!(digest(&post.on_wire(&post.base)?)?, baseline);
+            assert_eq!(v.book.accounts.len(), 120);
+            let a = crate::get_account(&v.book.accounts, local)?;
+            assert!(a.desktop.is_some() && a.owner.is_some());
+            assert_eq!(a.link.as_ref().unwrap().profile, profile);
+            assert_eq!(
+                v.book.account_identity[&local].installation_id.as_deref(),
+                Some("qa-only")
+            );
+            assert_eq!(personal_book(&post, &v.book).accounts.len(), 112);
+            Ok(())
+        })
+        .unwrap();
+    }
+}

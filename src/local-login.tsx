@@ -4,7 +4,7 @@ import { createContext, useEffect, useRef, useState } from 'react';
 import { isManuallyUnavailable, type Account, type Unlocked, type DeviceState } from './domain';
 
 type Identity = {teamNumber?:number|null; teamChecked?: boolean; teamError?: string | null; email: string; userId: string | null; quotaError?: string | null; waiting?:boolean; verifiedAccount: string | null; };
-const issues = {reauth:'需重新授权', signedOut:'未登录 ChatGPT', temporary:'刷新暂不可用', quotaDenied:'额度被拒绝',
+const issues = {duplicate:'同名账号待核对', reauth:'需重新授权', signedOut:'未登录 ChatGPT', temporary:'刷新暂不可用', quotaDenied:'额度被拒绝',
   workspace:'工作区不可用', changed:'登录已变化，请重新检测', review:'身份待核对', unavailable:'读取失败'};
 type Issue = {status: keyof typeof issues; message: string};
 type Login = Identity | Issue | 'idle' | 'signed-out' | 'unavailable' | 'changed';
@@ -38,8 +38,8 @@ export function loginMarks(space:DeviceState|null|undefined, localId:string|unde
 function matchAccount(accounts: Account[], identity: Identity) {
   const email = identity.email.toLowerCase();
   const matches = accounts.filter(row => row.email.toLowerCase() === email);
-  if (matches.length !== 1) return;
-  const row = matches[0];
+  const row = matches.length === 1 ? matches[0] : matches.find(a => a.id === identity.verifiedAccount);
+  if (!row) return;
   const knownId = row.observed?.userId;
   if (knownId && knownId !== identity.userId) return;
   return row;
@@ -78,7 +78,7 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
         delay=result?.waiting?15000:60000;
         return !!result?.verifiedAccount && !result.waiting;
       }catch(e){
-        if(active)updateLogin({status:'temporary',message:String(e)});
+        if(active)updateLogin({status:String(e).includes('邮箱匹配多条记录')?'duplicate':'temporary',message:String(e)});
         delay=Math.min(900000,delay*2);
         return false;
       }finally{

@@ -82,6 +82,13 @@ impl Ledger {
         )
     }
 
+    pub(crate) fn assigned_accounts(&self) -> std::collections::HashSet<Uuid> {
+        self.charges
+            .values()
+            .filter_map(|charge| charge.0)
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.charges.is_empty()
     }

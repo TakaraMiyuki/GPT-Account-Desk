@@ -414,15 +414,48 @@ fn desktop_account<'a>(
     accounts: &'a [Account],
     id: &codex::Identity,
 ) -> Result<Option<&'a Account>, &'static str> {
-    let mut matches = accounts
-        .iter()
-        .filter(|row| row.info.email.eq_ignore_ascii_case(&id.email));
-    let Some(row) = matches.next() else {
+    let same_email = |row: &&Account| row.info.email.eq_ignore_ascii_case(&id.email);
+    let mut matches = accounts.iter().filter(same_email);
+    let Some(first) = matches.next() else {
         return Ok(None);
     };
-    if matches.next().is_some() {
-        return Err("邮箱匹配多条记录，请核对后再检测。");
-    }
+    let row = if matches.next().is_none() {
+        first
+    } else {
+        // A monitor may read a uniquely pinned login even before a merge.
+        // Never guess from a number, list order, archived status or email alone.
+        const AMBIGUOUS: &str = "邮箱匹配多条记录，无法唯一核对身份和工作区。请前往「账号枢纽 → 同步本地账号 → 批量安全合并」。";
+        let user = id
+            .user_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or(AMBIGUOUS)?;
+        let workspace = id
+            .workspace_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or(AMBIGUOUS)?;
+        let mut pinned = accounts.iter().filter(same_email).filter(|a| {
+            a.owner
+                .as_ref()
+                .is_some_and(|o| o.user_id == user && o.workspace_id.as_deref() == Some(workspace))
+        });
+        let row = pinned.next().ok_or(AMBIGUOUS)?;
+        if pinned.next().is_some()
+            || accounts.iter().filter(same_email).any(|other| {
+                other.info.id != row.info.id
+                    && (other.owner.as_ref().is_some_and(|o| o.user_id == user)
+                        || other
+                            .desktop
+                            .iter()
+                            .chain(other.link.iter().map(|l| &l.observation))
+                            .any(|o| o.user_id.as_deref() == Some(user)))
+            })
+        {
+            return Err(AMBIGUOUS);
+        }
+        row
+    };
     ownership::validate(
         accounts,
         row.info.id,

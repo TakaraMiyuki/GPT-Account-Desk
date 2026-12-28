@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { createServer as createTestServer } from 'node:http';
 import { join, resolve } from 'node:path';
@@ -28,6 +28,7 @@ async function port() {
 }
 const address = '127.0.0.1:' + await port();
 const origin = 'http://' + address;
+const duplicatesOnly=process.env.QA_DUPLICATES_ONLY==='1';
 const lostReplies=process.env.QA_LOST_REPLIES==='1';
 const legacyClaims=process.env.QA_LEGACY_CLAIMS==='1';
 const deltaOnly=process.env.QA_DELTA_ONLY==='1';
@@ -160,6 +161,10 @@ async function start(name,resume=false) {
   if(!resume)execFileSync(process.execPath,['tools/desktop-smoke.mjs',name==='A'?'fixture':'team-live-fixture',data],{windowsHide:true,
     env:{...env,QA_TEAM_ACCOUNT_IDS:'',TEAM_JOIN_FIXTURE:'1',QA_SECOND_DEVICE:name==='B'?'1':'',
       QA_DISTINCT_PERSONAL:name==='C'&&process.env.QA_DISTRIBUTION_ONLY==='1'?'1':''}});
+  if(duplicatesOnly&&name==='B'&&!resume){
+    // A restored personal book has the same record UUIDs but no pairing cache.
+    await copyFile(join(dir,'A','accounts.vault'),join(data,'accounts.vault'));
+  }
   launch(desktop,['--data-dir',data],env);
   await until(async()=> {
     const response=await fetch(endpoint+'/json/list').catch(()=>null);
@@ -215,6 +220,56 @@ exercise: try{
   const original=await snap(a),second=await snap(b);
   if(lostReplies)await lose(a,'create',{server:url,name:'书房电脑',code:setup});
   await enroll(a,'书房电脑',setup,false);
+  if(duplicatesOnly){
+    const linked=original.accounts.find(r=>r.email==='atlas@example.com');
+    const later=original.accounts.find(r=>r.email==='haven@example.com');
+    assert(linked.linkProfile);
+    await publish(a,[linked.email]);
+    await enroll(b,'随身电脑',await issue(a),true);
+    await pull(b);
+    const joined=await snap(b);
+    assert.equal(joined.accounts.length,original.accounts.length);
+    assert(joined.devices.accounts[linked.id]);
+    assert.equal(joined.accounts.find(r=>r.id===linked.id).linkProfile,linked.linkProfile);
+    // A later collision must stay separate until the user reviews it.
+    await publish(a,[later.email]);
+    await pull(b);
+    const staged=await snap(b);
+    assert.equal(staged.accounts.filter(r=>r.email===later.email).length,2);
+    const plan=await command(b,'scanDuplicates');
+    assert.equal(plan.duplicates.length,1);
+    assert(plan.duplicates[0].version,plan.duplicates[0].reason);
+    await click(b,'同步本地账号');
+    await click(b,'批量安全合并');
+    await click(b,'核对所选 (1)');
+    await click(b,'确认合并所选');
+    await b.getByText(/已合并 1 条/).waitFor();
+    await click(b,'关闭清单');
+    await click(b,'返回团队账号');
+    const result=await snap(b);
+    assert.equal(result.devices.version,staged.devices.version);
+    assert.equal(result.accounts.length,original.accounts.length);
+    assert(result.devices.accounts[later.id]);
+    assert.equal(result.devices.accounts[later.id].manager,joined.devices.accounts[linked.id].manager);
+    await pull(b);
+    await pull(a);
+    assert.equal((await command(b,'scanDuplicates')).duplicates.length,0);
+    assert.equal(Object.keys((await snap(a)).devices.accounts).length,2);
+    await command(b,'detach');
+    const restored=await snap(b);
+    assert.equal(restored.accounts.length,original.accounts.length);
+    assert.equal(restored.accounts.find(r=>r.id===linked.id).linkProfile,linked.linkProfile);
+    await b.reload();
+    await b.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
+    await enroll(b,'随身电脑',await issue(a),true);
+    await pull(b);
+    const again=await snap(b);
+    assert.equal(again.accounts.length,original.accounts.length);
+    assert(again.devices.accounts[linked.id]&&again.devices.accounts[later.id]);
+    assert.equal(again.accounts.find(r=>r.id===linked.id).linkProfile,linked.linkProfile);
+    console.log('PASS: paired original, reviewed local merge, preserved CLI and manager, detached and rejoined without duplicates');
+    break exercise;
+  }
   const code=await issue(a);
   assert.equal(code.length,43);
   if(lostReplies)await lose(b,'join',{server:url,name:'随身电脑',code});

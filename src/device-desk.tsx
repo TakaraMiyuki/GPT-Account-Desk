@@ -11,12 +11,13 @@ import {badgeNo} from './grades';
 import {teamNumberStyle,OWNER_COLOR_PALETTE,IDLE_OWNER,defaultOwnerColor,hexToRgb,normalizeOwnerColor,rgbToHex,readOwnerColors} from './owner-colors';
 import './team-desk.css';
 import './device-desk.css';
+import {DuplicateReview,type DuplicateRow} from './duplicate-review';
 
-type Change={op:'distribute';id:string;version:number;expected:string[];accounts:string[]}|{op:'acceptEmail';account:string;email:string;version:number;edit:string}|{op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync';background?:boolean}|{op:'cancel'|'detach'}|{op:'pair';external?:boolean;primary?:boolean;end:number|null}|{op:'access';external?:boolean;primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
+type Change={op:'scanDuplicates'}|{op:'mergeDuplicates';selection:Record<string,string>}|{op:'distribute';id:string;version:number;expected:string[];accounts:string[]}|{op:'acceptEmail';account:string;email:string;version:number;edit:string}|{op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync';background?:boolean}|{op:'cancel'|'detach'}|{op:'pair';external?:boolean;primary?:boolean;end:number|null}|{op:'access';external?:boolean;primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
   {op:'claim';account:string;local:string;version:string}|{op:'submitApproval';account:string;local:string}|{op:'retract';account:string}|
   {op:'resolve';decision:{account:string;candidate?:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'localNumber';account:string;number:string}|{op:'adoptTeam';account:string;team:string;version:string}|{op:'clearClaims';account?:string|null}|{op:'remove';id:string}|{op:'rename';name:string}|{op:'color';color:string|null}|
   {op:'create'|'join';name:string;server:string;code:string}|{op:'changeServer';server:string};
-type Reply=(DeviceState & {code?:string;recovery?:{rebases:number;reconnects:number}})|null;
+type Reply=(DeviceState & {duplicates?:DuplicateRow[];merged?:number;code?:string;recovery?:{rebases:number;reconnects:number}})|null;
 
 const completed:Partial<Record<Change['op'],string>>={
   distribute:'已保存分发清单，K2 下次同步时生效',
@@ -78,7 +79,9 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
         setSyncError('');setHeartbeatError('');
         if(action.op==='changeServer'){setWaiting('');awaitingSync.current=false;}
       } else setError('');
+      if(action.op==='scanDuplicates')return reply;
       await refresh();
+      if(action.op==='mergeDuplicates')return reply;
       if(epoch.current!==generation||active.current!==action)return;
       offerAnnouncement(reply);
       const previous=book?.devices;
@@ -726,7 +729,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         <p>空闲账号保留原团队编号和首次带入记录，不归属任何设备；由{space.deviceRolesV2?' K8 和 K7 ':'主设备'}统一管理，当前管理设备也可将账号释放为空闲。</p>
       </section>}
 
-      {pane==='sync'&&<div className="wb-actions wb-lead"><b>同步本地账号</b><Button kind="ghost" onClick={()=>choose('accounts')}>返回团队账号</Button></div>}
+      {pane==='sync'&&<div className="wb-actions wb-lead"><b>同步本地账号</b><DuplicateReview sync={sync} onMerged={()=>select({})} inspect={email=>search(email)}/><Button kind="ghost" onClick={()=>choose('accounts')}>返回团队账号</Button></div>}
       <div className="wb-tools">
         {pane==='accounts'&&!device&&<h3>{idleView?'空闲账号':'团队账号'}</h3>}
         <label><Search size={16}/><input type="search" aria-label="工作台搜索" placeholder={pane==='sync'?'搜索本地邮箱或编号':'搜索邮箱、编号或设备'} value={query} onChange={e=>search(e.target.value)}/></label>
@@ -1050,6 +1053,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           <label>服务地址<input type="text" inputMode="url" spellCheck={false} autoCapitalize="off" placeholder="https://sync.example.com" required value={server} onChange={e=>setServer(e.target.value)} onBlur={()=>setServer(v=>normalizeServerInput(v,{allowLoopbackHttp:true}))}/></label>
           {nameField}
           <label>{join?'一次性配对码':'服务端开通码'}<input type="password" autoComplete="new-password" required value={code} onChange={e=>setCode(e.target.value)}/></label>
+          {join&&<p>重新配对时，原始标识和资料一致的账号会沿用本机记录。存在差异时可在「同步本地账号」核对。</p>}
           <label className="device-accept"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我确认这些设备都归本人使用，同意同步团队账号的加密资料和工牌用量汇总。</label>
           <Button type="submit" kind="primary" disabled={busy||!cleanTokenInput(code)||invalidName||!server.trim()||!consent||!!space?.error}>{join?'连接设备':'创建团队空间'}<ArrowRight size={15}/></Button>
         </form>

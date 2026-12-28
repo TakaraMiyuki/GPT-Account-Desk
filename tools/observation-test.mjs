@@ -192,14 +192,16 @@ const mock={
   }}
 };
 const {useLocalLogin}=load('local-login.tsx',{...deps,...mock});
-function render(){
+function render(accounts=[row]){
   cursor=0;effects=[];
-  return useLocalLogin({accounts:[row],vaultGeneration:1,settings:{desktopMonitor:true}},false);
+  return useLocalLogin({accounts,vaultGeneration:1,settings:{desktopMonitor:true}},false);
 }
 render();effects.forEach(fn=>fn());
 for(const expected of ['one',undefined,'one',undefined]){
   await callbacks.shift()();
   assert.equal(render().accountId,expected);
+  assert.equal(render([{...row,id:'other'},row]).accountId,expected);
+  assert.equal(render([{...row,id:'other'},{...row,id:'third'}]).accountId,undefined);
 }
 console.log('PASS: empty and unsuccessful samples clear the previous desktop badge');
 // An explicit check supersedes the initial 1.5s sample. The next normal poll
