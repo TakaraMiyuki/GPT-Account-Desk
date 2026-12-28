@@ -232,6 +232,10 @@ exercise: try{
     assert(joined.devices.accounts[linked.id]);
     assert.equal(joined.accounts.find(r=>r.id===linked.id).linkProfile,linked.linkProfile);
     // A later collision must stay separate until the user reviews it.
+    // Marking available also records review confirmation. Set it on both
+    // fixtures so that the final rejoin has matching review flags.
+    for(const page of [a,b])await invoke(page,'mark_accounts',{ids:[later.id],availability:'available'});
+    await pull(a);
     await publish(a,[later.email]);
     await pull(b);
     const staged=await snap(b);
@@ -239,9 +243,18 @@ exercise: try{
     const plan=await command(b,'scanDuplicates');
     assert.equal(plan.duplicates.length,1);
     assert(plan.duplicates[0].version,plan.duplicates[0].reason);
+    assert.deepEqual(plan.duplicates[0].changes,[]);
+    await invoke(b,'mark_accounts',{ids:[later.id],availability:'unchecked'});
+    const changed=(await command(b,'scanDuplicates')).duplicates[0];
+    assert(changed.changes.includes('availability'));
+    assert.equal(changed.teamState,'available');
+    await assert.rejects(()=>command(b,'mergeDuplicates',{selection:{[later.id]:plan.duplicates[0].version},useTeam:true}));
+    await assert.rejects(()=>command(b,'mergeDuplicates',{selection:{[later.id]:changed.version}}));
     await click(b,'同步本地账号');
     await click(b,'批量安全合并');
+    await b.getByLabel(/全选当前结果/).check();
     await click(b,'核对所选 (1)');
+    await b.getByText('其中 1 条采用团队资料').waitFor();
     await click(b,'确认合并所选');
     await b.getByText(/已合并 1 条/).waitFor();
     await click(b,'关闭清单');
@@ -250,6 +263,7 @@ exercise: try{
     assert.equal(result.devices.version,staged.devices.version);
     assert.equal(result.accounts.length,original.accounts.length);
     assert(result.devices.accounts[later.id]);
+    assert.equal(result.accounts.find(r=>r.id===later.id).availability,'available');
     assert.equal(result.devices.accounts[later.id].manager,joined.devices.accounts[linked.id].manager);
     await pull(b);
     await pull(a);
@@ -259,6 +273,8 @@ exercise: try{
     const restored=await snap(b);
     assert.equal(restored.accounts.length,original.accounts.length);
     assert.equal(restored.accounts.find(r=>r.id===linked.id).linkProfile,linked.linkProfile);
+    assert.equal(restored.accounts.find(r=>r.id===later.id).availability,'unchecked');
+    await invoke(b,'mark_accounts',{ids:[later.id],availability:'available'});
     await b.reload();
     await b.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
     await enroll(b,'随身电脑',await issue(a),true);

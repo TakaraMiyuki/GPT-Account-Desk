@@ -20,14 +20,16 @@ fn key(a: &Account) -> String {
     a.info.email.trim().to_lowercase()
 }
 
-// Ignore only volatile observations and storage IDs. A new business field
-// participates in the comparison by default.
-fn difference(s: &Local, a: &Account, remote: &Portable) -> Option<&'static str> {
+// Only explicitly listed differences may be resolved in a batch. Any new
+// business field must still compare equal unless added here deliberately.
+type Differences = std::result::Result<Vec<&'static str>, &'static str>;
+
+fn compare(s: &Local, a: &Account, remote: &Portable) -> Differences {
     let id = a.info.id;
     let team = remote.info.id;
     let group = s.group(remote);
     if !eligible_device(s) {
-        return Some("当前设备需走认领审批");
+        return Err("当前设备需走认领审批");
     }
     if s.held.contains(&team)
         || a.pending_disconnect().is_some()
@@ -48,51 +50,90 @@ fn difference(s: &Local, a: &Account, remote: &Portable) -> Option<&'static str>
                 || s.private_collisions.contains(k)
         })
     {
-        return Some("有认领、换绑或同步冲突待处理");
+        return Err("有认领、换绑或同步冲突待处理");
     }
     if a.password != remote.password || a.totp != remote.totp {
-        return Some("登录资料不同");
+        return Err("登录资料不同");
     }
     if s.wire.get(&team) != Some(&id)
         || s.base.contains_key(&id)
         || s.wire.contains_key(&id)
         || s.wire.values().filter(|v| **v == id).count() != 1
     {
-        return Some("原始标识不同，请核对账号来源");
+        return Err("原始标识不同，请核对账号来源");
     }
     if !crate::model::validate_email(&a.info.email)
         || !a.info.email.eq_ignore_ascii_case(&remote.info.email)
         || a.info.number != remote.info.number
     {
-        return Some("邮箱或编号不同");
+        return Err("邮箱或编号不同");
     }
-    if a.info.tags.iter().any(|tag| tag == "同步冲突") {
-        return Some("旧版冲突副本");
+    if a.info
+        .tags
+        .iter()
+        .chain(&remote.info.tags)
+        .any(|tag| tag == "同步冲突")
+    {
+        return Err("旧版冲突副本");
     }
     let peer = remote.materialize();
-    if a.archived_at.is_some() != peer.archived_at.is_some()
-        || a.archive_reason != peer.archive_reason
-    {
-        return Some("归档状态或原因不同");
-    }
-    if a.info.plan != peer.info.plan {
-        return Some("套餐不同");
-    }
-    if a.info.notes != peer.info.notes || a.info.tags != peer.info.tags {
-        return Some("备注或标签不同");
+    let mut changes = Vec::new();
+    if a.archived_at.is_some() != peer.archived_at.is_some() {
+        changes.push("archive");
+    } else if a.archive_reason != peer.archive_reason {
+        changes.push("archiveReason");
     }
     let mut mine = a.info.clone();
+    let theirs = &peer.info;
+    if mine.availability != theirs.availability {
+        changes.push("availability");
+    }
+    if mine.review_confirmed != theirs.review_confirmed {
+        changes.push("review");
+    }
+    if mine.freeze_until != theirs.freeze_until {
+        changes.push("freezeUntil");
+    }
+    if mine.unavailable_since != theirs.unavailable_since {
+        changes.push("unavailableSince");
+    }
+    if mine.plan != theirs.plan {
+        changes.push("plan");
+    }
+    if mine.subscription_purchase_date != theirs.subscription_purchase_date
+        || mine.subscription_purchase_time != theirs.subscription_purchase_time
+    {
+        changes.push("purchase");
+    }
+    if mine.notes != theirs.notes {
+        changes.push("notes");
+    }
+    if mine.tags != theirs.tags {
+        changes.push("tags");
+    }
+
+    mine.availability = theirs.availability;
+    mine.review_confirmed = theirs.review_confirmed;
+    mine.freeze_until = theirs.freeze_until;
+    mine.unavailable_since = theirs.unavailable_since;
+    mine.plan = theirs.plan;
+    mine.subscription_purchase_date
+        .clone_from(&theirs.subscription_purchase_date);
+    mine.subscription_purchase_time
+        .clone_from(&theirs.subscription_purchase_time);
+    mine.notes.clone_from(&theirs.notes);
+    mine.tags.clone_from(&theirs.tags);
     mine.id = team;
-    mine.updated_at = peer.info.updated_at;
-    mine.verified_at = peer.info.verified_at;
+    mine.updated_at = theirs.updated_at;
+    mine.verified_at = theirs.verified_at;
     mine.tracked_quota = None;
-    mine.team_archive = peer.info.team_archive.clone();
+    mine.team_archive = theirs.team_archive.clone();
     mine.team_subscription = None;
     mine.team_fingerprint = None;
-    if !matches!((digest(&mine),digest(&peer.info)),(Ok(left),Ok(right)) if left==right) {
-        return Some("账号状态、改绑或其他资料不同");
+    if !matches!((digest(&mine),digest(theirs)),(Ok(left),Ok(right)) if left==right) {
+        return Err("改绑、二次验证方式或其他身份资料不同");
     }
-    None
+    Ok(changes)
 }
 
 fn attach(s: &mut Local, a: &mut Account, mut remote: Portable) -> Portable {
@@ -155,7 +196,7 @@ pub(super) fn reattach(
         if merged.contains_key(&id)
             || local_count.get(&email) != Some(&1)
             || remote_count.get(&email) != Some(&1)
-            || difference(s, a, remote).is_some()
+            || !compare(s, a, remote).is_ok_and(|changes| changes.is_empty())
         {
             continue;
         }
@@ -193,12 +234,18 @@ fn team_data(
         || s.pending.contains_key(&id)
 }
 
+struct Approved {
+    team: Uuid,
+    version: String,
+    needs_consent: bool,
+}
+
 fn review(
     state: &AppState,
     v: &Vault,
     s: &Local,
     g: u64,
-) -> Result<(Vec<Value>, BTreeMap<Uuid, (Uuid, String)>)> {
+) -> Result<(Vec<Value>, BTreeMap<Uuid, Approved>)> {
     let (k, file) = v.ledger_store(&state.path)?;
     let mut usage = crate::usage::Ledger::load(&k, &file)?.assigned_accounts();
     if let Some(cache) = state.usage_cache.lock().map_err(|_| BUSY)?.as_ref() {
@@ -226,6 +273,7 @@ fn review(
     }
     let mut list = vec![];
     let mut approved = BTreeMap::new();
+    let current = std::cell::OnceCell::new();
     for (email, (local, team)) in groups {
         if local.is_empty() || team.is_empty() {
             continue;
@@ -235,17 +283,32 @@ fn review(
             let t = team[0];
             let tid = t.info.id;
             let remote = s.base.get(&tid).ok_or(BAD)?;
-            let reason = if local.len() != 1 || team.len() != 1 || counts.get(&email) != Some(&1) {
-                Some("存在多条同名记录")
-            } else if !s.portable(t, Some(remote)).same(remote)
-                || t.archived_at != remote.materialize().archived_at
-                || t.archive_reason != remote.materialize().archive_reason
-            {
-                Some("团队记录有尚未同步的改动")
-            } else if team_data(state, &v.book, s, t, &usage) {
-                Some("团队副本另有本机授权、配置或用量")
-            } else {
-                difference(s, a, remote)
+            let comparison =
+                if local.len() != 1 || team.len() != 1 || counts.get(&email) != Some(&1) {
+                    Err("存在多条同名记录")
+                } else if !s.portable(t, Some(remote)).same(remote)
+                    || t.archived_at != remote.materialize().archived_at
+                    || t.archive_reason != remote.materialize().archive_reason
+                {
+                    Err("团队记录有尚未同步的改动")
+                } else if team_data(state, &v.book, s, t, &usage) {
+                    Err("团队副本另有本机授权、配置或用量")
+                } else if t.info.availability.blocked() && a.link.is_some() {
+                    Err("团队状态会断开本机 CLI，请先核对授权")
+                } else if t.info.availability == crate::model::Availability::Frozen
+                    && (crate::quick_switch::has_local_files(state, id)
+                        || current
+                            .get_or_init(crate::desktop_monitor::current_email)
+                            .as_ref()
+                            .is_some_and(|mail| mail.eq_ignore_ascii_case(&a.info.email)))
+                {
+                    Err("团队冻结会清理本机授权，请先核对")
+                } else {
+                    compare(s, a, remote)
+                };
+            let (reason, changes) = match comparison {
+                Ok(changes) => (None, changes),
+                Err(message) => (Some(message), Vec::new()),
             };
             let version = if reason.is_none() {
                 let token = HEXLOWER.encode(&digest(&(
@@ -257,9 +320,19 @@ fn review(
                     v.edit_version(t)?,
                     a.archived_at,
                     &a.archive_reason,
+                    t.archived_at,
+                    &t.archive_reason,
                     s.manager(remote),
+                    &changes,
                 ))?);
-                approved.insert(id, (tid, token.clone()));
+                approved.insert(
+                    id,
+                    Approved {
+                        team: tid,
+                        version: token.clone(),
+                        needs_consent: !changes.is_empty(),
+                    },
+                );
                 Some(token)
             } else {
                 None
@@ -267,7 +340,10 @@ fn review(
             list.push(json!({"id":id,"number":a.info.number,"email":a.info.email,
                 "teamNumbers":team.iter().map(|t|&t.info.number).collect::<Vec<_>>(),
                 "archived":a.archived_at.is_some(),"linked":protected(a)||crate::quick_switch::has_local_files(state,id),
-                "reason":reason,"version":version}));
+                "reason":reason,"version":version,"changes":changes,
+                "localState":a.info.availability,"teamState":t.info.availability,
+                "localPlan":a.info.plan,"teamPlan":t.info.plan,"teamArchived":t.archived_at.is_some()
+            }));
         }
     }
     Ok((list, approved))
@@ -278,7 +354,7 @@ fn review(
 pub(super) fn run(
     state: &AppState,
     g: u64,
-    selection: Option<&BTreeMap<Uuid, String>>,
+    selection: Option<(&BTreeMap<Uuid, String>, bool)>,
 ) -> Result<Value> {
     let _scan = state.usage_scan.try_lock().map_err(|_| BUSY)?;
     let _desktop = if selection.is_some() {
@@ -292,7 +368,7 @@ pub(super) fn run(
             return Err("设备访问受限，暂时无法核对。".into());
         }
         let (list, allowed) = review(state, v, &s, g)?;
-        let Some(selected) = selection else {
+        let Some((selected, use_team)) = selection else {
             return Ok(json!({"duplicates":list}));
         };
         if selected.is_empty() || !eligible_device(&s) {
@@ -301,11 +377,15 @@ pub(super) fn run(
         let mut guards = Vec::new();
         let mut removed = HashSet::new();
         for (id, token) in selected {
-            let (team, expected) = allowed.get(id).ok_or(RESCAN)?;
-            if expected != token || !removed.insert(*team) {
+            let item = allowed.get(id).ok_or(RESCAN)?;
+            if item.needs_consent && !use_team {
+                return Err("存在资料差异，请明确选择采用团队资料。".into());
+            }
+            let team = item.team;
+            if &item.version != token || !removed.insert(team) {
                 return Err(RESCAN.into());
             }
-            for key in [*id, *team] {
+            for key in [*id, team] {
                 guards.push(
                     state
                         .codex_jobs
@@ -322,7 +402,7 @@ pub(super) fn run(
             if !selected.contains_key(&id) {
                 continue;
             }
-            let tid = allowed[&id].0;
+            let tid = allowed[&id].team;
             let remote = s.base.remove(&tid).ok_or(RESCAN)?;
             let mapped = attach(&mut s, a, remote);
             if s.base.insert(id, mapped).is_some() {
@@ -483,6 +563,54 @@ mod tests {
     }
 
     #[test]
+    fn changes_do_not_override_identity_conflicts() {
+        let (s, mut book) = fixture(1);
+        let r = &s.base[&book.accounts[1].info.id];
+        let a = &mut book.accounts[0];
+        a.info.notes = "local".into();
+        a.info.unavailable_since = Some(100);
+        assert_eq!(
+            compare(&s, a, r).unwrap(),
+            vec!["unavailableSince", "notes"]
+        );
+        a.info.previous_email = "other@example.com".into();
+        assert!(compare(&s, a, r).is_err());
+        a.info.previous_email.clear();
+        a.totp = Secret::new("changed".into());
+        assert!(compare(&s, a, r).is_err());
+    }
+
+    #[test]
+    fn team_status_cannot_revoke_existing_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let (mut s, mut book) = fixture(2);
+        for pair in book.accounts.chunks_exact_mut(2) {
+            let r = s.base.get_mut(&pair[1].info.id).unwrap();
+            r.info.availability = crate::model::Availability::Frozen;
+            pair[1] = r.materialize();
+        }
+        book.accounts[0].link = Some(crate::model::Link {
+            profile: Uuid::new_v4(),
+            email: book.accounts[0].info.email.clone(),
+            observation: book.accounts[0].desktop.clone().unwrap(),
+            pending_disconnect: None,
+            usage: None,
+            quota_history: vec![],
+        });
+        let saved = state.path.with_file_name("desktop-local");
+        std::fs::create_dir_all(&saved).unwrap();
+        let cache = saved.join(format!("{}.dpapi", book.accounts[2].info.id));
+        std::fs::write(&cache, b"mock-only").unwrap();
+        let mut vault = Vault::new("qa-only-status").unwrap();
+        vault.commit(&state.path, book).unwrap();
+        let (rows, allowed) = review(&state, &vault, &s, 0).unwrap();
+        assert!(allowed.is_empty());
+        assert!(rows[0]["reason"].as_str().unwrap().contains("CLI"));
+        assert!(rows[1]["reason"].as_str().unwrap().contains("清理本机授权"));
+    }
+
+    #[test]
     fn reviewed_batch_keeps_local_id_login_ledger_and_team_wire() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path()).unwrap();
@@ -514,6 +642,18 @@ mod tests {
         s.held.insert(book.accounts[11].info.id);
         s.wire.remove(&book.accounts[13].info.id);
         book.accounts[14].archived_at = Some(10);
+        use crate::model::Availability;
+        let target = book.accounts[21].info.availability;
+        let personal = if target == Availability::Available {
+            Availability::Unchecked
+        } else {
+            Availability::Available
+        };
+        let changed = book.accounts[20].info.id;
+        for a in book.accounts.iter_mut().step_by(2).skip(10).take(55) {
+            a.info.availability = personal;
+            a.info.review_confirmed = !a.info.review_confirmed;
+        }
         let saved = state.path.with_file_name("desktop-local");
         std::fs::create_dir_all(&saved).unwrap();
         let cache = saved.join(format!("{local}.dpapi"));
@@ -551,25 +691,61 @@ mod tests {
                 ))
             })
             .collect();
-        assert_eq!(selected.len(), 104);
+        assert_eq!(selected.len(), 106);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["changes"] == json!(["availability", "review"]))
+                .count(),
+            55
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["changes"] == json!(["archive"]))
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["changes"] == json!(["notes"]))
+                .count(),
+            1
+        );
+        assert!(run(&state, g, Some((&selected, false))).is_err());
+        unlocked(&state, g, |v| {
+            let mut updated = v.book.clone();
+            updated.accounts[20].info.availability = target;
+            v.commit(&state.path, updated)
+        })
+        .unwrap();
+        assert!(run(&state, g, Some((&selected, true))).is_err());
+        unlocked(&state, g, |v| {
+            let mut original = v.book.clone();
+            original.accounts[20].info.availability = personal;
+            v.commit(&state.path, original)
+        })
+        .unwrap();
+        let before = std::fs::read(&state.path).unwrap();
         let mut forged = selected.clone();
         forged.insert(local, "stale".into());
-        assert!(run(&state, g, Some(&forged)).is_err());
+        assert!(run(&state, g, Some((&forged, true))).is_err());
         let job = state
             .codex_jobs
             .start(crate::CodexJob::Desktop(team))
             .unwrap();
-        assert!(run(&state, g, Some(&selected)).is_err());
+        assert!(run(&state, g, Some((&selected, true))).is_err());
         drop(job);
         assert_eq!(std::fs::read(&state.path).unwrap(), before);
-        assert_eq!(run(&state, g, Some(&selected)).unwrap()["merged"], 104);
-        assert!(run(&state, g, Some(&selected)).is_err());
+        assert_eq!(
+            run(&state, g, Some((&selected, true))).unwrap()["merged"],
+            106
+        );
+        assert!(run(&state, g, Some((&selected, true))).is_err());
         assert_eq!(
             run(&state, g, None).unwrap()["duplicates"]
                 .as_array()
                 .unwrap()
                 .len(),
-            8
+            6
         );
         assert_eq!(std::fs::read(&path).unwrap(), ledger);
         assert_eq!(std::fs::read(cache).unwrap(), b"mock-only");
@@ -577,7 +753,7 @@ mod tests {
             let post = load(v, &state.path)?.unwrap();
             assert!(post.shared(&local) && !post.shared(&team));
             assert_eq!(digest(&post.on_wire(&post.base)?)?, baseline);
-            assert_eq!(v.book.accounts.len(), 120);
+            assert_eq!(v.book.accounts.len(), 118);
             let a = crate::get_account(&v.book.accounts, local)?;
             assert!(a.desktop.is_some() && a.owner.is_some());
             assert_eq!(a.link.as_ref().unwrap().profile, profile);
@@ -585,7 +761,20 @@ mod tests {
                 v.book.account_identity[&local].installation_id.as_deref(),
                 Some("qa-only")
             );
-            assert_eq!(personal_book(&post, &v.book).accounts.len(), 112);
+            let restored = personal_book(&post, &v.book);
+            assert_eq!(restored.accounts.len(), 112);
+            assert_eq!(
+                crate::get_account(&restored.accounts, changed)?
+                    .info
+                    .availability,
+                personal
+            );
+            assert_eq!(
+                crate::get_account(&v.book.accounts, changed)?
+                    .info
+                    .availability,
+                target
+            );
             Ok(())
         })
         .unwrap();

@@ -62,7 +62,8 @@ const sync={busy:false,error:'',run:async action=>{
   calls.push(action);
   if(action.op==='scanDuplicates')return {duplicates:Array.from({length:112},(_,i)=>({
     id:'copy-'+i,number:'GPT-'+i,email:'simulated-'+i+'@example.com',teamNumbers:['GPT-'+i],
-    archived:i%4===1,linked:i%3===1,reason:i<104?null:'登录资料不同',version:i<104?'review-'+i:null
+    changes:i<52||i>=104?[]:i%2===1?['availability','archive']:['archive'],
+    localState:'unavailable',teamState:'available',teamArchived:i%4!==1,archived:i%4===1,linked:i%3===1,reason:i<104?null:'登录资料不同',version:i<104?'review-'+i:null
   }))};
   if(action.op==='mergeDuplicates')return {merged:Object.keys(action.selection).length};
   if(action.op==='suspend'){devices.find(d=>d.id===action.id).suspended=action.suspended;render();}
@@ -178,17 +179,30 @@ for(const grade of [8,7,6,2]){
  await btn('同步本地账号').click();
  if(grade>=7){
    await btn('批量安全合并').click();
-   await btn('可自动合并 104').waitFor();
+   await btn('可自动合并 52').waitFor();
    await shot('duplicates');
-   assert.equal(await page.locator('.dup-row').count(),104);
+   assert.equal(await page.locator('.dup-row').count(),52);
+   await btn('核对所选 (52)').waitFor();
+   await btn('采用团队资料 52').click();
+   await shot('differences');
+   assert(await page.locator('.dup-summary').evaluate(el=>el.clientHeight>=el.scrollHeight));
    const field=page.getByLabel('搜索合并清单');
+   await field.fill('手动状态');
+   assert.equal(await page.locator('.dup-row').count(),26);
+   await page.getByLabel(/全选当前结果/).check();
+   await btn('核对所选 (78)').waitFor();
+   await field.fill('');
+   await page.getByLabel(/全选当前结果/).check();
+   await btn('核对所选 (104)').waitFor();
    await field.fill('simulated-91@');
    assert.equal(await page.locator('.dup-row').count(),1);
    await page.getByLabel('选择 GPT-91',{exact:true}).uncheck();
    await btn('需人工核对 8').click();
    assert.equal(await page.locator('.dup-row input').count(),0);
-   await btn('可自动合并 104').click();
+   await btn('可自动合并 52').click();
    await btn('核对所选 (103)').click();
+   await page.getByText('其中 51 条采用团队资料').waitFor();
+   assert.match(await page.locator('.dup-summary').innerText(),/手动状态 不可用 → 可用 25 条/);
    await btn('返回清单').click();
    assert.deepEqual(await call(),{op:'scanDuplicates'});
    await btn('核对所选 (103)').click();
@@ -196,6 +210,7 @@ for(const grade of [8,7,6,2]){
    await page.getByText(/已合并 103 条/).waitFor();
    const request=await call();
    assert.equal(request.op,'mergeDuplicates');
+   assert.equal(request.useTeam,true);
    assert.equal(Object.keys(request.selection).length,103);
    assert.equal(request.selection['copy-91'],undefined);
    assert.equal(request.selection['copy-104'],undefined);

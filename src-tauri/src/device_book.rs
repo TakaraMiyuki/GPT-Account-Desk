@@ -3592,6 +3592,8 @@ pub enum Action {
     ScanDuplicates,
     MergeDuplicates {
         selection: BTreeMap<Uuid, String>,
+        #[serde(default, rename = "useTeam")]
+        use_team: bool,
     },
     AdoptTeam {
         account: Uuid,
@@ -3877,9 +3879,10 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
     let _guard = state.devices.lock().await;
     match &action {
         Action::ScanDuplicates => return duplicates::run(state, generation, None),
-        Action::MergeDuplicates { selection } => {
-            return duplicates::run(state, generation, Some(selection))
-        }
+        Action::MergeDuplicates {
+            selection,
+            use_team,
+        } => return duplicates::run(state, generation, Some((selection, *use_team))),
         _ => {}
     }
     let current = unlocked(state, generation, |v| load(v, &state.path))?;

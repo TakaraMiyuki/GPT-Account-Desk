@@ -9,6 +9,9 @@
 .dup-tools label{margin-left:auto;position:relative;color:var(--muted)}
 .dup-tools label svg{position:absolute;left:10px}
 .dup-modal .dup-tools input[type=search]{width:205px;font-size:13px;padding:7px 8px 7px 31px;border-radius:8px}
+.dup-tools{flex-wrap:wrap}
+.dup-summary{flex:none;padding:9px 12px;line-height:1.65;background:var(--accent-soft);border-radius:8px;max-height:132px;overflow:auto}
+.dup-summary b,.dup-note strong{color:var(--accent);font-weight:600}
 .dup-check{color:var(--muted);cursor:pointer}
 .dup-modal input[type=checkbox]{width:16px;height:16px;min-height:0;flex:none;accent-color:var(--accent);margin:0;cursor:pointer}
 .dup-list{min-height:0;overflow:auto;overscroll-behavior:contain;border-top:1px solid var(--line);scrollbar-gutter:stable}
