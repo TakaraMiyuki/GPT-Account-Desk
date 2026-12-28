@@ -1784,9 +1784,9 @@ function App() {
       updateBatch={updateImportBatch}/>}
     {editing !== null && <Editor key={editing+":"+editorRevision} account={editingAccount} book={current} sync={deviceSync} onTeamUpdate={()=>reviseEditor(n=>n+1)}
       suggested={suggested} onSave={save} onClose={() => setEditing(null)} busy={!!busy}/>}
-    {confirmation === 'identity' && active && <Modal title="新设备身份" close={() => setConfirmation(null)}>
+    {confirmation === 'identity' && active && <Modal title="独立实例换新" close={() => setConfirmation(null)}>
       <div className="modal-body">
-        <p>将为该账号的独立 Codex 实例生成新的安装标识，并清空授权浏览器与桌面窗口的本地状态，使后续请求看起来来自一台新设备。</p>
+        <p>将只对该账号已建立的独立 Codex 实例生成新的安装标识，并清空授权浏览器与桌面窗口的本地状态。主窗口不受影响；主窗口请使用“主窗口启用新身份”。</p>
         <p>不会改变账号、订阅或额度。正在运行的该账号 Codex 会先被正常关闭，重置成功后会自动用新身份重新启动；若该窗口仍有任务在运行，本次操作会被拒绝。</p>
         <label><input type="checkbox" checked={identityDeep} onChange={event => setIdentityDeep(event.target.checked)}/> 同时清空本地 Codex 会话与状态（会丢失本地聊天记录和用量历史）</label>
       </div>

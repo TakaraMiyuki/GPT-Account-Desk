@@ -706,7 +706,7 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
         <div className="identity-status">
           <p className="connection-note"><strong>身份状态</strong></p>
           <p className="connection-note">{egress?.configured ? `✓ 固定出口已配置${egress.exit ? (egress.exit.ok ? '，实测通过' : '，最近实测失败') : '，尚未实测'}` : '— 固定出口未配置，走全局代理'}</p>
-          <p className="connection-note">{account.instanceReady ? '✓ 独立实例已建立，可在独立实例上使用“新设备身份”' : '— 独立实例未建立（在“管理本机授权”里授权并打开独立实例）'}</p>
+          <p className="connection-note">{account.instanceReady ? '✓ 独立实例已建立，可使用“独立实例换新”' : '— 独立实例未建立（在“管理本机授权”里授权并打开独立实例）'}</p>
           <p className="connection-note">{mainIdentity?.enabled ? `✓ 主窗口新身份已启用（…${mainIdentity.installationTail ?? '??????'}）` : '— 主窗口新身份未启用'}</p>
           <div className="connection-actions">
             <label><input type="checkbox" checked={!!mainIdentity?.enabled} disabled={busyAny} onChange={event => setMainIdentity(event.target.checked)}/> 主窗口启用新身份</label>
@@ -716,7 +716,7 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           <p className="connection-note">✗ 仍未改变：账号、订阅、额度；IP 只随你配置的代理出口变化</p>
         </div>
         <div className="connection-actions">
-          <Button disabled={busyAny || !savedDesktop} onClick={resetIdentity}><RefreshCw size={15}/> 新设备身份</Button>
+          <Button disabled={busyAny || !account.instanceReady} title={account.instanceReady ? undefined : '仅对已建立的独立实例生效；主窗口请用上方“主窗口启用新身份”'} onClick={resetIdentity}><RefreshCw size={15}/> 独立实例换新</Button>
         </div>
       </div>
       <div className="detail-section fingerprint-section">
