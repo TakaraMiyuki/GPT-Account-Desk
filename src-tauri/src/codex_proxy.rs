@@ -324,6 +324,65 @@ pub(crate) fn parse_ipinfo(value: &Value, at: u64) -> EgressExit {
     }
 }
 
+pub(crate) fn parse_ipwhois(value: &Value, at: u64) -> EgressExit {
+    let ip = value["ip"].as_str().unwrap_or("").trim().to_owned();
+    if value["success"].as_bool() == Some(false) || ip.is_empty() {
+        return EgressExit {
+            ok: false,
+            error: Some("出口探测未返回 IP。".into()),
+            verified_at: at,
+            ..Default::default()
+        };
+    }
+    let text = |key: &str| {
+        value[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+    };
+    let asn = match (
+        value["connection"]["asn"].as_u64(),
+        value["connection"]["org"].as_str(),
+    ) {
+        (Some(asn), Some(org)) => Some(format!("AS{asn} {org}")),
+        (Some(asn), None) => Some(format!("AS{asn}")),
+        (None, Some(org)) => Some(org.to_owned()),
+        (None, None) => None,
+    };
+    EgressExit {
+        ip,
+        asn,
+        country: text("country_code").or_else(|| text("country")),
+        timezone: value["timezone"]["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned),
+        verified_at: at,
+        ok: true,
+        error: None,
+    }
+}
+
+fn parse_ipify(value: &Value, at: u64) -> EgressExit {
+    let ip = value["ip"].as_str().unwrap_or("").trim().to_owned();
+    if ip.is_empty() {
+        return EgressExit {
+            ok: false,
+            error: Some("出口探测未返回 IP。".into()),
+            verified_at: at,
+            ..Default::default()
+        };
+    }
+    EgressExit {
+        ip,
+        verified_at: at,
+        ok: true,
+        ..Default::default()
+    }
+}
+
 /// Probe the public exit through this plan. Errors never contain the proxy URL
 /// or its credentials.
 pub(crate) async fn probe_exit(plan: &ProxyPlan) -> EgressExit {
@@ -346,23 +405,44 @@ pub(crate) async fn probe_exit(plan: &ProxyPlan) -> EgressExit {
         Ok(client) => client,
         Err(_) => return failed("无法创建出口探测请求。"),
     };
-    let response = match client
-        .get("https://ipinfo.io/json")
-        .header("Accept", "application/json")
-        .send()
-        .await
-    {
-        Ok(response) if response.status().is_success() => response,
-        _ => return failed("出口探测失败，请检查代理是否可用。"),
-    };
-    let body = match response.text().await {
-        Ok(body) => body,
-        Err(_) => return failed("出口探测返回无效数据。"),
-    };
-    match serde_json::from_str::<Value>(&body) {
-        Ok(value) => parse_ipinfo(&value, at),
-        Err(_) => failed("出口探测返回无效数据。"),
+    // ipinfo.io rate-limits shared exits. Try a full info source first and
+    // fall back to another full source, then to an IP-only probe.
+    let mut last_error = "出口探测失败，请检查代理是否可用。".to_owned();
+    for (url, kind) in [
+        ("https://ipwho.is/", "ipwhois"),
+        ("https://ipinfo.io/json", "ipinfo"),
+        ("https://api.ipify.org?format=json", "ipify"),
+    ] {
+        let response = match client
+            .get(url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => response,
+            _ => continue,
+        };
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(_) => continue,
+        };
+        let value = match serde_json::from_str::<Value>(&body) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let exit = match kind {
+            "ipwhois" => parse_ipwhois(&value, at),
+            "ipinfo" => parse_ipinfo(&value, at),
+            _ => parse_ipify(&value, at),
+        };
+        if exit.ok {
+            return exit;
+        }
+        if let Some(error) = exit.error {
+            last_error = error;
+        }
     }
+    failed(&last_error)
 }
 
 fn normalize_fixed_url(raw: &str) -> Result<String, &'static str> {
@@ -797,5 +877,27 @@ mod tests {
         assert!(!missing.ok);
         assert!(missing.ip.is_empty());
         assert!(missing.error.is_some());
+    }
+
+    #[test]
+    fn ipwhois_response_maps_country_timezone_and_asn() {
+        let exit = parse_ipwhois(
+            &json!({
+                "ip": "203.0.113.10",
+                "success": true,
+                "country": "Japan",
+                "country_code": "JP",
+                "timezone": {"id": "Asia/Tokyo"},
+                "connection": {"asn": 64500, "org": "Example Network"}
+            }),
+            42,
+        );
+        assert!(exit.ok);
+        assert_eq!(exit.ip, "203.0.113.10");
+        assert_eq!(exit.country.as_deref(), Some("JP"));
+        assert_eq!(exit.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(exit.asn.as_deref(), Some("AS64500 Example Network"));
+        let failed = parse_ipwhois(&json!({"success": false, "ip": ""}), 42);
+        assert!(!failed.ok);
     }
 }
