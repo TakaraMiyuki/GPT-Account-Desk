@@ -266,7 +266,7 @@ fn skydive_windows(v: &Value, time: u64, named_bucket: bool) -> Option<SkydiveQu
 }
 
 async fn skydive_response(
-    proxy: crate::codex_proxy::Mode,
+    proxy: &crate::codex_proxy::ProxyPlan,
     auth: &Tokens,
     id: &Identity,
 ) -> Option<Value> {
@@ -319,7 +319,7 @@ fn parse_expiry(date: &Value) -> Option<u64> {
 }
 
 pub(crate) async fn sample_saved(
-    proxy: crate::codex_proxy::Mode,
+    proxy: &crate::codex_proxy::ProxyPlan,
     raw: &[u8],
 ) -> Result<(Identity, crate::model::Observation), String> {
     let doc = decode(raw).ok_or(CHANGED)?;
@@ -330,7 +330,7 @@ pub(crate) async fn sample_saved(
 // Manual and scheduled samples follow exactly the same identity and quota rules.
 // Interactive authorization alone may succeed without any quota windows.
 async fn sample_authorized(
-    proxy: crate::codex_proxy::Mode,
+    proxy: &crate::codex_proxy::ProxyPlan,
     tokens: &Tokens,
     id: Identity,
 ) -> Result<(Identity, crate::model::Observation), String> {
@@ -346,14 +346,14 @@ async fn sample_authorized(
 }
 
 pub(crate) async fn preflight(
-    proxy: crate::codex_proxy::Mode,
+    proxy: &crate::codex_proxy::ProxyPlan,
     raw: &[u8],
 ) -> Result<(Identity, crate::model::Observation), String> {
     verify_desktop(proxy, raw, false).await
 }
 
 pub(crate) async fn verify_desktop(
-    proxy: crate::codex_proxy::Mode,
+    proxy: &crate::codex_proxy::ProxyPlan,
     raw: &[u8],
     check_team: bool,
 ) -> Result<(Identity, crate::model::Observation), String> {
@@ -364,7 +364,7 @@ pub(crate) async fn verify_desktop(
 }
 
 async fn verified_observation(
-    proxy: crate::codex_proxy::Mode,
+    proxy: &crate::codex_proxy::ProxyPlan,
     tokens: &Tokens,
     mut id: Identity,
     value: Value,
@@ -392,7 +392,10 @@ async fn verified_observation(
     Ok((id, obs))
 }
 
-async fn usage_response(proxy: crate::codex_proxy::Mode, auth: &Tokens) -> Result<Value, String> {
+async fn usage_response(
+    proxy: &crate::codex_proxy::ProxyPlan,
+    auth: &Tokens,
+) -> Result<Value, String> {
     read_account(proxy, auth, "wham/usage", &[]).await
 }
 
@@ -407,13 +410,13 @@ fn read_failure(status: u16, retry_after: bool) -> &'static str {
 }
 
 async fn read_account(
-    proxy: crate::codex_proxy::Mode,
+    proxy: &crate::codex_proxy::ProxyPlan,
     auth: &Tokens,
     route: &str,
     params: &[(&str, &str)],
 ) -> Result<Value, String> {
     let client = proxy
-        .quota_client(reqwest::Client::builder())?
+        .client(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(12))
         .build()
@@ -502,7 +505,10 @@ fn confirmed_plan(roster: &Value, workspace: &str, usage: Option<&str>) -> Resul
         .map(str::to_ascii_lowercase)
         .ok_or_else(|| "未核验到当前工作区套餐，已保留原记录。".into())
 }
-async fn read_workspaces(proxy: crate::codex_proxy::Mode, auth: &Tokens) -> Result<Value, String> {
+async fn read_workspaces(
+    proxy: &crate::codex_proxy::ProxyPlan,
+    auth: &Tokens,
+) -> Result<Value, String> {
     let zone = (chrono::Local::now().offset().utc_minus_local() / 60).to_string();
     read_account(
         proxy,
@@ -553,7 +559,7 @@ fn subscription_result(
 
 // Keep subscription requests off the login, quota and switching paths.
 pub(crate) async fn query_subscription(
-    proxy: crate::codex_proxy::Mode,
+    proxy: &crate::codex_proxy::ProxyPlan,
     raw: &[u8],
 ) -> Result<crate::model::SubscriptionCheck, String> {
     let doc = decode(raw).ok_or(CHANGED)?;
@@ -583,20 +589,20 @@ pub async fn monitor_desktop(
     automatic: Option<bool>,
 ) -> Result<Option<Value>, String> {
     let _desktop = state.desktop_job.try_lock().map_err(|_| CHANGED)?;
-    let (generation, proxy) = {
+    let generation = {
         let mut inner = state.guard()?;
         let generation = inner.generation;
         let settings = &inner.vault()?.book.settings;
         if automatic == Some(true) && !settings.desktop_monitor {
             return Ok(None);
         }
-        (generation, settings.codex_proxy)
+        generation
     };
     let Some(auth) = session() else {
         return Ok(None);
     };
     let id = identity(&auth).ok_or(CHANGED)?;
-    let (target, version) = {
+    let (target, version, proxy) = {
         let mut inner = state.guard()?;
         if inner.generation != generation {
             return Err(CHANGED.into());
@@ -606,7 +612,11 @@ pub async fn monitor_desktop(
             return Ok(None);
         };
         crate::device_book::guard_desktop(vault, &state.path, row.info.id)?;
-        (row.info.id, vault.edit_version(row)?)
+        let proxy = crate::codex_proxy::ProxyPlan::for_account(
+            vault.book.settings.codex_proxy,
+            vault.book.account_egress.get(&row.info.id),
+        )?;
+        (row.info.id, vault.edit_version(row)?, proxy)
     };
     if expected_account.is_some_and(|expected| expected != target) {
         return Ok(None);
@@ -646,7 +656,7 @@ pub async fn monitor_desktop(
     drop(_desktop);
     let deferred =
         json!({"email":id.email,"userId":id.user_id,"verifiedAccount":null,"waiting":true});
-    let Some(result) = job.read(sample_authorized(proxy, &auth, id)).await else {
+    let Some(result) = job.read(sample_authorized(&proxy, &auth, id)).await else {
         return Ok(Some(deferred));
     };
     let _desktop = state.desktop_job.try_lock().map_err(|_| CHANGED)?;
@@ -667,9 +677,14 @@ pub async fn monitor_desktop(
             return Err(CHANGED.into());
         }
         let vault = inner.vault()?;
-        if (automatic == Some(true) && !vault.book.settings.desktop_monitor)
-            || vault.book.settings.codex_proxy != proxy
-        {
+        let changed = match crate::codex_proxy::ProxyPlan::for_account(
+            vault.book.settings.codex_proxy,
+            vault.book.account_egress.get(&target),
+        ) {
+            Ok(current) => current != proxy,
+            Err(_) => true,
+        };
+        if (automatic == Some(true) && !vault.book.settings.desktop_monitor) || changed {
             return Ok(None);
         }
         let row = crate::get_account(&vault.book.accounts, target)?;

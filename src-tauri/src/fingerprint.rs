@@ -439,7 +439,7 @@ impl Probe<'_> {
 }
 async fn detect(
     runtime: &Runtime,
-    proxy: crate::codex_proxy::Mode,
+    proxy: &crate::codex_proxy::ProxyPlan,
     raw: &[u8],
     model: &str,
     effort: &str,
@@ -449,7 +449,7 @@ async fn detect(
         .map_err(|_| "无法读取测试授权。")?
         .tokens;
     let client = proxy
-        .quota_client(reqwest::Client::builder())?
+        .client(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(240))
         .build()
@@ -595,11 +595,11 @@ pub async fn run_fingerprint_test(
             return Err("账号已归档、冻结或停用，无法运行指纹测试。".into());
         }
         crate::device_book::guard_desktop(vault, &state.path, id)?;
-        (
-            row.info.email.clone(),
+        let proxy = crate::codex_proxy::ProxyPlan::for_account(
             vault.book.settings.codex_proxy,
-            vault.probe_version(row)?,
-        )
+            vault.book.account_egress.get(&row.info.id),
+        )?;
+        (row.info.email.clone(), proxy, vault.probe_version(row)?)
     };
     let cancelled = async {
         let _ = cancel.wait_for(|value| *value).await;
@@ -616,14 +616,14 @@ pub async fn run_fingerprint_test(
     let runtime = tokio::select! {
         biased;
         _ = &mut cancelled => return Ok(None),
-        runtime = state.fingerprint_runtime.get_or_try_init(|| Runtime::install(proxy)) => runtime?,
+        runtime = state.fingerprint_runtime.get_or_try_init(|| Runtime::install(&proxy)) => runtime?,
     };
     if auth()? != raw {
         return Err("授权已更改，已停止测试。".into());
     }
     let detection = detect(
         runtime,
-        proxy,
+        &proxy,
         &raw,
         &model,
         &effort,

@@ -16,6 +16,7 @@ pub(crate) enum Job {
     Desktop(Uuid),
     Cleanup(Uuid),
     Outgoing(Uuid),
+    Identity(Uuid),
 }
 
 impl Job {
@@ -28,7 +29,8 @@ impl Job {
             | Self::Remove(id)
             | Self::Desktop(id)
             | Self::Cleanup(id)
-            | Self::Outgoing(id) => Some(id),
+            | Self::Outgoing(id)
+            | Self::Identity(id) => Some(id),
             Self::Browser | Self::Restore | Self::Install => None,
         }
     }
@@ -57,6 +59,7 @@ impl Job {
             (Desktop(_) | Cleanup(_) | Outgoing(_), _) => {
                 Some("此账号正在处理桌面授权或换号，请稍后再试。")
             }
+            (Identity(_), _) => Some("此账号正在重置设备身份，请稍后再试。"),
         }
     }
 }

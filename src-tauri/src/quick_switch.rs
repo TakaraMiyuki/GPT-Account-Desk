@@ -3,7 +3,7 @@
 use crate::{
     browser,
     codex::{self, Identity},
-    codex_proxy::Mode,
+    codex_proxy::ProxyPlan,
     desktop_monitor::{file_identity, preflight},
     desktop_switch::{self, DesktopProfile, LoginSource, LoginTarget},
     device, device_book, get_account, login, ownership, vault, AppState,
@@ -118,7 +118,7 @@ pub(crate) struct Request {
 struct Target {
     email: String,
     browser: String,
-    proxy: Mode,
+    proxy: ProxyPlan,
     password: bool,
     prefer_team: bool,
 }
@@ -175,10 +175,14 @@ impl Request {
                 id.workspace_id.as_deref(),
             )?;
         }
+        let proxy = ProxyPlan::for_account(
+            vault.book.settings.codex_proxy,
+            vault.book.account_egress.get(&row.info.id),
+        )?;
         Ok(Target {
             email: row.info.email.clone(),
             browser: vault.book.settings.browser.clone(),
-            proxy: vault.book.settings.codex_proxy,
+            proxy,
             password: !row.password.is_empty(),
             prefer_team: row.prefers_team(),
         })
@@ -193,6 +197,52 @@ pub(crate) fn has_saved(state: &AppState, id: Uuid) -> bool {
 }
 pub(crate) fn has_instance(state: &AppState, id: Uuid) -> bool {
     Runtime::isolated(state, id).auth().is_file()
+}
+
+/// Directory holding one account's isolated Codex home, Electron window and
+/// (when enabled) authorization browser profile.
+pub(crate) fn instance_path(state: &AppState, id: Uuid) -> PathBuf {
+    instance(state, id)
+}
+
+/// Gracefully close the Codex window owned by this account's isolated profile.
+/// Returns `Ok(false)` when nothing was running. Never kills a window with a
+/// visible task and never touches the default/native Codex profile.
+pub(crate) async fn stop_isolated_desktop(state: &AppState, id: Uuid) -> Result<bool, String> {
+    let runtime = Runtime::isolated(state, id);
+    if !runtime.auth().is_file() {
+        return Err("该账号还没有独立的 Codex 实例，无法重置设备身份。".into());
+    }
+    match runtime.call("inspect", None, "", None).await?.as_str() {
+        "closed" => Ok(false),
+        "active-task" => Err("该账号的 Codex 还有任务在运行，请先结束任务再重置。".into()),
+        status if status.starts_with("open:") => {
+            let pid = status
+                .strip_prefix("open:")
+                .and_then(|value| value.parse::<u32>().ok())
+                .ok_or("无法确认该账号的 Codex 窗口。")?;
+            if runtime.call("stop", Some(pid), "", None).await? == "closed" {
+                Ok(true)
+            } else {
+                Err("Codex 仍在运行，请先结束任务并退出该窗口。".into())
+            }
+        }
+        _ => Err("无法确认该账号的 Codex 窗口状态。".into()),
+    }
+}
+
+/// Launch the isolated Codex window again with a freshly reset identity.
+pub(crate) async fn launch_isolated_desktop(
+    state: &AppState,
+    id: Uuid,
+    email: &str,
+    proxy: Option<&ProxyPlan>,
+) -> Result<String, String> {
+    let runtime = Runtime::isolated(state, id);
+    if !runtime.auth().is_file() {
+        return Err("该账号还没有独立的 Codex 实例。".into());
+    }
+    runtime.call("launch", None, email, proxy).await
 }
 
 // A view only needs two flags per account. Skip probes for missing entries
@@ -496,7 +546,13 @@ impl Runtime {
     fn auth(&self) -> PathBuf {
         self.home.join("auth.json")
     }
-    async fn call(&self, operation: &str, pid: Option<u32>, email: &str) -> Result<String, String> {
+    async fn call(
+        &self,
+        operation: &str,
+        pid: Option<u32>,
+        email: &str,
+        proxy: Option<&ProxyPlan>,
+    ) -> Result<String, String> {
         let response = self.inspect(operation, pid, email).await?;
         if operation != "launch" || !response.starts_with("start:") {
             return Ok(response);
@@ -509,7 +565,7 @@ impl Runtime {
             return Err("找不到官方客户端。".into());
         }
         let alias = desktop_alias()?;
-        let mut command = self.launch_command(&alias, &executable)?;
+        let mut command = self.launch_command(&alias, &executable, proxy)?;
         let mut launched = command
             .spawn()
             .map_err(|e| format!("通过 Windows 程序包启动 Codex 失败。{e}"))?;
@@ -518,7 +574,12 @@ impl Runtime {
         });
         self.inspect("ready", None, email).await
     }
-    fn launch_command(&self, alias: &Path, executable: &Path) -> Result<Command, String> {
+    fn launch_command(
+        &self,
+        alias: &Path,
+        executable: &Path,
+        proxy: Option<&ProxyPlan>,
+    ) -> Result<Command, String> {
         // Keep the working directory on the installed image, never the alias directory.
         let mut command = Command::new(alias);
         let dir = self.profile.directory();
@@ -545,6 +606,12 @@ impl Runtime {
             "NODE_OPTIONS",
         ] {
             command.env_remove(name);
+        }
+        if let Some(proxy) = proxy {
+            proxy.apply_isolated(&mut command)?;
+            for arg in proxy.chromium_args() {
+                command.arg(arg);
+            }
         }
         Ok(command)
     }
@@ -605,7 +672,7 @@ trait Desktop {
     fn default_runtime(&self, launch: bool) -> Result<Runtime, String>;
     async fn verify(
         &self,
-        proxy: Mode,
+        proxy: &ProxyPlan,
         data: &[u8],
     ) -> Result<(Identity, crate::model::Observation), String>;
     async fn window(
@@ -614,6 +681,7 @@ trait Desktop {
         op: &str,
         pid: Option<u32>,
         email: &str,
+        proxy: Option<&ProxyPlan>,
     ) -> Result<String, String>;
 }
 impl Desktop for WebviewWindow {
@@ -629,7 +697,7 @@ impl Desktop for WebviewWindow {
     }
     async fn verify(
         &self,
-        proxy: Mode,
+        proxy: &ProxyPlan,
         data: &[u8],
     ) -> Result<(Identity, crate::model::Observation), String> {
         preflight(proxy, data).await
@@ -640,8 +708,9 @@ impl Desktop for WebviewWindow {
         op: &str,
         pid: Option<u32>,
         email: &str,
+        proxy: Option<&ProxyPlan>,
     ) -> Result<String, String> {
-        runtime.call(op, pid, email).await
+        runtime.call(op, pid, email, proxy).await
     }
 }
 
@@ -678,7 +747,7 @@ struct Job<'a, D> {
 }
 impl<D: Desktop> Job<'_, D> {
     async fn verify(&self, raw: &[u8]) -> Result<Identity, String> {
-        let initial = self.window.verify(self.target.proxy, raw).await;
+        let initial = self.window.verify(&self.target.proxy, raw).await;
         let (id, obs) = match initial {
             // Never repeat a login, token rotation, rate-limited read or denial.
             Err(e)
@@ -694,7 +763,7 @@ impl<D: Desktop> Job<'_, D> {
                     _ = tokio::time::sleep(Duration::from_millis(450)) => {}
                 }
                 self.guard(Some(&identify(raw)?))?;
-                self.window.verify(self.target.proxy, raw).await?
+                self.window.verify(&self.target.proxy, raw).await?
             }
             other => other?,
         };
@@ -770,7 +839,7 @@ impl<D: Desktop> Job<'_, D> {
         });
         let browser = &self.target.browser;
         let result = codex::stage_desktop(
-            self.target.proxy,
+            &self.target.proxy,
             &self.attempt,
             existing,
             |url| browser::open_authorization(browser, url, true),
@@ -856,7 +925,10 @@ impl<D: Desktop> Job<'_, D> {
         self.step("核对已有独立实例的授权");
         let id = self.verify(&raw).await?;
         self.pin_verified(&id)?;
-        let status = self.window.window(&runtime, "inspect", None, "").await?;
+        let status = self
+            .window
+            .window(&runtime, "inspect", None, "", None)
+            .await?;
         if status == "active-task" {
             return Err(BUSY.into());
         }
@@ -867,7 +939,10 @@ impl<D: Desktop> Job<'_, D> {
                 .ok_or(CHANGED)?;
             self.commit(&id)?;
             self.step("退出原独立实例并回收授权");
-            let closed = self.window.window(&runtime, "stop", Some(pid), "").await?;
+            let closed = self
+                .window
+                .window(&runtime, "stop", Some(pid), "", None)
+                .await?;
             if closed != "closed" {
                 return Err("独立实例仍在运行，请退出后重试。".into());
             }
@@ -998,7 +1073,7 @@ impl<D: Desktop> Job<'_, D> {
         let mut retries = [350, 900].into_iter();
         loop {
             self.guard(Some(id))?;
-            let status = match self.window.window(runtime, "probe", None, "").await {
+            let status = match self.window.window(runtime, "probe", None, "", None).await {
                 Err(e) if e == WINDOW_HIDDEN => {
                     let Some(delay) = retries.next() else {
                         return Err(e);
@@ -1038,7 +1113,10 @@ impl<D: Desktop> Job<'_, D> {
 
     async fn launch(&self, runtime: &Runtime, id: &Identity) -> Result<(), String> {
         self.step("启动并核对客户端");
-        let first = self.window.window(runtime, "launch", None, &id.email).await;
+        let first = self
+            .window
+            .window(runtime, "launch", None, &id.email, Some(&self.target.proxy))
+            .await;
         let status = match first {
             Err(e) if matches!(e.as_str(), WINDOW_LATE | WINDOW_HIDDEN | WINDOW_TIMEOUT) => {
                 // Recheck only. Never launch a second instance or replace a rotated session.
@@ -1048,7 +1126,7 @@ impl<D: Desktop> Job<'_, D> {
                 }
                 self.step("等待窗口就绪，正在复核");
                 self.window
-                    .window(runtime, "ready", None, &id.email)
+                    .window(runtime, "ready", None, &id.email, None)
                     .await?
             }
             other => other?,
@@ -1064,7 +1142,7 @@ impl<D: Desktop> Job<'_, D> {
         let path = runtime.auth();
         let running = match self
             .window
-            .window(&runtime, "probe", None, "")
+            .window(&runtime, "probe", None, "", None)
             .await?
             .as_str()
         {
@@ -1105,7 +1183,12 @@ impl<D: Desktop> Job<'_, D> {
         self.pin_verified(&id)?;
         self.commit(&id)?;
         if !running && prior.as_ref() != Some(&raw) {
-            if self.window.window(&runtime, "probe", None, "").await? != "closed" {
+            if self
+                .window
+                .window(&runtime, "probe", None, "", None)
+                .await?
+                != "closed"
+            {
                 return Err(CHANGED.into());
             }
             persist_if_unchanged(&path, prior.as_ref().map(|b| b.as_slice()), &raw)?;
@@ -1136,7 +1219,7 @@ impl<D: Desktop> Job<'_, D> {
         // A synced freeze or startup sweep must never focus or quit a running client.
         let passive = self.req.action == Action::RevokeFrozen && self.req.automatic;
         let op = if passive { "status" } else { "inspect" };
-        let status = self.window.window(&runtime, op, None, "").await?;
+        let status = self.window.window(&runtime, op, None, "", None).await?;
         if status == "active-task" {
             return Err("Codex 有任务正在运行。请等任务结束后再解除授权。".into());
         }
@@ -1157,7 +1240,12 @@ impl<D: Desktop> Job<'_, D> {
             } else {
                 "正在退出独立 Codex 窗口"
             });
-            if self.window.window(&runtime, "stop", Some(pid), "").await? != "closed" {
+            if self
+                .window
+                .window(&runtime, "stop", Some(pid), "", None)
+                .await?
+                != "closed"
+            {
                 return Err("Codex 仍在运行，请先结束任务并退出该窗口。".into());
             }
         }
@@ -1235,9 +1323,9 @@ impl<D: Desktop> Job<'_, D> {
             let raw = self.stage(None).await?;
             self.step("在线核对账号、工作区和套餐");
             let (id, obs) = if self.target.prefer_team {
-                crate::desktop_monitor::verify_desktop(self.target.proxy, &raw, true).await?
+                crate::desktop_monitor::verify_desktop(&self.target.proxy, &raw, true).await?
             } else {
-                self.window.verify(self.target.proxy, &raw).await?
+                self.window.verify(&self.target.proxy, &raw).await?
             };
             if !same(&id, &identify(&raw)?) {
                 return Err(CHANGED.into());
@@ -1304,7 +1392,10 @@ impl<D: Desktop> Job<'_, D> {
         self.commit(&id)?;
         if let Some(pid) = pid {
             self.step("正在正常退出旧窗口");
-            let status = self.window.window(&runtime, "stop", Some(pid), "").await?;
+            let status = self
+                .window
+                .window(&runtime, "stop", Some(pid), "", None)
+                .await?;
             if status == "active-task" {
                 return Err(BUSY.into());
             }
@@ -1361,7 +1452,13 @@ impl<D: Desktop> Job<'_, D> {
                 let old = identify(data)?;
                 let _ = self
                     .window
-                    .window(&runtime, "launch", None, &old.email)
+                    .window(
+                        &runtime,
+                        "launch",
+                        None,
+                        &old.email,
+                        Some(&self.target.proxy),
+                    )
                     .await;
             }
             return Err(format!("未替换桌面授权。{e}"));
@@ -1372,7 +1469,7 @@ impl<D: Desktop> Job<'_, D> {
             // Never silently change auth under a live process, even for rollback.
             if self
                 .window
-                .window(&runtime, "probe", None, "")
+                .window(&runtime, "probe", None, "", None)
                 .await
                 .as_deref()
                 == Ok("closed")
@@ -1385,7 +1482,13 @@ impl<D: Desktop> Job<'_, D> {
                     *phase = SwitchPhase::Restored;
                     let _ = self
                         .window
-                        .window(&runtime, "launch", None, &prior.email)
+                        .window(
+                            &runtime,
+                            "launch",
+                            None,
+                            &prior.email,
+                            Some(&self.target.proxy),
+                        )
                         .await;
                     return Err(format!("启动未完成，已恢复原授权。{e}"));
                 }
@@ -1542,7 +1645,7 @@ pub async fn refresh_subscription(
     }
     let Some(check) = job
         .read(crate::desktop_monitor::query_subscription(
-            target.proxy,
+            &target.proxy,
             &raw,
         ))
         .await
@@ -1623,7 +1726,7 @@ pub async fn refresh_saved_desktop(
     let data = desktop_snapshot(&state, id, vault_generation)?;
     let target = req.check(&state, Some(&identify(&data)?))?;
     let Some(result) = job
-        .read(crate::desktop_monitor::sample_saved(target.proxy, &data))
+        .read(crate::desktop_monitor::sample_saved(&target.proxy, &data))
         .await
     else {
         return Ok(false);

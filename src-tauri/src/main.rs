@@ -19,6 +19,7 @@ mod device_book;
 mod disconnect;
 mod fingerprint;
 mod health;
+mod identity;
 mod import;
 mod inbox;
 mod login;
@@ -271,6 +272,7 @@ impl AppState {
                     "phase": "unlocked", "vaultGeneration": inner.generation,
                     "tagPresets": vault.book.tag_presets,"settings": vault.book.settings, "accountFilters": vault.book.account_filters,
                     "proxyReport": vault.book.settings.codex_proxy.report(),
+                    "accountEgress": vault.book.account_egress.iter().map(|(id, egress)| (id.to_string(), egress.summary())).collect::<serde_json::Map<String, Value>>(),
                     "usageSources": usage_commands::selected_sources(&vault.book), "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
                     "team": self.team.view()
                 });
@@ -627,6 +629,178 @@ fn keep_active(state: State<AppState>) -> Result<(), String> {
     let mut inner = state.guard()?;
     inner.vault()?.activity();
     Ok(())
+}
+
+/// One-click identity reset for an isolated account instance: stop its Codex
+/// window, rotate `installation_id`, and move identity-carrying profiles aside.
+/// Account data, subscription and quota are untouched.
+#[tauri::command]
+async fn reset_device_identity(
+    state: State<'_, AppState>,
+    id: Uuid,
+    vault_generation: u64,
+    options: Option<identity::ResetOptions>,
+) -> Result<identity::ResetOutcome, String> {
+    {
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        get_account(&vault.book.accounts, id)?;
+    }
+    let _job = state
+        .codex_jobs
+        .foreground(CodexJob::Identity(id))
+        .await
+        .map_err(|error| error.to_string())?;
+    let stopped = crate::quick_switch::stop_isolated_desktop(state.inner(), id).await?;
+    let (email, proxy) = {
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        let row = get_account(&vault.book.accounts, id)?;
+        let proxy = codex_proxy::ProxyPlan::for_account(
+            vault.book.settings.codex_proxy,
+            vault.book.account_egress.get(&id),
+        )?;
+        (row.info.email.clone(), proxy)
+    };
+    let instance = crate::quick_switch::instance_path(state.inner(), id);
+    let clear_local_state = options.unwrap_or_default().clear_local_state;
+    let mut outcome = tokio::task::spawn_blocking(move || {
+        crate::identity::reset_identity(&instance, clear_local_state)
+    })
+    .await
+    .map_err(|_| "重置设备身份时后台任务失败。".to_string())??;
+    outcome.desktop_stopped = stopped;
+    if stopped {
+        match crate::quick_switch::launch_isolated_desktop(state.inner(), id, &email, Some(&proxy))
+            .await
+        {
+            Ok(_) => outcome.relaunched = true,
+            Err(error) => outcome
+                .warnings
+                .push(format!("已重置，但未能重新启动该账号的 Codex：{error}")),
+        }
+    }
+    {
+        let mut inner = state.guard()?;
+        if inner.generation == vault_generation {
+            if let Ok(vault) = inner.vault() {
+                vault.activity();
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+fn set_account_egress(
+    state: State<AppState>,
+    id: Uuid,
+    vault_generation: u64,
+    url: String,
+) -> Result<Value, String> {
+    let mut inner = state.guard()?;
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    get_account(&vault.book.accounts, id)?;
+    let mut book = vault.book.clone();
+    let url = url.trim().to_owned();
+    if url.is_empty() {
+        book.account_egress.remove(&id);
+    } else {
+        let egress = codex_proxy::AccountEgress {
+            url,
+            bypass: String::new(),
+            label: String::new(),
+            exit: None,
+        };
+        codex_proxy::ProxyPlan::for_account(book.settings.codex_proxy, Some(&egress))
+            .map_err(|error| error.to_string())?;
+        book.account_egress.insert(id, egress);
+    }
+    let summary = book
+        .account_egress
+        .get(&id)
+        .map(codex_proxy::AccountEgress::summary)
+        .unwrap_or(Value::Null);
+    vault.commit(&state.path, book)?;
+    vault.activity();
+    Ok(json!({"accountEgress": summary}))
+}
+
+#[tauri::command]
+async fn verify_account_egress(
+    state: State<'_, AppState>,
+    id: Uuid,
+    vault_generation: u64,
+) -> Result<codex_proxy::EgressExit, String> {
+    let (egress, plan) = {
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        get_account(&vault.book.accounts, id)?;
+        let Some(egress) = vault
+            .book
+            .account_egress
+            .get(&id)
+            .filter(|egress| !egress.url.trim().is_empty())
+            .cloned()
+        else {
+            return Err("请先为该账号保存固定出口地址。".into());
+        };
+        let plan =
+            codex_proxy::ProxyPlan::for_account(vault.book.settings.codex_proxy, Some(&egress))?;
+        (egress, plan)
+    };
+    let exit = codex_proxy::probe_exit(&plan).await;
+    {
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        let mut book = vault.book.clone();
+        if get_account(&book.accounts, id).is_ok() && book.account_egress.get(&id) == Some(&egress)
+        {
+            if let Some(current) = book.account_egress.get_mut(&id) {
+                current.exit = Some(exit.clone());
+            }
+            vault.commit(&state.path, book)?;
+            vault.activity();
+        }
+    }
+    Ok(exit)
+}
+
+#[tauri::command]
+fn identity_audit(
+    state: State<AppState>,
+    vault_generation: u64,
+) -> Result<Vec<identity::IdentityAuditRow>, String> {
+    let ids = {
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        vault
+            .book
+            .accounts
+            .iter()
+            .map(|account| account.info.id)
+            .collect::<Vec<_>>()
+    };
+    let instances = state.path.with_file_name("desktop-local").join("instances");
+    Ok(identity::audit(&ids, &instances))
 }
 
 #[tauri::command]
@@ -1262,6 +1436,10 @@ fn main() {
             update_import_batch,
             lock,
             keep_active,
+            reset_device_identity,
+            set_account_egress,
+            verify_account_egress,
+            identity_audit,
             save_account,
             account_activity::account_history,
             rebind::choose_rebind_file,

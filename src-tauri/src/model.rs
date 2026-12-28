@@ -371,6 +371,10 @@ pub struct Book {
     pub usage_sources: Vec<crate::usage::Source>,
     #[serde(default)]
     pub default_usage_disabled: bool,
+    // Local-only fixed outbound proxy per account. Never synced to the team
+    // and never accepted through save_settings, so credentials stay in the vault.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_egress: std::collections::BTreeMap<Uuid, crate::codex_proxy::AccountEgress>,
 }
 
 #[derive(Serialize)]

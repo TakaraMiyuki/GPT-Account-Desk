@@ -547,18 +547,21 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
   return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
 }
 
-export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint}:
+export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint, resetIdentity, egress, setEgress, testEgress, auditIdentities}:
   {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt' | 'teamArchived'> | null; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     archive: (publish?:boolean) => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; busy: string; refreshing: boolean; quotaNow: number;
     fingerprintJob: FingerprintJob | null; fingerprintError: string;
-    startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void;}) {
+    startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void; resetIdentity: () => void;
+    egress: {configured:boolean; host:string|null; label:string; hasAuth:boolean; exit?: {ip:string; asn:string|null; country:string|null; timezone:string|null; verifiedAt:number; ok:boolean; error:string|null} | null} | null;
+    setEgress: (url: string) => void; testEgress: () => void; auditIdentities: () => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
   const [error, setError] = useState('');
   const [fingerprintModel, setFingerprintModel] = useState(account.fingerprint?.model || 'gpt-6.3-astra');
   const [fingerprintEffort, setFingerprintEffort] = useState(account.fingerprint?.effort || 'low');
+  const [egressUrl, setEgressUrl] = useState('');
   const fingerprint = account.fingerprint ?? null;
   const fingerprintReason = fingerprintBlock(account);
   const subscriptionLabel = (account.subscriptionSource==='subscription'?'订阅明细':account.subscriptionSource==='entitlement'?'工作区权益':'授权信息')
@@ -679,6 +682,28 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           </div>}
           {account.linkProfile && <Button disabled={busyAny} onClick={disconnect}><Unlink size={16}/>清理旧版关联</Button>}
           </>}
+        </div>
+      </div>
+      <div className="detail-section identity-section">
+        <h4><Fingerprint size={16}/> 设备身份</h4>
+        <p className="connection-note">为该账号的独立 Codex 实例更换安装标识与本地浏览器、桌面状态，使后续请求看起来来自一台新设备。不会改变账号、订阅或额度。</p>
+        <p className="connection-note">{egress?.configured
+          ? `固定出口：${egress.host ?? '已配置'}${egress.hasAuth ? '（含凭据）' : ''}。`
+          : '未配置固定出口，使用全局代理设置。'}</p>
+        {egress?.exit && <p className="connection-note">{egress.exit.ok
+          ? `最近实测：${egress.exit.ip} · ${egress.exit.country ?? '未知地区'} · ${egress.exit.asn ?? '未知网络'} · 时区 ${egress.exit.timezone ?? '未知'} · ${formatDate(egress.exit.verifiedAt, true)}`
+          : `最近测试失败：${egress.exit.error ?? '未知错误'}（${formatDate(egress.exit.verifiedAt, true)}）`}</p>}
+        <div className="connection-actions">
+          <input aria-label="该账号固定代理地址" placeholder="http://127.0.0.1:18001" value={egressUrl}
+            onChange={event => setEgressUrl(event.target.value)} disabled={busyAny}/>
+          <Button disabled={busyAny || !egressUrl.trim()} onClick={() => { setEgress(egressUrl); setEgressUrl(''); }}>保存出口</Button>
+          {egress?.configured && <Button disabled={busyAny} onClick={() => { setEgress(''); setEgressUrl(''); }}>清除出口</Button>}
+          {egress?.configured && <Button disabled={busyAny} onClick={testEgress}>{busy === 'egress-test' ? '测试中…' : '测试出口'}</Button>}
+          <Button disabled={busyAny} onClick={auditIdentities}>{busy === 'identity-audit' ? '审计中…' : '审计安装标识'}</Button>
+        </div>
+        <p className="connection-note">代理地址可含账号密码，只保存在本机加密库中，不随团队同步，也不会写入日志。保存后额度与订阅检查立即使用该出口，Codex 下次启动时生效。</p>
+        <div className="connection-actions">
+          <Button disabled={busyAny || !savedDesktop} onClick={resetIdentity}><RefreshCw size={15}/> 新设备身份</Button>
         </div>
       </div>
       <div className="detail-section fingerprint-section">

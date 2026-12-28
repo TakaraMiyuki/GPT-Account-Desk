@@ -62,7 +62,7 @@ fn package_launch_keeps_default_and_isolated_profiles_separate() {
             };
             (runtime, roaming.join(r"Codex\web\Codex"))
         };
-        let command = runtime.launch_command(alias, image).unwrap();
+        let command = runtime.launch_command(alias, image, None).unwrap();
         let cmd = command.as_std();
         assert_eq!(cmd.get_program(), alias.as_os_str());
         assert_eq!(cmd.get_current_dir(), image.parent());
@@ -124,7 +124,7 @@ impl Desktop for Mock {
     }
     async fn verify(
         &self,
-        _: Mode,
+        _: &crate::codex_proxy::ProxyPlan,
         data: &[u8],
     ) -> Result<(Identity, crate::model::Observation), String> {
         let mut events = self.events.lock().unwrap();
@@ -155,6 +155,7 @@ impl Desktop for Mock {
         op: &str,
         pid: Option<u32>,
         email: &str,
+        _proxy: Option<&crate::codex_proxy::ProxyPlan>,
     ) -> Result<String, String> {
         let mut events = self.events.lock().unwrap();
         events.push(op.to_owned());
@@ -1049,4 +1050,44 @@ async fn repeated_gateway_failure_or_cancelled_recheck_cannot_stop_or_replace_th
         );
         assert_eq!(before, f.current());
     }
+}
+
+#[test]
+fn account_egress_is_applied_to_launched_codex_child() {
+    use crate::codex_proxy::{AccountEgress, Mode, ProxyPlan};
+    let alias = Path::new(r"C:\Fake Apps\chatgpt-desktop.exe");
+    let image = Path::new(r"C:\Fake Package\app\ChatGPT.exe");
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new(root.path()).unwrap();
+    let id = Uuid::new_v4();
+    let runtime = Runtime::isolated(&state, id);
+    let egress = AccountEgress {
+        url: "http://user:pass@127.0.0.1:18001".into(),
+        bypass: String::new(),
+        label: String::new(),
+        exit: None,
+    };
+    let plan = ProxyPlan::for_account(Mode::Off, Some(&egress)).unwrap();
+    let command = runtime.launch_command(alias, image, Some(&plan)).unwrap();
+    let cmd = command.as_std();
+    let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+    assert_eq!(
+        env[std::ffi::OsStr::new("HTTPS_PROXY")],
+        Some(std::ffi::OsStr::new("http://user:pass@127.0.0.1:18001"))
+    );
+    assert_eq!(
+        env[std::ffi::OsStr::new("NO_PROXY")],
+        Some(std::ffi::OsStr::new("localhost,127.0.0.1,::1"))
+    );
+    let args = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(args
+        .iter()
+        .any(|arg| arg == "--proxy-server=http://user:pass@127.0.0.1:18001"));
+    assert!(args
+        .iter()
+        .any(|arg| arg == "--proxy-bypass-list=localhost;127.0.0.1"));
+    assert!(args.iter().any(|arg| arg.starts_with("--user-data-dir=")));
 }

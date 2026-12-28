@@ -1,6 +1,6 @@
 //! The scoring worker receives synthetic samples only. No local login or cloud service.
 use super::*;
-use crate::codex_proxy::Mode;
+use crate::codex_proxy::{Mode, ProxyPlan};
 use serde_json::json;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -10,7 +10,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 async fn authorized_detector_loopback() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let runtime = Runtime::install(Mode::Auto).await.unwrap();
+    let install_proxy = ProxyPlan::from_mode(Mode::Auto).unwrap();
+    let runtime = Runtime::install(&install_proxy).await.unwrap();
+    let detect_proxy = ProxyPlan::from_mode(Mode::Off).unwrap();
     let jwt = |data: Value| {
         format!(
             "eyJhbGciOiJSUzI1NiJ9.{}.mock",
@@ -49,7 +51,7 @@ async fn authorized_detector_loopback() {
         Duration::from_secs(55),
         detect(
             &runtime,
-            Mode::Off,
+            &detect_proxy,
             raw.to_string().as_bytes(),
             model,
             effort,

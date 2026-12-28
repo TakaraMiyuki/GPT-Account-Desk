@@ -17,6 +17,7 @@ fn account_jobs_exclude_only_conflicting_work() {
         Desktop,
         Outgoing,
         Cleanup,
+        Identity,
     ];
     for start in actions {
         let _held = jobs.start(start(a)).unwrap();
@@ -58,6 +59,7 @@ fn restore_and_install_are_exclusive_in_both_directions() {
             Desktop(id),
             Outgoing(id),
             Cleanup(id),
+            Identity(id),
             Restore,
             Install,
         ] {

@@ -247,7 +247,8 @@ function App() {
   const [editing, setEditing] = useState<string | null>(null);
   const [showReminders,setShowReminders] = useState(false);
   const [freezeIds,setFreezeIds] = useState<string[]>([]);
-  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | {ids:Set<string>; checked:Set<string>; manual:Set<string>; total:number; cluster?:Map<string,string>} | null>(null);
+  const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | 'identity' | {ids:Set<string>; checked:Set<string>; manual:Set<string>; total:number; cluster?:Map<string,string>} | null>(null);
+  const [identityDeep, setIdentityDeep] = useState(false);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
   const [backgroundAuth,setBackgroundAuth]=useState(false);
@@ -1253,6 +1254,62 @@ function App() {
     }
   }
 
+  function resetDeviceIdentity(account: Account) {
+    const data = current;
+    if (!data) return;
+    const deep = identityDeep;
+    setConfirmation(null);
+    void run<{installationTail:string; desktopStopped:boolean; relaunched:boolean; moved:string[]; warnings:string[]}>('reset-identity', () => invoke('reset_device_identity', {
+      id: account.id, vaultGeneration: data.vaultGeneration, options: {clearLocalState: deep},
+    }), result => {
+      setIdentityDeep(false);
+      const base = result.relaunched
+        ? `设备身份已重置（安装标识 …${result.installationTail}），已用新身份重新启动该账号的 Codex。`
+        : `设备身份已重置（安装标识 …${result.installationTail}），下次启动 Codex 生效。`;
+      setNotice({text: result.warnings.length ? base + ' ' + result.warnings[0] : base});
+    }).finally(refreshSnapshot);
+  }
+
+  function saveAccountEgress(account: Account, url: string) {
+    const data = current;
+    if (!data) return;
+    void run('account-egress', () => invoke('set_account_egress', {
+      id: account.id, vaultGeneration: data.vaultGeneration, url,
+    }), () => {
+      setNotice({text: url.trim() ? '固定出口已保存，之后该账号的账号态请求与 Codex 启动都会使用它。' : '已清除固定出口，恢复全局代理设置。'});
+    }).finally(refreshSnapshot);
+  }
+
+  function testAccountEgress(account: Account) {
+    const data = current;
+    if (!data) return;
+    void run<{ok:boolean; ip?:string; country?:string|null; asn?:string|null; error?:string|null}>('egress-test', () => invoke('verify_account_egress', {
+      id: account.id, vaultGeneration: data.vaultGeneration,
+    }), result => {
+      setNotice(result.ok
+        ? {text: `出口正常：${result.ip} · ${result.country ?? '未知地区'} · ${result.asn ?? '未知网络'}`}
+        : {text: `出口测试失败：${result.error ?? '未知错误'}`, error: true});
+    }).finally(refreshSnapshot);
+  }
+
+  function auditIdentities() {
+    const data = current;
+    if (!data) return;
+    type Row = {account:string; present:boolean; installationTail:string|null; duplicateCount:number; error:string|null};
+    void run<Row[]>('identity-audit', () => invoke('identity_audit', {vaultGeneration: data.vaultGeneration}), rows => {
+      const duplicates = rows.filter(row => row.duplicateCount > 1);
+      const invalid = rows.filter(row => row.error);
+      const present = rows.filter(row => row.present).length;
+      if (duplicates.length) {
+        setNotice({text: `发现 ${duplicates.length} 个账号的安装标识重复，请在对应账号重新执行“新设备身份”。`, error: true});
+      } else if (invalid.length) {
+        setNotice({text: `有 ${invalid.length} 个账号的安装标识无法读取或格式无效。`, error: true});
+      } else {
+        setNotice({text: `已检查 ${rows.length} 个账号的本机实例：${present} 个已有安装标识，未发现重复。`});
+      }
+    });
+  }
+
   const alert = notice && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}>
     {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>} <span>{notice.text}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
   </div>;
@@ -1648,6 +1705,11 @@ function App() {
       fingerprintError={fingerprintErrors[active.id] ?? ''}
       startFingerprint={(model, effort) => void startFingerprint(active, model, effort)}
       cancelFingerprint={() => void cancelFingerprint(active.id)}
+      resetIdentity={() => { setIdentityDeep(false); setConfirmation('identity'); }}
+      egress={current.accountEgress?.[active.id] ?? null}
+      setEgress={url => saveAccountEgress(active, url)}
+      testEgress={() => testAccountEgress(active)}
+      auditIdentities={auditIdentities}
       />}
     {showReminders && <Modal title="冻结到期提醒" close={()=>setShowReminders(false)} variant="freeze-dialog">
       <div className="modal-body">
@@ -1708,6 +1770,15 @@ function App() {
       updateBatch={updateImportBatch}/>}
     {editing !== null && <Editor key={editing+":"+editorRevision} account={editingAccount} book={current} sync={deviceSync} onTeamUpdate={()=>reviseEditor(n=>n+1)}
       suggested={suggested} onSave={save} onClose={() => setEditing(null)} busy={!!busy}/>}
+    {confirmation === 'identity' && active && <Modal title="新设备身份" close={() => setConfirmation(null)}>
+      <div className="modal-body">
+        <p>将为该账号的独立 Codex 实例生成新的安装标识，并清空授权浏览器与桌面窗口的本地状态，使后续请求看起来来自一台新设备。</p>
+        <p>不会改变账号、订阅或额度。正在运行的该账号 Codex 会先被正常关闭，重置成功后会自动用新身份重新启动；若该窗口仍有任务在运行，本次操作会被拒绝。</p>
+        <label><input type="checkbox" checked={identityDeep} onChange={event => setIdentityDeep(event.target.checked)}/> 同时清空本地 Codex 会话与状态（会丢失本地聊天记录和用量历史）</label>
+      </div>
+      <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
+        <Button kind="primary" disabled={!!busy} onClick={() => resetDeviceIdentity(active)}>冻结并换新</Button></div>
+    </Modal>}
     {(confirmation === 'remove' || confirmation === 'disconnect') && active && <Modal title={confirmation === 'remove' ? '删除账号' : '清理旧版关联'} close={() => setConfirmation(null)}>
       <div className="modal-body small-modal-body"><p>{confirmation === 'remove' ? '将永久删除以下账号记录及已保存的凭据。' :
         active.pendingDisconnect ? '将删除此账号的本地托管授权目录和关联记录。不会再次注销，远端授权和系统钥匙串状态仍需自行核对。' : '仅清理旧版账号目录和关联记录，保留本机桌面授权。'}</p>

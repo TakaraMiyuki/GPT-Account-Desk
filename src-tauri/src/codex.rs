@@ -1,6 +1,6 @@
 //! Desktop credentials are exchanged in memory. No shell, auth file staging or subprocess.
 use crate::{
-    codex_proxy::Mode,
+    codex_proxy::ProxyPlan,
     login,
     model::{now, ConnectionState, Observation},
 };
@@ -219,9 +219,9 @@ fn token_body(params: &[(&str, &str)]) -> Result<(&'static str, String), &'stati
     }
 }
 
-async fn exchange(proxy: Mode, params: &[(&str, &str)]) -> Result<Tokens, &'static str> {
+async fn exchange(proxy: &ProxyPlan, params: &[(&str, &str)]) -> Result<Tokens, &'static str> {
     let client = proxy
-        .quota_client(reqwest::Client::builder())?
+        .client(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(40))
         .build()
@@ -282,7 +282,7 @@ async fn receive(
 }
 
 pub async fn stage_desktop<F: Future<Output = ()>>(
-    proxy: Mode,
+    proxy: &ProxyPlan,
     attempt: &login::Attempt,
     existing: Option<&[u8]>,
     open: impl FnOnce(&str) -> bool,
@@ -443,8 +443,9 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         };
+        let proxy = ProxyPlan::from_mode(crate::codex_proxy::Mode::Off).unwrap();
         let login = stage_desktop(
-            Mode::Off,
+            &proxy,
             &attempt,
             None,
             |_| false,
