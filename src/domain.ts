@@ -273,6 +273,7 @@ export interface Account {
   archiveScope?: 'team' | 'readOnly';
   teamArchived?: boolean;
   pendingEmail?:string;
+  canKeepEmail?:boolean;
   numberLocked?:boolean;
   deleteLocked?:boolean;
   distributedReadOnly?:boolean;

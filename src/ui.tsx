@@ -547,8 +547,41 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
   return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
 }
 
-export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint}:
-  {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt' | 'teamArchived'> | null; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
+export function EmailReview({account,disabled,resolveEmail,error}:{
+  account:Account;disabled:boolean;resolveEmail:(op:'acceptEmail'|'keepEmail')=>void;error:string;
+}){
+  const [choice,choose]=useState<'acceptEmail'|'keepEmail'|null>(null);
+  const keep=choice==='keepEmail';
+  return <section className="email-review" aria-label="换绑核对">
+    <strong>登录邮箱不一致</strong>
+    <dl>
+      <div><dt>本机</dt><dd>{account.email}</dd></div>
+      <div><dt>团队</dt><dd>{account.pendingEmail}</dd></div>
+    </dl>
+    {!choice ? <>
+      <p>仅此账号暂停同步。可稍后处理，其他账号照常同步。</p>
+      <div className="connection-actions">
+        {account.canKeepEmail&&<Button disabled={disabled} onClick={()=>choose('keepEmail')}>保留本机邮箱</Button>}
+        {!account.linkProfile&&<Button disabled={disabled} onClick={()=>choose('acceptEmail')}>采用团队资料</Button>}
+      </div>
+      {account.linkProfile&&<p>采用团队资料前，请先清理旧邮箱的历史关联。</p>}
+      {!account.canKeepEmail&&<p>如需保留本机邮箱，请核对管理权限、重复邮箱及本机关联。</p>}
+    </> : <>
+      <p>{keep?'将本机邮箱、换绑信息、密码和两步验证资料同步到团队。编号、备注、标签和归档等其他资料采用团队版本。'
+        :'团队资料将覆盖本机资料，保留历史用量。之后需要重新核验本机登录。'}</p>
+      <div className="connection-actions">
+        <Button kind="primary" disabled={disabled||(keep?!account.canKeepEmail:!!account.linkProfile)} onClick={()=>resolveEmail(choice)}>
+          {keep?'确认保留并同步':'确认换绑并采用团队资料'}
+        </Button>
+        <Button disabled={disabled} onClick={()=>choose(null)}>返回</Button>
+      </div>
+    </>}
+    {error&&<p role="alert">{error}</p>}
+  </section>;
+}
+
+export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint}:
+  {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt' | 'teamArchived'> | null; resolveEmail:(op:'acceptEmail'|'keepEmail')=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     archive: (publish?:boolean) => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; busy: string; refreshing: boolean; quotaNow: number;
     fingerprintJob: FingerprintJob | null; fingerprintError: string;
@@ -643,12 +676,8 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
       <article className="dossier-record">
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
         <div className="connection-panel">
-          {account.pendingEmail && <div className="connection-note" role="alert">
-            团队邮箱已变更为 {account.pendingEmail}。此账号暂停同步。确认后将使用团队资料覆盖本机资料，保留历史用量。
-            {account.linkProfile ? '请先清理旧邮箱的历史关联。' :
-              <Button disabled={busyAny || syncBusy} onClick={acceptEmail}>确认换绑并采用团队资料</Button>}
-            {syncError && <p>{syncError}</p>}
-          </div>}
+          {account.pendingEmail && <EmailReview key={JSON.stringify([account.email,account.pendingEmail,account.editVersion,account.canKeepEmail])}
+            account={account} disabled={busyAny||syncBusy} resolveEmail={resolveEmail} error={syncError}/>}
           {account.pendingDisconnect ? <>
             <ConnectionPill account={account}/>
             <p className="connection-note">{busy === 'disconnect' ? '正在断开，已暂停检查。' :

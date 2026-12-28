@@ -12,7 +12,7 @@ import {teamNumberStyle,OWNER_COLOR_PALETTE,IDLE_OWNER,defaultOwnerColor,hexToRg
 import './team-desk.css';
 import './device-desk.css';
 
-type Change={op:'distribute';id:string;version:number;expected:string[];accounts:string[]}|{op:'acceptEmail';account:string;email:string;version:number;edit:string}|{op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync';background?:boolean}|{op:'cancel'|'detach'}|{op:'pair';external?:boolean;primary?:boolean;end:number|null}|{op:'access';external?:boolean;primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
+type Change={op:'distribute';id:string;version:number;expected:string[];accounts:string[]}|{op:'acceptEmail'|'keepEmail';account:string;email:string;version:number;edit:string}|{op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync';background?:boolean}|{op:'cancel'|'detach'}|{op:'pair';external?:boolean;primary?:boolean;end:number|null}|{op:'access';external?:boolean;primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
   {op:'claim';account:string;local:string;version:string}|{op:'submitApproval';account:string;local:string}|{op:'retract';account:string}|
   {op:'resolve';decision:{account:string;candidate?:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'localNumber';account:string;number:string}|{op:'adoptTeam';account:string;team:string;version:string}|{op:'clearClaims';account?:string|null}|{op:'remove';id:string}|{op:'rename';name:string}|{op:'color';color:string|null}|
   {op:'create'|'join';name:string;server:string;code:string}|{op:'changeServer';server:string};
@@ -20,7 +20,7 @@ type Reply=(DeviceState & {code?:string;recovery?:{rebases:number;reconnects:num
 
 const completed:Partial<Record<Change['op'],string>>={
   distribute:'已保存分发清单，K2 下次同步时生效',
-  acceptEmail:'已确认团队换绑，请重新核验本机登录',suspend:'团队库访问权限已更新',publish:'已同步所选账号',withdraw:'已从团队移除，各设备同步后保留原有本地账号',cancel:'已取消配对码',rename:'设备名称已更新',access:'权限与合同已更新',remove:'设备已移除',
+  keepEmail:'已保留本机邮箱并同步到团队',acceptEmail:'已确认团队换绑，请重新核验本机登录',suspend:'团队库访问权限已更新',publish:'已同步所选账号',withdraw:'已从团队移除，各设备同步后保留原有本地账号',cancel:'已取消配对码',rename:'设备名称已更新',access:'权限与合同已更新',remove:'设备已移除',
   resolve:'团队账号已统一，归属已更新',retract:'已撤回，保留本地记录',claim:'认领待办已保存在本机',submitApproval:'已提交审批，未上传本地资料',review:'认领状态已更新',renumber:'团队编号已保存',localNumber:'个人编号已保存',adoptTeam:'已按团队版本处理本地副本',clearClaims:'已清空认领申请',color:'团队颜色已同步',
   changeServer:'同步地址已更换，配对已保留',
 };

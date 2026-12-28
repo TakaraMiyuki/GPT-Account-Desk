@@ -232,3 +232,10 @@ dialog.studio-editor:has(.creating) {width:min(710px,calc(100vw - 32px));}
   [data-page=accounts] .account-toolbar .filter-select select {min-width:0;max-width:none;width:100%;padding:0 21px 0 7px;text-overflow:ellipsis;}
   [data-page=accounts] .account-toolbar .filter-select svg {right:5px;}
 }
+
+.email-review {margin:12px 0;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--paper);font-size:13px;}
+.email-review strong {color:var(--ink);}
+.email-review dt {flex:none;}
+.email-review dd {overflow-wrap:anywhere;min-width:0;}
+.email-review .connection-actions {gap:8px;}
+.email-review p[role=alert] {color:var(--warm);overflow-wrap:anywhere;}
