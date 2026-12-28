@@ -39,9 +39,14 @@ export async function verify(page,data){
     window.pendingProbes={}; window.checked=[]; window.cancelled=[];
     window.fetch=async(url,options)=>{
       const cmd=String(url).split('/').pop();
-      if(cmd==='desktop_authorization')return reply({supported:true,current:false,saved:false,instance:false,valid:false});
+      if(cmd==='fresh_default') {
+        window.freshNow=JSON.parse(options.body).options;
+        return reply('模拟立即换新');
+      }
+      if(cmd==='desktop_authorization')return reply({supported:true,current:false,saved:!!window.canSwitch,instance:false,valid:!!window.canSwitch});
       if(cmd==='quick_desktop'){
         window.authorization=JSON.parse(options.body).request;
+        if(window.authorization.action==='switch')return reply(window.restoreSwitch ? {outcome:'restored',message:'模拟恢复原账号'} : '模拟换号完成');
         await new Promise(resolve=>{window.finishAuth=resolve;});
         return reply('已授权');
       }
@@ -64,6 +69,49 @@ export async function verify(page,data){
   await page.locator('.detailed-filters summary').click();
   await button('恢复默认').click();
   await page.keyboard.press('Escape');
+  // Use the same client entry points, but never touch the real Codex profile.
+  const fresh=button('新设备');
+  const modal=page.getByRole('dialog',{name:'新设备',exact:true});
+  const freshSwitch=name=>modal.getByRole('switch',{name,exact:true});
+  await fresh.click();
+  assert.equal(await modal.getByRole('switch',{checked:true}).count(),1);
+  await freshSwitch('更换安装标识').click();
+  assert(await button('下次换号时换新').isDisabled());
+  await button('全开').click();
+  assert.equal(await modal.getByRole('switch',{checked:true}).count(),4);
+  await modal.screenshot({path:join(data,'..','global-fresh.png'),animations:'disabled'});
+  await freshSwitch('清除网站存储').click();
+  await button('下次换号时换新').click();
+  await page.evaluate(()=>{window.canSwitch=true;window.restoreSwitch=true;});
+  await button('查看 GPT-001 详情').click();
+  await button('一键切换').click();
+  const once=page.getByRole('checkbox',{name:/本次按新设备切换/});
+  await once.waitFor();
+  assert(await once.isChecked());
+  await button('确认切换').click();
+  await page.getByText('模拟恢复原账号',{exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.authorization.fresh),{cache:true,installation:true,cookies:true,storage:false});
+  assert.equal(await page.locator('.fresh-trigger').getAttribute('data-active'),'true');
+  await page.evaluate(()=>{window.restoreSwitch=false;});
+  await button('确认切换').click();
+  await page.getByRole('dialog',{name:'账号详情'}).waitFor();
+  await page.keyboard.press('Escape');
+  await fresh.waitFor();
+  assert.equal(await fresh.getAttribute('data-active'),'false');
+  await fresh.click();
+  await button('每次换号').click();
+  await button('仅换标识').click();
+  await button('启用每次换新').click();
+  await fresh.click();
+  assert.equal(await button('每次换号').getAttribute('aria-pressed'),'true');
+  await button('立即换新').click();
+  await button('确认立即换新').click();
+  await modal.waitFor({state:'hidden'});
+  assert.deepEqual(await page.evaluate(()=>window.freshNow),{cache:false,installation:true,cookies:false,storage:false});
+  await fresh.click();
+  await button('关闭自动换新').click();
+  await page.evaluate(()=>{window.canSwitch=false;});
+  console.log('PASS: global fresh options, simulated immediate reset, restored switch, one-shot consumption and recurring mode');
   // A disabled switch must explain the same cause to pointer and assistive users.
   await button('查看 GPT-005 详情').click();
   await button('标记不可用').click();
@@ -91,6 +139,7 @@ export async function verify(page,data){
   await button('授权 Codex').click();
   await page.waitForFunction(()=>!!window.finishAuth);
   assert.equal(await page.evaluate(()=>window.authorization.action),'authorize');
+  assert.equal(await page.evaluate(()=>window.authorization.fresh),undefined);
   await button('转到后台').click();
   for(const n of [1,2]){
     await button('查看 GPT-00'+n+' 详情').click();

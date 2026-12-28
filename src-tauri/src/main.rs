@@ -1544,6 +1544,7 @@ fn main() {
             desktop_switch::switch_desktop_account,
             quick_switch::desktop_authorization,
             quick_switch::quick_desktop,
+            quick_switch::fresh_default,
             quick_switch::refresh_saved_desktop,
             quick_switch::refresh_subscription,
             credential_window::read_pinned_credential,

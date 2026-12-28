@@ -48,6 +48,7 @@ import {
   type OwnerColorMap,
 } from './owner-colors';
 import { Brand, Button, Detail, Editor, FINGERPRINT_TOAST_MS, FingerprintToastStack, FreezeDialog, Gate, Modal, NoticeContext, SettingsView, type FingerprintToastItem } from './ui';
+import { FreshButton, FreshDialog, loadFreshPlan } from './global-fresh';
 import { IdentityPanel } from './identity-panel';
 import type { EgressExit, IdentityAuditRow } from './domain';
 import './style.css';
@@ -69,6 +70,7 @@ import './account-actions.css';
 import './owner-groups.css';
 import './settings.css';
 import './identity-panel.css';
+import './global-fresh.css';
 import { ArchivePrompt, ArchivedAccounts } from './archived-accounts';
 
 const desktop = isTauri();
@@ -253,6 +255,8 @@ function App() {
   const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | {ids:Set<string>; checked:Set<string>; manual:Set<string>; total:number; cluster?:Map<string,string>} | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
+  const [freshPlan,setFreshPlan] = useState(loadFreshPlan);
+  const [freshOpen,setFreshOpen] = useState(false);
   const [backgroundAuth,setBackgroundAuth]=useState(false);
   const [refreshing,setRefreshing]=useState(false);
   const [quotaTasks]=useState(()=>new AccountTasks<boolean>(4));
@@ -347,6 +351,8 @@ function App() {
   }
 
   function resetView() {
+    setFreshOpen(false);
+    setFreshPlan(loadFreshPlan());
     setBackgroundAuth(false);
     pendingAuthorizations.current=[];
     setShowReminders(false); setFreezeIds([]); setReport(null); setShowReport(false);
@@ -1326,8 +1332,9 @@ function App() {
 
   const updateAction = current && update.info?.available && page !== 'settings' &&
     <Button onClick={() => go('settings')}><ArrowDown size={14}/> 新版本 v{update.info.available.version}</Button>;
-  const clusterToggle = current && <button type="button" className="button" aria-pressed={page === 'cluster'}
-    onClick={toggleCluster}><Network size={15}/>{page === 'cluster' ? '退出集群' : '账号集群'}</button>;
+  const clusterToggle = current && <><button type="button" className="button" aria-pressed={page === 'cluster'}
+    onClick={toggleCluster}><Network size={15}/>{page === 'cluster' ? '退出集群' : '账号集群'}</button>
+    <FreshButton plan={freshPlan} open={()=>setFreshOpen(true)} disabled={!!busy || backgroundAuth || update.installing}/></>;
   const [countAvailable, countPaid] = useMemo(() => {
     if (page !== 'accounts') return [0, 0];
     let available = 0, paid = 0;
@@ -1778,7 +1785,21 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : active.pendingDisconnect ? '仅清理本地关联' : '断开连接'}</Button></div>
     </Modal>}
+    {freshOpen && <FreshDialog plan={freshPlan} busy={!!busy} close={()=>setFreshOpen(false)}
+      save={next=>{
+        setFreshPlan(next);
+        setFreshOpen(false);
+        setNotice({text:next.mode==='off'?'已取消换新计划。':next.mode==='always'?'每次快速换号时将按所选范围换新。':'下次快速换号时将按所选范围换新。'});
+      }}
+      reset={async options=>{
+        const summary = await perform('fresh-default',()=>invoke<string>('fresh_default',{options,vaultGeneration:current.vaultGeneration}));
+        if (summary!==undefined) {
+          setFreshOpen(false);
+          setNotice({text:'主窗口换新完成。'+summary+'。'});
+        }
+      }}/>}
     {(confirmation === 'switch-desktop' || backgroundAuth) && switchTarget && <SwitchPrompt
+      freshPlan={freshPlan} usedFresh={()=>setFreshPlan(old=>old.mode==='once'?{...old,mode:'off'}:old)}
       hidden={backgroundAuth} minimize={()=>{setQuickSwitchId(switchTarget.id);setBackgroundAuth(true);setConfirmation(null);setActiveId(null);}} key={switchTarget.id} direct={directDesktop} updated={()=>{savedChecks.current.delete(switchTarget.id);subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
       failed={()=>{if(clusterAuth.current===switchTarget.id)taskResult(switchTarget.id,'auth','failed','授权未完成，请查看登录提示');}}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}

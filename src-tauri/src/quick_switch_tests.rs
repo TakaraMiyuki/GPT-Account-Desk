@@ -189,7 +189,10 @@ impl Desktop for Mock {
             }
             "probe" if self.mode == "ambiguous" => Err(desktop_switch::AMBIGUOUS_DESKTOP.into()),
             "probe" if self.mode == "busy" => Ok("active-task".into()),
-            "probe" if self.mode == "rollback" && events.contains(&"stop".to_string()) => {
+            "probe"
+                if matches!(self.mode, "rollback" | "fresh-rollback")
+                    && events.contains(&"stop".to_string()) =>
+            {
                 Ok("closed".into())
             }
             "probe" => Ok("open:31".into()),
@@ -221,7 +224,8 @@ impl Desktop for Mock {
                         "--proxy-server=http://alice.test:8111"
                     );
                 }
-                if self.mode == "rollback" && email == "bob@example.com" {
+                if matches!(self.mode, "rollback" | "fresh-rollback") && email == "bob@example.com"
+                {
                     return Err("launch failed".into());
                 }
                 Ok("opened".into())
@@ -276,6 +280,7 @@ impl Fixture {
             vault_generation: 0,
             attempt: Uuid::new_v4(),
             action: Action::Switch,
+            fresh: None,
 
             wait_for_idle: false,
             automatic: false,
@@ -1158,4 +1163,94 @@ fn reset_checks_isolated_owner_and_current_account_revision() {
         .info
         .availability = crate::Availability::Frozen;
     assert!(check().is_err());
+}
+
+#[tokio::test]
+async fn fresh_switch_is_scoped_and_restores_the_profile_on_failure() {
+    for mode in ["ok", "busy", "fresh-rollback", "rotate"] {
+        let f = Fixture::new(mode);
+        let runtime = f.mock.default_runtime(false).unwrap();
+        let cookie = runtime.profile.directory().join("Network/Cookies");
+        fs::create_dir_all(cookie.parent().unwrap()).unwrap();
+        fs::write(&cookie, b"fixture").unwrap();
+        let old = Uuid::new_v4().to_string();
+        let assigned = Uuid::new_v4().to_string();
+        crate::identity::write_installation_id(&runtime.home, &old).unwrap();
+        f.state
+            .guard()
+            .unwrap()
+            .vault()
+            .unwrap()
+            .book
+            .account_identity
+            .insert(
+                f.ids[1],
+                crate::identity::AccountIdentity {
+                    enabled: true,
+                    installation_id: Some(assigned.clone()),
+                    updated_at: None,
+                },
+            );
+        let mut request = f.request(1);
+        request.fresh = Some(FreshOptions {
+            installation: true,
+            cookies: true,
+            ..Default::default()
+        });
+        let mut phase = SwitchPhase::default();
+        let result = f.job(&request).run_tracked(&mut phase).await;
+        let new = crate::identity::read_installation_id(&runtime.home)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.is_ok(), mode == "ok", "{mode}: {result:?}");
+        if mode == "ok" {
+            assert_ne!(new, old);
+            assert_ne!(new, assigned);
+            assert!(!cookie.exists());
+            assert!(result.unwrap().contains("安装标识尾号"));
+            f.job(&f.request(1)).run().await.unwrap();
+            assert_eq!(
+                crate::identity::read_installation_id(&runtime.home)
+                    .unwrap()
+                    .unwrap(),
+                new
+            );
+            f.job(&f.request(0)).run().await.unwrap();
+            assert_eq!(
+                crate::identity::read_installation_id(&runtime.home).unwrap(),
+                Some(old)
+            );
+        } else {
+            assert_eq!(new, old);
+            assert_eq!(fs::read(&cookie).unwrap(), b"fixture");
+            if mode == "fresh-rollback" {
+                assert_eq!(phase, SwitchPhase::Restored);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn immediate_fresh_requires_idle_and_does_not_change_authorization() {
+    for mode in ["running", "ok"] {
+        let f = Fixture::new(mode);
+        let before = f.current();
+        let opts = FreshOptions {
+            installation: true,
+            ..Default::default()
+        };
+        assert!(fresh_closed_window(&f.state, &f.mock, 1, opts)
+            .await
+            .is_err());
+        assert!(
+            fresh_closed_window(&f.state, &f.mock, 0, FreshOptions::default())
+                .await
+                .is_err()
+        );
+        let result = fresh_closed_window(&f.state, &f.mock, 0, opts).await;
+        assert_eq!(result.is_ok(), mode == "ok");
+        assert_eq!(f.current(), before);
+        assert_eq!(f.mock.home.join("installation_id").exists(), mode == "ok");
+        assert_eq!(*f.mock.events.lock().unwrap(), ["status"]);
+    }
 }

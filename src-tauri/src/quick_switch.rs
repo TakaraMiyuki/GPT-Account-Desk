@@ -6,7 +6,9 @@ use crate::{
     codex_proxy::ProxyPlan,
     desktop_monitor::{file_identity, preflight},
     desktop_switch::{self, DesktopProfile, LoginSource, LoginTarget},
-    device, device_book, get_account, login, ownership, vault, AppState,
+    device, device_book, get_account,
+    identity::{FreshOptions, MainChange},
+    login, ownership, vault, AppState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -112,6 +114,8 @@ pub(crate) struct Request {
     attempt: Uuid,
     action: Action,
 
+    #[serde(default)]
+    fresh: Option<FreshOptions>,
     wait_for_idle: bool,
     automatic: bool,
 }
@@ -218,6 +222,7 @@ pub(crate) fn reset_target(
         vault_generation,
         edit_version: edit_version.to_owned(),
         action: Action::Instance,
+        fresh: None,
         attempt: Uuid::new_v4(),
         wait_for_idle: false,
         automatic: false,
@@ -1370,6 +1375,9 @@ impl<D: Desktop> Job<'_, D> {
             }
             return self.finish_authorization(&path, &raw, obs);
         }
+        if let Some(options) = self.req.fresh {
+            options.validate()?;
+        }
         let runtime = self.window.default_runtime(true)?;
         // A second Account Desk data directory may be using the same desktop.
         fs::create_dir_all(&runtime.home).map_err(|_| STORE)?;
@@ -1400,15 +1408,27 @@ impl<D: Desktop> Job<'_, D> {
             _ => None,
         };
         let already_active = matches!(previous,Some(SwitchSource::Known(m)) if m.id == self.req.id && !m.stale_email);
+        if already_active && self.req.fresh.is_some() {
+            return Err("目标账号已在主窗口登录，本次没有换新。请重新核对当前账号。".into());
+        }
         if already_active {
             let current = before.as_deref().ok_or(CHANGED)?;
             match self.verify(current).await {
                 Ok(id) => {
                     self.pin_verified(&id)?;
                     self.commit(&id)?;
-                    let target =
-                        default_installation_for(&self.state.guard()?.vault()?.book, self.req.id);
-                    crate::identity::InstallationChange::apply(&runtime.home, target.as_deref())?;
+                    // Opening an already active account is not a switch. Keep
+                    // the current installation, including a global reset.
+                    if crate::identity::read_installation_id(&runtime.home)?.is_none() {
+                        let target = default_installation_for(
+                            &self.state.guard()?.vault()?.book,
+                            self.req.id,
+                        );
+                        crate::identity::InstallationChange::apply(
+                            &runtime.home,
+                            target.as_deref(),
+                        )?;
+                    }
                     self.launch(&runtime, &id).await?;
                     return Ok("目标账号已在默认桌面登录，已核对工作区。".into());
                 }
@@ -1474,7 +1494,10 @@ impl<D: Desktop> Job<'_, D> {
             latest
         };
         self.step("保存原账号并切换授权");
-        let mut installation = None;
+        if self.req.fresh.is_some() {
+            self.step("准备主窗口新设备环境");
+        }
+        let mut main_change = None;
         let result = (|| -> Result<(), String> {
             file_store(&runtime.home)?;
             // A delivery must not revoke the target or purge the outgoing cache
@@ -1496,13 +1519,30 @@ impl<D: Desktop> Job<'_, D> {
                     }
                 }
             }
-            let target = default_installation_for(&inner.vault()?.book, self.req.id);
-            installation =
-                crate::identity::InstallationChange::apply(&runtime.home, target.as_deref())?;
+            let vault = inner.vault()?;
+            // A one-off reset must not become the shared identity of all
+            // later accounts that use the default settings.
+            if self.req.fresh.is_some_and(|options| options.installation)
+                && vault.book.default_installation_id.is_none()
+            {
+                let mut book = vault.book.clone();
+                book.default_installation_id = Some(
+                    crate::identity::read_installation_id(&runtime.home)?
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                );
+                vault.commit(&self.state.path, book)?;
+            }
+            let target = default_installation_for(&vault.book, self.req.id);
+            main_change = Some(MainChange::apply(
+                &runtime.home,
+                runtime.profile.directory(),
+                target.as_deref(),
+                self.req.fresh,
+            )?);
             persist_if_unchanged(&auth, before.as_deref().map(Vec::as_slice), &raw)
         })();
         if let Err(e) = result {
-            if let Some(change) = installation {
+            if let Some(change) = main_change {
                 change.restore(&runtime.home)?;
             }
             if let Some(data) = before
@@ -1534,7 +1574,7 @@ impl<D: Desktop> Job<'_, D> {
                     let prior = identify(old)?;
                     persist_if_unchanged(&auth, Some(&raw), old)?;
                     *phase = SwitchPhase::Restored;
-                    if let Some(change) = installation {
+                    if let Some(change) = main_change {
                         change.restore(&runtime.home)?;
                     }
                     let _ = self
@@ -1550,10 +1590,22 @@ impl<D: Desktop> Job<'_, D> {
                     return Err(format!("启动未完成，已恢复原授权。{e}"));
                 }
             }
+            if self.req.fresh.is_some() {
+                return Err(format!(
+                    "{e} 换新已提交，未确认窗口状态，已保留可能存在的 .reset- 备份。"
+                ));
+            }
             return Err(e);
         }
         *phase = SwitchPhase::Verified;
+        let summary = main_change.map(MainChange::finish).transpose()?;
         cleanup.map_err(|_| "已成功切换。重复缓存未清除，请在本机授权中核对。")?;
+        if self.req.fresh.is_some() {
+            return Ok(format!(
+                "已切换账号并完成换新。{}。",
+                summary.unwrap_or_default()
+            ));
+        }
         Ok("已启动目标窗口，已核对本机授权和工作区。".into())
     }
 }
@@ -1654,6 +1706,7 @@ fn desktop_request(id: Uuid, vault_generation: u64, edit_version: String) -> Req
         vault_generation,
         attempt: Uuid::new_v4(),
         action: Action::Switch,
+        fresh: None,
         wait_for_idle: false,
         automatic: false,
     }
@@ -1817,6 +1870,57 @@ fn finish_saved_sample(
     req.check(state, Some(&verified))?;
     store_sample(state, req, obs)?;
     Ok(true)
+}
+
+// Manual reset does not need an account or a login. It never stops a live
+// window. The ordinary switch flow already knows how to close one safely.
+async fn fresh_closed_window(
+    state: &AppState,
+    desktop: &impl Desktop,
+    generation: u64,
+    options: FreshOptions,
+) -> Result<String, String> {
+    options.validate()?;
+    let check = || -> Result<(), String> {
+        let mut inner = state.guard()?;
+        if inner.generation != generation {
+            return Err(crate::LOCKED.into());
+        }
+        inner.vault()?.activity();
+        Ok(())
+    };
+    check()?;
+    let _desktop = state
+        .desktop_job
+        .try_lock()
+        .map_err(|_| "已有桌面操作正在进行，请稍后再试。")?;
+    let runtime = desktop.default_runtime(false)?;
+    fs::create_dir_all(&runtime.home).map_err(|_| STORE)?;
+    let _writer = lock_default_home(&runtime.home)?;
+    if desktop.window(&runtime, "status", None, "", None).await? != "closed" {
+        return Err("主窗口仍在运行。请先正常退出 Codex，或改用“下次换号”。".into());
+    }
+    check()?;
+    let change = MainChange::apply(
+        &runtime.home,
+        runtime.profile.directory(),
+        None,
+        Some(options),
+    )?;
+    change.finish()
+}
+
+#[tauri::command]
+pub(crate) async fn fresh_default(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    vault_generation: u64,
+    options: FreshOptions,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err(crate::LOCKED.into());
+    }
+    fresh_closed_window(state.inner(), &window, vault_generation, options).await
 }
 
 #[tauri::command]

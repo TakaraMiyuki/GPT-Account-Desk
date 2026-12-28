@@ -80,6 +80,166 @@ impl InstallationChange {
     }
 }
 
+/// Options for the shared Codex window only. No paths come from the webview.
+/// Never include the home directory, auth, user preferences or chat history.
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct FreshOptions {
+    pub installation: bool,
+    pub cache: bool,
+    pub cookies: bool,
+    pub storage: bool,
+}
+
+impl FreshOptions {
+    pub(crate) fn validate(self) -> Result<(), String> {
+        if self == Self::default() {
+            return Err("请至少选择一项换新内容。".into());
+        }
+        Ok(())
+    }
+
+    fn paths(self) -> impl Iterator<Item = &'static str> {
+        let groups: [(bool, &[&str]); 3] = [
+            (
+                self.cache,
+                &[
+                    "Cache",
+                    "Code Cache",
+                    "GPUCache",
+                    "DawnGraphiteCache",
+                    "DawnWebGPUCache",
+                ],
+            ),
+            (
+                self.cookies,
+                &[
+                    "Cookies",
+                    "Cookies-journal",
+                    "Cookies-wal",
+                    "Cookies-shm",
+                    "Network/Cookies",
+                    "Network/Cookies-journal",
+                    "Network/Cookies-wal",
+                    "Network/Cookies-shm",
+                ],
+            ),
+            (
+                self.storage,
+                &[
+                    "Local Storage",
+                    "Session Storage",
+                    "IndexedDB",
+                    "Service Worker",
+                    "WebStorage",
+                ],
+            ),
+        ];
+        groups
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .flat_map(|(_, names)| names.iter().copied())
+    }
+}
+
+// Windows junctions must not redirect a selected cache to an unrelated directory.
+fn check_profile_path(path: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    for part in path.ancestors() {
+        match fs::symlink_metadata(part) {
+            Ok(meta)
+                if meta.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0 =>
+            {
+                return Err("Codex 状态路径包含链接或重解析点，未清理。".into())
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("无法检查 Codex 状态目录。".into()),
+        }
+    }
+    Ok(())
+}
+
+/// Profile data stays beside its original location until the switch is verified.
+#[derive(Default)]
+pub(crate) struct MainChange {
+    installation: Option<InstallationChange>,
+    moved: Vec<Moved>,
+}
+
+impl MainChange {
+    pub(crate) fn apply(
+        home: &Path,
+        profile: &Path,
+        account_id: Option<&str>,
+        fresh: Option<FreshOptions>,
+    ) -> Result<Self, String> {
+        let mut change = Self::default();
+        if let Some(options) = fresh {
+            options.validate()?;
+            for name in options.paths() {
+                let path = profile.join(name);
+                match check_profile_path(&path).and_then(|_| move_aside(&path)) {
+                    Ok(Some(item)) => change.moved.push(item),
+                    Ok(None) => (),
+                    Err(error) => {
+                        restore_all(&change.moved)?;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let generated = fresh
+            .filter(|f| f.installation)
+            .map(|_| Uuid::new_v4().to_string());
+        match InstallationChange::apply(home, generated.as_deref().or(account_id)) {
+            Ok(installation) => change.installation = installation,
+            Err(error) => {
+                restore_all(&change.moved)?;
+                return Err(error);
+            }
+        }
+        Ok(change)
+    }
+
+    pub(crate) fn restore(self, home: &Path) -> Result<(), String> {
+        let identity = self.installation.map_or(Ok(()), |item| item.restore(home));
+        // A failed launch may have already recreated empty caches. Preserve
+        // those too instead of deleting anything that appeared during launch.
+        let mut restored = Ok(());
+        for item in self.moved.iter().rev() {
+            let result = move_aside(&item.original).and_then(|_| item.restore());
+            if result.is_err() {
+                restored = Err("主窗口数据未完全恢复，请保留配置目录中的 .reset- 备份。".into());
+            }
+        }
+        identity.and(restored)
+    }
+
+    pub(crate) fn finish(self) -> Result<String, String> {
+        let mut warnings = Vec::new();
+        let mut summary = Vec::new();
+        if let Some(change) = self.installation {
+            summary.push(format!(
+                "安装标识尾号 …{}",
+                installation_tail(&change.after)
+            ));
+        }
+        if !self.moved.is_empty() {
+            summary.push(format!("已清理 {} 项本机数据", self.moved.len()));
+        } else if summary.is_empty() {
+            summary.push("未找到需要清理的本机数据".into());
+        }
+        discard_all(&self.moved, &mut warnings);
+        if !warnings.is_empty() {
+            return Err("换新已生效，但部分旧数据备份未能删除。".into());
+        }
+        Ok(summary.join("，"))
+    }
+}
+
 /// Create a fresh identifier only when the instance has none yet. Existing
 /// identifiers are preserved; rotation happens only through `reset_identity`.
 #[allow(dead_code)]
@@ -494,5 +654,86 @@ mod tests {
         assert!(!row(d).error.is_some());
         assert!(!row(e).present);
         assert!(row(e).error.is_some());
+    }
+}
+
+#[cfg(test)]
+mod main_change_tests {
+    use super::*;
+
+    #[test]
+    fn every_option_combination_only_touches_the_selected_data() {
+        for flags in 1..16 {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let profile = root.path().join("profile");
+            fs::create_dir_all(home.join("sessions")).unwrap();
+            fs::create_dir_all(profile.join("Network")).unwrap();
+            for name in [
+                "auth.json",
+                "config.toml",
+                "history.jsonl",
+                "sessions/rollout.jsonl",
+                "state_5.sqlite",
+            ] {
+                fs::write(home.join(name), b"keep").unwrap();
+            }
+            let old = write_installation_id(&home, &Uuid::new_v4().to_string()).unwrap();
+            let options = FreshOptions {
+                installation: flags & 1 != 0,
+                cache: flags & 2 != 0,
+                cookies: flags & 4 != 0,
+                storage: flags & 8 != 0,
+            };
+            let samples = [
+                ("Cache", options.cache),
+                ("Network/Cookies", options.cookies),
+                ("Network/Cookies-wal", options.cookies),
+                ("IndexedDB", options.storage),
+                ("Preferences", false),
+                ("Network/Network Persistent State", false),
+            ];
+            for (name, _) in samples {
+                fs::write(profile.join(name), b"test").unwrap();
+            }
+            MainChange::apply(&home, &profile, None, Some(options))
+                .unwrap()
+                .finish()
+                .unwrap();
+            assert_eq!(
+                read_installation_id(&home).unwrap().unwrap() != old,
+                options.installation
+            );
+            for (name, removed) in samples {
+                assert_eq!(profile.join(name).exists(), !removed);
+            }
+            for name in [
+                "auth.json",
+                "config.toml",
+                "history.jsonl",
+                "sessions/rollout.jsonl",
+                "state_5.sqlite",
+            ] {
+                assert_eq!(fs::read(home.join(name)).unwrap(), b"keep");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_failure_restores_moved_files() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let profile = root.path().join("profile");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(profile.join("Cache")).unwrap();
+        fs::write(home.join("installation_id"), b"invalid").unwrap();
+        fs::write(profile.join("Cache/file"), b"old").unwrap();
+        let opts = FreshOptions {
+            installation: true,
+            cache: true,
+            ..Default::default()
+        };
+        assert!(MainChange::apply(&home, &profile, None, Some(opts)).is_err());
+        assert_eq!(fs::read(profile.join("Cache/file")).unwrap(), b"old");
     }
 }

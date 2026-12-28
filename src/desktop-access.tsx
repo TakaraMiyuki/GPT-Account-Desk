@@ -5,6 +5,7 @@ import { LoaderCircle, Monitor, ShieldCheck, PanelsTopLeft } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react';
 import { Account, desktopAccessBlock, desktopSwitchBlock, formatDate } from './domain';
 import { Button, Modal } from './ui';
+import { freshSummary, type FreshPlan } from './global-fresh';
 import './desktop-access.css';
 
 type Access = {
@@ -15,13 +16,15 @@ type Access = {
 type Action = 'authorize' | 'switch' | 'instance' | 'forget' | 'forgetInstance' | 'revoke';
 type Step = {attempt:string; stage:string};
 
-export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed}: {
+export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed}: {
+  freshPlan: FreshPlan; usedFresh:()=>void;
   hidden:boolean; minimize:()=>void; target: Account; generation:number; dismiss: () => void; confirm: (acknowledged: boolean) => void;
   recordStatus:RecordStatus;
   perform: (key:string, action:()=>Promise<DesktopReply>)=>Promise<DesktopReply|undefined>;
   failed?:()=>void;
   direct:'switch'|'authorize'|'revoke'|false; updated:()=>void; switched: (message:string,changed:boolean)=>void;
 }) {
+  const [fresh,setFresh] = useState(freshPlan.mode !== 'off');
   const [access,setAccess] = useState<Access>();
   const [checked,setChecked] = useState(false);
   const [wait,setWait] = useState(false);
@@ -71,6 +74,7 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
   }
   async function start(action:Action) {
     if (attempt.current || submitted) return;
+    const applyFresh = action==='switch' && fresh && access?.supported && !access.current;
     const id=crypto.randomUUID();
     attempt.current=id;
     setAuthorizing(action==='authorize');setSteps([]);setWorking(true); setProgress('检查账号与设备权限'); setError(''); setMessage(''); setForget(undefined);
@@ -86,9 +90,10 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
       if (!mounted.current) return;
       const result=await perform(action==='authorize'?'authorize':'switch-desktop',()=>invoke<DesktopReply>('quick_desktop',{request:{
         action, id:target.id, editVersion:target.editVersion, vaultGeneration:generation,
-        waitForIdle:wait, automatic, attempt:id
+        waitForIdle:wait, automatic, attempt:id, fresh:applyFresh ? freshPlan.options : undefined
       }}));
       if (result && mounted.current) {
+        if (applyFresh && (typeof result==='string' || result.outcome!=='restored')) usedFresh();
         updated();
         if(typeof result!=='string'){
           const {outcome,message}=result;
@@ -158,6 +163,12 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
         </div>}
         {target.subscriptionUntil && <p>订阅有效至 {formatDate(target.subscriptionUntil,true)}</p>}
       </section>
+      {switching && !sourceIssue && !revoking && <label className="da-fresh">
+        <input type="checkbox" checked={fresh} onChange={event=>setFresh(event.target.checked)}/>
+        <span><strong>本次按新设备切换</strong>{freshPlan.mode==='always' && ' · 每次换号'}
+          <small>{fresh ? freshSummary(freshPlan.options) : '使用原有账号设置'}{fresh && freshPlan.options.storage && '，网页草稿可能丢失'}</small>
+        </span>
+      </label>}
       {revoking && canRevoke && <div role="alert" className="da-card">
         <strong>解除该账号的本机桌面授权？</strong>
         <p>请先保存任务。将尝试退出该账号的默认窗口和独立实例，删除对应登录文件和换号缓存。保留会话记录和其他设备的登录。</p>
@@ -193,7 +204,7 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
 
         <label className="checkbox-text"><input type="checkbox" checked={wait} disabled={working} onChange={e=>setWait(e.target.checked)}/>检测到可见任务时最多等待 45 秒</label>
         <label className="checkbox-text"><input type="checkbox" checked={checked} disabled={working} onChange={e=>setChecked(e.target.checked)}/>我已确认其他会话和后台没有需要继续运行的任务</label>
-        <p>浏览器换号会先退出旧账号，再使用已保存的密码登录。</p>
+        <p>浏览器换号会先退出旧账号，再使用已保存的密码登录。此方式不执行主窗口换新。</p>
         <Button disabled={!!browserBlocked||!checked} title={browserBlocked??'使用原有浏览器登录流程'} onClick={()=>confirm(checked)}>退出并自动登录</Button>
         </div>
       </details>}</>}

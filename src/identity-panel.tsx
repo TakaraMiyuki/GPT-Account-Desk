@@ -130,7 +130,7 @@ export function IdentityPanel(props: Props) {
         <div className="identity-copy">
           <strong>主窗口身份</strong>
           <Pill tone={enabled ? 'good' : 'neutral'}>{enabled ? '专属标识' : '默认标识'}</Pill>
-          <p>{enabled ? <>{mainIdentity?.installationTail && <>尾号 …{mainIdentity.installationTail} · </>}已打开的窗口需重启后生效。</> : '开启后，切换到此账号时使用专属安装标识。'}</p>
+          <p>{enabled ? <>{mainIdentity?.installationTail && <>尾号 …{mainIdentity.installationTail} · </>}已打开的窗口需重启后生效。</> : '开启后使用账号专属标识。顶部“新设备”可为所有账号换新。'}</p>
         </div>
         <button type="button" role="switch" aria-label="主窗口启用新身份" aria-checked={enabled}
           className="identity-switch" disabled={!!busy} onClick={() => setMainIdentity(!enabled)}/>
