@@ -191,7 +191,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
           [now - 2 * 3600 + 60, 0, shortReset, 95, weekReset]];
       }
     }
-    const id = performanceCount ? '00000000-0000-4000-8000-' + String(index + 1).padStart(12, '0')
+    // Cluster layout seeds its scatter from the UUID. Use the same deterministic
+    // cohort as performance runs so drag/drop and geometry checks are repeatable.
+    const id = performanceCount || endpoint === 'Cluster' ? '00000000-0000-4000-8000-' + String(index + 1).padStart(12, '0')
       : cohort?.[index] ?? randomUUID();
     accounts.push({id,number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
       previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
