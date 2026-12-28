@@ -47,6 +47,8 @@ export function useAppUpdates(enabled: boolean) {
       setInfo(await invoke<UpdateInfo>('check_update', {includeBeta}));
       setError('');
     } catch (reason) {
+      // A previous successful check must not mask the current failure.
+      setInfo(undefined);
       setError(errorText(reason));
     } finally {
       setChecking(false);

@@ -1895,7 +1895,13 @@ if (mode === 'update') {
   const defaultBeta = (await panel.getByText(/^当前版本 v/).innerText()).includes('-beta.');
   assert.equal(await beta.isChecked(), defaultBeta);
   assert.equal(await page.evaluate(() => window.lastCheckBeta), defaultBeta);
-  if (defaultBeta) await beta.uncheck();
+  if (defaultBeta) {
+    await beta.uncheck();
+    // Switching channels schedules a fresh automatic check. Let it finish
+    // before the manual scenarios so it cannot clear the install error.
+    await page.waitForFunction(() => window.lastCheckBeta === false);
+    await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
+  }
   await page.evaluate(() => { window.fixtureCheckFails = true; });
   await panel.getByRole('button',{name:'检查更新'}).click();
   await panel.getByRole('status').filter({hasText:'未能确认最新版本'}).waitFor();
