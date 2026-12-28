@@ -640,35 +640,23 @@ async fn reset_device_identity(
     state: State<'_, AppState>,
     id: Uuid,
     vault_generation: u64,
+    edit_version: String,
     options: Option<identity::ResetOptions>,
 ) -> Result<identity::ResetOutcome, String> {
-    {
-        let mut inner = state.guard()?;
-        if inner.generation != vault_generation {
-            return Err(LOCKED.into());
-        }
-        let vault = inner.vault()?;
-        get_account(&vault.book.accounts, id)?;
+    let target = || quick_switch::reset_target(state.inner(), id, vault_generation, &edit_version);
+    if state.guard()?.generation != vault_generation {
+        return Err(LOCKED.into());
     }
     let _job = state
         .codex_jobs
         .foreground(CodexJob::Identity(id))
         .await
         .map_err(|error| error.to_string())?;
+    // Closing the desktop can persist a different login. Check ownership
+    // both before closing and before removing any local history.
+    target()?;
     let stopped = crate::quick_switch::stop_isolated_desktop(state.inner(), id).await?;
-    let (email, proxy) = {
-        let mut inner = state.guard()?;
-        if inner.generation != vault_generation {
-            return Err(LOCKED.into());
-        }
-        let vault = inner.vault()?;
-        let row = get_account(&vault.book.accounts, id)?;
-        let proxy = codex_proxy::ProxyPlan::for_account(
-            vault.book.settings.codex_proxy,
-            vault.book.account_egress.get(&id),
-        )?;
-        (row.info.email.clone(), proxy)
-    };
+    target()?;
     let instance = crate::quick_switch::instance_path(state.inner(), id);
     let clear_local_state = options.unwrap_or_default().clear_local_state;
     let mut outcome = tokio::task::spawn_blocking(move || {
@@ -678,10 +666,17 @@ async fn reset_device_identity(
     .map_err(|_| "重置设备身份时后台任务失败。".to_string())??;
     outcome.desktop_stopped = stopped;
     if stopped {
-        match crate::quick_switch::launch_isolated_desktop(state.inner(), id, &email, Some(&proxy))
-            .await
-        {
-            Ok(_) => outcome.relaunched = true,
+        let launch = match target() {
+            Ok((email, proxy)) => {
+                quick_switch::launch_isolated_desktop(state.inner(), id, &email, Some(&proxy)).await
+            }
+            Err(error) => Err(error),
+        };
+        match launch {
+            Ok(status) if status == "opened" => outcome.relaunched = true,
+            Ok(_) => outcome
+                .warnings
+                .push("未能确认独立窗口已重新启动，请检查窗口状态。".into()),
             Err(error) => outcome
                 .warnings
                 .push(format!("已重置，但未能重新启动该账号的 Codex：{error}")),
@@ -819,11 +814,13 @@ fn set_main_identity(
     get_account(&vault.book.accounts, id)?;
     let mut book = vault.book.clone();
     let home = codex::local_home().ok_or("找不到默认 Codex 目录。")?;
+    let _writer = home
+        .is_dir()
+        .then(|| quick_switch::lock_default_home(&home))
+        .transpose()?;
     if book.default_installation_id.is_none() {
-        let baseline = identity::read_installation_id(&home)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let baseline =
+            identity::read_installation_id(&home)?.unwrap_or_else(|| Uuid::new_v4().to_string());
         book.default_installation_id = Some(baseline);
     }
     let active_default = desktop_monitor::current_identity().and_then(|current| {
@@ -832,16 +829,23 @@ fn set_main_identity(
             .flatten()
             .map(|row| row.info.id)
     });
-    let new_id = enabled.then(|| Uuid::new_v4().to_string());
-    if let Some(new_id) = &new_id {
-        if active_default == Some(id) {
-            identity::write_installation_id(&home, new_id)?;
-        }
-    } else if active_default == Some(id) {
-        if let Some(baseline) = &book.default_installation_id {
-            identity::write_installation_id(&home, baseline)?;
-        }
-    }
+    let new_id = enabled.then(|| {
+        book.account_identity
+            .get(&id)
+            .filter(|entry| entry.enabled)
+            .and_then(|entry| entry.installation_id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string())
+    });
+    let change = if active_default == Some(id) {
+        identity::InstallationChange::apply(
+            &home,
+            new_id
+                .as_deref()
+                .or(book.default_installation_id.as_deref()),
+        )?
+    } else {
+        None
+    };
     book.account_identity.insert(
         id,
         identity::AccountIdentity {
@@ -855,7 +859,12 @@ fn set_main_identity(
         "installationTail": book.account_identity.get(&id).and_then(|entry| entry.installation_id.as_deref()).map(identity::installation_tail),
         "updatedAt": book.account_identity.get(&id).and_then(|entry| entry.updated_at),
     });
-    vault.commit(&state.path, book)?;
+    if let Err(error) = vault.commit(&state.path, book) {
+        if let Some(change) = change {
+            change.restore(&home)?;
+        }
+        return Err(error);
+    }
     vault.activity();
     Ok(json!({"mainIdentity": summary}))
 }
@@ -1060,6 +1069,8 @@ async fn remove_from_book(state: &AppState, id: Uuid) -> Result<Value, String> {
             return Err("请先在本机授权中解除该账号的独立实例，保留会话后再删除。".into());
         }
         book.accounts.retain(|row| row.info.id != id);
+        book.account_egress.remove(&id);
+        book.account_identity.remove(&id);
         book.history.remove(&id);
         if book.last_desktop == Some(id) {
             book.last_desktop = None;

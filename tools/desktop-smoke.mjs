@@ -659,6 +659,32 @@ if(mode==='editor'){
   await button('恢复默认').click();
   await page.keyboard.press('Escape');
   await button('查看 GPT-001 详情').click();
+  // Exercise the real IPC and encrypted fixture without probing an external exit.
+  const identity = dialog.getByRole('region',{name:'设备身份'});
+  const action = name => identity.getByRole('button',{name,exact:true});
+  await action('设置出口').click();
+  const address = identity.getByLabel('该账号固定代理地址');
+  assert.equal(await address.getAttribute('type'),'password');
+  await address.fill('http://demo:fixture-only@127.0.0.1:18001');
+  await action('保存出口').click();
+  await identity.getByText('未测试',{exact:true}).waitFor();
+  assert.match(await identity.innerText(),/127\.0\.0\.1:18001/);
+  assert(!JSON.stringify(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'))).includes('fixture-only@127.'));
+  await action('检查全部实例').click();
+  await identity.getByRole('status').filter({hasText:'已检查'}).waitFor();
+  await action('关闭检查结果').click();
+  if (process.env.CODEX_HOME === localHome) {
+    const toggle = identity.getByRole('switch',{name:'主窗口启用新身份'});
+    await toggle.click();
+    await identity.getByText('专属标识',{exact:true}).waitFor();
+    await identity.screenshot({path:join(output,'identity-panel.png'),animations:'disabled'});
+    await toggle.click();
+    await identity.getByText('默认标识',{exact:true}).waitFor();
+  }
+  await action('清除').click();
+  await action('确认清除').click();
+  await identity.getByText('跟随全局',{exact:true}).waitFor();
+  console.log('PASS: account proxy save, redaction, identity audit and clear');
   await button('编辑账号').click();
   const editor=page.getByRole('dialog',{name:'编辑账号'});
   const snapshot=()=>page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));

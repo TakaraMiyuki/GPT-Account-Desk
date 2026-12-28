@@ -547,22 +547,18 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
   return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
 }
 
-export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint, resetIdentity, egress, setEgress, testEgress, auditIdentities, mainIdentity, setMainIdentity}:
+export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint, identityPanel}:
   {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt' | 'teamArchived'> | null; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     archive: (publish?:boolean) => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; busy: string; refreshing: boolean; quotaNow: number;
     fingerprintJob: FingerprintJob | null; fingerprintError: string;
-    startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void; resetIdentity: () => void;
-    egress: {configured:boolean; host:string|null; label:string; hasAuth:boolean; exit?: {ip:string; asn:string|null; country:string|null; timezone:string|null; verifiedAt:number; ok:boolean; error:string|null} | null} | null;
-    setEgress: (url: string) => void; testEgress: () => void; auditIdentities: () => void;
-    mainIdentity: {enabled:boolean; installationTail:string|null; updatedAt:number|null} | null; setMainIdentity: (enabled: boolean) => void;}) {
+    startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void; identityPanel: ReactNode;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
   const [error, setError] = useState('');
   const [fingerprintModel, setFingerprintModel] = useState(account.fingerprint?.model || 'gpt-6.3-astra');
   const [fingerprintEffort, setFingerprintEffort] = useState(account.fingerprint?.effort || 'low');
-  const [egressUrl, setEgressUrl] = useState('');
   const fingerprint = account.fingerprint ?? null;
   const fingerprintReason = fingerprintBlock(account);
   const subscriptionLabel = (account.subscriptionSource==='subscription'?'订阅明细':account.subscriptionSource==='entitlement'?'工作区权益':'授权信息')
@@ -685,40 +681,7 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           </>}
         </div>
       </div>
-      <div className="detail-section identity-section">
-        <h4><Fingerprint size={16}/> 设备身份</h4>
-        <p className="connection-note">为该账号的独立 Codex 实例更换安装标识与本地浏览器、桌面状态，使后续请求看起来来自一台新设备。不会改变账号、订阅或额度。</p>
-        <p className="connection-note">{egress?.configured
-          ? `固定出口：${egress.host ?? '已配置'}${egress.hasAuth ? '（含凭据）' : ''}。`
-          : '未配置固定出口，使用全局代理设置。'}</p>
-        {egress?.exit && <p className="connection-note">{egress.exit.ok
-          ? `最近实测：${egress.exit.ip} · ${egress.exit.country ?? '未知地区'} · ${egress.exit.asn ?? '未知网络'} · 时区 ${egress.exit.timezone ?? '未知'} · ${formatDate(egress.exit.verifiedAt, true)}`
-          : `最近测试失败：${egress.exit.error ?? '未知错误'}（${formatDate(egress.exit.verifiedAt, true)}）`}</p>}
-        <div className="connection-actions">
-          <input aria-label="该账号固定代理地址" placeholder="http://127.0.0.1:18001" value={egressUrl}
-            onChange={event => setEgressUrl(event.target.value)} disabled={busyAny}/>
-          <Button disabled={busyAny || !egressUrl.trim()} onClick={() => { setEgress(egressUrl); setEgressUrl(''); }}>保存出口</Button>
-          {egress?.configured && <Button disabled={busyAny} onClick={() => { setEgress(''); setEgressUrl(''); }}>清除出口</Button>}
-          {egress?.configured && <Button disabled={busyAny} onClick={testEgress}>{busy === 'egress-test' ? '测试中…' : '测试出口'}</Button>}
-          <Button disabled={busyAny} onClick={auditIdentities}>{busy === 'identity-audit' ? '审计中…' : '审计安装标识'}</Button>
-        </div>
-        <p className="connection-note">代理地址可含账号密码，只保存在本机加密库中，不随团队同步，也不会写入日志。保存后额度与订阅检查立即使用该出口，Codex 下次启动时生效。</p>
-        <div className="identity-status">
-          <p className="connection-note"><strong>身份状态</strong></p>
-          <p className="connection-note">{egress?.configured ? `✓ 固定出口已配置${egress.exit ? (egress.exit.ok ? '，实测通过' : '，最近实测失败') : '，尚未实测'}` : '— 固定出口未配置，走全局代理'}</p>
-          <p className="connection-note">{account.instanceReady ? '✓ 独立实例已建立，可使用“独立实例换新”' : '— 独立实例未建立（在“管理本机授权”里授权并打开独立实例）'}</p>
-          <p className="connection-note">{mainIdentity?.enabled ? `✓ 主窗口新身份已启用（…${mainIdentity.installationTail ?? '??????'}）` : '— 主窗口新身份未启用'}</p>
-          <div className="connection-actions">
-            <label><input type="checkbox" checked={!!mainIdentity?.enabled} disabled={busyAny} onChange={event => setMainIdentity(event.target.checked)}/> 主窗口启用新身份</label>
-          </div>
-          <p className="connection-note">启用后，通过账号簿切换到这个账号进入默认窗口前，默认 Codex 会使用该账号专属的新安装标识；切到未启用的账号会恢复原始默认标识。若该账号此刻正在默认窗口运行，下次启动默认 Codex 后生效。</p>
-          <p className="connection-note">✗ 仍未改变：系统/硬件指纹、时区、locale、浏览器字体与 GPU</p>
-          <p className="connection-note">✗ 仍未改变：账号、订阅、额度；IP 只随你配置的代理出口变化</p>
-        </div>
-        <div className="connection-actions">
-          <Button disabled={busyAny || !account.instanceReady} title={account.instanceReady ? undefined : '仅对已建立的独立实例生效；主窗口请用上方“主窗口启用新身份”'} onClick={resetIdentity}><RefreshCw size={15}/> 独立实例换新</Button>
-        </div>
-      </div>
+      {identityPanel}
       <div className="detail-section fingerprint-section">
         <h4><Fingerprint size={16}/> 模型指纹测试</h4>
         <p className="connection-note">使用此账号的本机授权发送 3 组挑战，会消耗额度。Dubias 在本地评分，结果为模型推测。</p>

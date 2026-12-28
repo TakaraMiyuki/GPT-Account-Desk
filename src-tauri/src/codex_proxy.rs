@@ -298,7 +298,7 @@ fn unix_now() -> u64 {
 
 pub(crate) fn parse_ipinfo(value: &Value, at: u64) -> EgressExit {
     let ip = value["ip"].as_str().unwrap_or("").trim().to_owned();
-    if ip.is_empty() {
+    if ip.parse::<std::net::IpAddr>().is_err() {
         return EgressExit {
             ok: false,
             error: Some("出口探测未返回 IP。".into()),
@@ -326,7 +326,7 @@ pub(crate) fn parse_ipinfo(value: &Value, at: u64) -> EgressExit {
 
 pub(crate) fn parse_ipwhois(value: &Value, at: u64) -> EgressExit {
     let ip = value["ip"].as_str().unwrap_or("").trim().to_owned();
-    if value["success"].as_bool() == Some(false) || ip.is_empty() {
+    if value["success"].as_bool() == Some(false) || ip.parse::<std::net::IpAddr>().is_err() {
         return EgressExit {
             ok: false,
             error: Some("出口探测未返回 IP。".into()),
@@ -367,7 +367,7 @@ pub(crate) fn parse_ipwhois(value: &Value, at: u64) -> EgressExit {
 
 fn parse_ipify(value: &Value, at: u64) -> EgressExit {
     let ip = value["ip"].as_str().unwrap_or("").trim().to_owned();
-    if ip.is_empty() {
+    if ip.parse::<std::net::IpAddr>().is_err() {
         return EgressExit {
             ok: false,
             error: Some("出口探测未返回 IP。".into()),
@@ -455,6 +455,13 @@ fn normalize_fixed_url(raw: &str) -> Result<String, &'static str> {
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("仅支持 http:// 或 https:// 代理。");
     }
+    if parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port() == Some(0)
+    {
+        return Err("请填写代理主机和端口，地址不能包含路径、查询参数或片段。");
+    }
     Ok(candidate)
 }
 
@@ -513,7 +520,7 @@ impl ProxyPlan {
         };
         match source(mode, &process, user.as_ref(), system.as_ref()) {
             Source::Process => Ok(Self {
-                group: Group::default(),
+                group: process,
                 inherit: true,
                 explicit: false,
             }),
@@ -560,9 +567,7 @@ impl ProxyPlan {
     }
 
     pub fn apply_isolated(&self, command: &mut Command) -> Result<(), &'static str> {
-        if self.inherit {
-            return Ok(());
-        }
+        // Fingerprint workers clear their environment before applying this plan.
         for name in KEYS {
             command.env_remove(name);
         }
@@ -587,9 +592,11 @@ impl ProxyPlan {
         else {
             return Vec::new();
         };
+        // Process arguments are visible outside the child. Keep userinfo out.
+        let url = url::Url::parse(&server.to_string_lossy()).expect("validated account proxy");
         let mut args = vec![OsString::from(format!(
             "--proxy-server={}",
-            server.to_string_lossy()
+            url.origin().ascii_serialization()
         ))];
         if let Some(bypass) = self.group[2].as_ref() {
             // Chromium bypass lists use ';' and bracketed IPv6. Loopback is
@@ -801,6 +808,8 @@ mod tests {
         assert!(shown.contains("\"host\":\"127.0.0.1:18001\""));
         assert!(shown.contains("\"hasAuth\":true"));
         let args = plan.chromium_args();
+        assert_eq!(args[0], "--proxy-server=http://127.0.0.1:18001");
+        assert!(!format!("{args:?}").contains("secret"));
         assert!(args
             .iter()
             .any(|arg| arg.to_string_lossy().starts_with("--proxy-server=http://")));
@@ -823,7 +832,14 @@ mod tests {
         let off = ProxyPlan::for_account(Mode::Off, Some(&blank)).unwrap();
         assert!(!off.inherit);
         assert_eq!(off.group, Group::default());
-        for bad in ["ftp://127.0.0.1:1", "http://", "http://a b:1"] {
+        for bad in [
+            "ftp://127.0.0.1:1",
+            "http://",
+            "http://a b:1",
+            "http://host:0",
+            "http://host/path",
+            "http://host/?token=x",
+        ] {
             let egress = AccountEgress {
                 url: bad.into(),
                 ..Default::default()
@@ -877,6 +893,28 @@ mod tests {
         assert!(!missing.ok);
         assert!(missing.ip.is_empty());
         assert!(missing.error.is_some());
+    }
+
+    #[test]
+    fn probes_require_real_ip_addresses() {
+        let bad = json!({"ip": "unknown"});
+        assert!(!parse_ipify(&bad, 1).ok);
+        assert!(!parse_ipinfo(&bad, 1).ok);
+        assert!(!parse_ipwhois(&bad, 1).ok);
+        assert!(parse_ipify(&json!({"ip":"2001:db8::1"}), 1).ok);
+    }
+
+    #[test]
+    fn isolated_worker_receives_process_proxy_after_clearing_environment() {
+        let mut plan = ProxyPlan::from_mode(Mode::Process).unwrap();
+        plan.group[0] = Some("http://example.test:8080".into());
+        let mut command = Command::new("unused");
+        command.env_clear();
+        plan.apply_isolated(&mut command).unwrap();
+        assert!(command
+            .as_std()
+            .get_envs()
+            .any(|(key, value)| key == "HTTPS_PROXY" && value == plan.group[0].as_deref()));
     }
 
     #[test]

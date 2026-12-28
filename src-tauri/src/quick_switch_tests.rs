@@ -155,7 +155,7 @@ impl Desktop for Mock {
         op: &str,
         pid: Option<u32>,
         email: &str,
-        _proxy: Option<&crate::codex_proxy::ProxyPlan>,
+        proxy: Option<&crate::codex_proxy::ProxyPlan>,
     ) -> Result<String, String> {
         let mut events = self.events.lock().unwrap();
         events.push(op.to_owned());
@@ -212,6 +212,15 @@ impl Desktop for Mock {
             }
             "launch" => {
                 assert_eq!(identify(&read(&runtime.auth())?).unwrap().email, email);
+                if self.mode == "rollback"
+                    && email == "alice@example.com"
+                    && self.home.join("installation_id").is_file()
+                {
+                    assert_eq!(
+                        proxy.unwrap().chromium_args()[0],
+                        "--proxy-server=http://alice.test:8111"
+                    );
+                }
                 if self.mode == "rollback" && email == "bob@example.com" {
                     return Err("launch failed".into());
                 }
@@ -1085,9 +1094,68 @@ fn account_egress_is_applied_to_launched_codex_child() {
         .collect::<Vec<_>>();
     assert!(args
         .iter()
-        .any(|arg| arg == "--proxy-server=http://user:pass@127.0.0.1:18001"));
+        .any(|arg| arg == "--proxy-server=http://127.0.0.1:18001"));
+    assert!(!args.iter().any(|arg| arg.contains("user:pass")));
     assert!(args
         .iter()
         .any(|arg| arg == "--proxy-bypass-list=localhost;127.0.0.1"));
     assert!(args.iter().any(|arg| arg.starts_with("--user-data-dir=")));
+}
+
+#[tokio::test]
+async fn switch_changes_identity_only_after_exit_and_rolls_back_with_the_previous_proxy() {
+    for mode in ["rotate", "rollback", "ok"] {
+        let f = Fixture::new(mode);
+        let old = Uuid::new_v4().to_string();
+        let target = Uuid::new_v4().to_string();
+        crate::identity::write_installation_id(&f.mock.home, &old).unwrap();
+        {
+            let mut inner = f.state.guard().unwrap();
+            let book = &mut inner.vault().unwrap().book;
+            book.default_installation_id = Some(Uuid::new_v4().to_string());
+            book.account_identity.insert(
+                f.ids[1],
+                crate::identity::AccountIdentity {
+                    enabled: true,
+                    installation_id: Some(target.clone()),
+                    updated_at: None,
+                },
+            );
+            for (id, host) in f.ids.into_iter().zip(["alice", "bob"]) {
+                book.account_egress.insert(
+                    id,
+                    crate::codex_proxy::AccountEgress {
+                        url: format!("http://{host}.test:8111"),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let result = f.job(&f.request(1)).run().await;
+        assert_eq!(result.is_ok(), mode == "ok", "{mode}: {result:?}");
+        assert_eq!(
+            crate::identity::read_installation_id(&f.mock.home).unwrap(),
+            Some(if mode == "ok" { target } else { old })
+        );
+    }
+}
+
+#[test]
+fn reset_checks_isolated_owner_and_current_account_revision() {
+    let f = Fixture::new("ok");
+    let req = f.request(0);
+    let auth = Runtime::isolated(&f.state, req.id).auth();
+    fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    let check = || reset_target(&f.state, req.id, req.vault_generation, &req.edit_version);
+    assert!(check().is_err());
+    fs::write(&auth, session("bob", "w2")).unwrap();
+    assert!(check().is_err());
+    fs::write(&auth, session("alice", "w1")).unwrap();
+    assert_eq!(check().unwrap().0, "alice@example.com");
+    assert!(reset_target(&f.state, req.id, 0, "stale").is_err());
+    assert!(reset_target(&f.state, req.id, 1, &req.edit_version).is_err());
+    f.state.guard().unwrap().vault().unwrap().book.accounts[0]
+        .info
+        .availability = crate::Availability::Frozen;
+    assert!(check().is_err());
 }

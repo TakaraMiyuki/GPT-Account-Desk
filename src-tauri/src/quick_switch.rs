@@ -205,6 +205,32 @@ pub(crate) fn instance_path(state: &AppState, id: Uuid) -> PathBuf {
     instance(state, id)
 }
 
+/// A reset may delete history and relaunch the desktop. Use the same account,
+/// workspace, availability and team access checks as an isolated launch.
+pub(crate) fn reset_target(
+    state: &AppState,
+    id: Uuid,
+    vault_generation: u64,
+    edit_version: &str,
+) -> Result<(String, ProxyPlan), String> {
+    let request = Request {
+        id,
+        vault_generation,
+        edit_version: edit_version.to_owned(),
+        action: Action::Instance,
+        attempt: Uuid::new_v4(),
+        wait_for_idle: false,
+        automatic: false,
+    };
+    let auth = Runtime::isolated(state, id).auth();
+    if !auth.is_file() {
+        return Err("该账号还没有独立的 Codex 实例，无法重置设备身份。".into());
+    }
+    let identity = identify(&read(&auth)?)?;
+    let target = request.check(state, Some(&identity))?;
+    Ok((target.email, target.proxy))
+}
+
 /// Gracefully close the Codex window owned by this account's isolated profile.
 /// Returns `Ok(false)` when nothing was running. Never kills a window with a
 /// visible task and never touches the default/native Codex profile.
@@ -253,20 +279,8 @@ fn default_installation_for(book: &crate::model::Book, account: Uuid) -> Option<
         .or_else(|| book.default_installation_id.clone())
 }
 
-/// Write the installation id this account should present in the default
-/// (main) Codex window. Enabled accounts use their own id; all others get the
-/// original default id back so identities never leak across a switch.
-pub(crate) fn apply_default_installation(state: &AppState, account: Uuid) -> Result<(), String> {
-    let mut inner = state.guard()?;
-    let vault = inner.vault()?;
-    if vault.book.account_identity.is_empty() && vault.book.default_installation_id.is_none() {
-        return Ok(());
-    }
-    let Some(target) = default_installation_for(&vault.book, account) else {
-        return Ok(());
-    };
-    let home = codex::local_home().ok_or("找不到默认 Codex 目录。")?;
-    crate::identity::write_installation_id(&home, &target).map(|_| ())
+pub(crate) fn lock_default_home(home: &Path) -> Result<fs::File, String> {
+    exclusive(&home.join(".account-desk-switch.lock"))
 }
 
 // A view only needs two flags per account. Skip probes for missing entries
@@ -1359,13 +1373,21 @@ impl<D: Desktop> Job<'_, D> {
         let runtime = self.window.default_runtime(true)?;
         // A second Account Desk data directory may be using the same desktop.
         fs::create_dir_all(&runtime.home).map_err(|_| STORE)?;
-        let _writer = exclusive(&runtime.home.join(".account-desk-switch.lock"))?;
+        let _writer = lock_default_home(&runtime.home)?;
         let auth = runtime.auth();
         let before = optional_read(&auth)?;
         let previous = before.as_deref().map(|d| self.outgoing(d)).transpose()?;
         let previous_id = match &previous {
             Some(SwitchSource::Known(source)) => Some(source.id),
             _ => None,
+        };
+        let previous_proxy = {
+            let mut inner = self.state.guard()?;
+            let book = &inner.vault()?.book;
+            ProxyPlan::for_account(
+                book.settings.codex_proxy,
+                previous_id.and_then(|id| book.account_egress.get(&id)),
+            )?
         };
         // Switching may write the outgoing account's cache as well.
         let _outgoing = match previous {
@@ -1384,7 +1406,9 @@ impl<D: Desktop> Job<'_, D> {
                 Ok(id) => {
                     self.pin_verified(&id)?;
                     self.commit(&id)?;
-                    apply_default_installation(self.state, self.req.id)?;
+                    let target =
+                        default_installation_for(&self.state.guard()?.vault()?.book, self.req.id);
+                    crate::identity::InstallationChange::apply(&runtime.home, target.as_deref())?;
                     self.launch(&runtime, &id).await?;
                     return Ok("目标账号已在默认桌面登录，已核对工作区。".into());
                 }
@@ -1419,7 +1443,6 @@ impl<D: Desktop> Job<'_, D> {
         }
         // Cancellation is accepted up to the first window mutation.
         self.commit(&id)?;
-        apply_default_installation(self.state, self.req.id)?;
         if let Some(pid) = pid {
             self.step("正在正常退出旧窗口");
             let status = self
@@ -1451,6 +1474,7 @@ impl<D: Desktop> Job<'_, D> {
             latest
         };
         self.step("保存原账号并切换授权");
+        let mut installation = None;
         let result = (|| -> Result<(), String> {
             file_store(&runtime.home)?;
             // A delivery must not revoke the target or purge the outgoing cache
@@ -1472,26 +1496,23 @@ impl<D: Desktop> Job<'_, D> {
                     }
                 }
             }
+            let target = default_installation_for(&inner.vault()?.book, self.req.id);
+            installation =
+                crate::identity::InstallationChange::apply(&runtime.home, target.as_deref())?;
             persist_if_unchanged(&auth, before.as_deref().map(Vec::as_slice), &raw)
         })();
         if let Err(e) = result {
+            if let Some(change) = installation {
+                change.restore(&runtime.home)?;
+            }
             if let Some(data) = before
                 .as_ref()
                 .filter(|_| pid.is_some() && optional_read(&auth).ok().as_ref() == Some(&before))
             {
                 let old = identify(data)?;
-                if let Some(old_id) = previous_id {
-                    let _ = apply_default_installation(self.state, old_id);
-                }
                 let _ = self
                     .window
-                    .window(
-                        &runtime,
-                        "launch",
-                        None,
-                        &old.email,
-                        Some(&self.target.proxy),
-                    )
+                    .window(&runtime, "launch", None, &old.email, Some(&previous_proxy))
                     .await;
             }
             return Err(format!("未替换桌面授权。{e}"));
@@ -1513,8 +1534,8 @@ impl<D: Desktop> Job<'_, D> {
                     let prior = identify(old)?;
                     persist_if_unchanged(&auth, Some(&raw), old)?;
                     *phase = SwitchPhase::Restored;
-                    if let Some(old_id) = previous_id {
-                        let _ = apply_default_installation(self.state, old_id);
+                    if let Some(change) = installation {
+                        change.restore(&runtime.home)?;
                     }
                     let _ = self
                         .window
@@ -1523,7 +1544,7 @@ impl<D: Desktop> Job<'_, D> {
                             "launch",
                             None,
                             &prior.email,
-                            Some(&self.target.proxy),
+                            Some(&previous_proxy),
                         )
                         .await;
                     return Err(format!("启动未完成，已恢复原授权。{e}"));

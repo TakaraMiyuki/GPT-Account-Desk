@@ -375,6 +375,38 @@ export function fingerprintFilterKey(fingerprint: FingerprintRecord | null | und
 export type SavedDetailedFilters = DetailedFilters & {plans: Plan[] | null; availabilities: Availability[] | null};
 
 export interface EditorOptions {presets:string[]; personalNumber?:string; previousNumber?:string|null; vaultGeneration:number}
+export interface EgressExit {
+  ip: string;
+  asn: string | null;
+  country: string | null;
+  timezone: string | null;
+  verifiedAt: number;
+  ok: boolean;
+  error: string | null;
+}
+
+export interface AccountEgress {
+  configured: boolean;
+  host: string | null;
+  label: string;
+  hasAuth: boolean;
+  exit?: EgressExit | null;
+}
+
+export interface AccountIdentity {
+  enabled: boolean;
+  installationTail: string | null;
+  updatedAt: number | null;
+}
+
+export interface IdentityAuditRow {
+  account: string;
+  present: boolean;
+  installationTail: string | null;
+  duplicateCount: number;
+  error: string | null;
+}
+
 export interface Unlocked {
   tagPresets?:string[];
   phase: 'unlocked';
@@ -384,8 +416,8 @@ export interface Unlocked {
   accountFilters: AccountFilters;
   team: TeamView;
   devices?:DeviceState|null;
-  accountEgress?: Record<string, {configured:boolean; host:string|null; label:string; hasAuth:boolean; exit?: {ip:string; asn:string|null; country:string|null; timezone:string|null; verifiedAt:number; ok:boolean; error:string|null} | null}>;
-  accountIdentity?: Record<string, {enabled:boolean; installationTail:string|null; updatedAt:number|null}>;
+  accountEgress?: Record<string, AccountEgress>;
+  accountIdentity?: Record<string, AccountIdentity>;
   proxyReport: {
     source: 'process' | 'user' | 'system' | 'off';
     process: string[]; user: string[] | null; system?: string[] | null; effective: string[] | null;

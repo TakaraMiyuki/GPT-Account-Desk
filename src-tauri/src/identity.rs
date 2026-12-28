@@ -48,6 +48,38 @@ pub(crate) fn write_installation_id(home: &Path, id: &str) -> Result<String, Str
     Ok(value)
 }
 
+/// Hold the exact pre-switch value until the corresponding auth/vault write
+/// succeeds. Never overwrite a change made by another process on rollback.
+pub(crate) struct InstallationChange {
+    before: Option<String>,
+    after: String,
+}
+
+impl InstallationChange {
+    pub(crate) fn apply(home: &Path, target: Option<&str>) -> Result<Option<Self>, String> {
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let before = read_installation_id(home)?;
+        if before.as_deref() == Some(target) {
+            return Ok(None);
+        }
+        let after = write_installation_id(home, target)?;
+        Ok(Some(Self { before, after }))
+    }
+
+    pub(crate) fn restore(self, home: &Path) -> Result<(), String> {
+        if read_installation_id(home)?.as_ref() != Some(&self.after) {
+            return Err("安装标识已被其他进程修改，请核对主窗口身份。".into());
+        }
+        match self.before {
+            Some(id) => write_installation_id(home, &id).map(|_| ()),
+            None => fs::remove_file(home.join(INSTALLATION_ID_FILENAME))
+                .map_err(|_| "无法恢复主窗口安装标识。".into()),
+        }
+    }
+}
+
 /// Create a fresh identifier only when the instance has none yet. Existing
 /// identifiers are preserved; rotation happens only through `reset_identity`.
 #[allow(dead_code)]
@@ -305,6 +337,23 @@ mod tests {
         fs::write(instance.join("window").join("Cookies"), b"cookie").unwrap();
         fs::write(instance.join("browser").join("Cookies"), b"cookie").unwrap();
         root
+    }
+
+    #[test]
+    fn rollback_preserves_missing_or_concurrently_changed_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let target = Uuid::new_v4().to_string();
+        let apply = || {
+            InstallationChange::apply(home.path(), Some(&target))
+                .unwrap()
+                .unwrap()
+        };
+        apply().restore(home.path()).unwrap();
+        assert!(read_installation_id(home.path()).unwrap().is_none());
+        let change = apply();
+        let newer = write_installation_id(home.path(), &Uuid::new_v4().to_string()).unwrap();
+        assert!(change.restore(home.path()).is_err());
+        assert_eq!(read_installation_id(home.path()).unwrap(), Some(newer));
     }
 
     #[test]
