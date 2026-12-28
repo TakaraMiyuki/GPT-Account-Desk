@@ -423,6 +423,17 @@ impl GraphMailbox {
         }
     }
 
+    // Login cannot rely on the inbox preview's loose subject/sender heuristic.
+    pub(crate) async fn login_code_since(
+        &mut self,
+        since: DateTime<Utc>,
+    ) -> Result<Option<Zeroizing<String>>, MailError> {
+        let messages = self.fetch_recent_parsed(8).await?;
+        Ok(messages
+            .into_iter()
+            .find_map(|message| login_code(message, since)))
+    }
+
     pub(crate) async fn latest_verification_code(
         &mut self,
         top: usize,
@@ -442,6 +453,25 @@ impl GraphMailbox {
         }
         Ok(None)
     }
+}
+
+fn login_code(message: ParsedMessage, since: DateTime<Utc>) -> Option<Zeroizing<String>> {
+    let received = message.received_utc?;
+    if received < since || received > Utc::now() {
+        return None;
+    }
+    let (_, domain) = message.view.sender.split_once('@')?;
+    let domain = domain.to_ascii_lowercase();
+    if !["openai.com", "chatgpt.com"].iter().any(|base| {
+        domain == *base
+            || domain
+                .strip_suffix(base)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }) {
+        return None;
+    }
+    let code = Zeroizing::new(message.view.verification_code?);
+    (code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())).then_some(code)
 }
 
 fn normalize_whitespace(value: &str) -> String {
@@ -713,6 +743,47 @@ mod tests {
         client.graph_base = format!("http://{addr}");
         client.token_url = format!("http://{addr}/token");
         client
+    }
+
+    #[tokio::test]
+    async fn login_uses_only_fresh_codes_from_the_expected_domain() {
+        let mut client = mock_mailbox(&[
+            TOKEN,
+            (PROFILE, 200, r#"{"mail":"user@hotmail.com"}"#),
+            (
+                INBOX,
+                200,
+                r#"{"value":[
+                {"from":{"emailAddress":{"address":"x@notopenai.com"}},
+                 "subject":"Your ChatGPT code is 999999","receivedDateTime":"2024-01-01T00:00:03Z"},
+                {"from":{"emailAddress":{"address":"x@openai.com.example.org"}},
+                 "subject":"Your ChatGPT code is 888888","receivedDateTime":"2024-01-01T00:00:02Z"},
+                {"from":{"emailAddress":{"address":"x@openai.com"}},
+                 "subject":"Your ChatGPT code is 777777","receivedDateTime":"2024-01-01T00:00:00Z"}
+            ]}"#,
+            ),
+            (
+                JUNK,
+                200,
+                r#"{"value":[
+                {"from":{"emailAddress":{"address":"noreply@tm.openai.com"}},
+                 "subject":"Your ChatGPT code is 012345","receivedDateTime":"2024-01-01T00:00:01Z"}
+            ]}"#,
+            ),
+            (
+                INBOX,
+                200,
+                r#"{"value":[
+                {"from":{"emailAddress":{"address":"x@openai.com"}},
+                 "subject":"Your ChatGPT code is 777777","receivedDateTime":"2024-01-01T00:00:00Z"}
+            ]}"#,
+            ),
+            (JUNK, 200, EMPTY),
+        ]);
+        let since = "2024-01-01T00:00:01Z".parse::<DateTime<Utc>>().unwrap();
+        let code = client.login_code_since(since).await.unwrap().unwrap();
+        assert_eq!(code.as_str(), "012345");
+        assert!(client.login_code_since(since).await.unwrap().is_none());
     }
 
     #[tokio::test]

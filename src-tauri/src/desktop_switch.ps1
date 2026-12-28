@@ -285,6 +285,14 @@ function Get-LoginAction {
     $candidates = @(Get-LoginViews)
     if ($candidates.Count -ne 1) { return }
     $view = $candidates[0]
+    if ($view.Path -cmatch '^/email-verification/?$' -or
+        ($view.Path -cmatch '^/(?:mfa-challenge|verify)/?$' -and
+        (Find-Control $view.Root '^(Check your (?:inbox|email)|查看你[的]?收件箱|查收邮件|检查你的电子邮件)[\s。.!]*$' @($textType, $heading)))) {
+        if ($target.email_otp -and $submitted.Contains('password') -and !$submitted.Contains('email-otp')) {
+            Get-EmailOtpAction $view
+        }
+        return
+    }
     foreach ($step in @('otp', 'password', 'email')) {
         if ($submitted.Contains($step)) { continue }
         if ($step -eq 'otp' -and !$submitted.Contains('password')) { continue }
@@ -485,6 +493,10 @@ $passwordContinueName = "$continueName|$passwordSignInName"
 
 try {
     $target = [Console]::ReadLine() | ConvertFrom-Json
+    if (!$target.operation -and $env:ACCOUNT_DESK_OTP) {
+        . ([scriptblock]::Create($env:ACCOUNT_DESK_OTP))
+        Remove-Item Env:ACCOUNT_DESK_OTP
+    }
     $desktop = $null
     if ($target.operation -or !$target.authorization_url) {
         $runtime = $env:ACCOUNT_DESK_RUNTIME
@@ -569,6 +581,9 @@ try {
                         $pause = 100
                         continue
                     }
+                    if ($action.Step -eq 'email-otp' -and ($action.Values | Where-Object { $_.Current.Value })) {
+                        Send-Step 'email-manual'; exit
+                    }
                     Send-Step $action.Step
                     $value = [Console]::ReadLine() | ConvertFrom-Json
                     if ($action.Step -eq 'password') {
@@ -580,26 +595,10 @@ try {
                         $pause = 100
                         continue
                     }
-                    $current = Wait-For 15 { Get-CurrentLoginAction $action }
-                    if (!$current) { Send-Step 'page'; exit }
-                    $documentKey = $current.View.Key
-                    if ($current.Values.Count -eq 6) {
-                        if ($value -notmatch '^\d{6}$') { Send-Step 'challenge'; exit }
-                        for ($index = 0; $index -lt 6; $index++) {
-                            $current = Get-CurrentLoginAction $action $documentKey
-                            if (!$current -or $current.Values.Count -ne 6) {
-                                Send-Step 'challenge'; exit
-                            }
-                            $current.Values[$index].SetValue([string]$value[$index])
-                        }
-                    } else {
-                        $current.Values[0].SetValue([string]$value)
-                    }
-                    $value = $null
-                    $next = Wait-For 8 { Get-LoginSubmission $action $documentKey }
-                    if ($next.Submit -and !(Invoke-Control $next.Submit)) { Send-Step 'challenge'; exit }
+                    try { $result = Submit-LoginCode $action $value } finally { $value = $null }
+                    if ($result -ne 'sent') { Send-Step $result; exit }
                     [void]$submitted.Add($action.Step)
-                    if (!$desktop -and !$target.prefer_team -and $action.Step -eq 'otp') { Send-Step 'await-callback'; exit }
+                    if (!$desktop -and !$target.prefer_team) { Send-Step 'await-callback'; exit }
                     $pause = 100
                 }
             } elseif ($lastStep -eq 'email' -and $submitted.Contains('email') -and

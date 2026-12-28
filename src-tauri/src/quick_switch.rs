@@ -939,9 +939,12 @@ impl<D: Desktop> Job<'_, D> {
                             .unwrap_or_else(|| browser::FIXED_OPEN_FAILED.into()));
                     }
                     if let Err(reason) = filled {
-                        use desktop_switch::{PASSWORD_FIELD, PASSWORD_NEXT, PASSWORD_SUBMIT};
+                        use desktop_switch::{
+                            EMAIL_CODE_MANUAL, PASSWORD_FIELD, PASSWORD_NEXT, PASSWORD_SUBMIT,
+                        };
                         self.step(match reason.as_str() {
-                            PASSWORD_FIELD | PASSWORD_SUBMIT | PASSWORD_NEXT => &reason,
+                            PASSWORD_FIELD | PASSWORD_SUBMIT | PASSWORD_NEXT
+                            | EMAIL_CODE_MANUAL => &reason,
                             _ if self.target.proxy.is_explicit() => {
                                 "请在已打开的固定出口浏览器窗口中手动完成授权"
                             }
