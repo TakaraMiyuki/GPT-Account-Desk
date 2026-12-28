@@ -636,7 +636,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     return {history,latest};
   },[device,team,space]);
   async function submit(){
-    if(stale||selectedConflicts.length)return;
+    if(stale)return;
     if(ready.length&&!await sync.run({op:'publish',versions:Object.fromEntries(ready.map(a=>[a.id,selection[a.id]]))}))return;
     const remaining={...selection};
     for(const a of ready)delete remaining[a.id];
@@ -737,8 +737,8 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
       </div>
       {pane==='accounts'&&total>0&&<><div className="wb-columns wb-head" aria-hidden="true"><span>账号 / 编号</span><span>首次带入</span><span>当前管理</span><span>最近动态</span></div>{visible(accounts).map(a=>row(a))}</>}
       {pane==='sync'&&<>
-        <div className="wb-publish"><span>{selected.length?<>已选 {selected.length} 个　可直接同步 {ready.length} 个 · 同名暂缓 {pending.length} 个{selectedConflicts.length?<> · <b>编号冲突 {selectedConflicts.length} 个</b></>:''}</>:<>勾选要同步的本地账号，同名账号仅在本机生成认领待办。编号冲突可现场修改。</>}</span>
-          <Button disabled={sync.busy||!selected.length||stale||selectedConflicts.length>0} onClick={()=>ask('publish')}>核对清单</Button></div>
+        <div className="wb-publish"><span>{selected.length?<>已选 {selected.length} 个　可直接同步 {ready.length} 个 · 同名暂缓 {pending.length} 个{selectedConflicts.length?<> · <b>编号冲突 {selectedConflicts.length} 个，将自动顺延</b></>:''}</>:<>勾选要同步的本地账号，同名账号仅在本机生成认领待办。与团队重复的本地编号会自动顺延到下一个可用编号。</>}</span>
+          <Button disabled={sync.busy||!selected.length||stale} onClick={()=>ask('publish')}>核对清单</Button></div>
         {stale&&<Button onClick={()=>select({})}>记录已变化，清空选择</Button>}
         {visible(accounts).map(a=>{
           const match=groups.get(keyOf(a));
@@ -751,13 +751,13 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
           const canQuick=!!(!space.end&&match&&match.rows.length===1&&a.editVersion&&(!candidate||candidate===a.id));
           return <div className="wb-item wb-select wb-sync-row" key={a.id}>
             <input className="wb-check" type="checkbox" aria-label={'选择同步 '+a.email+' '+a.number}
-              disabled={!!candidate||sync.busy||!a.editVersion||!!conflict} checked={!!selection[a.id]} onChange={e=>{
+              disabled={!!candidate||sync.busy||!a.editVersion} checked={!!selection[a.id]} onChange={e=>{
                 const next={...selection};if(e.target.checked)next[a.id]=a.editVersion!;else delete next[a.id];select(next);
               }}/>
             <span className="wb-copy"><b>{a.email}</b><small>个人编号 {a.number}</small></span>
             <div className="wb-sync-actions">
               {conflict?<>
-                <span className="wb-status attention">编号 {a.number} 已被团队 {conflict.email} 占用</span>
+                <span className="wb-status attention">编号 {a.number} 已被团队 {conflict.email} 占用，将自动顺延</span>
                 <input className="wb-number-input" aria-label={'新编号 '+a.email} value={draft}
                   onChange={e=>setNumberDrafts(prev=>({...prev,[a.id]:e.target.value}))}/>
                 <Button disabled={sync.busy||!draft.trim()||draft.trim()===a.number} onClick={()=>void saveLocalNumber(a)}>保存编号</Button>
@@ -784,10 +784,10 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     {confirm&&<Modal title={confirm==='publish'?'核对同步清单':confirm==='withdraw'?'从团队移除账号':target===IDLE_OWNER?'设为空闲归属':'移交管理'} close={()=>ask(undefined)} variant="wb-dialog"><div className="modal-body wb-form">
       {sync.error&&<div role="alert" className="device-alert">{sync.error}</div>}
       {confirm==='publish'?<>
-        {!!ready.length&&<><p>以下账号资料、密码和二次验证密钥将加密同步到团队设备。</p><div className="wb-review">{ready.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
+        {!!ready.length&&<><p>以下账号资料、密码和二次验证密钥将加密同步到团队设备。编号冲突的账号会自动使用下一个可用的 GPT 编号。</p><div className="wb-review">{ready.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
         {!!pending.length&&<><p>以下同名账号仅在本机生成待办，不生成新编号。{space.end?'另点「提交审批」后，管理设备才能看到申请。':'确认合并后才会同步。'}{space.retainManager?'确认合并时可保留原管理设备。':''}</p><div className="wb-review">{pending.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
         {stale&&<p role="alert">选择后账号已变化，请重新选择。</p>}
-        <Button kind="primary" disabled={sync.busy||stale||!selected.length||selectedConflicts.length>0} onClick={()=>void submit()}>{pending.length?ready.length?'同步并发起认领':'发起认领':'确认同步'}</Button>
+        <Button kind="primary" disabled={sync.busy||stale||!selected.length} onClick={()=>void submit()}>{pending.length?ready.length?'同步并发起认领':'发起认领':'确认同步'}</Button>
       </>:account&&<><p>{account.email}　{confirm==='withdraw'?'将从所有设备的团队库中移除该账号。同步后，各设备恢复原有的本地账号和编号。已保存的副本和登录不会被撤销。':target===IDLE_OWNER?'将取消当前管理设备，设为「空闲」归属，沿用原团队编号和资料。空闲账号由'+(space.deviceRolesV2?' K8 和 K7 ':'主设备')+'统一管理。':'将交由 '+name(target)+' 管理，沿用原团队编号和资料。'}</p>
         <Button kind="danger" disabled={sync.busy} onClick={async()=>{
           if(await sync.run(confirm==='withdraw'?{op:'withdraw',account:account.id}:{op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}})){setPane('accounts');select({});ask(undefined);}

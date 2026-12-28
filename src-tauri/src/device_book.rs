@@ -8,7 +8,7 @@ mod layout;
 pub(crate) mod monitor;
 use crate::account_activity::{combine, Event};
 use crate::{
-    model::{now, Account, AccountInfo, SubscriptionCheck, TeamArchive, TeamSubscription},
+    model::{now, Account, AccountInfo, Book, SubscriptionCheck, TeamArchive, TeamSubscription},
     quota::Quota,
     AppState, Vault, LOCKED,
 };
@@ -1576,6 +1576,24 @@ fn number(rows: &mut Rows, remote: &Rows) {
         }
     }
 }
+
+fn next_available_team_number(remote: &Rows, book: &Book) -> String {
+    let mut next = 1u64;
+    loop {
+        let candidate = format!("GPT-{next:03}");
+        if !remote
+            .values()
+            .any(|r| r.info.number.eq_ignore_ascii_case(&candidate))
+            && !book
+                .accounts
+                .iter()
+                .any(|row| row.info.number.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+        next += 1;
+    }
+}
 // Notes and tags are independent of the rest of a profile. Treat identity,
 // credentials and availability as a unit, including future profile fields.
 fn reconcile(base: &Portable, mine: &Portable, peer: &Portable) -> Option<Portable> {
@@ -3049,7 +3067,7 @@ async fn sync_inner(
             {
                 return Err("团队中已有同名账号，已暂缓同步。请刷新并发起认领。".into());
             }
-            if let Some(other) = remote.values().find(|r| {
+            if remote.values().any(|r| {
                 r.info
                     .number
                     .trim()
@@ -3060,10 +3078,10 @@ async fn sync_inner(
                         .trim()
                         .eq_ignore_ascii_case(a.info.email.trim())
             }) {
-                return Err(format!(
-                    "{} 的编号 {} 已被团队账号 {} 占用，请先修改编号再同步。",
-                    a.info.email, a.info.number, other.info.email
-                ));
+                let candidate = next_available_team_number(&remote, &v.book);
+                let row = crate::get_account_mut(&mut v.book.accounts, *id)?;
+                row.info.number = candidate;
+                row.info.updated_at = now();
             }
         }
         let candidate = if let Some(action) = resolve {
@@ -4540,6 +4558,21 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn local_number_collision_allocates_next_free_team_number() {
+        let mut book = Book::default();
+        let mut local = subscription_account();
+        local.info.number = "GPT-001".into();
+        let mut other = subscription_account();
+        other.info.number = "GPT-002".into();
+        book.accounts = vec![local, other];
+        let mut remote = Rows::new();
+        let mut team = Portable::local(&book.accounts[0], Uuid::new_v4(), None);
+        team.info.number = "GPT-001".into();
+        remote.insert(team.info.id, team);
+        assert_eq!(next_available_team_number(&remote, &book), "GPT-003");
+    }
 
     #[test]
     fn retry_reasons_exclude_permission_and_data_errors() {
