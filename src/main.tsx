@@ -1310,6 +1310,18 @@ function App() {
     });
   }
 
+  function changeMainIdentity(account: Account, enabled: boolean) {
+    const data = current;
+    if (!data) return;
+    void run('main-identity', () => invoke('set_main_identity', {
+      id: account.id, vaultGeneration: data.vaultGeneration, enabled,
+    }), () => {
+      setNotice({text: enabled
+        ? '主窗口新身份已启用：之后通过账号簿切换到这个账号时会使用新的安装标识。若该账号正在默认窗口运行，重启默认 Codex 后生效。'
+        : '主窗口新身份已关闭：切回该账号时会恢复原始默认安装标识。'});
+    }).finally(refreshSnapshot);
+  }
+
   const alert = notice && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}>
     {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>} <span>{notice.text}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
   </div>;
@@ -1710,6 +1722,8 @@ function App() {
       setEgress={url => saveAccountEgress(active, url)}
       testEgress={() => testAccountEgress(active)}
       auditIdentities={auditIdentities}
+      mainIdentity={current.accountIdentity?.[active.id] ?? null}
+      setMainIdentity={enabled => changeMainIdentity(active, enabled)}
       />}
     {showReminders && <Modal title="冻结到期提醒" close={()=>setShowReminders(false)} variant="freeze-dialog">
       <div className="modal-body">

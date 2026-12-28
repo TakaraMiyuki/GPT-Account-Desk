@@ -12,6 +12,18 @@ use uuid::Uuid;
 
 const INSTALLATION_ID_FILENAME: &str = "installation_id";
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct AccountIdentity {
+    pub enabled: bool,
+    pub installation_id: Option<String>,
+    pub updated_at: Option<u64>,
+}
+
+pub(crate) fn installation_tail(id: &str) -> String {
+    tail(id)
+}
+
 /// Read the installation identifier without creating or rotating it.
 pub(crate) fn read_installation_id(home: &Path) -> Result<Option<String>, String> {
     let text = match fs::read_to_string(home.join(INSTALLATION_ID_FILENAME)) {

@@ -273,6 +273,7 @@ impl AppState {
                     "tagPresets": vault.book.tag_presets,"settings": vault.book.settings, "accountFilters": vault.book.account_filters,
                     "proxyReport": vault.book.settings.codex_proxy.report(),
                     "accountEgress": vault.book.account_egress.iter().map(|(id, egress)| (id.to_string(), egress.summary())).collect::<serde_json::Map<String, Value>>(),
+                    "accountIdentity": vault.book.account_identity.iter().map(|(id, entry)| (id.to_string(), json!({"enabled": entry.enabled, "installationTail": entry.installation_id.as_deref().map(identity::installation_tail), "updatedAt": entry.updated_at}))).collect::<serde_json::Map<String, Value>>(),
                     "usageSources": usage_commands::selected_sources(&vault.book), "usageManaged": usage_commands::managed_sources(self, &vault.book.accounts), "deviceTrusted": self.device_token.is_file(), "manualOrder": vault.book.manual_order, "hasCustomOrder": vault.book.has_custom_order,
                     "team": self.team.view()
                 });
@@ -801,6 +802,62 @@ fn identity_audit(
     };
     let instances = state.path.with_file_name("desktop-local").join("instances");
     Ok(identity::audit(&ids, &instances))
+}
+
+#[tauri::command]
+fn set_main_identity(
+    state: State<AppState>,
+    id: Uuid,
+    vault_generation: u64,
+    enabled: bool,
+) -> Result<Value, String> {
+    let mut inner = state.guard()?;
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    get_account(&vault.book.accounts, id)?;
+    let mut book = vault.book.clone();
+    let home = codex::local_home().ok_or("找不到默认 Codex 目录。")?;
+    if book.default_installation_id.is_none() {
+        let baseline = identity::read_installation_id(&home)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        book.default_installation_id = Some(baseline);
+    }
+    let active_default = desktop_monitor::current_identity().and_then(|current| {
+        desktop_account(&book.accounts, &current)
+            .ok()
+            .flatten()
+            .map(|row| row.info.id)
+    });
+    let new_id = enabled.then(|| Uuid::new_v4().to_string());
+    if let Some(new_id) = &new_id {
+        if active_default == Some(id) {
+            identity::write_installation_id(&home, new_id)?;
+        }
+    } else if active_default == Some(id) {
+        if let Some(baseline) = &book.default_installation_id {
+            identity::write_installation_id(&home, baseline)?;
+        }
+    }
+    book.account_identity.insert(
+        id,
+        identity::AccountIdentity {
+            enabled,
+            installation_id: new_id,
+            updated_at: Some(model::now()),
+        },
+    );
+    let summary = json!({
+        "enabled": enabled,
+        "installationTail": book.account_identity.get(&id).and_then(|entry| entry.installation_id.as_deref()).map(identity::installation_tail),
+        "updatedAt": book.account_identity.get(&id).and_then(|entry| entry.updated_at),
+    });
+    vault.commit(&state.path, book)?;
+    vault.activity();
+    Ok(json!({"mainIdentity": summary}))
 }
 
 #[tauri::command]
@@ -1440,6 +1497,7 @@ fn main() {
             set_account_egress,
             verify_account_egress,
             identity_audit,
+            set_main_identity,
             save_account,
             account_activity::account_history,
             rebind::choose_rebind_file,

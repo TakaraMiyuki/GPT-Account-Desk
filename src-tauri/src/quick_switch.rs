@@ -245,6 +245,30 @@ pub(crate) async fn launch_isolated_desktop(
     runtime.call("launch", None, email, proxy).await
 }
 
+fn default_installation_for(book: &crate::model::Book, account: Uuid) -> Option<String> {
+    book.account_identity
+        .get(&account)
+        .filter(|entry| entry.enabled)
+        .and_then(|entry| entry.installation_id.clone())
+        .or_else(|| book.default_installation_id.clone())
+}
+
+/// Write the installation id this account should present in the default
+/// (main) Codex window. Enabled accounts use their own id; all others get the
+/// original default id back so identities never leak across a switch.
+pub(crate) fn apply_default_installation(state: &AppState, account: Uuid) -> Result<(), String> {
+    let mut inner = state.guard()?;
+    let vault = inner.vault()?;
+    if vault.book.account_identity.is_empty() && vault.book.default_installation_id.is_none() {
+        return Ok(());
+    }
+    let Some(target) = default_installation_for(&vault.book, account) else {
+        return Ok(());
+    };
+    let home = codex::local_home().ok_or("找不到默认 Codex 目录。")?;
+    crate::identity::write_installation_id(&home, &target).map(|_| ())
+}
+
 // A view only needs two flags per account. Skip probes for missing entries
 // in large books. Keep the direct checks on hits and on enumeration errors.
 // The index lives for one snapshot and is never used to authorize an action.
@@ -1339,6 +1363,10 @@ impl<D: Desktop> Job<'_, D> {
         let auth = runtime.auth();
         let before = optional_read(&auth)?;
         let previous = before.as_deref().map(|d| self.outgoing(d)).transpose()?;
+        let previous_id = match &previous {
+            Some(SwitchSource::Known(source)) => Some(source.id),
+            _ => None,
+        };
         // Switching may write the outgoing account's cache as well.
         let _outgoing = match previous {
             Some(SwitchSource::Known(source)) if source.id != self.req.id => Some(
@@ -1356,6 +1384,7 @@ impl<D: Desktop> Job<'_, D> {
                 Ok(id) => {
                     self.pin_verified(&id)?;
                     self.commit(&id)?;
+                    apply_default_installation(self.state, self.req.id)?;
                     self.launch(&runtime, &id).await?;
                     return Ok("目标账号已在默认桌面登录，已核对工作区。".into());
                 }
@@ -1390,6 +1419,7 @@ impl<D: Desktop> Job<'_, D> {
         }
         // Cancellation is accepted up to the first window mutation.
         self.commit(&id)?;
+        apply_default_installation(self.state, self.req.id)?;
         if let Some(pid) = pid {
             self.step("正在正常退出旧窗口");
             let status = self
@@ -1450,6 +1480,9 @@ impl<D: Desktop> Job<'_, D> {
                 .filter(|_| pid.is_some() && optional_read(&auth).ok().as_ref() == Some(&before))
             {
                 let old = identify(data)?;
+                if let Some(old_id) = previous_id {
+                    let _ = apply_default_installation(self.state, old_id);
+                }
                 let _ = self
                     .window
                     .window(
@@ -1480,6 +1513,9 @@ impl<D: Desktop> Job<'_, D> {
                     let prior = identify(old)?;
                     persist_if_unchanged(&auth, Some(&raw), old)?;
                     *phase = SwitchPhase::Restored;
+                    if let Some(old_id) = previous_id {
+                        let _ = apply_default_installation(self.state, old_id);
+                    }
                     let _ = self
                         .window
                         .window(

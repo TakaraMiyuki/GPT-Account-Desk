@@ -385,6 +385,7 @@ export interface Unlocked {
   team: TeamView;
   devices?:DeviceState|null;
   accountEgress?: Record<string, {configured:boolean; host:string|null; label:string; hasAuth:boolean; exit?: {ip:string; asn:string|null; country:string|null; timezone:string|null; verifiedAt:number; ok:boolean; error:string|null} | null}>;
+  accountIdentity?: Record<string, {enabled:boolean; installationTail:string|null; updatedAt:number|null}>;
   proxyReport: {
     source: 'process' | 'user' | 'system' | 'off';
     process: string[]; user: string[] | null; system?: string[] | null; effective: string[] | null;

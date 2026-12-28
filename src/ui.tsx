@@ -547,14 +547,15 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
   return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
 }
 
-export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint, resetIdentity, egress, setEgress, testEgress, auditIdentities}:
+export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint, resetIdentity, egress, setEgress, testEgress, auditIdentities, mainIdentity, setMainIdentity}:
   {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt' | 'teamArchived'> | null; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     archive: (publish?:boolean) => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; busy: string; refreshing: boolean; quotaNow: number;
     fingerprintJob: FingerprintJob | null; fingerprintError: string;
     startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void; resetIdentity: () => void;
     egress: {configured:boolean; host:string|null; label:string; hasAuth:boolean; exit?: {ip:string; asn:string|null; country:string|null; timezone:string|null; verifiedAt:number; ok:boolean; error:string|null} | null} | null;
-    setEgress: (url: string) => void; testEgress: () => void; auditIdentities: () => void;}) {
+    setEgress: (url: string) => void; testEgress: () => void; auditIdentities: () => void;
+    mainIdentity: {enabled:boolean; installationTail:string|null; updatedAt:number|null} | null; setMainIdentity: (enabled: boolean) => void;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
@@ -702,6 +703,18 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           <Button disabled={busyAny} onClick={auditIdentities}>{busy === 'identity-audit' ? '审计中…' : '审计安装标识'}</Button>
         </div>
         <p className="connection-note">代理地址可含账号密码，只保存在本机加密库中，不随团队同步，也不会写入日志。保存后额度与订阅检查立即使用该出口，Codex 下次启动时生效。</p>
+        <div className="identity-status">
+          <p className="connection-note"><strong>身份状态</strong></p>
+          <p className="connection-note">{egress?.configured ? `✓ 固定出口已配置${egress.exit ? (egress.exit.ok ? '，实测通过' : '，最近实测失败') : '，尚未实测'}` : '— 固定出口未配置，走全局代理'}</p>
+          <p className="connection-note">{account.instanceReady ? '✓ 独立实例已建立，可在独立实例上使用“新设备身份”' : '— 独立实例未建立（在“管理本机授权”里授权并打开独立实例）'}</p>
+          <p className="connection-note">{mainIdentity?.enabled ? `✓ 主窗口新身份已启用（…${mainIdentity.installationTail ?? '??????'}）` : '— 主窗口新身份未启用'}</p>
+          <div className="connection-actions">
+            <label><input type="checkbox" checked={!!mainIdentity?.enabled} disabled={busyAny} onChange={event => setMainIdentity(event.target.checked)}/> 主窗口启用新身份</label>
+          </div>
+          <p className="connection-note">启用后，通过账号簿切换到这个账号进入默认窗口前，默认 Codex 会使用该账号专属的新安装标识；切到未启用的账号会恢复原始默认标识。若该账号此刻正在默认窗口运行，下次启动默认 Codex 后生效。</p>
+          <p className="connection-note">✗ 仍未改变：系统/硬件指纹、时区、locale、浏览器字体与 GPU</p>
+          <p className="connection-note">✗ 仍未改变：账号、订阅、额度；IP 只随你配置的代理出口变化</p>
+        </div>
         <div className="connection-actions">
           <Button disabled={busyAny || !savedDesktop} onClick={resetIdentity}><RefreshCw size={15}/> 新设备身份</Button>
         </div>
