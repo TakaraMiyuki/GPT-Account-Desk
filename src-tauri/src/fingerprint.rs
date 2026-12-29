@@ -601,17 +601,17 @@ pub async fn run_fingerprint_test(
         )?;
         (row.info.email.clone(), proxy, vault.probe_version(row)?)
     };
-    if !proxy.is_explicit() {
-        return Err(
-            "请先在该账号的“设备身份”中保存固定出口，再运行模型指纹测试；当前会走共享出口。".into(),
-        );
-    }
     let cancelled = async {
         let _ = cancel.wait_for(|value| *value).await;
     };
     tokio::pin!(cancelled);
     let auth = || crate::quick_switch::fingerprint_auth(&state, id, generation, &version);
     let raw = auth()?;
+    if !proxy.is_explicit() {
+        return Err(
+            "请先在该账号的“设备身份”中保存固定出口，再运行模型指纹测试；当前会走共享出口。".into(),
+        );
+    }
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let _slot = tokio::select! {
         biased;
