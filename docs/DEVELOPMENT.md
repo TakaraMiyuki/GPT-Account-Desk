@@ -186,7 +186,7 @@ node tools/observation-test.mjs
 
 设置 `$env:QA_LEGACY_CONFLICT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，验证旧版同步冲突副本能关联到同邮箱的已归档团队记录，且查看提示不会改变账号 ID 或团队成员关系。测试接着只删除模拟的个人副本，重启模拟客户端并再次同步，核对原个人编号可复用、团队账号及团队归档状态未变。最后由管理端恢复并同步，核对另一端已清空归档时间和原因。运行完毕后清除该变量。`node tools/observation-test.mjs` 还会验证同邮箱匹配不唯一、没有标签、待核对邮箱或暂停同步时不作推断。
 
-双端回归默认两台设备都用候选构建。设置 `$env:ACCOUNT_DESK_SMOKE_PEER` 为另一份可执行文件的绝对路径，可让设备 B 使用旧构建，仍使用 `.qa` 下的模拟账号、登录和 WebView 数据。分别设置 `QA_DELTA_ONLY=1`、`QA_CONFLICT_ONLY=1` 运行 `node tools/team-pair-smoke.mjs`，检查增量上传、响应丢失和冲突保留。测试后清除场景变量和 `ACCOUNT_DESK_SMOKE_PEER`。同一候选构建可另设 `QA_STABILITY_ONLY=1` 检查连续编辑、离线重启和恢复同步。
+双端专项回归（QA_*_ONLY）默认两台设备都用候选构建。设置 `$env:ACCOUNT_DESK_SMOKE_PEER` 为另一份可执行文件的绝对路径，可让设备 B 使用旧构建，仍使用 `.qa` 下的模拟账号、登录和 WebView 数据。分别设置 `QA_DELTA_ONLY=1`、`QA_CONFLICT_ONLY=1` 运行 `node tools/team-pair-smoke.mjs`，检查增量上传、响应丢失和冲突保留。测试后清除场景变量和 `ACCOUNT_DESK_SMOKE_PEER`。同一候选构建可另设 `QA_STABILITY_ONLY=1` 检查连续编辑、离线重启和恢复同步。
 
 设置 `$env:QA_LEAVE_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，将两个账号移交给第二台模拟设备，让它退出团队。第一台设备连续同步两次，核对两个账号均为空闲、首次来源不变、每个账号只新增一条退组记录，并在账号历史中检查归属变化。运行其他场景前清除该变量。
 
@@ -202,12 +202,14 @@ node tools/observation-test.mjs
 
 配对只接收团队记录。A 同步两个账号，B 发起同名认领、取消、重新发起并重启后，核对 A 没有申请记录且仍可管理账号。K7 直接确认合并，K6 提交审批并获批后确认合并，K2 只能使用已分发的账号。设置环境变量 `QA_DISTRIBUTION_ONLY=1` 可单独验证三台设备的分发、收回、冻结及升降级。该场景在隔离目录模拟默认登录，检查部分收回后的切出提示、工作区变更拦截和旧换号请求拒绝。Rust 用例 `k2_withdrawn_desktop_can_only_switch_out_without_caching` 使用模拟窗口验证授权替换、失败恢复和缓存隔离。设置环境变量 `QA_LEGACY_CLAIMS=1` 可模拟没有直接合并能力的协议 2 响应。回归还核对退出和停止同步后两端原始 ID、不同个人编号、备注、凭据是否恢复。运行 `node tools/device-workbench-test.mjs` 检查四种角色和旧库合并交互。手动验收请从「账号枢纽 → 同步本地账号」开始。
 
-在仓库根目录运行。服务端是 `server/` 下独立构建的 Rust 工作区。测试自动在 `.qa/pair-*` 分配本地数据库、临时设备、模拟账号库和独立端口。两个桌面实例通过本地服务验证同一人多设备配对、K8 相互调整权限、K7 跨设备改号、K6 名下账号管理、唯一编号、认领审批、额度隔离、合同到期、主动断连、主设备移除和重新配对，并检查个人账号 ID 与编号恢复，不会实际切换 Codex。先运行 `Build` 以确保桌面程序对应当前源码。非默认构建目录可用 `ACCOUNT_DESK_SMOKE_SERVER` 和 `ACCOUNT_DESK_SMOKE_CLIENT` 指定两个可执行文件。
+在仓库根目录运行。服务端是 `server/` 下独立构建的 Rust 工作区。测试自动在 `.qa/pair-*` 分配本地数据库、临时设备、模拟账号库和独立端口。两个桌面实例通过本地服务验证同一人多设备配对、K8 相互调整权限、K7 跨设备改号、K6 名下账号管理、唯一编号、认领审批、额度隔离、合同到期、主动断连、主设备移除和重新配对，并检查个人账号 ID 与编号恢复，不会实际切换 Codex。先运行 `Build -SkipDeploy` 以确保桌面程序对应当前源码。非默认构建目录可用 `ACCOUNT_DESK_SMOKE_SERVER` 和 `ACCOUNT_DESK_SMOKE_CLIENT` 指定两个可执行文件。
+
+完整回归会用 Cargo 生成同一源码的 Rust 测试程序，限于 `.qa/pair-*` 中的模拟库。该程序只模拟桌面额度的上游响应，经过 `monitor_desktop` 核对身份、保存读数，再由团队同步传递登录标记和额度。命令行改号仍调用候选版。用专项回归验证候选程序或混合版本，完整回归不要指定旧版设备 B。
 
 ```powershell
 . ./tools/rust-env.ps1
 cargo build --manifest-path server/Cargo.toml --locked
-./tools/dev.ps1 -Task Build
+./tools/dev.ps1 -Task Build -SkipDeploy
 node ./tools/team-pair-smoke.mjs
 ```
 

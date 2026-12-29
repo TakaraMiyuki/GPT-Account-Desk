@@ -15,6 +15,35 @@ const server = resolve(process.env.ACCOUNT_DESK_SMOKE_SERVER ?? 'server/target/d
 const desktop = resolve(process.env.ACCOUNT_DESK_SMOKE_CLIENT ?? 'src-tauri/target/release/account-desk.exe');
 const dir = resolve('.qa', 'pair-' + randomUUID());
 await mkdir(dir, {recursive:true});
+// Only the full run needs a synthetic desktop usage response. Never write
+// a simulated session for a release binary or a user-specified older peer.
+const focused = Object.entries(process.env).some(([key,value]) =>
+  /^QA_(LEAVE|PUBLISH|DUPLICATES|ISSUES|LEGACY_CONFLICT|CONFLICT|DELTA|STABILITY|DISTRIBUTION|MONITOR|ANNOUNCEMENT)_ONLY$/.test(key) && value==='1');
+let fixtureDesktop;
+if (!focused) {
+  assert(!process.env.ACCOUNT_DESK_SMOKE_PEER, 'Use a focused scenario for mixed-version peers');
+  const output=execFileSync('cargo',['test','--manifest-path','src-tauri/Cargo.toml','--release',
+    '--features','tauri/custom-protocol','--locked','--no-run','--message-format=json-render-diagnostics'],
+    {encoding:'utf8',windowsHide:true,maxBuffer:16*1024*1024});
+  const binary=output.trim().split(/\r?\n/).map(line=>JSON.parse(line))
+    .find(item=>item.profile?.test && item.target.name==='account-desk' && item.executable)?.executable;
+  assert(binary,'Rust desktop test executable missing');
+  fixtureDesktop=join(dir,'pair-desktop.exe');
+  await copyFile(binary,fixtureDesktop);
+  await copyFile(join(desktop,'..','WebView2Loader.dll'),join(dir,'WebView2Loader.dll'));
+}
+async function verifyDesktop(page,name,account) {
+  assert(fixtureDesktop);
+  const jwt=claims=>'fixture.'+Buffer.from(JSON.stringify(claims)).toString('base64url')+'.mock';
+  await writeFile(join(dir,name,'default-codex','auth.json'),JSON.stringify({tokens:{
+    account_id:'pair-atlas',id_token:jwt({email:'atlas@example.com'}),
+    access_token:jwt({'https://api.openai.com/auth':{chatgpt_user_id:'user_fixture_0',chatgpt_account_id:'pair-atlas'}})
+  }}));
+  const verified=await invoke(page,'monitor_desktop',{automatic:false,expectedAccount:account});
+  assert.equal(verified?.verifiedAccount,account,verified?.quotaError);
+  // Verification commits locally. The team's next sync publishes the sample.
+  await command(page,'sync');
+}
 const config = join(dir,'local.toml');
 const children = [], browsers = [];
 const setup=randomBytes(32).toString('hex');
@@ -183,7 +212,10 @@ async function start(name,resume=false) {
   }
   // Allow a released or earlier build as the second peer, always on synthetic data.
   const client=name==='B'&&process.env.ACCOUNT_DESK_SMOKE_PEER?resolve(process.env.ACCOUNT_DESK_SMOKE_PEER):desktop;
-  launch(client,['--data-dir',data],env);
+  if (fixtureDesktop) {
+    launch(fixtureDesktop,['--ignored','--exact','pair_fixture_desktop','--nocapture'],
+      {...env,ACCOUNT_DESK_PAIR_FIXTURE:'1'});
+  } else launch(client,['--data-dir',data],env);
   await until(async()=> {
     const response=await fetch(endpoint+'/json/list').catch(()=>null);
     return response?.ok && (await response.json()).some(tab=>tab.url.includes('tauri.localhost'));
@@ -1035,13 +1067,7 @@ exercise: try{
   assert.equal(thawed.availability,'available');
   assert(!thawed.freezeUntil);
   console.log('PASS: account freeze reminder syncs and clears only after manual release');
-  const localFile=join(dir,'A','default-codex','login.json');
-  const desktopFixture=JSON.parse(await readFile(localFile,'utf8'));
-  desktopFixture.limits.planType='team';
-  await writeFile(localFile,JSON.stringify(desktopFixture));
-  const verified=await invoke(a,'local_codex_identity',{force:true});
-  assert.equal(verified?.verifiedAccount,imported.id);
-  assert(verified.teamChecked);
+  await verifyDesktop(a,'A',imported.id);
   await command(b,'sync');
   const activePeer=(await snap(b)).devices.devices.find(d=>d.id===av.devices.device);
   assert.equal(activePeer.login?.account,imported.id,'verified login is separately reported');
@@ -1071,8 +1097,8 @@ exercise: try{
   }
   await click(b,'卡片视图');
   await b.setViewportSize({width:1320,height:900});
-  await writeFile(localFile,'null');
-  assert.equal(await invoke(a,'local_codex_identity',{force:true}),null);
+  await writeFile(join(dir,'A','default-codex','auth.json'),'null');
+  assert.equal(await invoke(a,'monitor_desktop',{automatic:false}),null);
   await command(a,'sync');
   await pull(b);
   assert(!(await snap(b)).devices.devices.find(d=>d.id===av.devices.device).login);
@@ -1080,7 +1106,6 @@ exercise: try{
   await activeRow.waitFor();
   assert.equal(await activeRow.locator('.login-chip').count(),0);
   assert((await snap(b)).accounts.find(r=>r.id===imported.id).deviceReading);
-  await writeFile(localFile,JSON.stringify(desktopFixture));
   console.log('PASS: verified device login after number, sign-out clears it without removing quota');
   await click(b,'同步本地账号');
   await b.locator('.wb-lead').filter({hasText:'同步本地账号'}).waitFor();
@@ -1148,6 +1173,8 @@ exercise: try{
   assert.equal(teamRow.claim.history.at(-1).actor,av.devices.device);
   assert(!teamRow.claim.history.some(e=>e.kind==='transfer'));
   await editor.locator('.team-controls input:enabled').waitFor();
+  assert.equal(await editor.getByLabel('团队编号').inputValue(),'GPT-913');
+  assert.equal(await editor.getByText('撤销修改',{exact:true}).count(),0);
   await a.screenshot({path:join(dir,'team-editor.png')});
   await field.fill('GPT-915');
   await click(editor,'保存账号');
@@ -1233,10 +1260,10 @@ exercise: try{
   await command(a,'sync');
   const receiving=await snap(a);
   const rebound=receiving.accounts.find(r=>r.id===personal.id);
-  // The source still has a CLI binding, so the team's new email stays pending there.
+  // The source still has a historical link, so the new email stays pending there.
   assert.equal(rebound.pendingEmail,k6Email);
   assert.equal(rebound.email,personal.email);
-  await assert.rejects(()=>command(a,'acceptEmail',{account:personal.id,email:k6Email,edit:rebound.editVersion,version:receiving.devices.version}),/独立 CLI/);
+  await assert.rejects(()=>command(a,'acceptEmail',{account:personal.id,email:k6Email,edit:rebound.editVersion,version:receiving.devices.version}),/清理旧邮箱的历史关联/);
   await command(b,'withdraw',{account:personal.id});
   await pull(b);
   console.log('PASS: K6 manages its own number, email, transfer and withdrawal, loses rights after transfer');
@@ -1312,6 +1339,8 @@ exercise: try{
     await click(editor,'确认移交');
     await until(async()=> (await snap(a)).devices.accounts[first].manager===manager,'transfer through account editor');
     await editor.locator('.team-controls input:enabled').waitFor();
+    assert.equal(await editor.getByLabel('管理设备').inputValue(),manager);
+    assert.equal(await editor.getByText('撤销修改',{exact:true}).count(),0);
     await pull(b);
     assert.equal((await snap(b)).devices.accounts[mine].manager,manager);
   }
@@ -1346,9 +1375,7 @@ exercise: try{
   await pull(a);
   assert.equal((await snap(a)).devices.primary,true);
   console.log('PASS: K8 peer demotion and restoration reach the other client');
-  await writeFile(join(dir,'B','default-codex','login.json'),JSON.stringify(desktopFixture));
-  const beforeRebind=await invoke(b,'local_codex_identity',{force:true});
-  assert.equal(beforeRebind?.verifiedAccount,imported.id,beforeRebind?.quotaError);
+  await verifyDesktop(b,'B',imported.id);
   await b.locator('.local-login-status').click();
   await nav(b,'账号枢纽');
   const ownRow=b.locator('tr[data-row="'+imported.id+'"]');
@@ -1406,6 +1433,9 @@ exercise: try{
   const marked=await snap(a);
   await invoke(a,'set_account_archived',{id:targetRow.id,team:true,editVersion:marked.accounts.find(row=>row.id===targetRow.id).editVersion,archived:true,reason:'模拟归档原因',vaultGeneration:marked.vaultGeneration});
   await command(a,'sync');
+  // The team archive has its own revision, before the CLI renumber transaction.
+  const archivedVersion=(await snap(a)).devices.version;
+  assert.equal(archivedVersion,marked.devices.version+1,'archive sync commits one revision');
   await invoke(a,'trust_device',{trusted:true});
   const aData=join(dir,'A');
   const runCli=apply=>promisify(execFile)(desktop,['--renumber-team','--data-dir',aData,...(apply?['--apply']:[])],{
@@ -1415,6 +1445,7 @@ exercise: try{
   await stop(aProcess);
   const encryptedBefore=await readFile(join(aData,'accounts.vault'));
   const preview=await runCli(false);
+  assert(preview.stdout.includes('团队同步版本 '+archivedVersion+' ·'));
   assert.match(preview.stdout,/GPT-909 → GPT-\d+/);
   assert.deepEqual(await readFile(join(aData,'accounts.vault')),encryptedBefore);
   const applied=await runCli(true);
@@ -1426,8 +1457,8 @@ exercise: try{
   const numbers=compactedRows.map(row=>row.number).sort((a,b)=>a.localeCompare(b,'zh-CN',{numeric:true}));
   assert.deepEqual(numbers,compactedRows.map((_,index)=>'GPT-'+String(index+1).padStart(3,'0')));
   assert(afterCompact.accounts.find(row=>row.id===targetRow.id).archivedAt);
-  assert.equal(afterCompact.devices.version,marked.devices.version+1);
-  console.log('PASS: CLI preview is read-only and one team revision commits consecutive numbers while preserving local archive state');
+  assert.equal(afterCompact.devices.version,archivedVersion+1);
+  console.log('PASS: archive sync and CLI renumber each commit one revision, preview is read-only and team archive is preserved');
 }finally{
   fixture.close();
   for (const browser of browsers)await browser.close();

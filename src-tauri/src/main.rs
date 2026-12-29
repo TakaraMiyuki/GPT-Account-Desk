@@ -1452,6 +1452,14 @@ fn copy_codex_login_url(app: AppHandle, attempt: Uuid) -> Result<(), String> {
 }
 
 fn prepare_desktop(app: &tauri::App) -> Result<bool, String> {
+    #[cfg(test)]
+    let mut args = [
+        std::ffi::OsString::from("qa"),
+        "--data-dir".into(),
+        pair_fixture_directory().into_os_string(),
+    ]
+    .into_iter();
+    #[cfg(not(test))]
     let mut args = std::env::args_os();
     let directory = match args.nth(1) {
         Some(flag) if flag == "--data-dir" => args
@@ -1484,11 +1492,46 @@ fn prepare_desktop(app: &tauri::App) -> Result<bool, String> {
     Err("账号库仍在使用中。请从系统托盘打开账号簿，或等上一个进程退出后重试。".into())
 }
 
+#[cfg(test)]
+fn pair_fixture_directory() -> PathBuf {
+    let home = codex::local_home().expect("isolated CODEX_HOME");
+    let data = home.parent().unwrap().canonicalize().unwrap();
+    let pair = data.parent().unwrap();
+    let qa = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../.qa")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(pair.parent(), Some(qa.as_path()));
+    assert!(pair
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("pair-"));
+    assert_eq!(home.canonicalize().unwrap(), data.join("default-codex"));
+    assert!(data.join("accounts.vault").is_file());
+    data
+}
+
+#[test]
+#[ignore = "launched by tools/team-pair-smoke.mjs with isolated vaults"]
+fn pair_fixture_desktop() {
+    assert_eq!(
+        std::env::var("ACCOUNT_DESK_PAIR_FIXTURE").as_deref(),
+        Ok("1")
+    );
+    pair_fixture_directory();
+    main();
+}
+
 fn main() {
     if let Some(code) = cli::run() {
         std::process::exit(code);
     }
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(all(test, windows))]
+    let builder = builder.any_thread();
+    let app = builder
         .manage(updater::Updater::default())
         .manage(rebind::PageJob::default())
         .plugin(tauri_plugin_dialog::init())

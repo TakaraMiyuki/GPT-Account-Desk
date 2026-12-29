@@ -412,6 +412,21 @@ async fn read_account(
     route: &str,
     params: &[(&str, &str)],
 ) -> Result<Value, String> {
+    // Only the Rust test binary ever sees this fixture. Keep the real session,
+    // ownership, quota parsing, device report and team sync paths under test.
+    #[cfg(test)]
+    if std::env::var_os("ACCOUNT_DESK_PAIR_FIXTURE").is_some() {
+        if auth.account_id != "pair-atlas" || route != "wham/usage" || !params.is_empty() {
+            return Err(FAILED.into());
+        }
+        return Ok(json!({
+            "account_id":"pair-atlas","user_id":"user_fixture_0",
+            "email":"atlas@example.com","plan_type":"team",
+            "rate_limit":{"allowed":true,
+                "primary_window":{"used_percent":32,"limit_window_seconds":18000,"reset_after_seconds":8100},
+                "secondary_window":{"used_percent":53,"limit_window_seconds":604800,"reset_after_seconds":259200}}
+        }));
+    }
     let client = net
         .proxy
         .client(reqwest::Client::builder())?
