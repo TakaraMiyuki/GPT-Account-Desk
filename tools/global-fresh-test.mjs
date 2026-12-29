@@ -41,7 +41,7 @@ try {
     await page.addStyleTag({path:'src/'+file+'.css'});
   }
   await page.addScriptTag({content:js.outputFiles[0].text});
-  const modal = page.getByRole('dialog',{name:'新设备'});
+  const modal = page.getByRole('dialog',{name:'盯冻按钮'});
   const button = name=>modal.getByRole('button',{name,exact:true});
   const unlock = async name=>{
     await button('打开保护罩').click();
@@ -77,15 +77,17 @@ try {
       const scale=g.transform.baseVal.getItem(1).matrix.a;
       const pitch=g.firstElementChild.points[0];
       const lid=svg.querySelector('.launcher-lid').transform.baseVal.getItem(0).matrix;
-      samples.push([a,e,f,scale,pitch.x,lid.d]);
+      const cue=svg.nextElementSibling;
+      samples.push([a,e,f,scale,pitch.x,lid.d,Number(cue.style.opacity)]);
       await new Promise(requestAnimationFrame);
     }
     return samples;
   });
   assert(frames.length>3);
+  assert(frames.some(frame=>frame[6]<.1));
   frames.forEach(([a,e,f,scale,x,d],i)=>{
     // Derive travel from the zoom and compare the actual projected lid edge.
-    const travel=(scale-1.01)/.18;
+    const travel=(scale-.92)/.27;
     const angle=travel*Math.PI*.59;
     const expected=.6*Math.cos((1-travel)*Math.PI/4)*Math.cos(angle)-.8*Math.sin(angle);
     assert(Math.abs(d-expected)<.00001);
@@ -126,12 +128,40 @@ try {
   await unlock('下次换号时换新');
   await button('合上保护罩').click();
   await closed();
+  const rail=await modal.locator('.fresh-rail').boundingBox();
+  async function checkFill(from,to,click) {
+    const track=modal.locator('.fresh-rail');
+    // Sample both real transitions on their own timeline. A busy WebView
+    // can present the next frame after a wall-clock timeout has elapsed.
+    await track.evaluate(el=>{
+      el.addEventListener('transitionrun',function sample(event) {
+        if (event.propertyName!=='left') return;
+        el.removeEventListener('transitionrun',sample);
+        const motion=el.getAnimations({subtree:true}).filter(a=>['left','clip-path'].includes(a.transitionProperty));
+        const thumb=el.querySelector('.fresh-thumb');
+        const position=()=>parseFloat(getComputedStyle(thumb).left)/el.clientWidth;
+        for (const a of motion) {a.pause();a.currentTime=210;}
+        el.sample={mid:position(),durations:motion.map(a=>a.effect.getTiming().duration)};
+        for (const a of motion) a.finish();
+        el.sample.end=position();
+      });
+      el.sample=null;
+    });
+    await click();
+    await page.waitForFunction(()=>document.querySelector('.fresh-rail').sample);
+    const {mid,end,durations}=await track.evaluate(el=>el.sample);
+    assert.deepEqual(durations,[520,520]);
+    const progress=(mid-from)/(to-from);
+    assert(progress>.08 && progress<.98,'the thumb should still be travelling');
+    assert(Math.abs(end-to)<.005);
+  }
+  await checkFill(0,.6,()=>button('网站存储').click());
+  await checkFill(.6,.2,()=>page.mouse.click(rail.x+rail.width*.2,rail.y+3));
   await range.press('End');
   assert.equal(await range.inputValue(),'5');
   assert(await scope('立即换新').isChecked());
   assert(await scope('每次换号').isDisabled());
   assert.match(await modal.locator('.fresh-help').innerText(),/锁定/);
-  const rail=await modal.locator('.fresh-rail').boundingBox();
   const dragTo=v=>page.mouse.move(rail.x+rail.width*v/5,rail.y+3,{steps:6});
   await dragTo(5);
   await page.mouse.down();

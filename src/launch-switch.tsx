@@ -98,7 +98,7 @@ function Guard({progress,back,view}: {progress:number;back:boolean;view:Camera})
   function pane(origin:number[],right:number[],down:number[],lid=false,front=false) {
     const [x,y] = project(origin), [u,v] = project(right), [s,t] = project(down);
     const transform = `matrix(${(u-x)/208} ${(v-y)/208} ${(s-x)/208} ${(t-y)/208} ${x} ${y})`;
-    return <g transform={transform} className={lid ? 'launcher-lid' : undefined}>
+    return <g transform={transform} opacity={1-.4*progress} className={lid ? 'launcher-lid' : undefined}>
       <rect width="208" height="208" rx="3" fill="var(--glass)" fillOpacity={lid ? .12 : back ? .18 : .24}
         stroke="var(--glass-edge)" strokeWidth="2" vectorEffect="non-scaling-stroke"/>
       <rect x="2" y="2" width="204" height="204" rx="2" fill="none" stroke="#fff" strokeOpacity=".86"
@@ -173,7 +173,7 @@ export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:P
     const from=position.current, target=Number(armed);
     if (from===target) return;
     const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const duration=(armed ? 1020 : 740)*Math.abs(target-from);
+    const duration=(armed ? 720 : 540)*Math.abs(target-from);
     const start=performance.now();
     let frame:number;
     function animate(now:number) {
@@ -189,8 +189,11 @@ export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:P
   },[armed]);
 
   const view=camera(progress);
+  // Fade the cue through the midpoint, even when the lid reverses mid-flight.
+  const showKey=progress>=.5;
+  const cueOpacity=Math.abs(1-2*progress)**2;
   const guard=(back:boolean)=><Guard progress={progress} back={back} view={view}/>;
-  return <div className="launcher" style={{'--hold-time':holdMs+'ms'} as CSSProperties}
+  return <div className="launcher" style={{'--hold-time':holdMs+'ms','--view':progress} as CSSProperties}
     data-armed={armed} data-held={pressed} data-running={running || disabled}>
     <button type="button" className="launcher-control" disabled={disabled}
       aria-label={open ? label : '打开保护罩'} aria-describedby="fresh-timing fresh-readout"
@@ -227,7 +230,7 @@ export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:P
         else if (running) launch();
       }}>
       <svg viewBox="0 0 384 310" aria-hidden="true">
-        <g transform={`translate(192 166) scale(${1.01+.18*progress})`}>
+        <g transform={`translate(192 166) scale(${.92+.27*progress})`}>
           <Mount view={view}/>
           {guard(true)}
           {progress>.45 && guard(false)}
@@ -239,9 +242,9 @@ export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:P
           </>}
         </g>
       </svg>
-      <span className="launcher-prompt">
-        {!open && <LockKeyhole size={15}/>}
-        {moving ? (armed?'正在开罩…':'正在合罩…') : !open ? '打开保护罩' :
+      <span className="launcher-prompt" data-key={showKey} style={{opacity:cueOpacity}}>
+        {!showKey && <LockKeyhole size={15}/>}
+        {!showKey ? '打开保护罩' :
           disabled ? '正在执行…' : running ? label : pressed ? '继续按住…' : '长按红钮 2 秒启动'}
       </span>
     </button>

@@ -81,8 +81,8 @@ export async function verify(page,data){
   await button('恢复默认').click();
   await page.keyboard.press('Escape');
   // Use the same client entry points, but never touch the real Codex profile.
-  const fresh=button('新设备');
-  const modal=page.getByRole('dialog',{name:'新设备',exact:true});
+  const fresh=button('盯冻按钮');
+  const modal=page.getByRole('dialog',{name:'盯冻按钮',exact:true});
   const slider=modal.getByRole('slider',{name:'清理强度'});
   const selectMode=name=>modal.getByRole('radio',{name,exact:true}).check();
   const hold=name=>button(name).click({delay:2120});

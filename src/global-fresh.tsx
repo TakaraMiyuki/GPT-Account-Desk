@@ -54,10 +54,12 @@ export function freshSummary(options: FreshOptions) {
   return choices.filter(({key})=>options[key]).map(({title})=>title).join('、');
 }
 
+const featureName = '盯冻按钮';
+
 export function FreshButton({plan, open, disabled}: {plan:FreshPlan; open:()=>void; disabled:boolean}) {
-  const label = plan.mode==='always' ? '每次换新' : plan.mode==='once' ? '下次换新' : '新设备';
+  const label = plan.mode==='always' ? '每次换新' : plan.mode==='once' ? '下次换新' : featureName;
   return <button type="button" className="button fresh-trigger" onClick={open} disabled={disabled}
-    aria-haspopup="dialog" aria-label="新设备" data-active={plan.mode!=='off'}
+    aria-haspopup="dialog" aria-label={featureName} data-active={plan.mode!=='off'}
     data-hint={plan.mode==='off' ? '设置主窗口换号时的设备身份和清理范围' : label+' · '+freshSummary(plan.options)}>
     <Fingerprint size={15}/>{label}
   </button>;
@@ -68,30 +70,34 @@ export function FreshButton({plan, open, disabled}: {plan:FreshPlan; open:()=>vo
 function StrengthSlider({level,locked,legacy,select}:{
   level:number; locked:boolean; legacy?:string; select:(value:number)=>void;
 }) {
-  const drag = useRef<number|null>(null);
+  const drag = useRef<{id:number;startX:number}|null>(null);
   const [position,setPosition] = useState<number|null>(null);
   const last=levels.length-1;
   function move(event:PointerEvent<HTMLInputElement>) {
-    if (locked || drag.current!==event.pointerId) return;
+    if (locked || drag.current?.id!==event.pointerId) return;
     const {left,width}=event.currentTarget.getBoundingClientRect();
     const raw=last*Math.min(1,Math.max(0,(event.clientX-left-12)/(width-24)));
     const nearest=Math.round(raw);
     const distance=raw-nearest;
     // A small flat spot at each stop, with a continuous pull on either side.
     const pull=Math.min(1,Math.max(0,(Math.abs(distance)-.065)/.22));
-    setPosition(nearest+distance*pull);
+    // A tap on the track uses the same fill animation as a named step.
+    if (position!==null || Math.abs(event.clientX-drag.current.startX)>3) {
+      setPosition(nearest+distance*pull);
+    }
     select(nearest);
   }
   function finish(event:PointerEvent<HTMLInputElement>) {
-    if (drag.current!==event.pointerId) return;
+    if (drag.current?.id!==event.pointerId) return;
     drag.current=null;
     setPosition(null);
   }
+  const ticks=levels.map((name,i)=><i key={name} style={{left:i/last*100+'%'}}/>);
   return <div className="fresh-range" data-dragging={position!==null}
     style={{'--fraction':(position??level)/last} as CSSProperties}>
     <div className="fresh-rail" aria-hidden="true">
-      <div className="fresh-fill"/>
-      {levels.map((name,i)=><i key={name} style={{left:i/last*100+'%'}} data-filled={i<=level}/>)}
+      {ticks}
+      <div className="fresh-fill">{ticks}</div>
       <span className="fresh-thumb"/>
     </div>
     <input type="range" aria-label="清理强度" aria-describedby="fresh-impact"
@@ -102,7 +108,7 @@ function StrengthSlider({level,locked,legacy,select}:{
         event.preventDefault();
         event.currentTarget.focus({preventScroll:true});
         event.currentTarget.setPointerCapture(event.pointerId);
-        drag.current=event.pointerId;
+        drag.current={id:event.pointerId,startX:event.clientX};
         move(event);
       }}
       onPointerMove={move} onPointerUp={event=>{move(event);finish(event);}}
@@ -210,7 +216,7 @@ export function FreshDialog({plan,busy,save,reset,close}: {
     !armed ? '新设备身份未启用' : holding ? '正在启动新身份' : '新设备身份已就绪';
   const detail=result || (active ? freshSummary(plan.options) :
     armed ? '启动时更换安装标识 · '+mode.label : '打开保护罩启用新身份，长按红钮后生效。');
-  return <Modal key="console" title="新设备" caption="Codex 主窗口 · 所有账号通用" variant="fresh-modal" close={dismiss}>
+  return <Modal key="console" title={featureName} caption="Codex 主窗口 · 所有账号通用" variant="fresh-modal" close={dismiss}>
     <div className="modal-body" onClick={event=>{
       if (armed && !locked && !(event.target as Element).closest('button,input,.fresh-scope,.fresh-range')) setArmed(false);
     }}>
