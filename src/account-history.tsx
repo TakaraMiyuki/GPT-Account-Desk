@@ -110,8 +110,12 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
 }){
   const space=book.devices!;
   const entry=space.accounts[account.id];
-  const [number,setNumber]=useState(account.number);
-  const [target,setTarget]=useState(entry.manager);
+  // A background acknowledgement can replace the account before pending
+  // clears. Only user input is a draft, never the previous server value.
+  const [numberDraft,setNumber]=useState<string>();
+  const [managerDraft,setTarget]=useState<string>();
+  const number=numberDraft??account.number;
+  const target=managerDraft??entry.manager;
   const [confirm,setConfirm]=useState<'number'|'transfer'>();
   const [attempt,setAttempt]=useState(false);
   const [version,setVersion]=useState(space.version);
@@ -127,8 +131,8 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
   const drafting=editingNumber||editingManager||!!confirm;
   useEffect(()=>{onDraft(drafting);return ()=>onDraft(false);},[drafting,onDraft]);
   function discard(){
-    setNumber(account.number);
-    setTarget(entry.manager);
+    setNumber(undefined);
+    setTarget(undefined);
     setConfirm(undefined);
     setAttempt(false);
   }
@@ -152,10 +156,10 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
       {drafting&&!confirm&&<button type="button" disabled={sync.busy} onClick={discard}>撤销修改</button>}</h3>
     <label>团队编号</label><div>
       <input aria-label="团队编号" value={number} maxLength={32} disabled={!!pending||!allowed||!entry.canManage||!!confirm||dirty||editingManager}
-        onChange={e=>setNumber(e.target.value)}/>
+        onChange={e=>setNumber(e.target.value===account.number?undefined:e.target.value)}/>
       {allowed&&entry.canManage&&<button type="button" disabled={blocked||!number.trim()||number.trim()===account.number||!!confirm} onClick={()=>ask('number')}>改号</button>}</div>
     <label>管理设备</label><div>
-      <select aria-label="管理设备" value={target} onChange={e=>setTarget(e.target.value)} disabled={!!pending||!transfer||!!confirm||dirty||editingNumber}>
+      <select aria-label="管理设备" value={target} onChange={e=>setTarget(e.target.value===entry.manager?undefined:e.target.value)} disabled={!!pending||!transfer||!!confirm||dirty||editingNumber}>
         {space.devices.filter(d=>d.id===entry.manager||(!d.external&&!d.suspended&&(!d.end||d.end>Date.now()/1000))).map(d=>
           <option key={d.id} value={d.id}>{d.name}{d.id===space.device?'（本机）':''}</option>)}
         {(space.idleManager||entry.manager===IDLE_OWNER)&&<option value={IDLE_OWNER}>空闲</option>}
