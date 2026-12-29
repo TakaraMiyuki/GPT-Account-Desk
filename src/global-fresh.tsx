@@ -1,6 +1,7 @@
-import { AppWindow, Clock3, Fingerprint, Link2, Power, Repeat2, ShieldCheck, Unlink2, Zap } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { AppWindow, Clock3, Link2, Repeat2, ShieldCheck, Unlink2, Zap } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { Button, Modal } from './ui';
+import { LaunchSwitch } from './launch-switch';
 
 const levers = [
   {key:'cache', title:'清理页面缓存', label:'页面缓存', impact:'首次加载稍慢', detail:'清除网页、代码和图形缓存，下次加载可能稍慢。'},
@@ -87,14 +88,15 @@ function Lever({item, on, disabled, set}: {
     }}
     onLostPointerCapture={()=>{drag.current=null;setPosition(undefined);}}
     onClick={event=>{if (!event.detail || !suppressClick.current) set(!on);}}>
-    <span className="fresh-lamp" aria-hidden="true"/>
     <span className="fresh-rail" ref={rail} aria-hidden="true">
       <span className="fresh-grip" style={position===undefined ? undefined : {
         top:'calc((100% - var(--grip)) * '+(1-position)+')', transition:'none'
       }}/>
     </span>
-    <strong>{item.label}</strong>
-    <small id={'fresh-'+item.key}>{item.impact}</small>
+    <span className="fresh-legend"><span className="fresh-lamp" aria-hidden="true"/>
+      <strong>{item.label}</strong>
+      <small id={'fresh-'+item.key}>{item.impact}</small>
+    </span>
   </button>;
 }
 
@@ -109,18 +111,24 @@ export function FreshDialog({plan, busy, save, reset, close}: {
   const [options,setOptions] = useState(plan.options);
   const [linked,setLinked] = useState(()=>isSequential(plan.options));
   const [error,setError] = useState('');
-  const [confirming,setConfirming] = useState(false);
+  const [armed,setArmed] = useState(false);
+  const [pressing,setPressing] = useState(false);
+  const pressTimer = useRef<number | undefined>(undefined);
+  useEffect(()=>()=>window.clearTimeout(pressTimer.current),[]);
   const mode = modes.find(m=>m.key===when)!;
   const selected = levers.filter(item=>options[item.key]);
   const ready = options.installation || selected.length>0;
   const level = !isSequential(options) ? '自选' : ['关闭','轻度','标准','深度'][selected.length];
   const timing = when==='now' ? '立即' : mode.label+'时';
   const summary = selected.length ? '清理'+selected.map(item=>item.label).join('、') : '只更换安装标识，保留网站数据';
-  const action = options.installation ? '启动新身份' : '仅清理';
-  const locked = busy || confirming;
+  const locked = busy || pressing;
+  function disarm() {
+    setArmed(false);
+    setError('');
+  }
 
   function adjust(index:number,on:boolean) {
-    setError('');
+    disarm();
     const next = {...options};
     levers.forEach(({key},i)=>{
       if (i===index || (linked && (on ? i<index : i>index))) next[key]=on;
@@ -136,50 +144,58 @@ export function FreshDialog({plan, busy, save, reset, close}: {
     }
   }
   async function apply() {
-    if (busy || !ready) return;
-    setError('');
+    disarm();
+    setPressing(false);
     if (when !== 'now') return change({mode:when,options});
-    if (!confirming && (options.storage || options.cookies)) return setConfirming(true);
-    setConfirming(false);
     try { await reset(options); } catch (reason) { setError(String(reason)); }
+  }
+  function launch() {
+    if (locked || !ready || !armed) return;
+    setPressing(true);
+    pressTimer.current = window.setTimeout(()=>void apply(),160);
   }
 
   return <Modal title="新设备" caption="Codex 主窗口 · 所有账号通用" variant="fresh-modal"
-    close={()=>{if (!busy) confirming ? setConfirming(false) : close();}}>
+    close={()=>{if (!locked) armed ? disarm() : close();}}>
     <div className="modal-body">
-      <div className="fresh-screen" role="status" aria-atomic="true">
-        <span className="fresh-print" key={freshSummary(options)+when} aria-hidden="true"><Fingerprint size={40}/></span>
-        <div>
-          <strong>{busy ? '处理中…' : !ready ? '请选择换新内容' : timing+(options.installation ? '启用新身份' : '仅清理网站数据')}</strong>
-          <span>{ready ? summary : '开启安装标识开关，或推起清理拉杆'}</span>
+      <div className="fresh-deck" data-armed={armed} data-pressing={pressing}>
+        <div className="fresh-upper">
+          <div className="fresh-modes" role="group" aria-label="换新时机">
+            <strong>启动时机</strong>
+            {modes.map(({key,label,Icon})=><button key={key} type="button" disabled={locked}
+              aria-pressed={when===key} onClick={()=>{disarm();setWhen(key);}}><Icon size={16}/>{label}</button>)}
+            <button type="button" role="switch" className="fresh-id" aria-checked={options.installation}
+              disabled={locked} title="生成新的 Codex 安装 ID，本次优先于账号的专属标识。"
+              onClick={()=>{disarm();setOptions({...options,installation:!options.installation});}}>
+              <i aria-hidden="true"/>更换安装标识
+            </button>
+          </div>
+          <LaunchSwitch armed={armed} arm={value=>{if (!locked) {setError('');setArmed(value);}}}
+            disabled={locked||!ready} action={mode.action} launch={launch}/>
+          <div className="fresh-display" role="status" aria-atomic="true">
+            <strong><i/>{locked ? '正在执行' : armed ? '等待确认' : '保护罩锁定'}</strong>
+            <div className="fresh-screen" id="fresh-readout">
+              <b>{!ready ? '请选择换新内容' : timing+(options.installation ? '启用新身份' : '仅清理网站数据')}</b>
+              <span>{ready ? summary : '开启安装标识开关，或推起清理拉杆'}</span>
+              <div className="fresh-meter">
+                <span>清理强度 <b>{level}</b></span>
+                <div aria-hidden="true">{levers.map(({key})=><i key={key} data-active={options[key]}/>)}</div>
+              </div>
+            </div>
+          </div>
         </div>
-        <div className="fresh-meter">
-          <span>清理强度 <b>{level}</b></span>
-          <div aria-hidden="true">{levers.map(({key})=><i key={key} data-active={options[key]}/>)}</div>
-        </div>
-      </div>
-      <div className="fresh-modes" role="group" aria-label="换新时机">
-        {modes.map(({key,label,Icon})=><button key={key} type="button" disabled={locked}
-          aria-pressed={when===key} onClick={()=>{setWhen(key);setError('');}}><Icon size={16}/>{label}</button>)}
-      </div>
-      <p className="fresh-help" id="fresh-timing">{mode.help}</p>
-      <div className="fresh-deck">
-        <div className="fresh-ignition">
-          <button type="button" className="fresh-start" disabled={locked||!ready} aria-label={mode.action}
-            aria-describedby="fresh-timing" onClick={()=>void apply()}>
-            <span><Power size={42} strokeWidth={2.3}/>{busy ? '处理中…' : action}</span>
-          </button>
-          <button type="button" role="switch" className="fresh-id" aria-checked={options.installation}
-            disabled={locked} title="生成新的 Codex 安装 ID，本次优先于账号的专属标识。"
-            onClick={()=>{setOptions({...options,installation:!options.installation});setError('');}}>
-            <i aria-hidden="true"/>更换安装标识
-          </button>
-        </div>
+        <p className="fresh-help" id="fresh-timing">
+          {armed && (options.cookies || options.storage) ? <strong role="alert">
+            {options.cookies && '部分网站可能需要重新登录。'}{options.storage && '未保存的网页草稿可能丢失。'}
+          </strong> : mode.help}
+        </p>
         <div className="fresh-bank" role="group" aria-label="清理范围">
-          <div className="fresh-bank-head"><strong>清理拉杆</strong>
+          <div className="fresh-bank-head"><strong>清理强度</strong>
+            <span>{linked ? '上推带动左侧，下拉带动右侧' : '点击或拖动拉杆，单独开关每一项'}</span>
             <button type="button" disabled={locked} aria-pressed={linked}
               title={linked?'切换为独立调节':'恢复逐级联动，关闭跳过低档的清理项'}
               onClick={()=>{
+                disarm();
                 if (!linked && !isSequential(options)) setOptions({...options,cookies:false,storage:false});
                 setLinked(!linked);
               }}>
@@ -190,19 +206,14 @@ export function FreshDialog({plan, busy, save, reset, close}: {
             {levers.map((item,i)=><Lever key={item.key} item={item} on={options[item.key]}
               disabled={locked} set={value=>adjust(i,value)}/>)}
           </div>
-          <p>{linked ? '可点击或拖动 · 上推带动左侧，下拉带动右侧' : '点击或拖动拉杆，单独开关每一项'}</p>
         </div>
       </div>
       {error && <div className="fresh-feedback" role="alert">{error}</div>}
       <div className="fresh-footnote"><ShieldCheck size={16}/><p>只改本机，保留账号授权、聊天记录和配置。独立实例、外部浏览器、出口 IP 和硬件标识不变。<br/>换新不能解除上游限制，遇到验证请在官方客户端完成。</p></div>
     </div>
-    {confirming ? <div className="modal-footer fresh-confirm">
-      <p role="alert">{options.cookies && '部分网站可能需要重新登录。'}{options.storage && '未保存的网页草稿可能丢失。'}</p>
-      <Button autoFocus onClick={()=>setConfirming(false)}>返回</Button>
-      <Button kind="danger" disabled={busy} onClick={()=>void apply()}>确认清理</Button>
-    </div> : plan.mode!=='off' && <div className="modal-footer">
+    {plan.mode!=='off' && <div className="modal-footer">
       <span>当前计划 · {plan.mode==='always'?'每次换号':'下次换号'}时换新</span>
-      <Button kind="ghost" disabled={busy} onClick={()=>change({...plan,mode:'off'})}>
+      <Button kind="ghost" disabled={locked} onClick={()=>change({...plan,mode:'off'})}>
         {plan.mode==='always'?'关闭自动换新':'取消下次换新'}
       </Button>
     </div>}
