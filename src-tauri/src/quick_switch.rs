@@ -8,7 +8,9 @@ use crate::{
     desktop_switch::{self, DesktopProfile, LoginSource, LoginTarget},
     device, device_book, get_account,
     identity::{FreshOptions, MainChange},
-    login, ownership, vault, AppState,
+    login, ownership,
+    upstream::AccountClient,
+    vault, AppState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -734,7 +736,7 @@ trait Desktop {
     fn default_runtime(&self, launch: bool) -> Result<Runtime, String>;
     async fn verify(
         &self,
-        proxy: &ProxyPlan,
+        net: AccountClient<'_>,
         data: &[u8],
     ) -> Result<(Identity, crate::model::Observation), String>;
     async fn window(
@@ -759,10 +761,10 @@ impl Desktop for WebviewWindow {
     }
     async fn verify(
         &self,
-        proxy: &ProxyPlan,
+        net: AccountClient<'_>,
         data: &[u8],
     ) -> Result<(Identity, crate::model::Observation), String> {
-        preflight(proxy, data).await
+        preflight(net, data).await
     }
     async fn window(
         &self,
@@ -808,8 +810,14 @@ struct Job<'a, D> {
     attempt: Arc<login::Attempt>,
 }
 impl<D: Desktop> Job<'_, D> {
+    fn upstream(&self) -> AccountClient<'_> {
+        self.state
+            .upstream_limits
+            .account(self.req.id, &self.target.proxy)
+    }
+
     async fn verify(&self, raw: &[u8]) -> Result<Identity, String> {
-        let initial = self.window.verify(&self.target.proxy, raw).await;
+        let initial = self.window.verify(self.upstream(), raw).await;
         let (id, obs) = match initial {
             // Never repeat a login, token rotation, rate-limited read or denial.
             Err(e)
@@ -825,7 +833,7 @@ impl<D: Desktop> Job<'_, D> {
                     _ = tokio::time::sleep(Duration::from_millis(450)) => {}
                 }
                 self.guard(Some(&identify(raw)?))?;
-                self.window.verify(&self.target.proxy, raw).await?
+                self.window.verify(self.upstream(), raw).await?
             }
             other => other?,
         };
@@ -904,7 +912,7 @@ impl<D: Desktop> Job<'_, D> {
             browser::check_account_browser(browser, &self.target.proxy)?;
         }
         let result = codex::stage_desktop(
-            &self.target.proxy,
+            self.upstream(),
             &self.attempt,
             existing,
             |url| browser::open_account_authorization(browser, url, false, &self.target.proxy),
@@ -1421,6 +1429,12 @@ impl<D: Desktop> Job<'_, D> {
     }
 
     async fn run_tracked(&self, phase: &mut SwitchPhase) -> Result<String, String> {
+        if matches!(
+            self.req.action,
+            Action::Authorize | Action::Instance | Action::Switch
+        ) {
+            self.upstream().check()?;
+        }
         let path = cache(self.state, self.req.id);
         if self.req.action == Action::Forget {
             remove(&path)?;
@@ -1436,9 +1450,9 @@ impl<D: Desktop> Job<'_, D> {
             let raw = self.stage(None).await?;
             self.step("在线核对账号、工作区和套餐");
             let (id, obs) = if self.target.prefer_team {
-                crate::desktop_monitor::verify_desktop(&self.target.proxy, &raw, true).await?
+                crate::desktop_monitor::verify_desktop(self.upstream(), &raw, true).await?
             } else {
-                self.window.verify(&self.target.proxy, &raw).await?
+                self.window.verify(self.upstream(), &raw).await?
             };
             if !same(&id, &identify(&raw)?) {
                 return Err(CHANGED.into());
@@ -1811,7 +1825,7 @@ pub async fn refresh_subscription(
     }
     let Some(check) = job
         .read(crate::desktop_monitor::query_subscription(
-            &target.proxy,
+            state.upstream_limits.account(id, &target.proxy),
             &raw,
         ))
         .await
@@ -1827,8 +1841,10 @@ pub async fn refresh_subscription(
     if req.check(&state, Some(&identity))?.proxy != target.proxy {
         return Ok(false);
     }
-    let check =
-        check.inspect_err(|e| device_book::monitor::on_error(&state, vault_generation, id, e))?;
+    let check = check.inspect_err(|e| {
+        device_book::monitor::on_error(&state, vault_generation, id, e);
+        let _ = window.emit("personal-changed", ());
+    })?;
     let mut inner = state.guard()?;
     if inner.generation != vault_generation {
         return Err(crate::LOCKED.into());
@@ -1903,7 +1919,10 @@ pub async fn refresh_saved_desktop(
     let data = desktop_snapshot(&state, id, vault_generation)?;
     let target = req.check(&state, Some(&identify(&data)?))?;
     let Some(result) = job
-        .read(crate::desktop_monitor::sample_saved(&target.proxy, &data))
+        .read(crate::desktop_monitor::sample_saved(
+            state.upstream_limits.account(id, &target.proxy),
+            &data,
+        ))
         .await
     else {
         return Ok(false);
@@ -1930,8 +1949,8 @@ fn finish_saved_sample(
         return Ok(false);
     }
     let (verified, obs) = result.map_err(|error| {
+        device_book::monitor::on_error(state, req.vault_generation, req.id, &error);
         if error == crate::desktop_monitor::REAUTH {
-            device_book::monitor::on_error(state, req.vault_generation, req.id, &error);
             "额度查询被拒绝（HTTP 401），已暂停自动监控。请先手动刷新额度，若仍被拒绝，再核对本机授权。".to_owned()
         } else {
             error
@@ -2028,6 +2047,7 @@ pub async fn quick_desktop(
         })
         .await?;
     if request.action == Action::Switch {
+        state.upstream_limits.check(request.id)?;
         state.guard()?.verified_desktop = None;
     }
     if request.action != Action::RevokeFrozen {
@@ -2058,6 +2078,14 @@ pub async fn quick_desktop(
         .flatten();
     let mut phase = SwitchPhase::default();
     let result = job.run_tracked(&mut phase).await;
+    if let Err(reason) = &result {
+        if reason == crate::desktop_monitor::FORBIDDEN {
+            device_book::monitor::on_error(&state, request.vault_generation, request.id, reason);
+        }
+        if reason == crate::desktop_monitor::FORBIDDEN || job.upstream().check().is_err() {
+            let _ = window.emit("personal-changed", ());
+        }
+    }
     let outcome = phase.outcome(&result);
     if request.action == Action::Revoke || (result.is_ok() && request.action == Action::Authorize) {
         let _ = window.emit("personal-changed", ());

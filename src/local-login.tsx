@@ -75,7 +75,7 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
       try {
         const result=await invoke<Identity|null>('monitor_desktop',{automatic,expectedAccount:expectedAccount??null});
         if(active)updateLogin(result ?? (expectedAccount?'changed':'signed-out'));
-        delay=result?.waiting?15000:60000;
+        delay=result?.waiting && !result.quotaError ? 15000 : 60000;
         return !!result?.verifiedAccount && !result.waiting;
       }catch(e){
         if(active)updateLogin({status:String(e).includes('邮箱匹配多条记录')?'duplicate':'temporary',message:String(e)});
@@ -112,7 +112,7 @@ export function useLocalLogin(book: Unlocked | null, switching: boolean) {
       [identity ? '登录账号' : '检测状态', identity?.email || (login === 'idle' && !switched && !checking && !switching ? '尚未检测' : label)],
       ['账号档案',identity && (account?.number || '未匹配账号')],
       ['授权状态',identity && (verified ? '上次检查时额度可读' : '尚未核验')],
-      ['后台监控',monitoring ? '每分钟只读检查' : null],
+      ['后台监控',monitoring ? identity?.quotaError || (account?.monitorRefused ? '权限待核对，监控已暂停' : '每分钟只读检查') : null],
       ['设备同步',account&&book.devices?.accounts?.[account.id]&&!book.devices.external?'额度变化后后台同步':null],
     ])} data-hint-note={[issue?.message,identity?.quotaError,
       '点击进行只读检测。',

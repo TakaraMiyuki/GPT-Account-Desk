@@ -16,7 +16,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Account, AccountInput, availabilityLabels, Code, connectionState, detectedPlan, displayObservation, effectiveStatus, factorLabels, formatDate, FingerprintJob, FingerprintRecord, isManuallyUnavailable, localDateTime,
-  desktopAccessBlock, missingEgress, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
+  desktopAccessBlock, missingEgress, upstreamWait, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
 import { AccountDeck } from './access-pass';
@@ -590,7 +590,8 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
 
   const desktopLogin = useContext(LocalAccount) === account.id || !!account.desktopCurrent;
   const savedDesktop=!!(account.desktopSaved || account.instanceReady);
-  const egressIssue = missingEgress(account) ? '请先在「设备身份」保存固定出口，再刷新额度或订阅。' : undefined;
+  const readIssue = upstreamWait(account,quotaNow) || (missingEgress(account) ? '请先在「设备身份」保存固定出口，再刷新额度或订阅。' : undefined);
+  const monitorIssue = readIssue || (account.monitorRefused ? '上游拒绝访问（HTTP 403），本机监控已暂停。请先在官方客户端核对账号权限，确认后手动刷新额度。' : undefined);
   const observation = account.observed;
   const unavailable = isManuallyUnavailable(account);
   const reported = detectedPlan(account);
@@ -662,7 +663,7 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           {unavailable ? <p className="connection-note">{account.availability==='frozen'
             ? '冻结期间暂停额度检查和自动换号，清理本机桌面授权。解冻后需重新授权。'
             : '已暂停额度检查和自动换号，保留桌面 Codex 登录。'}</p>
-            : egressIssue ? <p className="connection-note">{egressIssue}</p>
+            : monitorIssue ? <p className="connection-note" role="status">{monitorIssue}</p>
             : !observation && <p>使用与本条记录相同的邮箱在浏览器登录 ChatGPT，授权后回到此页面。</p>}
           {observation && <dl>
             <div><dt>授权邮箱</dt><dd>{observation.email || '—'}</dd></div>
@@ -677,8 +678,8 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           {(account.subscriptionUntil || account.subscriptionSource==='free') && <p data-hint={account.subscriptionCheckedAt?'订阅查询于 '+formatDate(account.subscriptionCheckedAt,true):'来自上次登录授权'}>
             {account.subscriptionSource==='free'?'当前无有效付费订阅':`订阅有效至 ${formatDate(account.subscriptionUntil,true)} · ${subscriptionLabel}`}</p>}
           {(savedDesktop || desktopLogin) && <div className="connection-actions">
-            <Button disabled={busyAny || unavailable || !!egressIssue || refreshing} title={egressIssue} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新额度'}</Button>
-            {(savedDesktop||account.desktopCurrent)&&<Button disabled={busyAny||unavailable||!!egressIssue||subscriptionQueryId===account.id} title={egressIssue} onClick={refreshSubscription}>{subscriptionQueryId===account.id?'查询订阅中…':'刷新订阅'}</Button>}
+            <Button disabled={busyAny || unavailable || !!readIssue || refreshing} title={readIssue} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新额度'}</Button>
+            {(savedDesktop||account.desktopCurrent)&&<Button disabled={busyAny||unavailable||!!readIssue||subscriptionQueryId===account.id} title={readIssue} onClick={refreshSubscription}>{subscriptionQueryId===account.id?'查询订阅中…':'刷新订阅'}</Button>}
           </div>}
           {account.linkProfile && <Button disabled={busyAny} onClick={disconnect}><Unlink size={16}/>清理旧版关联</Button>}
           </>}

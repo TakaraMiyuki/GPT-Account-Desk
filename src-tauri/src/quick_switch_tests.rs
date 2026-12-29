@@ -124,7 +124,7 @@ impl Desktop for Mock {
     }
     async fn verify(
         &self,
-        _: &crate::codex_proxy::ProxyPlan,
+        _: AccountClient<'_>,
         data: &[u8],
     ) -> Result<(Identity, crate::model::Observation), String> {
         let mut events = self.events.lock().unwrap();
@@ -729,6 +729,54 @@ async fn normal_exit_preserves_updated_session_for_same_identity() {
     );
 }
 
+#[tokio::test]
+async fn a_wait_survives_identity_edits_and_prevents_switch_before_window_work() {
+    let f = Fixture::new("ok");
+    let req = f.request(1);
+    f.state.upstream_limits.defer(req.id, 300);
+    enable_test_identity(&f, 1);
+    set_test_egress(&f, 1, Some("bob"));
+    let before = f.current();
+    assert_eq!(f.job(&req).run().await.unwrap_err(), crate::upstream::WAIT);
+    assert_eq!(before, f.current());
+    assert!(f.mock.events.lock().unwrap().is_empty());
+    let mut clear = f.request(1);
+    clear.action = Action::Forget;
+    assert!(f.job(&clear).run().await.is_ok());
+    assert_eq!(
+        f.state.upstream_limits.check(req.id),
+        Err(crate::upstream::WAIT)
+    );
+    assert!(f.state.upstream_limits.check(f.ids[0]).is_ok());
+}
+
+#[tokio::test]
+async fn refusal_pauses_background_reads_until_a_successful_manual_verification() {
+    let f = Fixture::new("ok");
+    let req = f.request(1);
+    let raw = desktop_snapshot(&f.state, req.id, 0).unwrap();
+    let proxy = req.check(&f.state, None).unwrap().proxy;
+    let status = || {
+        let mut flags = json!({});
+        f.state
+            .guard()
+            .unwrap()
+            .monitor
+            .annotate(&Value::Null, req.id, &mut flags);
+        flags
+    };
+    let refused = Err(crate::desktop_monitor::FORBIDDEN.to_owned());
+    assert!(finish_saved_sample(&f.state, &req, &proxy, &raw, refused).is_err());
+    assert_eq!(status()["monitorRefused"], true);
+    assert_eq!(status()["monitorPaused"], false);
+    let success = f
+        .mock
+        .verify(f.state.upstream_limits.account(req.id, &proxy), &raw)
+        .await;
+    assert!(finish_saved_sample(&f.state, &req, &proxy, &raw, success).unwrap());
+    assert!(status()["monitorRefused"].is_null());
+}
+
 #[test]
 fn fixed_egress_policy_preserves_legacy_access_and_local_cleanup() {
     let f = Fixture::new("ok");
@@ -817,7 +865,10 @@ async fn quota_from_previous_route_never_writes_or_pauses_monitoring() {
         .check(&f.state, Some(&identify(&raw).unwrap()))
         .unwrap()
         .proxy;
-    let success = f.mock.verify(&proxy, &raw).await;
+    let success = f
+        .mock
+        .verify(f.state.upstream_limits.account(req.id, &proxy), &raw)
+        .await;
     set_test_egress(&f, 1, Some("new"));
     let denied = Err(crate::desktop_monitor::REAUTH.to_owned());
     assert!(!finish_saved_sample(&f.state, &req, &proxy, &raw, denied).unwrap());

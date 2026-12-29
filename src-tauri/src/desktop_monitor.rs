@@ -3,6 +3,7 @@ use crate::{
     codex::{self, Identity},
     model::now,
     quota::{shared_skydive, Quota, QuotaStatus, QuotaWindow, SkydiveQuota},
+    upstream::AccountClient,
     AppState,
 };
 use serde::Deserialize;
@@ -265,18 +266,14 @@ fn skydive_windows(v: &Value, time: u64, named_bucket: bool) -> Option<SkydiveQu
     })
 }
 
-async fn skydive_response(
-    proxy: &crate::codex_proxy::ProxyPlan,
-    auth: &Tokens,
-    id: &Identity,
-) -> Option<Value> {
+async fn skydive_response(net: AccountClient<'_>, auth: &Tokens, id: &Identity) -> Option<Value> {
     if shared_skydive(id.plan.as_deref()) || matches!(id.plan.as_deref(), Some("free" | "go")) {
         return None;
     }
     // This optional read must never pause monitoring or invalidate the main login.
     tokio::time::timeout(
         std::time::Duration::from_secs(4),
-        read_account(proxy, auth, "wham/usage", &[("source", "skydive")]),
+        read_account(net, auth, "wham/usage", &[("source", "skydive")]),
     )
     .await
     .ok()?
@@ -319,26 +316,26 @@ fn parse_expiry(date: &Value) -> Option<u64> {
 }
 
 pub(crate) async fn sample_saved(
-    proxy: &crate::codex_proxy::ProxyPlan,
+    net: AccountClient<'_>,
     raw: &[u8],
 ) -> Result<(Identity, crate::model::Observation), String> {
     let doc = decode(raw).ok_or(CHANGED)?;
     let id = identity(&doc.tokens).ok_or(CHANGED)?;
-    sample_authorized(proxy, &doc.tokens, id).await
+    sample_authorized(net, &doc.tokens, id).await
 }
 
 // Manual and scheduled samples follow exactly the same identity and quota rules.
 // Interactive authorization alone may succeed without any quota windows.
 async fn sample_authorized(
-    proxy: &crate::codex_proxy::ProxyPlan,
+    net: AccountClient<'_>,
     tokens: &Tokens,
     id: Identity,
 ) -> Result<(Identity, crate::model::Observation), String> {
-    let (result, extra) = tokio::join!(
-        usage_response(proxy, tokens),
-        skydive_response(proxy, tokens, &id)
-    );
-    let (id, obs) = verified_observation(proxy, tokens, id, result?, extra.as_ref(), false).await?;
+    // Don't start an optional request before the primary permission and owner checks.
+    let result = usage_response(net, tokens).await?;
+    check_usage_identity(&result, &id)?;
+    let extra = skydive_response(net, tokens, &id).await;
+    let (id, obs) = verified_observation(net, tokens, id, result, extra.as_ref(), false).await?;
     if obs.quota.is_none() {
         return Err(FAILED.into());
     }
@@ -346,25 +343,25 @@ async fn sample_authorized(
 }
 
 pub(crate) async fn preflight(
-    proxy: &crate::codex_proxy::ProxyPlan,
+    net: AccountClient<'_>,
     raw: &[u8],
 ) -> Result<(Identity, crate::model::Observation), String> {
-    verify_desktop(proxy, raw, false).await
+    verify_desktop(net, raw, false).await
 }
 
 pub(crate) async fn verify_desktop(
-    proxy: &crate::codex_proxy::ProxyPlan,
+    net: AccountClient<'_>,
     raw: &[u8],
     check_team: bool,
 ) -> Result<(Identity, crate::model::Observation), String> {
     let doc = decode(raw).ok_or(CHANGED)?;
     let id = identity(&doc.tokens).ok_or(CHANGED)?;
-    let value = usage_response(proxy, &doc.tokens).await?;
-    verified_observation(proxy, &doc.tokens, id, value, None, check_team).await
+    let value = usage_response(net, &doc.tokens).await?;
+    verified_observation(net, &doc.tokens, id, value, None, check_team).await
 }
 
 async fn verified_observation(
-    proxy: &crate::codex_proxy::ProxyPlan,
+    net: AccountClient<'_>,
     tokens: &Tokens,
     mut id: Identity,
     value: Value,
@@ -375,7 +372,7 @@ async fn verified_observation(
     // but don't conflate absent quota data with an invalid session.
     check_usage_identity(&value, &id)?;
     if check_team {
-        let roster = read_workspaces(proxy, tokens).await?;
+        let roster = read_workspaces(net, tokens).await?;
         id.plan = Some(confirmed_plan(
             &roster,
             &tokens.account_id,
@@ -392,30 +389,31 @@ async fn verified_observation(
     Ok((id, obs))
 }
 
-async fn usage_response(
-    proxy: &crate::codex_proxy::ProxyPlan,
-    auth: &Tokens,
-) -> Result<Value, String> {
-    read_account(proxy, auth, "wham/usage", &[]).await
+async fn usage_response(net: AccountClient<'_>, auth: &Tokens) -> Result<Value, String> {
+    read_account(net, auth, "wham/usage", &[]).await
 }
 
+pub(crate) const FORBIDDEN: &str =
+    "上游拒绝访问（HTTP 403）。请在官方客户端核对权限，确认后再手动刷新额度。";
 pub(crate) const GATEWAY: &str = "在线核对服务暂时不可用，已保留原授权。";
 fn read_failure(status: u16, retry_after: bool) -> &'static str {
     match status {
         401 => REAUTH,
-        429 => "在线核对请求受限，请稍后再试。",
+        403 => FORBIDDEN,
+        429 => crate::upstream::WAIT,
         502..=504 if !retry_after => GATEWAY,
         _ => FAILED,
     }
 }
 
 async fn read_account(
-    proxy: &crate::codex_proxy::ProxyPlan,
+    net: AccountClient<'_>,
     auth: &Tokens,
     route: &str,
     params: &[(&str, &str)],
 ) -> Result<Value, String> {
-    let client = proxy
+    let client = net
+        .proxy
         .client(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(12))
@@ -430,18 +428,18 @@ async fn read_account(
     if params.contains(&("source", "skydive")) {
         request = request.header("x-openai-codex-pricing-chooser", "1");
     }
-    let mut response = request
+    let request = request
         .bearer_auth(auth.access_token.as_str())
-        .header("ChatGPT-Account-Id", &auth.account_id)
-        .send()
-        .await
-        .map_err(|e| {
+        .header("ChatGPT-Account-Id", &auth.account_id);
+    let mut response = net
+        .send(request, |e| {
             if e.is_connect() || e.is_timeout() {
                 CONNECTION_LOST
             } else {
                 FAILED
             }
-        })?;
+        })
+        .await?;
     if !response.status().is_success() {
         return Err(read_failure(
             response.status().as_u16(),
@@ -505,13 +503,10 @@ fn confirmed_plan(roster: &Value, workspace: &str, usage: Option<&str>) -> Resul
         .map(str::to_ascii_lowercase)
         .ok_or_else(|| "未核验到当前工作区套餐，已保留原记录。".into())
 }
-async fn read_workspaces(
-    proxy: &crate::codex_proxy::ProxyPlan,
-    auth: &Tokens,
-) -> Result<Value, String> {
+async fn read_workspaces(net: AccountClient<'_>, auth: &Tokens) -> Result<Value, String> {
     let zone = (chrono::Local::now().offset().utc_minus_local() / 60).to_string();
     read_account(
-        proxy,
+        net,
         auth,
         "accounts/check/v4-2023-04-27",
         &[("timezone_offset_min", &zone)],
@@ -557,26 +552,31 @@ fn subscription_result(
     })
 }
 
+// Missing optional metadata is recoverable. A refusal must stop this lookup.
+fn optional_subscription_data(result: Result<Value, String>) -> Result<Value, String> {
+    match result {
+        Err(e) if matches!(e.as_str(), REAUTH | FORBIDDEN | crate::upstream::WAIT) => Err(e),
+        Err(_) => Ok(Value::Null),
+        Ok(value) => Ok(value),
+    }
+}
+
 // Keep subscription requests off the login, quota and switching paths.
 pub(crate) async fn query_subscription(
-    proxy: &crate::codex_proxy::ProxyPlan,
+    net: AccountClient<'_>,
     raw: &[u8],
 ) -> Result<crate::model::SubscriptionCheck, String> {
     let doc = decode(raw).ok_or(CHANGED)?;
     let auth = &doc.tokens;
     let workspace = auth.account_id.as_str();
-    let accounts = match read_workspaces(proxy, auth).await {
-        Ok(v) => v,
-        Err(e) if e == REAUTH => return Err(e),
-        Err(_) => Value::Null,
-    };
+    let accounts = optional_subscription_data(read_workspaces(net, auth).await)?;
     let fallback = subscription_result(workspace, &accounts, &Value::Null, now());
     if fallback.as_ref().is_some_and(|c| c.source == "free") {
         return Ok(fallback.unwrap());
     }
-    let details = read_account(proxy, auth, "subscriptions", &[("account_id", workspace)])
-        .await
-        .unwrap_or(Value::Null);
+    let details = optional_subscription_data(
+        read_account(net, auth, "subscriptions", &[("account_id", workspace)]).await,
+    )?;
     subscription_result(workspace, &accounts, &details, now())
         .ok_or_else(|| "未获取到工作区订阅日期，已保留原记录。".into())
 }
@@ -622,8 +622,10 @@ pub async fn monitor_desktop(
             .start(crate::CodexJob::Refresh(row.info.id))?;
         (row.info.id, vault.edit_version(row)?, proxy, job)
     };
-    if automatic == Some(true) {
-        let allowed = crate::device_book::monitor::allowed(&state, generation, target)?;
+    let net = state.upstream_limits.account(target, &proxy);
+    let delayed = net.check().is_err();
+    if automatic == Some(true) || delayed {
+        let allowed = !delayed && crate::device_book::monitor::allowed(&state, generation, target)?;
         let mut inner = state.guard()?;
         if inner.generation != generation {
             return Err(CHANGED.into());
@@ -646,6 +648,10 @@ pub async fn monitor_desktop(
                             w.used_percent >= 100. && w.resets_at.is_some_and(|t| t > now() + 60)
                         })
                 });
+        if delayed {
+            return Ok(Some(json!({"email":id.email,"userId":id.user_id,
+                "verifiedAccount":verified,"waiting":true,"quotaError":crate::upstream::WAIT})));
+        }
         if !allowed || exhausted {
             return Ok(Some(
                 json!({"email":id.email,"userId":id.user_id,"verifiedAccount":verified,"waiting":!allowed}),
@@ -656,7 +662,7 @@ pub async fn monitor_desktop(
     drop(_desktop);
     let deferred =
         json!({"email":id.email,"userId":id.user_id,"verifiedAccount":null,"waiting":true});
-    let Some(result) = job.read(sample_authorized(&proxy, &auth, id)).await else {
+    let Some(result) = job.read(sample_authorized(net, &auth, id)).await else {
         return Ok(Some(deferred));
     };
     let _desktop = state.desktop_job.try_lock().map_err(|_| CHANGED)?;
@@ -687,10 +693,10 @@ pub async fn monitor_desktop(
         let (id, obs) = match result {
             Ok(value) => value,
             Err(e) => {
-                if e == REAUTH {
-                    inner.monitor.pause(target);
+                inner.monitor.on_refusal(target, &e);
+                if e != crate::upstream::WAIT {
+                    inner.verified_desktop = None;
                 }
-                inner.verified_desktop = None;
                 drop(inner);
                 let _ = app.emit("personal-changed", ());
                 return Err(e);
@@ -751,6 +757,21 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn subscription_never_falls_through_after_a_refusal() {
+        for reason in [REAUTH, FORBIDDEN, crate::upstream::WAIT] {
+            assert_eq!(
+                optional_subscription_data(Err(reason.into())).unwrap_err(),
+                reason
+            );
+        }
+        assert_eq!(
+            optional_subscription_data(Err(FAILED.into())).unwrap(),
+            Value::Null
+        );
+        assert_eq!(read_failure(403, false), FORBIDDEN);
+    }
+
     #[test]
     fn team_login_must_match_the_selected_active_workspace() {
         let roster = json!({"accounts":{"one":{"account":{"account_id":"personal","plan_type":"free"}},"two":{"account":{"account_id":"team","plan_type":"business"}},"old":{"account":{"is_deactivated":true,"plan_type":"team"}}}});

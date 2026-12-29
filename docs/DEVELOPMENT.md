@@ -213,6 +213,8 @@ node ./tools/team-pair-smoke.mjs
 
 运行 `node --test tools/egress-policy.test.mjs` 和 `node tools/identity-panel-test.mjs` 核对旧账号、缺授权、缺出口、清除出口和恢复全局设置时的提示。Rust 单测用合成授权、临时目录和模拟窗口检查浏览器参数、授权失败、排队期间变更配置、迟到样本与换号回滚。以上检查不连接真实代理，也不验证公网 IP。
 
+`upstream::tests` 验证从 HTTP 响应解析秒数和日期格式的等待时间、同一账号多个等待期取最长、不同账号互不影响。指纹测试使用本机模拟服务返回 401、403 和 429，核对第一项失败后不再发出后续请求。桌面换号模拟测试验证限流期间保留原窗口和原授权，允许主动清理缓存。
+
 为双客户端脚本设置 `QA_LOST_REPLIES=1` 可在本机模拟服务提交后丢失响应，检查创建、加入、首次同步和主设备退出能否恢复。
 
 `Update` 场景用模拟响应检查更新界面。`UpdateLive` 在模拟库解锁后，验证真实的后台版本检查，不执行安装。有 gh 时实际请求调用 `gh.exe api --hostname github.com`；缺少 gh、未登录或调用失败时回退为匿名 HTTPS 读取公开仓库的 `releases.atom`，并从 `github.com` 下载发布附件（不经过匿名 GitHub API 限额）。「接收 Beta 版本更新」由本机偏好控制，未选择时沿用当前安装版本的通道。关闭时使用最新正式发布，开启时从最近 50 条发布中按 SemVer 选择更高的正式版或标记为预发布的 `vX.Y.Z-beta.N`，忽略草稿、服务端标签和其他预发布类型。安装时重新检查版本并校验附件 SHA-256。优先使用 GitHub CLI 标准安装目录，也可在绝对 PATH 目录中查找。客户端未显式配置 HTTPS_PROXY 时会尝试使用 Windows 手动代理；仅在本机回环代理下尝试直连重试。公开源仅在订阅列出的版本中选择，使用随版本发布的 SHA256SUMS-vX.Y.Z.txt 验证安装包。显式设置 HTTPS_PROXY 时不改变路由。程序不会传递 GH_TOKEN 或 GITHUB_TOKEN 给更新子进程。

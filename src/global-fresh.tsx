@@ -85,7 +85,7 @@ export function FreshDialog({plan, busy, save, reset, close}: {
           <i aria-hidden="true"/>
         </button>)}
       </div>
-      <div className="fresh-footnote"><ShieldCheck size={16}/><p>保留账号授权、聊天记录和配置。独立实例、外部浏览器、出口 IP 和硬件标识不变。服务端如何识别设备由其决定。</p></div>
+      <div className="fresh-footnote"><ShieldCheck size={16}/><p>仅修改本机，保留账号授权、聊天记录和配置。独立实例、外部浏览器、出口 IP 和硬件标识不变。换新不能解除上游限制，遇到验证请在官方客户端完成。</p></div>
       {when==='now' && plan.mode!=='off' && <p>已有的“{plan.mode==='always'?'每次换号':'下次换号'}”计划仍会执行。</p>}
     </div>
     {(!count || error) && <div className="fresh-feedback" role={error ? 'alert':'status'}>

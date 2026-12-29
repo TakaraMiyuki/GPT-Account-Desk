@@ -51,7 +51,18 @@ export async function verify(page,data){
         return reply('已授权');
       }
       if(cmd==='cancel_codex_login'){window.cancelled.push('auth');window.finishAuth();return reply(true);}
-      if(cmd==='refresh_saved_desktop'){window.checked.push(JSON.parse(options.body).id);return reply(true);}
+      if(cmd==='refresh_saved_desktop'){
+        const {id}=JSON.parse(options.body);
+        window.checked.push(id);
+        if(window.simulateWait)window.waitingAccount=id;
+        return reply(true);
+      }
+      if(cmd==='snapshot' && window.waitingAccount){
+        const book=await (await real(url,options)).json();
+        const row=book.accounts?.find(a=>a.id===window.waitingAccount);
+        if(row)row.upstreamRetryAt=Math.floor(Date.now()/1000)+900;
+        return reply(book);
+      }
       if(cmd==='run_fingerprint_test'){
         const {id}=JSON.parse(options.body);
         await new Promise(resolve=>{window.pendingProbes[id]=resolve;});
@@ -162,4 +173,20 @@ export async function verify(page,data){
   await page.evaluate(()=>Object.values(window.pendingProbes).forEach(resolve=>resolve()));
   assert(!existsSync(join(data,'unexpected-rpc')));
   console.log('PASS: two single fingerprint tests and quota sampling during background authorization, independent cancellation');
+  await page.keyboard.press('Escape');
+  await button('查看 GPT-001 详情').click();
+  await page.evaluate(()=>{window.simulateWait=true;});
+  const detail=page.getByRole('dialog',{name:'账号详情'});
+  const action=name=>detail.getByRole('button',{name,exact:true});
+  await action('刷新额度').click();
+  await detail.getByText(/上游要求等待，.*后可重试/).first().waitFor();
+  for(const name of ['刷新额度','刷新订阅','一键切换','发送指纹测试']){
+    assert(await action(name).isDisabled(),name);
+  }
+  assert(await action('解除本机授权').isEnabled());
+  await page.keyboard.press('Escape');
+  await button('查看 GPT-002 详情').click();
+  assert(await action('刷新额度').isEnabled());
+  assert(await action('发送指纹测试').isEnabled());
+  console.log('PASS: synthetic retry deadline blocks online actions, retains cleanup and leaves other accounts available');
 }

@@ -36,6 +36,7 @@ mod team;
 #[cfg(test)]
 mod test_http;
 mod updater;
+mod upstream;
 mod usage;
 mod usage_commands;
 mod vault;
@@ -98,6 +99,7 @@ struct AppState {
     device_token: PathBuf,
     inner: Mutex<Inner>,
     codex_jobs: codex_jobs::Jobs,
+    upstream_limits: upstream::Limits,
     desktop_job: tokio::sync::Mutex<()>,
     login_attempts: Mutex<HashMap<Uuid, PendingLogin>>,
     fingerprint_jobs: Mutex<HashMap<Uuid, fingerprint::FingerprintJob>>,
@@ -179,6 +181,7 @@ impl AppState {
                 generation: 0,
                 notify_lock: false,
             }),
+            upstream_limits: Default::default(),
             codex_jobs: Default::default(),
             desktop_job: tokio::sync::Mutex::new(()),
             login_attempts: Default::default(),
@@ -228,6 +231,9 @@ impl AppState {
                         value["editVersion"] = json!(vault.edit_version(account).ok());
                         let (saved, instance) = desktop_flags(account.info.id);
                         value["desktopSaved"] = Value::Bool(saved);
+                        if let Some(retry) = self.upstream_limits.retry_at(account.info.id) {
+                            value["upstreamRetryAt"] = json!(retry);
+                        }
                         value["hasFixedEgress"] = json!(codex_proxy::ProxyPlan::has_fixed(
                             &vault.book,
                             account.info.id
@@ -689,6 +695,7 @@ async fn reset_device_identity(
     if state.guard()?.generation != vault_generation {
         return Err(LOCKED.into());
     }
+    state.upstream_limits.check(id)?;
     let _job = state
         .codex_jobs
         .foreground(CodexJob::Identity(id))

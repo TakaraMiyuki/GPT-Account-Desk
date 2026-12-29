@@ -1,8 +1,8 @@
 //! Desktop credentials are exchanged in memory. No shell, auth file staging or subprocess.
 use crate::{
-    codex_proxy::ProxyPlan,
     login,
     model::{now, ConnectionState, Observation},
+    upstream::AccountClient,
 };
 use data_encoding::BASE64URL_NOPAD;
 use rand::{rngs::OsRng, RngCore};
@@ -219,21 +219,23 @@ fn token_body(params: &[(&str, &str)]) -> Result<(&'static str, String), &'stati
     }
 }
 
-async fn exchange(proxy: &ProxyPlan, params: &[(&str, &str)]) -> Result<Tokens, &'static str> {
-    let client = proxy
+async fn exchange(net: AccountClient<'_>, params: &[(&str, &str)]) -> Result<Tokens, &'static str> {
+    let client = net
+        .proxy
         .client(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(40))
         .build()
         .map_err(|_| TEMP)?;
     let (content_type, body) = token_body(params)?;
-    let mut response = client
+    let request = client
         .post(ENDPOINT)
         .header("Content-Type", content_type)
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| TEMP)?;
+        .body(body);
+    let mut response = net.send(request, |_| TEMP).await?;
+    if response.status().as_u16() == 403 {
+        return Err("授权服务拒绝访问（HTTP 403），请在官方客户端核对账号状态，未自动重试。");
+    }
     let mut body = Zeroizing::new(Vec::new());
     while let Some(chunk) = response.chunk().await.map_err(|_| TEMP)? {
         if body.len() + chunk.len() > 512 * 1024 {
@@ -282,12 +284,13 @@ async fn receive(
 }
 
 pub async fn stage_desktop<F: Future<Output = Result<(), String>>>(
-    proxy: &ProxyPlan,
+    net: AccountClient<'_>,
     attempt: &login::Attempt,
     existing: Option<&[u8]>,
     open: impl FnOnce(&str) -> bool,
     fill: Option<impl FnOnce(Zeroizing<String>) -> F>,
 ) -> Result<Zeroizing<Vec<u8>>, login::Error> {
+    net.check()?;
     let mut signal = attempt.subscribe();
     let work = async {
         if let Some(raw) = existing {
@@ -299,7 +302,7 @@ pub async fn stage_desktop<F: Future<Output = Result<(), String>>>(
                 .filter(|s| !s.is_empty())
                 .ok_or(Failure::SignedOut.message())?;
             let tokens = exchange(
-                proxy,
+                net,
                 &[
                     ("grant_type", "refresh_token"),
                     ("client_id", CLIENT),
@@ -321,7 +324,7 @@ pub async fn stage_desktop<F: Future<Output = Result<(), String>>>(
         let verifier = secret();
         let uri = authorize_url(&redirect, &state, &verifier)?;
         // A copied link could reopen in a browser that ignores the account route.
-        let copyable_url = (!proxy.is_explicit()).then_some(uri.as_str());
+        let copyable_url = (!net.proxy.is_explicit()).then_some(uri.as_str());
         if !attempt.open(copyable_url, || {
             if fill.is_some() {
                 login::Stage::Automating
@@ -333,7 +336,7 @@ pub async fn stage_desktop<F: Future<Output = Result<(), String>>>(
         }) {
             return Err(login::Error::Cancelled);
         }
-        if proxy.is_explicit() && attempt.stage() == login::Stage::Manual {
+        if net.proxy.is_explicit() && attempt.stage() == login::Stage::Manual {
             return Err(crate::browser::FIXED_OPEN_FAILED.into());
         }
         let automation = async {
@@ -351,7 +354,7 @@ pub async fn stage_desktop<F: Future<Output = Result<(), String>>>(
         };
         attempt.finishing();
         let tokens = exchange(
-            proxy,
+            net,
             &[
                 ("grant_type", "authorization_code"),
                 ("client_id", CLIENT),
@@ -375,6 +378,7 @@ pub async fn stage_desktop<F: Future<Output = Result<(), String>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codex_proxy::ProxyPlan;
     #[test]
     fn grant_encoding_and_identity_validation() {
         let (mime, body) =
@@ -446,6 +450,8 @@ mod tests {
             }),
         )
         .unwrap();
+        let limits = crate::upstream::Limits::default();
+        let net = limits.account(uuid::Uuid::new_v4(), &proxy);
         for automatic in [false, true] {
             let attempt = login::Attempt::new();
             let fill = |_: Zeroizing<String>| async {
@@ -454,7 +460,7 @@ mod tests {
             };
             let result = timeout(
                 Duration::from_secs(3),
-                stage_desktop(&proxy, &attempt, None, |_| false, automatic.then_some(fill)),
+                stage_desktop(net, &attempt, None, |_| false, automatic.then_some(fill)),
             )
             .await
             .unwrap();
@@ -486,8 +492,9 @@ mod tests {
             }
         };
         let proxy = ProxyPlan::from_mode(crate::codex_proxy::Mode::Off).unwrap();
+        let limits = crate::upstream::Limits::default();
         let login = stage_desktop(
-            &proxy,
+            limits.account(uuid::Uuid::new_v4(), &proxy),
             &attempt,
             None,
             |_| false,

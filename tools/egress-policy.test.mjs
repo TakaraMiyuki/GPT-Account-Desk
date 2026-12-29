@@ -16,6 +16,21 @@ const policy = await import('data:text/javascript;base64,' + Buffer.from(outputF
 const old = { id:'test', editVersion:'1', hasPassword:true, desktopSaved:true };
 const book = { settings:{desktopMonitor:true} };
 
+test('server wait supersedes a valid lease and expires without modifying account preferences', () => {
+  const now=Math.floor(Date.now()/1000);
+  const row={...old,hasFixedEgress:true,upstreamRetryAt:now+300,monitor:{mine:true,device:'a',until:now+900}};
+  const shared={ settings:{...book.settings,cooperativeMonitor:true}, devices:{accounts:{test:{}},monitorLeases:true} };
+  const plan=policy.monitorPlan(row,shared,now);
+  assert.equal(plan.canPoll,false);
+  assert.match(plan.monitorStatus,/上游要求等待/);
+  assert.match(policy.desktopSwitchBlock(row),/上游要求等待/);
+  assert.match(policy.fingerprintBlock(row),/上游要求等待/);
+  assert.equal(policy.monitorPlan(row,shared,now+300).canPoll,true);
+  const denied=policy.monitorPlan({...row,monitorRefused:true},shared,now+301);
+  assert.equal(denied.canPoll,false);
+  assert.match(denied.monitorStatus,/拒绝访问/);
+});
+
 test('legacy account can log in and refresh, but a probe needs its own route', () => {
   assert.equal(policy.desktopAccessBlock(old), null);
   assert.equal(policy.desktopSwitchBlock(old), null);

@@ -1,6 +1,6 @@
 import { ChevronDown, Fingerprint, LoaderCircle } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { formatDate, isManuallyUnavailable, type Account } from './domain';
+import { formatDate, isManuallyUnavailable, upstreamWait, type Account } from './domain';
 
 export const fingerprintModels = [
   'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol',
@@ -53,7 +53,7 @@ function fingerprintPrerequisite(account: Account) {
   if(account.archivedAt || account.pendingEmail)return '请先核对账号状态';
   if (!account.desktopSaved && !account.instanceReady && !account.desktopCurrent)
     return '请先授权 Codex 或核验本机登录';
-  return '';
+  return upstreamWait(account);
 }
 
 export function needsFingerprintEgress(account: Account) {

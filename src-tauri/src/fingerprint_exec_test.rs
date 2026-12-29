@@ -47,11 +47,12 @@ async fn authorized_detector_loopback() {
     let url = format!("http://127.0.0.1:{port}");
     let model = "gpt-6.2-sol";
     let effort = "low";
+    let limits = crate::upstream::Limits::default();
     let output = tokio::time::timeout(
         Duration::from_secs(55),
         detect(
             &runtime,
-            &detect_proxy,
+            limits.account(uuid::Uuid::new_v4(), &detect_proxy),
             raw.to_string().as_bytes(),
             model,
             effort,

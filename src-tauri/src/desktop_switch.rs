@@ -133,6 +133,7 @@ pub async fn switch_desktop_account(
         .clone();
         crate::device_book::guard_desktop(inner.vault()?, &state.path, id)
             .map_err(|e| format!("目标账号：{e}"))?;
+        state.upstream_limits.check(id)?;
         if tasks_confirmed != Some(true) {
             return Err("无法确认全部任务状态。请先检查 Codex 中的任务，再确认换号。".into());
         }

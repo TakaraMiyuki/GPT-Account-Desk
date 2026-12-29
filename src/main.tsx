@@ -36,7 +36,7 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
-import { legacyConflictPeer, missingEgress, monitorPlan } from './domain';
+import { legacyConflictPeer, missingEgress, monitorPlan, upstreamWait } from './domain';
 import {SyncLog} from './sync-log';
 import { DeviceDesk, TeamAnnouncement, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
@@ -666,11 +666,12 @@ function App() {
   const localActiveId = localLogin.accountId ?? accounts.find(row=>row.desktopCurrent)?.id;
   const activeRow = localActiveId ? accountById.get(localActiveId) : undefined;
   const refreshDesktop = activeRow && !activeRow.pendingEmail && !activeRow.pendingDisconnect
-    && !isManuallyUnavailable(activeRow) && !missingEgress(activeRow);
+    && !isManuallyUnavailable(activeRow) && !missingEgress(activeRow) && !upstreamWait(activeRow,quotaNow);
   const savedRows = useMemo(() => accounts.filter(row =>
     (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row) && !missingEgress(row)
     && !row.pendingDisconnect && !row.pendingEmail && row.id !== localActiveId && !!row.editVersion
-  ), [accounts, localActiveId]);
+    && !upstreamWait(row,quotaNow)
+  ), [accounts, localActiveId, quotaNow]);
   const savedChecks=useRef(new Map<string,number>());
   const [sampling,setSampling]=useState<Set<string>>(new Set());
   const manualRefreshing = refreshing || (!!refreshDesktop && localLogin.checking);

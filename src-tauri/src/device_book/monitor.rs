@@ -16,6 +16,9 @@ pub(crate) struct Schedule {
     device: Option<Uuid>,
     grants: BTreeMap<Uuid, (Uuid, Instant)>,
     paused: HashSet<Uuid>,
+    // A 403 stops background reads locally. Do not initiate a lease handoff
+    // in response to an access decision from the upstream service.
+    refused: HashSet<Uuid>,
     path: Option<PathBuf>,
     accepted: Option<Instant>,
 }
@@ -44,6 +47,9 @@ impl Schedule {
     }
     pub(crate) fn annotate(&self, devices: &Value, id: Uuid, out: &mut Value) {
         out["monitorPaused"] = json!(self.paused.contains(&id));
+        if self.refused.contains(&id) {
+            out["monitorRefused"] = json!(true);
+        }
         if devices["monitorLeases"] != true || devices["accounts"][id.to_string()].is_null() {
             return;
         }
@@ -57,11 +63,20 @@ impl Schedule {
             "mine": grant.is_some_and(|g|Some(g.0)==self.device),
             "name":grant.and_then(|g| devices["devices"].as_array()?.iter().find(|d|d["id"]==json!(g.0))?.get("name"))});
     }
-    pub(crate) fn pause(&mut self, id: Uuid) {
-        self.paused.insert(id);
+    pub(crate) fn on_refusal(&mut self, id: Uuid, reason: &str) {
+        match reason {
+            crate::desktop_monitor::REAUTH => {
+                self.paused.insert(id);
+            }
+            crate::desktop_monitor::FORBIDDEN => {
+                self.refused.insert(id);
+            }
+            _ => {}
+        }
     }
     pub(crate) fn resume(&mut self, id: Uuid) {
         self.paused.remove(&id);
+        self.refused.remove(&id);
     }
     fn owns(&self, device: Uuid, id: Uuid) -> bool {
         self.device == Some(device)
@@ -162,10 +177,13 @@ pub(super) fn accept(
 }
 
 pub(crate) fn on_error(state: &AppState, generation: u64, id: Uuid, error: &str) {
-    if error == crate::desktop_monitor::REAUTH {
+    if matches!(
+        error,
+        crate::desktop_monitor::REAUTH | crate::desktop_monitor::FORBIDDEN
+    ) {
         if let Ok(mut inner) = state.guard() {
             if inner.generation == generation {
-                inner.monitor.pause(id);
+                inner.monitor.on_refusal(id, error);
             }
         }
     }
@@ -182,6 +200,7 @@ pub(crate) fn allowed(state: &AppState, generation: u64, id: Uuid) -> Result<boo
     let settings = &v.book.settings;
     if !settings.desktop_monitor
         || inner.monitor.paused.contains(&id)
+        || inner.monitor.refused.contains(&id)
         || settings
             .auto_refresh_accounts
             .as_ref()
