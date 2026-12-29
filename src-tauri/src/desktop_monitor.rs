@@ -602,7 +602,7 @@ pub async fn monitor_desktop(
         return Ok(None);
     };
     let id = identity(&auth).ok_or(CHANGED)?;
-    let (target, version, proxy) = {
+    let (target, version, proxy, mut job) = {
         let mut inner = state.guard()?;
         if inner.generation != generation {
             return Err(CHANGED.into());
@@ -611,23 +611,17 @@ pub async fn monitor_desktop(
         let Some(row) = crate::desktop_account(&vault.book.accounts, &id)? else {
             return Ok(None);
         };
-        crate::device_book::guard_desktop(vault, &state.path, row.info.id)?;
-        let proxy = crate::codex_proxy::ProxyPlan::for_account(
-            vault.book.settings.codex_proxy,
-            vault.book.account_egress.get(&row.info.id),
-        )?;
-        if crate::quick_switch::unified_egress_required(&vault.book, row.info.id)
-            && !proxy.is_explicit()
-        {
-            return Err(
-                "该账号已启用新身份但尚未配置固定出口，已暂停额度检查，避免走共享出口。".into(),
-            );
+        if expected_account.is_some_and(|expected| expected != row.info.id) {
+            return Ok(None);
         }
-        (row.info.id, vault.edit_version(row)?, proxy)
+        crate::device_book::guard_desktop(vault, &state.path, row.info.id)?;
+        let proxy = crate::codex_proxy::ProxyPlan::resolve(&vault.book, row.info.id)?;
+        // Reserve under the same lock as route selection, before a routing edit can commit.
+        let job = state
+            .codex_jobs
+            .start(crate::CodexJob::Refresh(row.info.id))?;
+        (row.info.id, vault.edit_version(row)?, proxy, job)
     };
-    if expected_account.is_some_and(|expected| expected != target) {
-        return Ok(None);
-    }
     if automatic == Some(true) {
         let allowed = crate::device_book::monitor::allowed(&state, generation, target)?;
         let mut inner = state.guard()?;
@@ -659,7 +653,6 @@ pub async fn monitor_desktop(
         }
     }
     // Do not make a foreground switch wait behind network polling.
-    let mut job = state.codex_jobs.start(crate::CodexJob::Refresh(target))?;
     drop(_desktop);
     let deferred =
         json!({"email":id.email,"userId":id.user_id,"verifiedAccount":null,"waiting":true});
@@ -684,13 +677,7 @@ pub async fn monitor_desktop(
             return Err(CHANGED.into());
         }
         let vault = inner.vault()?;
-        let changed = match crate::codex_proxy::ProxyPlan::for_account(
-            vault.book.settings.codex_proxy,
-            vault.book.account_egress.get(&target),
-        ) {
-            Ok(current) => current != proxy,
-            Err(_) => true,
-        };
+        let changed = proxy.check_current(&vault.book, target).is_err();
         if (automatic == Some(true) && !vault.book.settings.desktop_monitor) || changed {
             return Ok(None);
         }

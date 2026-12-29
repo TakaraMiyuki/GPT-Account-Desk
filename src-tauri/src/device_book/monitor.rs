@@ -104,6 +104,8 @@ pub(super) fn offer(state: &AppState, generation: u64, s: &Local) -> Result<Valu
             if !s.shared(&id)
                 || s.held.contains(&id)
                 || inner.monitor.paused.contains(&id)
+                || (crate::codex_proxy::ProxyPlan::requires_fixed(&vault.book, id)
+                    && !crate::codex_proxy::ProxyPlan::has_fixed(&vault.book, id))
                 || a.archived_at.is_some()
                 || a.is_manually_unavailable()
                 || a.pending_disconnect().is_some()

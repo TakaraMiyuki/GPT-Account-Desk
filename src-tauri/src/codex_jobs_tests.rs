@@ -18,16 +18,19 @@ fn account_jobs_exclude_only_conflicting_work() {
         Outgoing,
         Cleanup,
         Identity,
+        Routing,
     ];
     for start in actions {
         let _held = jobs.start(start(a)).unwrap();
         for next in actions {
             assert!(
                 jobs.start(next(a)).is_err()
-                    == (start(a) == next(a)
-                        || ![start(a), next(a)]
-                            .iter()
-                            .all(|j| matches!(j, Refresh(_) | Fingerprint(_) | Subscription(_)))),
+                    == (!matches!((start(a), next(a)), (Fingerprint(_), Routing(_)))
+                        && (start(a) == next(a)
+                            || ![start(a), next(a)].iter().all(|j| matches!(
+                                j,
+                                Refresh(_) | Fingerprint(_) | Subscription(_)
+                            )))),
                 "{:?} vs {:?}",
                 start(a),
                 next(a)
@@ -60,6 +63,7 @@ fn restore_and_install_are_exclusive_in_both_directions() {
             Outgoing(id),
             Cleanup(id),
             Identity(id),
+            Routing(id),
             Restore,
             Install,
         ] {
@@ -187,7 +191,7 @@ async fn foreground_drains_both_readers_without_waiting_for_network_or_affecting
     let jobs = Jobs::default();
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
-    for action in [Desktop(a), Outgoing(a)] {
+    for action in [Desktop(a), Outgoing(a), Routing(a)] {
         let mut quota = jobs.start(Refresh(a)).unwrap();
         let mut plan = jobs.start(Subscription(a)).unwrap();
         let mut unrelated = jobs.start(Refresh(b)).unwrap();

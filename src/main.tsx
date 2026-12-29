@@ -36,7 +36,7 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
-import { legacyConflictPeer, monitorPlan } from './domain';
+import { legacyConflictPeer, missingEgress, monitorPlan } from './domain';
 import {SyncLog} from './sync-log';
 import { DeviceDesk, TeamAnnouncement, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
@@ -66,7 +66,7 @@ import './page-layout.css';
 import './owner-colors.css';
 import './account-editor.css';
 import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
-import { QuickPreferences, fingerprintBlock, readQuickDefaults } from './quick-fingerprint';
+import { QuickPreferences, fingerprintBlock, needsFingerprintEgress, readQuickDefaults } from './quick-fingerprint';
 import './account-actions.css';
 import './owner-groups.css';
 import './settings.css';
@@ -273,7 +273,7 @@ function App() {
   const fingerprintJobsRef = useRef<Set<string>>(new Set());
   const [fingerprintBatch, setFingerprintBatch] = useState<FingerprintBatch | null>(null);
   const [quickDefaults,setQuickDefaults]=useState(readQuickDefaults);
-  const fingerprintBatchRef = useRef<{stop:boolean; active:Set<string>} | null>(null);
+  const fingerprintBatchRef = useRef<{stop:boolean; active:Set<string>; changedRoutes:Set<string>} | null>(null);
   const [fingerprintErrors, setFingerprintErrors] = useState<Record<string, string>>({});
   const [fingerprintToasts, setFingerprintToasts] = useState<FingerprintToastItem[]>([]);
   const fingerprintToastsRef = useRef<FingerprintToastItem[]>([]);
@@ -666,9 +666,9 @@ function App() {
   const localActiveId = localLogin.accountId ?? accounts.find(row=>row.desktopCurrent)?.id;
   const activeRow = localActiveId ? accountById.get(localActiveId) : undefined;
   const refreshDesktop = activeRow && !activeRow.pendingEmail && !activeRow.pendingDisconnect
-    && !isManuallyUnavailable(activeRow);
+    && !isManuallyUnavailable(activeRow) && !missingEgress(activeRow);
   const savedRows = useMemo(() => accounts.filter(row =>
-    (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row)
+    (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row) && !missingEgress(row)
     && !row.pendingDisconnect && !row.pendingEmail && row.id !== localActiveId && !!row.editVersion
   ), [accounts, localActiveId]);
   const savedChecks=useRef(new Map<string,number>());
@@ -1095,7 +1095,7 @@ function App() {
     const session = {epoch: epoch.current, generation: current.vaultGeneration};
     if (!fingerprintSessionActive(session)) return;
     setConfirmation(null);
-    const batch = fingerprintBatchRef.current = {stop:false,active:new Set<string>()};
+    const batch = fingerprintBatchRef.current = {stop:false,active:new Set<string>(),changedRoutes:new Set<string>()};
     if(scope) for(const row of eligible)taskResult(row.id,'scan','pending','等待执行');
     const concurrency = Math.min(FINGERPRINT_WORKERS, eligible.length);
     let succeeded = 0;
@@ -1113,6 +1113,10 @@ function App() {
         while (fingerprintSessionActive(session) && !fingerprintBatchRef.current?.stop) {
           const account = eligible[next++];
           if (!account) return;
+          if(batch.changedRoutes.has(account.id)){
+            if(scope)taskResult(account.id,'scan','skipped','出口或身份已更改，请重新确认');
+            skipped++;done++;updateBatch();continue;
+          }
           if(scope){
             const latest=currentAccounts.current;
             const item=clusterModel({...latest,jobs:{}}).rows.find(r=>r.uid===account.id);
@@ -1266,14 +1270,21 @@ function App() {
     }).finally(refreshSnapshot);
   }
 
+  // The Rust job registry cannot see work still waiting in the UI queue.
+  function invalidatePendingProbes(id:string) {
+    fingerprintBatchRef.current?.changedRoutes.add(id);
+    probeTasks.cancelQueued(id,null);
+  }
+
   function saveAccountEgress(account: Account, url: string, saved: () => void) {
     const data = current;
     if (!data) return;
     void run('account-egress', () => invoke('set_account_egress', {
       id: account.id, vaultGeneration: data.vaultGeneration, url,
     }), () => {
+      invalidatePendingProbes(account.id);
       saved();
-      setNotice({text: url.trim() ? '固定出口已保存。可测试出口，查看实际 IP。' : '已清除固定出口，恢复全局代理设置。'});
+      setNotice({text: url.trim() ? '固定出口已保存。可测试出口，查看实际 IP。' : account.requiresFixedEgress ? '已清除固定出口。新身份仍开启，授权、换号和查询已暂停。' : '已清除固定出口。普通操作跟随全局设置，指纹测试已暂停。'});
     }).finally(refreshSnapshot);
   }
 
@@ -1301,8 +1312,9 @@ function App() {
     void run('main-identity', () => invoke('set_main_identity', {
       id: account.id, vaultGeneration: data.vaultGeneration, enabled,
     }), () => {
+      invalidatePendingProbes(account.id);
       setNotice({text: enabled
-        ? '已启用专属标识。已打开的主窗口需重启后生效。'
+        ? account.hasFixedEgress ? '已启用专属标识。已打开的主窗口需重启后生效。' : '已启用新身份。请先保存固定出口，再授权、切换或查询额度。'
         : '主窗口新身份已关闭：切回该账号时会恢复原始默认安装标识。'});
     }).finally(refreshSnapshot);
   }
@@ -1371,6 +1383,7 @@ function App() {
   ];
   const fingerprintBlocked = busy==='restore'||update.installing?'正在恢复或安装更新':'';
   const batchDisabled = !!fingerprintBatch || !!fingerprintBlocked || !accounts.some(row=>canBatchTest(row,selected.has(row.id)));
+  const missingProbeRoute=accounts.filter(row=>needsFingerprintEgress(row) && (selected.has(row.id)||effectiveStatus(row,quotaNow).kind==='available')).length;
   const batchPreview=confirmation && typeof confirmation==='object' ? confirmation : null;
   const scopeKey=(r:ReturnType<typeof clusterModel>['rows'][number])=>JSON.stringify([r.uid,r.owner,r.email,r.id,r.plan,r.manage,r.scanBlock]);
   const queueRows = batchPreview?.cluster ? new Map(
@@ -1470,7 +1483,7 @@ function App() {
             <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
             <InboxButton/>
             <Button onClick={previewFingerprintBatch} disabled={batchDisabled}
-              title={fingerprintBlocked || (selected.size ? '确认后测试已选账号' : '确认后测试所有已授权且可用的账号')}>
+              title={fingerprintBlocked || (batchDisabled && missingProbeRoute ? '请先在账号的「设备身份」保存固定出口' : selected.size ? '确认后测试符合条件的已选账号' : '测试已授权、可用且已设置固定出口的账号')}>
               <Fingerprint size={16}/>{fingerprintBatch ? '测试中 '+fingerprintBatch.done+'/'+fingerprintBatch.total : selected.size ? '测试已选（'+selected.size+'）' : '一键测试'}
             </Button>
             {current.devices?.enabled&&!current.devices.external&&<Button onClick={()=>{const ids=accounts.filter(a=>selected.has(a.id)&&!current.devices?.accounts[a.id]);
@@ -1753,7 +1766,8 @@ function App() {
           {Array.from(queueIssues,([id,reason])=><p key={id} role="alert">{accountById.get(id)?.number||'账号'} · {reason}</p>)}
           <p>仅测试此队列中勾选的 {chosenRows.length} 个账号，会消耗对应额度。未选项留在队列。{queueIssues.size>0?'范围已变化，请关闭后重新核对。':''}</p>
         </> : <p>仅测试上方勾选的账号，确认后会消耗对应额度。全选包含筛选外的账号{hasFreeCandidate?'和 Free 账号':''}。
-          {batchPreview.total>previewRows.length&&'已排除 '+(batchPreview.total-previewRows.length)+' 个不符合条件的账号。'}</p>}
+          {batchPreview.total>previewRows.length&&'已排除 '+(batchPreview.total-previewRows.length)+' 个不符合条件的账号。'}
+          {missingProbeRoute>0 && <span>其中 {missingProbeRoute} 个缺少固定出口，可在「设备身份」设置。</span>}</p>}
       </div>
       <div className="modal-footer"><Button onClick={()=>setConfirmation(null)}>取消</Button>
         <Button kind="primary" disabled={!chosenRows.length||!!fingerprintBlocked||!!queueIssues.size}

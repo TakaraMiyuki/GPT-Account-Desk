@@ -185,7 +185,7 @@ fn private_command(
     preference: &str,
     url: &str,
     fresh_window: bool,
-    proxy: Option<&crate::codex_proxy::ProxyPlan>,
+    fixed: Option<(&crate::codex_proxy::ProxyPlan, &Path)>,
 ) -> Option<Command> {
     let executable = selected_browser(preference)?;
     let mode = private_mode(&executable)?;
@@ -210,20 +210,35 @@ fn private_command(
             }
         }
     }
+    private_launch(&executable, &mode, url, fresh_window, fixed)
+}
+
+fn private_launch(
+    executable: &Path,
+    mode: &PrivateMode,
+    url: &str,
+    fresh_window: bool,
+    fixed: Option<(&crate::codex_proxy::ProxyPlan, &Path)>,
+) -> Option<Command> {
     let mut command = Command::new(executable);
     command.arg(mode.flag);
     if fresh_window && mode.flag != "--private-window" {
         // Autofill must not reuse an existing Chromium private window.
         command.arg("--new-window");
     }
-    // Chromium private windows can share the account's exit without touching
-    // the system proxy. Firefox has no equivalent command-line switch.
-    if mode.flag != "--private-window" {
-        if let Some(proxy) = proxy {
-            for arg in proxy.chromium_args() {
-                command.arg(arg);
-            }
+    if let Some((proxy, profile)) = fixed {
+        if mode.flag == "--private-window" || !proxy.is_explicit() {
+            return None;
         }
+        // A running browser may forward a new URL to its existing process and
+        // discard the new command line. Use a temporary profile per login.
+        let mut arg = OsString::from("--user-data-dir=");
+        arg.push(profile);
+        command
+            .arg(arg)
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .args(proxy.chromium_args());
     }
     command
         .arg(url)
@@ -256,23 +271,55 @@ pub fn open_authorization(preference: &str, url: &str, private_window: bool) -> 
     false
 }
 
-/// Open the authorization page through the account's fixed egress when the
-/// selected browser is Chromium based. Other browsers keep system proxy behavior.
-pub fn open_authorization_with_proxy(
+pub(crate) const FIXED_OPEN_FAILED: &str =
+    "未能通过固定出口打开授权窗口，请检查登录浏览器设置后重试。";
+
+pub(crate) fn check_account_browser(
     preference: &str,
-    url: &str,
-    private_window: bool,
-    proxy: Option<&crate::codex_proxy::ProxyPlan>,
-) -> bool {
-    if private_window {
-        return private_command(preference, url, false, proxy)
-            .is_some_and(|mut command| command.spawn().is_ok());
+    proxy: &crate::codex_proxy::ProxyPlan,
+) -> Result<(), &'static str> {
+    if proxy.is_explicit() {
+        let supported = selected_browser(preference)
+            .as_deref()
+            .and_then(private_mode)
+            .is_some_and(|mode| mode.flag != "--private-window");
+        if !supported || !private_browser_available(preference) {
+            return Err("当前浏览器无法按账号固定出口授权。请在「设置 → 登录浏览器」选择可用的 Edge、Chrome 或 Brave。");
+        }
     }
-    open_authorization(preference, url, false)
+    Ok(())
 }
 
-pub fn open_fresh_private_window(preference: &str, url: &str) -> bool {
-    private_command(preference, url, true, None).is_some_and(|mut command| command.spawn().is_ok())
+pub(crate) fn open_account_authorization(
+    preference: &str,
+    url: &str,
+    fresh_window: bool,
+    proxy: &crate::codex_proxy::ProxyPlan,
+) -> bool {
+    if !proxy.is_explicit() {
+        return private_command(preference, url, fresh_window, None)
+            .is_some_and(|mut command| command.spawn().is_ok());
+    }
+    let Ok(profile) = tempfile::Builder::new()
+        .prefix("account-desk-login-")
+        .tempdir()
+    else {
+        return false;
+    };
+    let Some(mut command) =
+        private_command(preference, url, fresh_window, Some((proxy, profile.path())))
+    else {
+        return false;
+    };
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    // Do not close a browser the user is still using, including after cancellation.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        drop(profile);
+    });
+    true
 }
 
 pub fn private_browser_available(preference: &str) -> bool {
@@ -282,6 +329,49 @@ pub fn private_browser_available(preference: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_authorization_uses_an_isolated_proxy_for_both_browser_flows() {
+        let proxy = crate::codex_proxy::ProxyPlan::for_account(
+            crate::codex_proxy::Mode::Off,
+            Some(&crate::codex_proxy::AccountEgress {
+                url: "http://fake:private@proxy.test:8111".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let url = "https://auth.openai.com/fixture";
+        for fresh in [false, true] {
+            for name in ["chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"] {
+                let exe = Path::new(name);
+                let mode = private_mode(exe).unwrap();
+                let command = private_launch(
+                    exe,
+                    &mode,
+                    url,
+                    fresh,
+                    Some((&proxy, Path::new("qa-profile"))),
+                );
+                if name == "firefox.exe" {
+                    assert!(command.is_none());
+                    assert!(private_launch(exe, &mode, url, fresh, None).is_some());
+                    continue;
+                }
+                let command = command.unwrap();
+                let args: Vec<_> = command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy())
+                    .collect();
+                assert!(args
+                    .iter()
+                    .any(|arg| arg == "--proxy-server=http://proxy.test:8111"));
+                assert!(args.iter().any(|arg| arg == "--user-data-dir=qa-profile"));
+                assert!(!args.iter().any(|arg| arg.contains("private@")));
+                assert_eq!(args.iter().any(|arg| arg == "--new-window"), fresh);
+                assert_eq!(args.last().unwrap(), url);
+            }
+        }
+    }
 
     #[test]
     fn missing_explicit_browser_does_not_fall_back_to_default() {

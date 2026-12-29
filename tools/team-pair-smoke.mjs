@@ -806,6 +806,35 @@ exercise: try{
         vaultGeneration:ctx.vaultGeneration}),/监控分配已变化/);
     }
     console.log('PASS: simultaneous offers from two clients, single grant, peer blocks quota and subscription dispatch');
+    // Both clients have isolated CODEX_HOME directories. Only the local policy changes.
+    const setIdentity = async (p,enabled) => invoke(p,'set_main_identity',{
+      id:first, vaultGeneration:(await snap(p)).vaultGeneration, enabled,
+    });
+    await setIdentity(owner,true);
+    const routeArgs = {id:first,vaultGeneration:(await snap(owner)).vaultGeneration};
+    const missing = await account(owner);
+    assert.equal(missing.requiresFixedEgress,true);
+    assert.equal(missing.hasFixedEgress,false);
+    for(const cmd of ['refresh_saved_desktop','refresh_subscription']){
+      await assert.rejects(()=>invoke(owner,cmd,{...routeArgs,automatic:false,editVersion:missing.editVersion}),/固定出口/);
+    }
+    await command(owner,'heartbeat');
+    await command(peer,'heartbeat');
+    assert.equal((await account(peer)).monitor.mine,true);
+    assert.equal((await account(peer)).requiresFixedEgress,false);
+    assert.equal((await account(owner)).monitor.mine,false);
+    await invoke(owner,'set_account_egress',{...routeArgs,url:'http://127.0.0.1:18101'});
+    assert.equal((await account(owner)).hasFixedEgress,true);
+    await setIdentity(peer,true);
+    await command(peer,'heartbeat');
+    await command(owner,'heartbeat');
+    assert.equal((await account(owner)).monitor.mine,true);
+    assert.equal((await account(peer)).hasFixedEgress,false);
+    await setIdentity(peer,false);
+    await setIdentity(owner,false);
+    await invoke(owner,'set_account_egress',{...routeArgs,url:''});
+    await command(peer,'heartbeat');
+    console.log('PASS: missing route blocks manual reads and transfers monitoring, local route restores eligibility');
     await invoke(owner,'save_settings',{settings:{...(await snap(owner)).settings,desktopMonitor:false}});
     await command(owner,'heartbeat');
     await command(peer,'heartbeat');

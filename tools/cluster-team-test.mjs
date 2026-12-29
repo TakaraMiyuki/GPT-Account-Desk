@@ -43,6 +43,7 @@ function setup(mountScene, clusterModel, root) {
     availability: 'available',
     editVersion: 1,
     desktopSaved: i !== 3,
+    hasFixedEgress: i !== 3,
   }));
   const space = {
     protocol: 2,

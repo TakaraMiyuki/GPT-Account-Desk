@@ -484,10 +484,11 @@ fn evaluate_output(output: &std::process::Output, model: &str, effort: &str) -> 
 }
 
 fn save_record(
-    state: &State<'_, AppState>,
+    state: &AppState,
     id: Uuid,
     generation: u64,
     version: &str,
+    proxy: &crate::codex_proxy::ProxyPlan,
     email: &str,
     record: &FingerprintRecord,
 ) -> Result<Vec<FingerprintRecord>, String> {
@@ -497,6 +498,7 @@ fn save_record(
     }
     let vault = inner.vault()?;
     crate::device_book::guard_desktop(vault, &state.path, id)?;
+    proxy.check_current(&vault.book, id)?;
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, id)?;
     if vault.probe_version(row)? != version {
@@ -581,7 +583,7 @@ pub async fn run_fingerprint_test(
         account: id,
         id: job_id,
     };
-    let (email, proxy, version) = {
+    let (email, version) = {
         let mut inner = state.guard()?;
         inner.expire();
         if generation != inner.generation {
@@ -595,41 +597,38 @@ pub async fn run_fingerprint_test(
             return Err("账号已归档、冻结或停用，无法运行指纹测试。".into());
         }
         crate::device_book::guard_desktop(vault, &state.path, id)?;
-        let proxy = crate::codex_proxy::ProxyPlan::for_account(
-            vault.book.settings.codex_proxy,
-            vault.book.account_egress.get(&row.info.id),
-        )?;
-        (row.info.email.clone(), proxy, vault.probe_version(row)?)
+        (row.info.email.clone(), vault.probe_version(row)?)
     };
     let cancelled = async {
         let _ = cancel.wait_for(|value| *value).await;
     };
     tokio::pin!(cancelled);
     let auth = || crate::quick_switch::fingerprint_auth(&state, id, generation, &version);
-    let raw = auth()?;
-    if !proxy.is_explicit() {
-        return Err(
-            "请先在该账号的“设备身份”中保存固定出口，再运行模型指纹测试；当前会走共享出口。".into(),
-        );
-    }
+    let initial = auth()?;
+    let recheck = || -> Result<(), String> {
+        if auth()? != initial {
+            return Err("授权、出口或设备身份已更改，已停止本次指纹测试。".into());
+        }
+        Ok(())
+    };
+    let (raw, proxy) = &initial;
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let _slot = tokio::select! {
         biased;
         _=&mut cancelled=>return Ok(None),
         permit=SLOTS.acquire()=>permit.map_err(|_|"测试队列已关闭。")?,
     };
+    recheck()?;
     let runtime = tokio::select! {
         biased;
         _ = &mut cancelled => return Ok(None),
-        runtime = state.fingerprint_runtime.get_or_try_init(|| Runtime::install(&proxy)) => runtime?,
+        runtime = state.fingerprint_runtime.get_or_try_init(|| Runtime::install(proxy)) => runtime?,
     };
-    if auth()? != raw {
-        return Err("授权已更改，已停止测试。".into());
-    }
+    recheck()?;
     let detection = detect(
         runtime,
-        &proxy,
-        &raw,
+        proxy,
+        raw,
         &model,
         &effort,
         #[cfg(test)]
@@ -644,10 +643,9 @@ pub async fn run_fingerprint_test(
             Ok(Ok(output)) => evaluate_output(&output,&model,&effort),
         }
     };
-    if auth()? != raw {
-        return Err("授权已更改，已丢弃测试结果。".into());
-    }
-    let fingerprint_history = save_record(&state, id, generation, &version, &email, &record)?;
+    recheck()?;
+    let fingerprint_history =
+        save_record(&state, id, generation, &version, proxy, &email, &record)?;
     Ok(Some(FingerprintSaveResult {
         fingerprint: record,
         fingerprint_history,

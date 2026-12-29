@@ -137,6 +137,30 @@ impl Request {
         path: &Path,
         identity: Option<&Identity>,
     ) -> Result<Target, String> {
+        let (vault, row) = self.validate_locked(inner, path, identity)?;
+        let proxy = match self.action {
+            Action::Authorize | Action::Switch | Action::Instance => {
+                ProxyPlan::resolve(&vault.book, self.id)?
+            }
+            Action::Forget | Action::ForgetInstance | Action::Revoke | Action::RevokeFrozen => {
+                ProxyPlan::from_mode(crate::codex_proxy::Mode::Off)?
+            }
+        };
+        Ok(Target {
+            email: row.info.email.clone(),
+            browser: vault.book.settings.browser.clone(),
+            proxy,
+            password: !row.password.is_empty(),
+            prefer_team: row.prefers_team(),
+        })
+    }
+
+    fn validate_locked<'a>(
+        &self,
+        inner: &'a mut crate::Inner,
+        path: &Path,
+        identity: Option<&Identity>,
+    ) -> Result<(&'a crate::Vault, &'a crate::model::Account), String> {
         inner.expire();
         if inner.generation != self.vault_generation {
             return Err(crate::LOCKED.into());
@@ -179,28 +203,7 @@ impl Request {
                 id.workspace_id.as_deref(),
             )?;
         }
-        let proxy = ProxyPlan::for_account(
-            vault.book.settings.codex_proxy,
-            vault.book.account_egress.get(&row.info.id),
-        )?;
-        if matches!(
-            self.action,
-            Action::Authorize | Action::Switch | Action::Instance
-        ) && unified_egress_required(&vault.book, self.id)
-            && !proxy.is_explicit()
-        {
-            return Err(
-                "该账号已启用新身份，请先在“设备身份”中保存固定出口；否则授权、切换和额度请求会走共享出口。"
-                    .into(),
-            );
-        }
-        Ok(Target {
-            email: row.info.email.clone(),
-            browser: vault.book.settings.browser.clone(),
-            proxy,
-            password: !row.password.is_empty(),
-            prefer_team: row.prefers_team(),
-        })
+        Ok((vault, row))
     }
 }
 
@@ -298,15 +301,6 @@ fn default_installation_for(book: &crate::model::Book, account: Uuid) -> Option<
         .filter(|entry| entry.enabled)
         .and_then(|entry| entry.installation_id.clone())
         .or_else(|| book.default_installation_id.clone())
-}
-
-/// Accounts that opted into the unified new-identity standard may only talk to
-/// upstream through their own fixed egress. Unenabled accounts keep legacy
-/// behavior so existing single-account flows are unaffected.
-pub(crate) fn unified_egress_required(book: &crate::model::Book, account: Uuid) -> bool {
-    book.account_identity
-        .get(&account)
-        .is_some_and(|entry| entry.enabled)
 }
 
 pub(crate) fn lock_default_home(home: &Path) -> Result<fs::File, String> {
@@ -906,31 +900,47 @@ impl<D: Desktop> Job<'_, D> {
             "等待浏览器授权"
         });
         let browser = &self.target.browser;
+        if existing.is_none() {
+            browser::check_account_browser(browser, &self.target.proxy)?;
+        }
         let result = codex::stage_desktop(
             &self.target.proxy,
             &self.attempt,
             existing,
-            |url| {
-                browser::open_authorization_with_proxy(browser, url, true, Some(&self.target.proxy))
-            },
+            |url| browser::open_account_authorization(browser, url, false, &self.target.proxy),
             (self.req.automatic && self.target.password).then_some(
                 |url: Zeroizing<String>| async move {
+                    let mut opened = false;
                     let filled = desktop_switch::fill_browser_login(
                         self.state,
                         LoginSource::Local(self.req.id),
                         &self.target.email,
                         self.req.vault_generation,
                         browser,
-                        LoginTarget::Staging(&url, &self.req.edit_version),
+                        LoginTarget::Staging {
+                            url: &url,
+                            version: &self.req.edit_version,
+                            proxy: &self.target.proxy,
+                            opened: &mut opened,
+                        },
                     )
                     .await;
+                    if self.target.proxy.is_explicit() && !opened {
+                        return Err(filled
+                            .err()
+                            .unwrap_or_else(|| browser::FIXED_OPEN_FAILED.into()));
+                    }
                     if let Err(reason) = filled {
                         use desktop_switch::{PASSWORD_FIELD, PASSWORD_NEXT, PASSWORD_SUBMIT};
                         self.step(match reason.as_str() {
                             PASSWORD_FIELD | PASSWORD_SUBMIT | PASSWORD_NEXT => &reason,
+                            _ if self.target.proxy.is_explicit() => {
+                                "请在已打开的固定出口浏览器窗口中手动完成授权"
+                            }
                             _ => "请在浏览器手动完成授权，未打开可复制授权链接",
                         });
                     }
+                    Ok(())
                 },
             ),
         )
@@ -1181,6 +1191,39 @@ impl<D: Desktop> Job<'_, D> {
         }
     }
 
+    // Restore local credentials independently of permission to reopen a window.
+    // Re-read the outgoing account after rollback, never default to a shared proxy.
+    async fn reopen_previous(
+        &self,
+        runtime: &Runtime,
+        old: &Identity,
+        previous: Option<SwitchSource>,
+    ) -> Result<(), String> {
+        let proxy = {
+            let mut inner = self.state.guard()?;
+            if inner.generation != self.req.vault_generation {
+                return Err(crate::LOCKED.into());
+            }
+            let vault = inner.vault()?;
+            let source = switch_source(vault, &self.state.path, old)?;
+            if Some(source) != previous {
+                return Err(CHANGED.into());
+            }
+            let SwitchSource::Known(account) = source else {
+                return Err("原账号已被收回。".into());
+            };
+            let row = get_account(&vault.book.accounts, account.id)?;
+            if row.archived_at.is_some() || row.is_manually_unavailable() {
+                return Err("原账号已归档、冻结或停用。".into());
+            }
+            ProxyPlan::resolve(&vault.book, account.id)?
+        };
+        self.window
+            .window(runtime, "launch", None, &old.email, Some(&proxy))
+            .await?;
+        Ok(())
+    }
+
     async fn launch(&self, runtime: &Runtime, id: &Identity) -> Result<(), String> {
         self.step("启动并核对客户端");
         let first = self
@@ -1412,18 +1455,6 @@ impl<D: Desktop> Job<'_, D> {
         let auth = runtime.auth();
         let before = optional_read(&auth)?;
         let previous = before.as_deref().map(|d| self.outgoing(d)).transpose()?;
-        let previous_id = match &previous {
-            Some(SwitchSource::Known(source)) => Some(source.id),
-            _ => None,
-        };
-        let previous_proxy = {
-            let mut inner = self.state.guard()?;
-            let book = &inner.vault()?.book;
-            ProxyPlan::for_account(
-                book.settings.codex_proxy,
-                previous_id.and_then(|id| book.account_egress.get(&id)),
-            )?
-        };
         // Switching may write the outgoing account's cache as well.
         let _outgoing = match previous {
             Some(SwitchSource::Known(source)) if source.id != self.req.id => Some(
@@ -1577,10 +1608,9 @@ impl<D: Desktop> Job<'_, D> {
                 .filter(|_| pid.is_some() && optional_read(&auth).ok().as_ref() == Some(&before))
             {
                 let old = identify(data)?;
-                let _ = self
-                    .window
-                    .window(&runtime, "launch", None, &old.email, Some(&previous_proxy))
-                    .await;
+                if let Err(reason) = self.reopen_previous(&runtime, &old, previous).await {
+                    return Err(format!("未替换桌面授权。{e} 原窗口未自动重开。{reason}"));
+                }
             }
             return Err(format!("未替换桌面授权。{e}"));
         }
@@ -1604,16 +1634,11 @@ impl<D: Desktop> Job<'_, D> {
                     if let Some(change) = main_change {
                         change.restore(&runtime.home)?;
                     }
-                    let _ = self
-                        .window
-                        .window(
-                            &runtime,
-                            "launch",
-                            None,
-                            &prior.email,
-                            Some(&previous_proxy),
-                        )
-                        .await;
+                    if let Err(reason) = self.reopen_previous(&runtime, &prior, previous).await {
+                        return Err(format!(
+                            "启动未完成，已恢复原授权。{e} 原窗口未自动重开。{reason}"
+                        ));
+                    }
                     return Err(format!("启动未完成，已恢复原授权。{e}"));
                 }
             }
@@ -1665,6 +1690,7 @@ fn persist_if_unchanged(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Res
 fn store_sample(
     state: &AppState,
     request: &Request,
+    proxy: &ProxyPlan,
     obs: crate::model::Observation,
 ) -> Result<(), String> {
     let mut inner = state.guard()?;
@@ -1673,6 +1699,7 @@ fn store_sample(
         return Err(crate::LOCKED.into());
     }
     let vault = inner.vault()?;
+    proxy.check_current(&vault.book, request.id)?;
     let row = get_account(&vault.book.accounts, request.id)?;
     vault.check_edit_version(row, Some(&request.edit_version))?;
     row.require_stable_link()?;
@@ -1759,7 +1786,9 @@ pub async fn refresh_subscription(
     let target = req.check(&state, None)?;
     let raw = desktop_snapshot(&state, id, vault_generation)?;
     let identity = identify(&raw)?;
-    req.check(&state, Some(&identity))?;
+    if req.check(&state, Some(&identity))?.proxy != target.proxy {
+        return Ok(false);
+    }
     let matches = |obs: &crate::model::Observation| {
         obs.online_verified_at.is_some()
             && !obs.identity_unverified
@@ -1795,7 +1824,9 @@ pub async fn refresh_subscription(
     if desktop_snapshot(&state, id, vault_generation)? != raw {
         return Err(CHANGED.into());
     }
-    req.check(&state, Some(&identity))?;
+    if req.check(&state, Some(&identity))?.proxy != target.proxy {
+        return Ok(false);
+    }
     let check =
         check.inspect_err(|e| device_book::monitor::on_error(&state, vault_generation, id, e))?;
     let mut inner = state.guard()?;
@@ -1803,6 +1834,7 @@ pub async fn refresh_subscription(
         return Err(crate::LOCKED.into());
     }
     let vault = inner.vault()?;
+    target.proxy.check_current(&vault.book, id)?;
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, id)?;
     vault.check_edit_version(row, Some(&req.edit_version))?;
@@ -1820,8 +1852,8 @@ pub(crate) fn fingerprint_auth(
     id: Uuid,
     generation: u64,
     version: &str,
-) -> Result<Bytes, String> {
-    let check = |identity: Option<&Identity>| -> Result<(), String> {
+) -> Result<(Bytes, ProxyPlan), String> {
+    let check = |identity: Option<&Identity>| -> Result<Option<ProxyPlan>, String> {
         let mut inner = state.guard()?;
         if generation != inner.generation {
             return Err(crate::LOCKED.into());
@@ -1832,13 +1864,21 @@ pub(crate) fn fingerprint_auth(
             return Err(CHANGED.into());
         }
         let req = desktop_request(id, generation, vault.edit_version(row)?);
-        req.check_locked(&mut inner, &state.path, identity)?;
-        Ok(())
+        let (vault, _) = req.validate_locked(&mut inner, &state.path, identity)?;
+        // Check permission before reading credentials, then their owner before egress.
+        if identity.is_none() {
+            return Ok(None);
+        }
+        let plan = ProxyPlan::resolve(&vault.book, id)?;
+        if !plan.is_explicit() {
+            return Err("请先在该账号的「设备身份」保存固定出口，再运行模型指纹测试。".into());
+        }
+        Ok(Some(plan))
     };
     check(None)?;
     let data = desktop_snapshot(state, id, generation)?;
-    check(Some(&identify(&data)?))?;
-    Ok(data)
+    let proxy = check(Some(&identify(&data)?))?.ok_or(CHANGED)?;
+    Ok((data, proxy))
 }
 
 // Read-only network sampling must never start login, renew a token, or block a switch.
@@ -1871,7 +1911,7 @@ pub async fn refresh_saved_desktop(
     if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
         return Ok(false);
     }
-    finish_saved_sample(&state, &req, &data, result)
+    finish_saved_sample(&state, &req, &target.proxy, &data, result)
 }
 
 // A late 401 belongs to the sampled credential, not to a replacement login.
@@ -1879,13 +1919,16 @@ pub async fn refresh_saved_desktop(
 fn finish_saved_sample(
     state: &AppState,
     req: &Request,
+    proxy: &ProxyPlan,
     data: &[u8],
     result: Result<(Identity, crate::model::Observation), String>,
 ) -> Result<bool, String> {
     if desktop_snapshot(state, req.id, req.vault_generation)?.as_slice() != data {
         return Ok(false);
     }
-    req.check(state, Some(&identify(data)?))?;
+    if &req.check(state, Some(&identify(data)?))?.proxy != proxy {
+        return Ok(false);
+    }
     let (verified, obs) = result.map_err(|error| {
         if error == crate::desktop_monitor::REAUTH {
             device_book::monitor::on_error(state, req.vault_generation, req.id, &error);
@@ -1895,7 +1938,7 @@ fn finish_saved_sample(
         }
     })?;
     req.check(state, Some(&verified))?;
-    store_sample(state, req, obs)?;
+    store_sample(state, req, proxy, obs)?;
     Ok(true)
 }
 
@@ -2020,7 +2063,7 @@ pub async fn quick_desktop(
         let _ = window.emit("personal-changed", ());
     } else if result.is_ok() || phase == SwitchPhase::Verified {
         if let Some(obs) = job.sample.lock().ok().and_then(|mut s| s.take()) {
-            if store_sample(&state, &request, obs).is_ok() {
+            if store_sample(&state, &request, &job.target.proxy, obs).is_ok() {
                 let _ = window.emit("personal-changed", ());
             }
         }

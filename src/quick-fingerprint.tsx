@@ -46,7 +46,7 @@ export function QuickPreferences({value, change}: {value: QuickDefaults; change:
   </section>;
 }
 
-export function fingerprintBlock(account: Account) {
+function fingerprintPrerequisite(account: Account) {
   if (account.availability==='frozen') return '账号已冻结';
   if (isManuallyUnavailable(account)) return '账号已标记为不可用';
   if (account.pendingDisconnect) return '请先核对断开状态';
@@ -54,6 +54,14 @@ export function fingerprintBlock(account: Account) {
   if (!account.desktopSaved && !account.instanceReady && !account.desktopCurrent)
     return '请先授权 Codex 或核验本机登录';
   return '';
+}
+
+export function needsFingerprintEgress(account: Account) {
+  return !account.hasFixedEgress && !fingerprintPrerequisite(account);
+}
+
+export function fingerprintBlock(account: Account) {
+  return fingerprintPrerequisite(account) || (account.hasFixedEgress ? '' : '请先在「设备身份」保存固定出口');
 }
 
 type Hold = {timer:number; pointer?:number; x:number; y:number; cleanup:()=>void};

@@ -159,6 +159,9 @@ impl Desktop for Mock {
     ) -> Result<String, String> {
         let mut events = self.events.lock().unwrap();
         events.push(op.to_owned());
+        if op == "launch" && email == "alice@example.com" && self.mode == "no-rollback-route" {
+            panic!("must not reopen the previous account without an eligible route");
+        }
         if matches!(runtime.profile, DesktopProfile::Isolated(_)) {
             assert_ne!(runtime.home, self.home);
             if self.mode == "isolated-open" {
@@ -190,8 +193,10 @@ impl Desktop for Mock {
             "probe" if self.mode == "ambiguous" => Err(desktop_switch::AMBIGUOUS_DESKTOP.into()),
             "probe" if self.mode == "busy" => Ok("active-task".into()),
             "probe"
-                if matches!(self.mode, "rollback" | "fresh-rollback")
-                    && events.contains(&"stop".to_string()) =>
+                if matches!(
+                    self.mode,
+                    "rollback" | "fresh-rollback" | "no-rollback-route"
+                ) && events.contains(&"stop".to_string()) =>
             {
                 Ok("closed".into())
             }
@@ -224,7 +229,10 @@ impl Desktop for Mock {
                         "--proxy-server=http://alice.test:8111"
                     );
                 }
-                if matches!(self.mode, "rollback" | "fresh-rollback") && email == "bob@example.com"
+                if matches!(
+                    self.mode,
+                    "rollback" | "fresh-rollback" | "no-rollback-route"
+                ) && email == "bob@example.com"
                 {
                     return Err("launch failed".into());
                 }
@@ -299,6 +307,40 @@ impl Fixture {
     fn current(&self) -> Vec<u8> {
         fs::read(self.mock.home.join("auth.json")).unwrap()
     }
+}
+
+fn set_test_egress(f: &Fixture, n: usize, host: Option<&str>) {
+    let mut inner = f.state.guard().unwrap();
+    let book = &mut inner.vault().unwrap().book;
+    let id = f.ids[n];
+    match host {
+        Some(host) => {
+            book.account_egress.insert(
+                id,
+                crate::codex_proxy::AccountEgress {
+                    url: format!("http://{host}.test:8111"),
+                    ..Default::default()
+                },
+            );
+        }
+        None => {
+            book.account_egress.remove(&id);
+        }
+    }
+}
+
+fn enable_test_identity(f: &Fixture, n: usize) {
+    let mut inner = f.state.guard().unwrap();
+    let book = &mut inner.vault().unwrap().book;
+    book.settings.codex_proxy = crate::codex_proxy::Mode::Off;
+    book.account_identity.insert(
+        f.ids[n],
+        crate::identity::AccountIdentity {
+            enabled: true,
+            installation_id: Some(Uuid::new_v4().to_string()),
+            updated_at: None,
+        },
+    );
 }
 
 fn rebind_alice(f: &Fixture) {
@@ -653,7 +695,7 @@ async fn switch_reuses_closed_instance_and_records_verified_status_without_cli_l
     assert!(!runtime.auth().exists());
     assert_eq!(f.current(), session("bob", "w2"));
     let obs = job.sample.lock().unwrap().take().unwrap();
-    store_sample(&f.state, &req, obs).unwrap();
+    store_sample(&f.state, &req, &job.target.proxy, obs).unwrap();
     let saved = crate::Vault::from_file(&f.state.path, "only-for-fake-tests").unwrap();
     let row = &saved.book.accounts[1];
     assert!(row.link.is_none());
@@ -688,8 +730,110 @@ async fn normal_exit_preserves_updated_session_for_same_identity() {
 }
 
 #[test]
+fn fixed_egress_policy_preserves_legacy_access_and_local_cleanup() {
+    let f = Fixture::new("ok");
+    let mut r = f.request(1);
+    assert!(!r.check(&f.state, None).unwrap().proxy.is_explicit());
+    enable_test_identity(&f, 1);
+    for action in [Action::Authorize, Action::Switch, Action::Instance] {
+        r.action = action;
+        assert!(r.check(&f.state, None).err().unwrap().contains("固定出口"));
+    }
+    for action in [Action::Forget, Action::ForgetInstance, Action::Revoke] {
+        r.action = action;
+        assert!(r.check(&f.state, None).is_ok());
+    }
+    set_test_egress(&f, 1, Some("bob"));
+    assert!(f
+        .request(1)
+        .check(&f.state, None)
+        .unwrap()
+        .proxy
+        .is_explicit());
+}
+
+#[tokio::test]
+async fn rollback_restores_credentials_but_never_launches_with_shared_egress() {
+    let f = Fixture::new("no-rollback-route");
+    enable_test_identity(&f, 0);
+    set_test_egress(&f, 1, Some("bob"));
+    let reason = f.job(&f.request(1)).run().await.unwrap_err();
+    assert!(
+        reason.contains("已恢复原授权") && reason.contains("固定出口"),
+        "{reason}"
+    );
+    assert_eq!(f.current(), session("alice", "w1"));
+    assert_eq!(
+        f.mock
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| *e == "launch")
+            .count(),
+        1
+    );
+    let f = Fixture::new("ok");
+    enable_test_identity(&f, 0);
+    f.job(&f.request(1)).run().await.unwrap();
+    assert_eq!(f.current(), session("bob", "w2"));
+}
+
+#[test]
+fn fingerprint_requires_credentials_before_egress_and_detects_route_changes() {
+    let f = Fixture::new("ok");
+    enable_test_identity(&f, 0);
+    let probe = |n: usize| {
+        let version = {
+            let mut inner = f.state.guard().unwrap();
+            let v = inner.vault().unwrap();
+            v.probe_version(&v.book.accounts[n]).unwrap()
+        };
+        fingerprint_auth(&f.state, f.ids[n], 0, &version)
+    };
+    assert!(probe(0).err().unwrap().contains("请先授权"));
+    assert!(probe(1).err().unwrap().contains("固定出口"));
+    set_test_egress(&f, 1, Some("old"));
+    let initial = probe(1).unwrap();
+    set_test_egress(&f, 1, None);
+    assert!(probe(1).is_err());
+    set_test_egress(&f, 1, Some("old"));
+    enable_test_identity(&f, 1);
+    let enabled = probe(1).unwrap();
+    assert!(initial != enabled);
+    set_test_egress(&f, 1, Some("new"));
+    let changed = probe(1).unwrap();
+    assert!(enabled.0 == changed.0 && enabled.1 != changed.1);
+}
+
+#[tokio::test]
+async fn quota_from_previous_route_never_writes_or_pauses_monitoring() {
+    let f = Fixture::new("ok");
+    enable_test_identity(&f, 1);
+    set_test_egress(&f, 1, Some("old"));
+    let req = f.request(1);
+    let raw = desktop_snapshot(&f.state, req.id, 0).unwrap();
+    let proxy = req
+        .check(&f.state, Some(&identify(&raw).unwrap()))
+        .unwrap()
+        .proxy;
+    let success = f.mock.verify(&proxy, &raw).await;
+    set_test_egress(&f, 1, Some("new"));
+    let denied = Err(crate::desktop_monitor::REAUTH.to_owned());
+    assert!(!finish_saved_sample(&f.state, &req, &proxy, &raw, denied).unwrap());
+    assert!(!finish_saved_sample(&f.state, &req, &proxy, &raw, success).unwrap());
+    assert!(store_sample(&f.state, &req, &proxy, verified_for(&raw, "plus")).is_err());
+    let mut inner = f.state.guard().unwrap();
+    let mut flags = json!({});
+    inner.monitor.annotate(&Value::Null, req.id, &mut flags);
+    assert_eq!(flags["monitorPaused"], false);
+    assert!(inner.vault().unwrap().book.accounts[1].desktop.is_none());
+}
+
+#[test]
 fn fingerprint_accepts_saved_auth_offline_and_rejects_changed_identity() {
     let f = Fixture::new("offline");
+    set_test_egress(&f, 1, Some("bob"));
     let id = f.ids[1];
     let version = {
         let mut inner = f.state.guard().unwrap();
@@ -700,7 +844,7 @@ fn fingerprint_accepts_saved_auth_offline_and_rejects_changed_identity() {
         row.info.updated_at += 1;
         vault.probe_version(&old).unwrap()
     };
-    let raw = fingerprint_auth(&f.state, id, 0, &version).unwrap();
+    let (raw, _) = fingerprint_auth(&f.state, id, 0, &version).unwrap();
     assert_eq!(identify(&raw).unwrap().email, "bob@example.com");
     assert!(fingerprint_auth(&f.state, f.ids[0], 0, &version).is_err());
     assert!(fingerprint_auth(&f.state, id, 1, &version).is_err());
@@ -792,15 +936,18 @@ fn stale_401_after_explicit_login_cannot_pause_the_new_session() {
         flags["monitorPaused"] == true
     };
     let denied = || Err(crate::desktop_monitor::REAUTH.to_owned());
-    assert!(!finish_saved_sample(&f.state, &original, &prior, denied()).unwrap());
+    let proxy = f.request(1).check(&f.state, None).unwrap().proxy;
+    assert!(!finish_saved_sample(&f.state, &original, &proxy, &prior, denied()).unwrap());
     assert!(!paused());
     let current = f.request(1);
-    assert!(finish_saved_sample(&f.state, &current, &new, denied())
-        .unwrap_err()
-        .contains("401"));
+    assert!(
+        finish_saved_sample(&f.state, &current, &proxy, &new, denied())
+            .unwrap_err()
+            .contains("401")
+    );
     assert!(paused());
     let success = Ok((identify(&new).unwrap(), verified_for(&new, "plus")));
-    assert!(finish_saved_sample(&f.state, &current, &new, success).unwrap());
+    assert!(finish_saved_sample(&f.state, &current, &proxy, &new, success).unwrap());
     assert!(!paused());
 }
 
@@ -815,7 +962,13 @@ fn explicit_team_login_updates_personal_free_and_drops_old_expiry() {
         until: Some(1900000000),
         checked_at: team.checked_at,
     });
-    store_sample(&f.state, &f.request(1), team).unwrap();
+    store_sample(
+        &f.state,
+        &f.request(1),
+        &f.request(1).check(&f.state, None).unwrap().proxy,
+        team,
+    )
+    .unwrap();
     let mut req = f.request(1);
     req.action = Action::Authorize;
     let personal = session("bob", "personal");
@@ -873,10 +1026,22 @@ fn free_online_observation_clears_paid_dates_even_with_same_workspace() {
     let raw = session("bob", "w2");
     let mut team = verified_for(&raw, "team");
     team.subscription_until = Some(1900000000);
-    store_sample(&f.state, &f.request(1), team).unwrap();
+    store_sample(
+        &f.state,
+        &f.request(1),
+        &f.request(1).check(&f.state, None).unwrap().proxy,
+        team,
+    )
+    .unwrap();
     let mut free = verified_for(&raw, "free");
     free.subscription_until = Some(1900000000);
-    store_sample(&f.state, &f.request(1), free).unwrap();
+    store_sample(
+        &f.state,
+        &f.request(1),
+        &f.request(1).check(&f.state, None).unwrap().proxy,
+        free,
+    )
+    .unwrap();
     let mut inner = f.state.guard().unwrap();
     let row = &inner.vault().unwrap().book.accounts[1];
     assert_eq!(row.info.plan, crate::model::Plan::Free);
@@ -884,7 +1049,13 @@ fn free_online_observation_clears_paid_dates_even_with_same_workspace() {
     drop(inner);
     let mut upgraded = verified_for(&raw, "business");
     upgraded.subscription_until = Some(1900000000);
-    store_sample(&f.state, &f.request(1), upgraded).unwrap();
+    store_sample(
+        &f.state,
+        &f.request(1),
+        &f.request(1).check(&f.state, None).unwrap().proxy,
+        upgraded,
+    )
+    .unwrap();
     let mut inner = f.state.guard().unwrap();
     let row = &inner.vault().unwrap().book.accounts[1];
     assert!(row.prefers_team());

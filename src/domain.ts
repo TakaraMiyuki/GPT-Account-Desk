@@ -315,6 +315,8 @@ export interface Account {
   subscriptionDevice?:string;
   subscriptionSource?:'subscription'|'entitlement'|'free';
   desktopSaved?: boolean;
+  hasFixedEgress?: boolean;
+  requiresFixedEgress?: boolean;
   desktopIssue?: string;
   instanceReady?: boolean;
   subscriptionUntil?: number | null;
@@ -550,6 +552,9 @@ export function connectionState(account: Account): ConnectionState | undefined {
 }
 
 export const isManuallyUnavailable = (account: Account) => account.availability === 'unavailable' || account.availability === 'frozen';
+export function missingEgress(account:Account) {
+  return account.requiresFixedEgress && !account.hasFixedEgress;
+}
 export function desktopAccessBlock(account: Account) {
   if (account.archivedAt) return '请先恢复归档账号';
   if (account.pendingEmail) return '请先核对团队换绑';
@@ -557,10 +562,11 @@ export function desktopAccessBlock(account: Account) {
   if (account.availability==='frozen') return '账号冻结中，请先解除冻结';
   if (isManuallyUnavailable(account)) return '账号已停用，请先确认可用';
   if (!account.editVersion) return '账号状态待更新，请重新打开详情';
+  if (missingEgress(account)) return '已启用新身份，请先在「设备身份」保存固定出口';
   return null;
 }
 export function desktopSwitchBlock(account: Account) {
-  return desktopAccessBlock(account) ?? (!account.hasPassword ? '请先保存登录密码' : null);
+  return desktopAccessBlock(account) ?? (account.hasFixedEgress ? '浏览器换号不能更改已打开窗口的出口，请使用授权或一键切换' : !account.hasPassword ? '请先保存登录密码' : null);
 }
 export function manualStatusSummary(accounts: Account[]) {
   const counts = {available: 0, frozen: 0, unavailable: 0, unchecked: 0};
@@ -590,7 +596,7 @@ export function monitorPlan(row:Account, book:Unlocked, now:number, foreground=f
   const active=!!grant?.device && (grant.until??0)>now;
   const local=foreground || row.desktopCurrent;
   const selected=!settings.autoRefreshAccounts || settings.autoRefreshAccounts.includes(row.id);
-  const enabled=settings.desktopMonitor && selected && !row.monitorPaused && !row.pendingDisconnect
+  const enabled=settings.desktopMonitor && !missingEgress(row) && selected && !row.monitorPaused && !row.pendingDisconnect
     && !row.pendingEmail && !row.archivedAt && !isManuallyUnavailable(row) && !(entry && space?.suspended);
   const canPoll=enabled && (!shared || (active && !!grant?.mine));
   const last=Math.max(row.observed?.onlineVerifiedAt??0, shared ? row.deviceReading?.at??0 : 0);
@@ -607,7 +613,8 @@ export function monitorPlan(row:Account, book:Unlocked, now:number, foreground=f
   }
   const due=settings.smartMonitor && resets.length
     ? Math.min(skydiveActive ? last+delay : Infinity, Math.max(last+60,Math.min(...resets)-60)) : last+delay;
-  const monitorStatus=shared && active ? (grant?.name??'团队设备')+(grant?.mine?'（本机）':'')
+  const monitorStatus=missingEgress(row) ? '缺少固定出口，本机监控暂停'
+    : shared && active ? (grant?.name??'团队设备')+(grant?.mine?'（本机）':'')
     : row.monitorPaused ? '授权核验未通过，后台监控暂停'
     : shared ? '等待团队分配监控设备'
     : enabled && (local || row.desktopSaved || row.instanceReady) ? '本机' : '';

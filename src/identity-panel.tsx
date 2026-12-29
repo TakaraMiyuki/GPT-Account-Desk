@@ -17,7 +17,8 @@ interface Props {
   auditIdentities: (done: (rows: IdentityAuditRow[]) => void) => void;
 }
 
-function ExitSettings({busy, egress, saveEgress, testEgress}: Pick<Props, 'busy' | 'egress' | 'saveEgress' | 'testEgress'>) {
+function ExitSettings({busy, egress, mainIdentity, saveEgress, testEgress}: Pick<Props, 'busy' | 'egress' | 'mainIdentity' | 'saveEgress' | 'testEgress'>) {
+  const required=!!mainIdentity?.enabled;
   const [draft, setDraft] = useState('');
   const [editing, setEditing] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -34,10 +35,10 @@ function ExitSettings({busy, egress, saveEgress, testEgress}: Pick<Props, 'busy'
     <Globe2 size={17}/>
     <div className="identity-copy">
       <strong>固定出口</strong>
-      <Pill tone={testing || !exit ? 'neutral' : exit.ok ? 'good' : 'bad'} dot>
-        {testing ? '测试中…' : !configured ? '跟随全局' : !exit ? '未测试' : exit.ok ? '测试通过' : '测试失败'}
+      <Pill tone={required && !configured ? 'bad' : testing || !exit ? 'neutral' : exit.ok ? 'good' : 'bad'} dot>
+        {testing ? '测试中…' : !configured ? required ? '待设置' : '跟随全局' : !exit ? '未测试' : exit.ok ? '测试通过' : '测试失败'}
       </Pill>
-      <p>{configured ? <>{egress.host ?? '地址无效，请修改'}{egress.hasAuth && ' · 含凭据'}</> : '当前使用全局代理设置。'}</p>
+      <p>{configured ? <>{egress.host ?? '地址无效，请修改'}{egress.hasAuth && ' · 含凭据'}</> : required ? '请先保存固定出口。授权、切换、额度和订阅查询已暂停。' : '当前跟随全局设置。运行指纹测试需固定出口。'}</p>
     </div>
     {!editing && !clearing && <div className="identity-actions">
       {configured && <Button disabled={!!busy} onClick={testEgress}>测试出口</Button>}
@@ -65,7 +66,7 @@ function ExitSettings({busy, egress, saveEgress, testEgress}: Pick<Props, 'busy'
       </div>
     </form>}
     {clearing && <div className="identity-extra exit-clear">
-      <p>清除已保存的地址和凭据，恢复全局代理设置？</p>
+      <p>{required ? '清除后，授权、切换、额度和订阅查询将暂停，直到重新设置固定出口或关闭新身份。' : '清除后，普通操作恢复全局代理设置。'}指纹测试将暂停。确认清除地址和凭据？</p>
       <div className="identity-actions">
         <Button disabled={!!busy} onClick={close}>取消</Button>
         <Button kind="danger" disabled={!!busy} onClick={() => saveEgress('', close)}>{saving ? '清除中…' : '确认清除'}</Button>
@@ -130,7 +131,7 @@ export function IdentityPanel(props: Props) {
         <div className="identity-copy">
           <strong>主窗口身份</strong>
           <Pill tone={enabled ? 'good' : 'neutral'}>{enabled ? '专属标识' : '默认标识'}</Pill>
-          <p>{enabled ? <>{mainIdentity?.installationTail && <>尾号 …{mainIdentity.installationTail} · </>}已打开的窗口需重启后生效。</> : '开启后使用账号专属标识。顶部“新设备”可为所有账号换新。'}</p>
+          <p>{enabled ? <>{mainIdentity?.installationTail && <>尾号 …{mainIdentity.installationTail} · </>}已打开的窗口需重启后生效。</> : '开启后使用专属标识。授权、换号和额度查询需要固定出口。'}</p>
         </div>
         <button type="button" role="switch" aria-label="主窗口启用新身份" aria-checked={enabled}
           className="identity-switch" disabled={!!busy} onClick={() => setMainIdentity(!enabled)}/>

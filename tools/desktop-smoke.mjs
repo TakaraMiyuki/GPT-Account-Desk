@@ -303,7 +303,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     });
   });
   if (endpoint === 'Health') await (await import('./health-smoke.mjs')).seed(localHome, accounts, now);
-  const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
+  // Fingerprint and cluster flows use simulated, account-scoped routes only.
+  const accountEgress = ['Fingerprint','CodexSafety','Cluster'].includes(endpoint)
+    ? Object.fromEntries(accounts.filter((_,i)=>endpoint==='Cluster'||i<2||i===4)
+        .map((row,i)=>[row.id,{url:'http://127.0.0.1:'+(18101+i)}])) : {};
+  const clear = Buffer.from(JSON.stringify({accounts,accountEgress,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
       detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
     settings:{lockMinutes:5,reviewDays:30,autoRefreshMinutes:0,
@@ -680,11 +684,18 @@ if(mode==='editor'){
     await toggle.click();
     await identity.getByText('专属标识',{exact:true}).waitFor();
     await identity.screenshot({path:join(output,'identity-panel.png'),animations:'disabled'});
-    await toggle.click();
-    await identity.getByText('默认标识',{exact:true}).waitFor();
   }
   await action('清除').click();
   await action('确认清除').click();
+  if (process.env.CODEX_HOME === localHome) {
+    await identity.getByText('待设置',{exact:true}).waitFor();
+    const book = await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+    const row = book.accounts.find(a=>a.number==='GPT-001');
+    assert.equal(row.requiresFixedEgress,true);
+    assert.equal(row.hasFixedEgress,false);
+    await identity.getByRole('switch',{name:'主窗口启用新身份'}).click();
+    await identity.getByText('默认标识',{exact:true}).waitFor();
+  }
   await identity.getByText('跟随全局',{exact:true}).waitFor();
   console.log('PASS: account proxy save, redaction, identity audit and clear');
   await button('编辑账号').click();

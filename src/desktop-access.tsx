@@ -204,14 +204,14 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
 
         <label className="checkbox-text"><input type="checkbox" checked={wait} disabled={working} onChange={e=>setWait(e.target.checked)}/>检测到可见任务时最多等待 45 秒</label>
         <label className="checkbox-text"><input type="checkbox" checked={checked} disabled={working} onChange={e=>setChecked(e.target.checked)}/>我已确认其他会话和后台没有需要继续运行的任务</label>
-        <p>浏览器换号会先退出旧账号，再使用已保存的密码登录。此方式不执行主窗口换新。</p>
+        <p>{target.hasFixedEgress ? browserBlocked : '浏览器换号会先退出旧账号，再使用已保存的密码登录。此方式不执行主窗口换新。'}</p>
         <Button disabled={!!browserBlocked||!checked} title={browserBlocked??'使用原有浏览器登录流程'} onClick={()=>confirm(checked)}>退出并自动登录</Button>
         </div>
       </details>}</>}
       {working && <section className="da-card"><div className="da-title">操作进度</div>
         {steps.slice(0,-1).map((step,i)=><p key={i}>✓ {step}</p>)}
         <div className="da-progress" role="status"><LoaderCircle size={16}/>{progress}
-        {progress.includes('浏览器') && <Button onClick={()=>invoke('copy_codex_login_url',{attempt:attempt.current}).then(()=>{setError('');setMessage('授权链接已复制。');}).catch(e=>setError(String(e)))}>复制授权链接</Button>}</div></section>}
+        {!target.hasFixedEgress && progress.includes('浏览器') && <Button onClick={()=>invoke('copy_codex_login_url',{attempt:attempt.current}).then(()=>{setError('');setMessage('授权链接已复制。');}).catch(e=>setError(String(e)))}>复制授权链接</Button>}</div></section>}
       {message && <p role="status">{message}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
     </div>

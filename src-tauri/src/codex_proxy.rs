@@ -472,9 +472,48 @@ pub struct ProxyPlan {
     group: Group,
     inherit: bool,
     explicit: bool,
+    // A change of the local identity also invalidates pending account work.
+    identity: Option<crate::identity::AccountIdentity>,
 }
 
 impl ProxyPlan {
+    pub(crate) fn has_fixed(book: &crate::model::Book, id: uuid::Uuid) -> bool {
+        book.account_egress
+            .get(&id)
+            .is_some_and(|e| normalize_fixed_url(e.url.trim()).is_ok())
+    }
+
+    pub(crate) fn requires_fixed(book: &crate::model::Book, id: uuid::Uuid) -> bool {
+        book.account_identity
+            .get(&id)
+            .is_some_and(|entry| entry.enabled)
+    }
+
+    /// The single policy for account-scoped network requests and launches.
+    /// Cleanup and recovery of local files must not depend on a working proxy.
+    pub(crate) fn resolve(book: &crate::model::Book, id: uuid::Uuid) -> Result<Self, &'static str> {
+        let identity = book.account_identity.get(&id).filter(|entry| entry.enabled);
+        let mut plan = Self::for_account(book.settings.codex_proxy, book.account_egress.get(&id))?;
+        if identity.is_some() && !plan.explicit {
+            return Err(
+                "此账号已启用新身份，请先在「设备身份」保存固定出口。授权、切换和额度查询已暂停。",
+            );
+        }
+        plan.identity = identity.cloned();
+        Ok(plan)
+    }
+
+    pub(crate) fn check_current(
+        &self,
+        book: &crate::model::Book,
+        id: uuid::Uuid,
+    ) -> Result<(), &'static str> {
+        if Self::resolve(book, id)? != *self {
+            return Err("账号出口或身份已更改，旧任务已停止，请重新操作。");
+        }
+        Ok(())
+    }
+
     pub fn is_explicit(&self) -> bool {
         self.explicit
     }
@@ -498,6 +537,7 @@ impl ProxyPlan {
                     group,
                     inherit: false,
                     explicit: true,
+                    identity: None,
                 });
             }
         }
@@ -527,21 +567,25 @@ impl ProxyPlan {
                 group: process,
                 inherit: true,
                 explicit: false,
+                identity: None,
             }),
             Source::Off => Ok(Self {
                 group: Group::default(),
                 inherit: false,
                 explicit: false,
+                identity: None,
             }),
             Source::User => Ok(Self {
                 group: user.ok_or("无法读取 Windows 用户代理设置。")?,
                 inherit: false,
                 explicit: false,
+                identity: None,
             }),
             Source::System => Ok(Self {
                 group: system.ok_or("无法读取 Windows 系统代理设置。")?,
                 inherit: false,
                 explicit: false,
+                identity: None,
             }),
         }
     }

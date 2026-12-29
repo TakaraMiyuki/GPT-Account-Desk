@@ -228,6 +228,13 @@ impl AppState {
                         value["editVersion"] = json!(vault.edit_version(account).ok());
                         let (saved, instance) = desktop_flags(account.info.id);
                         value["desktopSaved"] = Value::Bool(saved);
+                        value["hasFixedEgress"] = json!(codex_proxy::ProxyPlan::has_fixed(
+                            &vault.book,
+                            account.info.id
+                        ));
+                        value["requiresFixedEgress"] = json!(
+                            codex_proxy::ProxyPlan::requires_fixed(&vault.book, account.info.id)
+                        );
                         value["instanceReady"] = Value::Bool(instance);
                         if account.info.availability == Availability::Frozen
                             && (saved
@@ -729,12 +736,13 @@ async fn reset_device_identity(
 }
 
 #[tauri::command]
-fn set_account_egress(
-    state: State<AppState>,
+async fn set_account_egress(
+    state: State<'_, AppState>,
     id: Uuid,
     vault_generation: u64,
     url: String,
 ) -> Result<Value, String> {
+    let _route = state.codex_jobs.foreground(CodexJob::Routing(id)).await?;
     let mut inner = state.guard()?;
     if inner.generation != vault_generation {
         return Err(LOCKED.into());
@@ -763,6 +771,7 @@ fn set_account_egress(
         .unwrap_or(Value::Null);
     vault.commit(&state.path, book)?;
     vault.activity();
+    state.cancel_fingerprint(Some(&[id]));
     Ok(json!({"accountEgress": summary}))
 }
 
@@ -835,12 +844,13 @@ fn identity_audit(
 }
 
 #[tauri::command]
-fn set_main_identity(
-    state: State<AppState>,
+async fn set_main_identity(
+    state: State<'_, AppState>,
     id: Uuid,
     vault_generation: u64,
     enabled: bool,
 ) -> Result<Value, String> {
+    let _route = state.codex_jobs.foreground(CodexJob::Routing(id)).await?;
     let mut inner = state.guard()?;
     if inner.generation != vault_generation {
         return Err(LOCKED.into());
@@ -901,6 +911,7 @@ fn set_main_identity(
         return Err(error);
     }
     vault.activity();
+    state.cancel_fingerprint(Some(&[id]));
     Ok(json!({"mainIdentity": summary}))
 }
 

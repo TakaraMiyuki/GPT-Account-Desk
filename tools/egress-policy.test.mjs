@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { build } from 'esbuild';
+
+const {outputFiles} = await build({
+  stdin: {
+    contents: `
+      export { desktopAccessBlock, desktopSwitchBlock, monitorPlan } from './src/domain';
+      export { fingerprintBlock, needsFingerprintEgress } from './src/quick-fingerprint';
+    `,
+    resolveDir: process.cwd(),
+  },
+  bundle: true, write: false, format: 'esm', platform: 'node',
+});
+const policy = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
+const old = { id:'test', editVersion:'1', hasPassword:true, desktopSaved:true };
+const book = { settings:{desktopMonitor:true} };
+
+test('legacy account can log in and refresh, but a probe needs its own route', () => {
+  assert.equal(policy.desktopAccessBlock(old), null);
+  assert.equal(policy.desktopSwitchBlock(old), null);
+  assert.equal(policy.monitorPlan(old,book,100).canPoll, true);
+  assert.match(policy.fingerprintBlock(old), /固定出口/);
+  assert.equal(policy.needsFingerprintEgress(old), true);
+});
+
+test('missing authorization or frozen account takes precedence over a missing route', () => {
+  const row = {...old, requiresFixedEgress:true, desktopSaved:false};
+  assert.match(policy.fingerprintBlock(row), /授权/);
+  assert.equal(policy.needsFingerprintEgress(row), false);
+  assert.match(policy.fingerprintBlock({...row,availability:'frozen'}), /冻结/);
+});
+
+test('clearing a required route suspends access and monitoring even with a valid team lease', () => {
+  const row = {...old,requiresFixedEgress:true,monitor:{device:'local',mine:true,until:10000}};
+  const shared = { settings:{...book.settings,cooperativeMonitor:true}, devices:{accounts:{test:{}},monitorLeases:true} };
+  assert.match(policy.desktopAccessBlock(row), /固定出口/);
+  assert.match(policy.desktopSwitchBlock(row), /固定出口/);
+  const plan = policy.monitorPlan(row, shared, 100);
+  assert.equal(plan.canPoll, false);
+  assert.equal(plan.nextCheck, '');
+  assert.match(plan.monitorStatus, /固定出口/);
+  const ready = {...row,hasFixedEgress:true};
+  assert.equal(policy.monitorPlan(ready, shared, 100).canPoll, true);
+  assert.equal(policy.desktopAccessBlock(ready), null);
+  assert.match(policy.desktopSwitchBlock(ready), /已打开窗口/);
+  assert.equal(policy.fingerprintBlock(ready), '');
+});

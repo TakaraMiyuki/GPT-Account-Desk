@@ -23,6 +23,8 @@ const js = await build({
     };
     function render(patch) {
       Object.assign(options,patch);
+      options.account={...options.account,hasFixedEgress:!!options.egress?.configured,
+        requiresFixedEgress:!!options.mainIdentity?.enabled};
       root.render(<Modal title="账号详情" close={()=>{}} variant="detail-modal dossier-modal">
         <div className="modal-body detail-body"><div className="id-file-content">
           <article className="dossier-record"><IdentityPanel {...options}/></article>
@@ -105,8 +107,15 @@ try {
   await capture('narrow');
   await button('取消').click();
   await button('清除').click();
+  await panel.getByText(/清除后，授权、切换、额度和订阅查询将暂停/).waitFor();
   await button('确认清除').click();
-  await panel.getByText('跟随全局').waitFor();
+  await panel.getByText('待设置').waitFor();
+  await panel.getByText(/授权、切换、额度和订阅查询已暂停/).waitFor();
+  assert(await button('独立实例换新').isDisabled());
+  await capture('missing');
+  await toggle.click();
+  await panel.getByText('跟随全局',{exact:true}).waitFor();
+  assert(await button('独立实例换新').isEnabled());
   assert.deepEqual(errors,[]);
   console.log('Identity panel scenarios passed');
 } finally {

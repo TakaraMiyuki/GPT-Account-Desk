@@ -281,7 +281,7 @@ async fn receive(
     }
 }
 
-pub async fn stage_desktop<F: Future<Output = ()>>(
+pub async fn stage_desktop<F: Future<Output = Result<(), String>>>(
     proxy: &ProxyPlan,
     attempt: &login::Attempt,
     existing: Option<&[u8]>,
@@ -320,7 +320,9 @@ pub async fn stage_desktop<F: Future<Output = ()>>(
         let state = secret();
         let verifier = secret();
         let uri = authorize_url(&redirect, &state, &verifier)?;
-        if !attempt.open(uri.as_str(), || {
+        // A copied link could reopen in a browser that ignores the account route.
+        let copyable_url = (!proxy.is_explicit()).then_some(uri.as_str());
+        if !attempt.open(copyable_url, || {
             if fill.is_some() {
                 login::Stage::Automating
             } else if open(uri.as_str()) {
@@ -331,16 +333,21 @@ pub async fn stage_desktop<F: Future<Output = ()>>(
         }) {
             return Err(login::Error::Cancelled);
         }
+        if proxy.is_explicit() && attempt.stage() == login::Stage::Manual {
+            return Err(crate::browser::FIXED_OPEN_FAILED.into());
+        }
         let automation = async {
             if let Some(fill) = fill {
-                fill(Zeroizing::new(uri.to_string())).await;
+                if let Err(error) = fill(Zeroizing::new(uri.to_string())).await {
+                    return error;
+                }
                 attempt.manual();
             }
-            std::future::pending::<()>().await
+            std::future::pending::<String>().await
         };
         let code = tokio::select! {
             r=receive(listener,&host,&state)=>r?,
-            _=automation=>unreachable!(),
+            error=automation=>return Err(error.into()),
         };
         attempt.finishing();
         let tokens = exchange(
@@ -424,8 +431,43 @@ mod tests {
         .unwrap();
         assert_eq!(code.unwrap().as_str(), "demo");
     }
+    // These tests both request the preferred callback port. Keep it free
+    // between cancellation and the assertion that the listener was dropped.
+    static CALLBACK_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn fixed_browser_failure_never_exposes_an_unrouted_fallback_link() {
+        let _port = CALLBACK_PORT.lock().await;
+        let proxy = ProxyPlan::for_account(
+            crate::codex_proxy::Mode::Off,
+            Some(&crate::codex_proxy::AccountEgress {
+                url: "http://route.test:8080".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        for automatic in [false, true] {
+            let attempt = login::Attempt::new();
+            let fill = |_: Zeroizing<String>| async {
+                assert!(attempt.url().is_none());
+                Err(crate::browser::FIXED_OPEN_FAILED.to_owned())
+            };
+            let result = timeout(
+                Duration::from_secs(3),
+                stage_desktop(&proxy, &attempt, None, |_| false, automatic.then_some(fill)),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(result, Err(login::Error::Failed(msg)) if msg == crate::browser::FIXED_OPEN_FAILED)
+            );
+            assert!(attempt.url().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn cancelling_a_browser_attempt_drops_the_callback_listener() {
+        let _port = CALLBACK_PORT.lock().await;
         let attempt = login::Attempt::new();
         let cancel = async {
             loop {
@@ -449,7 +491,7 @@ mod tests {
             &attempt,
             None,
             |_| false,
-            None::<fn(Zeroizing<String>) -> std::future::Ready<()>>,
+            None::<fn(Zeroizing<String>) -> std::future::Ready<Result<(), String>>>,
         );
         let (result, port) = timeout(Duration::from_secs(4), async {
             tokio::join!(login, cancel)
