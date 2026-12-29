@@ -1374,6 +1374,18 @@ pub async fn protocol_rebind_email(
 
     let result =
         run_protocol_rebind_helper(&window, id, proxy_mode, &Zeroizing::new(request_text)).await?;
+    // Never present a local failure after reported remote success as safe to retry.
+    save_reported_change(&state, id, vault_generation, &old_email, &result)
+        .map_err(|_| "LOCAL_RECONCILIATION_REQUIRED".to_string())
+}
+
+fn save_reported_change(
+    state: &AppState,
+    id: Uuid,
+    vault_generation: u64,
+    old_email: &str,
+    result: &Value,
+) -> Result<Value, String> {
     let new_email = result
         .get("new_email")
         .and_then(Value::as_str)

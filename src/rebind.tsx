@@ -274,6 +274,7 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
   const [protocolActive, setProtocolActive] = useState<ProtocolStepKey | ''>('');
   const [protocolFinished, setProtocolFinished] = useState(false);
   const [protocolError, setProtocolError] = useState('');
+  const [needsReview, setNeedsReview] = useState(false);
   const [protocolInboxRefresh, setProtocolInboxRefresh] = useState(0);
   const email = input.trim();
   const index = options.indexOf(email);
@@ -282,7 +283,7 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
   const disabled = busy || stale || !email || unchanged;
   const emailLooksValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   const checkReady = mailCheck?.status === 'ok' || mailCheck?.status === 'manual';
-  const manualDisabled = busy || stale || (!!email && (unchanged || !emailLooksValid));
+  const manualDisabled = needsReview || busy || stale || (!!email && (unchanged || !emailLooksValid));
   const startDisabled = manualDisabled || (!!email && (checking || !checkReady));
   const inLibrary = options.some(address => address.toLowerCase() === email.toLowerCase());
   const noMailFields = disabled || loading || !inLibrary || mailCheck?.status === 'manual';
@@ -501,7 +502,7 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
   }
 
   async function protocolRebind() {
-    if (busy) return;
+    if (busy || needsReview || protocolFinished || stale) return;
     setBusy(true); setError(''); setStatus('');
     setProtocolRunning(true); setProtocolCancelling(false);
     setProtocolEmail(''); setProtocolDetail('正在启动协议换绑助手…');
@@ -519,7 +520,11 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
       protocolRebound(result);
     } catch (reason) {
       const text = String(reason);
-      if (text.includes('取消')) {
+      if (text === 'LOCAL_RECONCILIATION_REQUIRED') {
+        setNeedsReview(true);
+        setProtocolActive('commit');
+        setProtocolError('助手已报告换绑成功，但账号簿未能确认保存。请勿重复换绑。请先核对网页上的实际邮箱和账号簿记录，再手动确认。');
+      } else if (text.includes('取消')) {
         setProtocolDetail('已取消协议换绑，账号未改动。');
         setStatus('已取消协议换绑。');
       } else {
@@ -555,7 +560,7 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
   const currentStep = protocolSteps[stepIndex];
   const locked = protocolActive === 'verify' || protocolActive === 'commit';
   const phaseIndex = protocolGroups.indexOf(currentStep?.group);
-  const progressState = protocolFinished ? '已完成' : protocolCancelling ? '正在取消'
+  const progressState = needsReview ? '待核对' : protocolFinished ? '已完成' : protocolCancelling ? '正在取消'
     : protocolRunning ? '进行中' : protocolError ? '未完成' : currentStep ? '已取消' : '待开始';
 
   return <Modal title="换绑邮箱" variant="mail-modal" close={() => { if (!busy) close(); }}>
@@ -583,8 +588,8 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
             ? <Button kind="danger" disabled={protocolCancelling || locked} onClick={() => void cancelProtocol()}>
                 {protocolCancelling ? '正在取消…' : locked ? '不可取消' : '取消换绑'}
               </Button>
-            : <Button kind="primary" disabled={busy || stale || protocolFinished} onClick={() => void protocolRebind()}>
-                {protocolError ? '重新开始' : '开始换绑'}
+            : <Button kind="primary" disabled={busy || stale || protocolFinished || needsReview} onClick={() => void protocolRebind()}>
+                {needsReview ? '请先核对' : protocolError ? '重新开始' : '开始换绑'}
               </Button>}
         </div>
         {!currentStep && <small>自动从邮箱库选择新邮箱并完成验证。登录时可能需要原邮箱验证码。</small>}
