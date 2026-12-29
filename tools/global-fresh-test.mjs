@@ -74,6 +74,9 @@ try {
   await page.mouse.up();
   await state('1111');
   await inspect('fluent','deep');
+  const pushed = await levers.nth(3).locator('.fresh-grip').boundingBox();
+  assert(pushed.x>grip.x+12 && pushed.y<grip.y-18,'handle must move up along the illustrated slot');
+  assert.equal(await modal.locator('.fresh-level').textContent(),'深度');
   await unlock('下次换号时换新');
   assert.match(await modal.getByRole('alert').textContent(),/登录.*草稿/);
   await levers.nth(3).press('ArrowDown');
@@ -118,9 +121,12 @@ try {
   await button('独立调节').waitFor();
   await state('1101');
   await inspect('night','independent');
+  assert.equal(await modal.locator('.fresh-level').textContent(),'自选');
+  assert.equal(await modal.getByRole('switch',{name:'更换安装标识'}).getAttribute('aria-checked'),'true');
   await button('立即换新').click();
   await unlock('确认立即换新');
   await inspect('fluent','warning');
+  assert.match(await modal.getByRole('alert').textContent(),/草稿/);
   await page.keyboard.press('Escape');
   await closed();
   assert.deepEqual(await page.evaluate(()=>window.calls),[]);

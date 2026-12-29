@@ -1,4 +1,4 @@
-import { AppWindow, Clock3, Link2, Repeat2, ShieldCheck, Unlink2, Zap } from 'lucide-react';
+import { AppWindow, Clock3, Fingerprint, Link2, Repeat2, ShieldCheck, SlidersHorizontal, Unlink2, Zap } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Button, Modal } from './ui';
 import { LaunchSwitch } from './launch-switch';
@@ -44,6 +44,8 @@ export function FreshButton({plan, open, disabled}: {plan:FreshPlan; open:()=>vo
   </button>;
 }
 
+// Motion along the sloping slot in a 96-unit square.
+const travelY = 32;
 function Lever({item, on, disabled, set}: {
   item:typeof levers[number]; on:boolean; disabled:boolean; set:(on:boolean)=>void;
 }) {
@@ -63,7 +65,7 @@ function Lever({item, on, disabled, set}: {
     onPointerDown={event=>{
       if (!event.isPrimary || event.button!==0 || disabled) return;
       suppressClick.current = false;
-      const travel = rail.current!.clientHeight - rail.current!.firstElementChild!.clientHeight;
+      const travel = rail.current!.clientHeight*travelY/96;
       drag.current = {id:event.pointerId, start:event.clientY, travel, moved:false};
       event.currentTarget.setPointerCapture(event.pointerId);
     }}
@@ -89,11 +91,28 @@ function Lever({item, on, disabled, set}: {
     onLostPointerCapture={()=>{drag.current=null;setPosition(undefined);}}
     onClick={event=>{if (!event.detail || !suppressClick.current) set(!on);}}>
     <span className="fresh-rail" ref={rail} aria-hidden="true">
-      <span className="fresh-grip" style={position===undefined ? undefined : {
-        top:'calc((100% - var(--grip)) * '+(1-position)+')', transition:'none'
-      }}/>
+      <svg viewBox="0 0 96 96">
+        <path d="M6 74L36 29L93 41L93 49L64 94L55 95Z" fill="var(--cast)"/>
+        <path d="M5 65L56 78L90 36V46L59 89L53 90L5 76Z" fill="var(--ceramic-side)"/>
+        <path d="M56 78L90 36V46L59 89L55 90Z" fill="var(--ceramic-shade)"/>
+        <path d="M5 65L36 22L42 21L89 33L90 37L59 80L53 81L6 69Z" fill="var(--ceramic)" stroke="var(--ceramic-light)"/>
+        <path d="M27 66L54 29L69 33L42 70Z" fill="var(--joint)"/>
+        <path d="M30 67L55 33L66 36L42 70Z" fill="var(--well)" className="fresh-track"/>
+        <path d="M22 58L16 56M29 48L23 46M36 38L30 36M43 28L37 26" stroke="var(--ceramic-shade)" strokeWidth="2"/>
+        <g className="fresh-grip" style={position===undefined ? undefined : {
+          transform:'translate('+(26*position)+'px,'+(-travelY*position)+'px)', transition:'none'
+        }}>
+          <path d="M35 66L43 56L65 62L56 73Z" fill="var(--cast)"/>
+          <path d="M31 50L41 53V69L31 66Z" fill="var(--ceramic-shade)"/>
+          <path d="M41 53L46 47V62L41 69Z" fill="var(--joint)"/>
+          <path d="M13 46L52 56V65L13 55Z" fill="var(--handle-front)"/>
+          <path d="M52 56L61 44V53L52 65Z" fill="var(--handle-end)"/>
+          <path d="M13 46L22 34L61 44L52 56Z" fill="var(--handle)"/>
+          <path d="M27 46L32 39M34 48L39 41M41 50L46 43" stroke="white" strokeOpacity=".82" strokeWidth="2.2"/>
+        </g>
+      </svg>
     </span>
-    <span className="fresh-legend"><span className="fresh-lamp" aria-hidden="true"/>
+    <span className="fresh-legend">
       <strong>{item.label}</strong>
       <small id={'fresh-'+item.key}>{item.impact}</small>
     </span>
@@ -118,9 +137,9 @@ export function FreshDialog({plan, busy, save, reset, close}: {
   const mode = modes.find(m=>m.key===when)!;
   const selected = levers.filter(item=>options[item.key]);
   const ready = options.installation || selected.length>0;
-  const level = !isSequential(options) ? '自选' : ['关闭','轻度','标准','深度'][selected.length];
+  const level = !isSequential(options) ? '自选' : ['不清理','轻度','标准','深度'][selected.length];
   const timing = when==='now' ? '立即' : mode.label+'时';
-  const summary = selected.length ? '清理'+selected.map(item=>item.label).join('、') : '只更换安装标识，保留网站数据';
+  const summary = selected.length ? '清理'+selected.map(item=>item.label).join('、') : '保留网站数据';
   const locked = busy || pressing;
   function disarm() {
     setArmed(false);
@@ -159,40 +178,33 @@ export function FreshDialog({plan, busy, save, reset, close}: {
     close={()=>{if (!locked) armed ? disarm() : close();}}>
     <div className="modal-body">
       <div className="fresh-deck" data-armed={armed} data-pressing={pressing}>
-        <div className="fresh-upper">
-          <div className="fresh-modes" role="group" aria-label="换新时机">
-            <strong>启动时机</strong>
-            {modes.map(({key,label,Icon})=><button key={key} type="button" disabled={locked}
-              aria-pressed={when===key} onClick={()=>{disarm();setWhen(key);}}><Icon size={16}/>{label}</button>)}
-            <button type="button" role="switch" className="fresh-id" aria-checked={options.installation}
-              disabled={locked} title="生成新的 Codex 安装 ID，本次优先于账号的专属标识。"
-              onClick={()=>{disarm();setOptions({...options,installation:!options.installation});}}>
-              <i aria-hidden="true"/>更换安装标识
-            </button>
-          </div>
-          <LaunchSwitch armed={armed} arm={value=>{if (!locked) {setError('');setArmed(value);}}}
-            disabled={locked||!ready} action={mode.action} launch={launch}/>
-          <div className="fresh-display" role="status" aria-atomic="true">
-            <strong><i/>{locked ? '正在执行' : armed ? '等待确认' : '保护罩锁定'}</strong>
-            <div className="fresh-screen" id="fresh-readout">
-              <b>{!ready ? '请选择换新内容' : timing+(options.installation ? '启用新身份' : '仅清理网站数据')}</b>
-              <span>{ready ? summary : '开启安装标识开关，或推起清理拉杆'}</span>
-              <div className="fresh-meter">
-                <span>清理强度 <b>{level}</b></span>
-                <div aria-hidden="true">{levers.map(({key})=><i key={key} data-active={options[key]}/>)}</div>
-              </div>
-            </div>
-          </div>
+        <div className="fresh-modes" role="group" aria-label="换新时机">
+          {modes.map(({key,label,Icon})=><button key={key} type="button" disabled={locked}
+            aria-pressed={when===key} onClick={()=>{disarm();setWhen(key);}}><Icon size={16}/>{label}</button>)}
         </div>
         <p className="fresh-help" id="fresh-timing">
-          {armed && (options.cookies || options.storage) ? <strong role="alert">
+          {armed && (options.cookies || options.storage) ? <span className="fresh-warning" role="alert">
             {options.cookies && '部分网站可能需要重新登录。'}{options.storage && '未保存的网页草稿可能丢失。'}
-          </strong> : mode.help}
+          </span> : mode.help}
         </p>
+        <LaunchSwitch armed={armed} arm={value=>{if (!locked) {setError('');setArmed(value);}}}
+          disabled={locked||!ready} action={mode.action} launch={launch}/>
+        <div className="fresh-display">
+          <Fingerprint size={19}/>
+          <div id="fresh-readout" role="status" aria-atomic="true">
+            <strong>{locked ? '正在执行…' : !ready ? '请选择换新内容' : timing+(options.installation ? '启用新身份' : '仅清理网站数据')}</strong>
+            <p>{ready ? summary : '开启安装标识开关，或推起清理拉杆'}</p>
+          </div>
+          <button type="button" role="switch" className="fresh-id" aria-checked={options.installation}
+            disabled={locked} title="生成新的 Codex 安装 ID，本次优先于账号的专属标识。"
+            onClick={()=>{disarm();setOptions({...options,installation:!options.installation});}}>
+            更换安装标识<span className="identity-switch" aria-checked={options.installation} aria-hidden="true"/>
+          </button>
+        </div>
         <div className="fresh-bank" role="group" aria-label="清理范围">
-          <div className="fresh-bank-head"><strong>清理强度</strong>
-            <span>{linked ? '上推带动左侧，下拉带动右侧' : '点击或拖动拉杆，单独开关每一项'}</span>
-            <button type="button" disabled={locked} aria-pressed={linked}
+          <div className="fresh-bank-head"><SlidersHorizontal size={18}/><strong>清理强度</strong>
+            <span className="fresh-level">{level}</span>
+            <Button kind="ghost" disabled={locked} aria-pressed={linked}
               title={linked?'切换为独立调节':'恢复逐级联动，关闭跳过低档的清理项'}
               onClick={()=>{
                 disarm();
@@ -200,7 +212,7 @@ export function FreshDialog({plan, busy, save, reset, close}: {
                 setLinked(!linked);
               }}>
               {linked ? <Link2 size={15}/> : <Unlink2 size={15}/>}{linked?'逐级联动':'独立调节'}
-            </button>
+            </Button>
           </div>
           <div className="fresh-levers">
             {levers.map((item,i)=><Lever key={item.key} item={item} on={options[item.key]}
