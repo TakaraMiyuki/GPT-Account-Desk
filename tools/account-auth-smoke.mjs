@@ -88,7 +88,8 @@ export async function verify(page,data){
   assert.equal(await modal.getByRole('switch',{checked:true}).count(),1);
   await freshSwitch('更换安装标识').click();
   assert(await button('下次换号时换新').isDisabled());
-  await button('全开').click();
+  await freshSwitch('更换安装标识').click();
+  await freshSwitch('清除网站存储').click();
   assert.equal(await modal.getByRole('switch',{checked:true}).count(),4);
   await modal.screenshot({path:join(data,'..','global-fresh.png'),animations:'disabled'});
   await freshSwitch('清除网站存储').click();
@@ -111,7 +112,8 @@ export async function verify(page,data){
   assert.equal(await fresh.getAttribute('data-active'),'false');
   await fresh.click();
   await button('每次换号').click();
-  await button('仅换标识').click();
+  await freshSwitch('清理页面缓存').click();
+  assert.equal(await modal.getByRole('switch',{checked:true}).count(),1);
   await button('启用每次换新').click();
   await fresh.click();
   assert.equal(await button('每次换号').getAttribute('aria-pressed'),'true');
