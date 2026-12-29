@@ -2,6 +2,7 @@
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
 mod announcement;
 mod delta;
+pub(crate) mod diagnostics;
 mod distribution;
 mod duplicates;
 mod layout;
@@ -53,6 +54,11 @@ fn diagnostics_enabled() -> bool {
 
 #[derive(Default)]
 struct RoundStats {
+    requests: usize,
+    http: Option<u16>,
+    phase: &'static str,
+    stage: &'static str,
+    lock_ms: u64,
     uploads: usize,
     deltas: usize,
     samples: usize,
@@ -74,8 +80,9 @@ type Key = Zeroizing<[u8; 32]>;
 type Rows = BTreeMap<Uuid, Portable>;
 
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
 struct Reading {
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
     device: Uuid,
     at: u64,
     quota: Quota,
@@ -95,11 +102,33 @@ impl Reading {
     }
 }
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
+struct WireInfo {
+    #[serde(flatten)]
+    profile: AccountInfo,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
+}
+impl std::ops::Deref for WireInfo {
+    type Target = AccountInfo;
+    fn deref(&self) -> &Self::Target {
+        &self.profile
+    }
+}
+impl std::ops::DerefMut for WireInfo {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.profile
+    }
+}
+
+// Keep additive fields on the encrypted wire, never flatten them into a local
+// Account (which also has local-only credentials and authorization fields).
+#[derive(Serialize, Deserialize, Clone)]
 struct Portable {
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     events: Vec<Event>,
-    info: AccountInfo,
+    info: WireInfo,
     password: Secret,
     totp: Secret,
     origin: Uuid,
@@ -130,6 +159,7 @@ impl Portable {
             if let (Some(at), Some(quota)) = (obs.online_verified_at, obs.quota.as_ref()) {
                 if reading.as_ref().is_none_or(|r| at > r.at) {
                     let sample = Reading {
+                        extensions: BTreeMap::new(),
                         device,
                         at,
                         quota: quota.clone(),
@@ -142,7 +172,11 @@ impl Portable {
             }
         }
         Self {
-            info,
+            extensions: old.map(|r| r.extensions.clone()).unwrap_or_default(),
+            info: WireInfo {
+                profile: info,
+                extensions: old.map(|r| r.info.extensions.clone()).unwrap_or_default(),
+            },
             password: a.password.clone(),
             totp: a.totp.clone(),
             origin: old.map_or(device, |r| r.origin),
@@ -152,7 +186,7 @@ impl Portable {
         }
     }
     fn materialize(&self) -> Account {
-        let mut info = self.info.clone();
+        let mut info = self.info.profile.clone();
         let fingerprint = info.team_fingerprint.take();
         info.team_subscription = None;
         Account {
@@ -179,8 +213,8 @@ impl Portable {
             && self.info.team_fingerprint == other.info.team_fingerprint
     }
     fn same_core(&self, other: &Self) -> bool {
-        let mut mine = self.info.clone();
-        let mut theirs = other.info.clone();
+        let mut mine = self.info.profile.clone();
+        let mut theirs = other.info.profile.clone();
         for info in [&mut mine, &mut theirs] {
             info.team_fingerprint = None;
             info.team_subscription = None;
@@ -195,6 +229,13 @@ impl Portable {
 // Keep usage fields at the top level so old readers still see the same badge.
 #[derive(Serialize, Deserialize, PartialEq, Default)]
 struct DeviceReport {
+    // Encrypted peer capability. Older readers ignore this optional field.
+    #[serde(
+        default,
+        rename = "archiveAndSkydive",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    archive_and_skydive: bool,
     #[serde(flatten)]
     usage: Option<crate::usage::BadgeUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -747,7 +788,7 @@ impl Local {
                 })),
                 "candidate":self.intents.get(&self.group(r)).map(|i|i.id),
                 "localClaim":self.intents.get(&self.group(r)).is_some_and(|i| i.draft),
-                "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
+                "activity":r.activity,"reading":r.reading.as_ref().map(|x|json!({"at":x.at,"device":x.device,"quota":x.quota})),"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
         json!({"external":self.external(),"externalDevices":self.external_devices,"distribution":self.distribution,"grants":distribution::view(self),"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
@@ -903,10 +944,12 @@ fn store(vault: &Vault, path: &Path, local: &Local) -> Result<()> {
     key.write(&file, local)
 }
 fn wire_rows(local: &Local, reply: &Response) -> Result<Rows> {
+    diagnostics::stage("decodeSnapshot");
     if reply.external() {
         return distribution::decode(local, reply);
     }
     let rows = if let Some(head) = &reply.delta_sync {
+        diagnostics::stage("restoreDelta");
         head.restore(local, reply)?
     } else if reply.version == local.version {
         local.on_wire(&local.base)?
@@ -918,6 +961,7 @@ fn wire_rows(local: &Local, reply: &Response) -> Result<Rows> {
         )?;
         serde_json::from_slice(&data).map_err(|_| BAD)?
     };
+    diagnostics::stage("verifyRegistry");
     if reply
         .registry
         .as_ref()
@@ -1288,6 +1332,7 @@ fn replacement_server(input: &str) -> Result<String> {
 async fn verify_replacement_server(local: &Local, server: &str) -> Result<i64> {
     // Check the service before presenting the existing device credential.
     // The shared client validates certificates and refuses redirects.
+    diagnostics::stage("checkAddress");
     let ready = crate::team::http_client()?
         .get(format!("{server}/readyz"))
         .send()
@@ -1395,6 +1440,21 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         Some("sync" | "prepareSync" | "distribute" | "refreshCopies")
     );
     let upload = body.get("payload").is_some() || body.get("delta").is_some();
+    let _ = ROUND.try_with(|r| {
+        let mut stats = r.borrow_mut();
+        stats.requests += 1;
+        stats.stage = "send";
+        stats.http = None;
+        stats.phase = if upload {
+            "upload"
+        } else {
+            match body["op"].as_str() {
+                Some("sync") => "pull",
+                Some("prepareSync") => "prepare",
+                _ => "control",
+            }
+        };
+    });
     // Even a small pull can receive an entire encrypted snapshot. Keep the
     // normal connection deadline and the shorter limits on control operations.
     if is_sync {
@@ -1421,6 +1481,7 @@ async fn exchange<T: serde::de::DeserializeOwned>(
                 INTERRUPTED
             }
         })?;
+    let _ = ROUND.try_with(|r| r.borrow_mut().http = Some(res.status().as_u16()));
     match res.status().as_u16() {
         200 => {}
         410 => return Err(EXPIRED.into()),
@@ -1466,14 +1527,18 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         500 | 502 | 504 | 520..=530 => return Err(GATEWAY_FAILED.into()),
         _ => return Err("服务未开通设备同步或请求无效，请检查地址和输入。".into()),
     }
-    let mut bytes = vec![];
+    diagnostics::stage("readResponse");
+    let mut bytes = Vec::new();
     while let Some(part) = res.chunk().await.map_err(|_| INTERRUPTED)? {
         if bytes.len() + part.len() > 5 * 1024 * 1024 + 512 * 1024 {
             return Err(BAD.into());
         }
         bytes.extend_from_slice(&part);
     }
-    serde_json::from_slice(&bytes).map_err(|_| BAD.into())
+    diagnostics::stage("decodeResponse");
+    let reply = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
+    diagnostics::stage("verifyResponse");
+    Ok(reply)
 }
 fn unlocked<T>(
     state: &AppState,
@@ -1753,6 +1818,8 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
                 .filter_map(|r| r.info.team_subscription.as_ref()),
         )
         .cloned();
+        row.extensions.clone_from(&other.extensions);
+        row.info.extensions.clone_from(&other.info.extensions);
         row.origin = other.origin;
         row.activity = other.activity.clone();
         row.events = other.events.clone();
@@ -1781,6 +1848,11 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
     for r in out.values_mut().filter(|r| r.info.availability.blocked()) {
         r.reading = None;
     }
+    for (id, row) in &mut out {
+        if let Some(previous) = remote.get(id).filter(|old| same_email(row, old)) {
+            retain_unchanged_observations(row, previous)?;
+        }
+    }
     number(&mut out, remote);
     Ok(Merge {
         shared: out,
@@ -1788,7 +1860,30 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
     })
 }
 
-// Track categories only, never the changed records or their identifiers.
+// Verification time and the reporting device are local evidence. Keep the
+// server's original sample when the actual values did not change, even when
+// another profile in the same transaction requires a full upload.
+fn retain_unchanged_observations(row: &mut Portable, old: &Portable) -> Result<()> {
+    if let (Some(current), Some(previous)) = (&mut row.reading, &old.reading) {
+        let mut values = current.quota.clone();
+        values.cards_checked_at = previous.quota.cards_checked_at;
+        if digest(&values)? == digest(&previous.quota)? {
+            current.clone_from(previous);
+        }
+    }
+    if let (Some(current), Some(previous)) =
+        (&mut row.info.team_subscription, &old.info.team_subscription)
+    {
+        if current.scope == previous.scope
+            && current.check.until == previous.check.until
+            && current.check.source == previous.check.source
+        {
+            current.clone_from(previous);
+        }
+    }
+    Ok(())
+}
+
 fn describe_changes(merged: &Rows, remote: &Rows) {
     let _ = ROUND.try_with(|stats| {
         let mut stats = stats.borrow_mut();
@@ -1821,10 +1916,8 @@ fn describe_changes(merged: &Rows, remote: &Rows) {
     });
 }
 
-// Compare against the last server value, not the last sample. Minor consumption
-// accumulates until the next batch. A reset, limit, card, plan, or profile
-// change must never be normalized away.
-fn routine_samples(merged: &Rows, remote: &Rows, device: Uuid, batch_usage: bool) -> Result<bool> {
+// Coalesce only recent activity. Even a fractional quota change is significant.
+fn routine_samples(merged: &Rows, remote: &Rows, device: Uuid) -> Result<bool> {
     if merged.len() != remote.len() {
         return Ok(false);
     }
@@ -1843,19 +1936,6 @@ fn routine_samples(merged: &Rows, remote: &Rows, device: Uuid, batch_usage: bool
         }
         if let (Some(r), Some(previous)) = (&mut comparable.reading, &old.reading) {
             if r.device == device && r.at >= previous.at {
-                if batch_usage
-                    && r.device == previous.device
-                    && r.quota.status == crate::quota::QuotaStatus::Available
-                {
-                    for (current, prior) in r.quota.windows.iter_mut().zip(&previous.quota.windows)
-                    {
-                        if current.used_percent < 90.0
-                            && (0.0..=2.0).contains(&(current.used_percent - prior.used_percent))
-                        {
-                            current.used_percent = prior.used_percent;
-                        }
-                    }
-                }
                 r.at = previous.at;
                 if r.quota.cards_checked_at >= previous.quota.cards_checked_at {
                     r.quota.cards_checked_at = previous.quota.cards_checked_at;
@@ -2192,7 +2272,7 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             let tracked = a.info.tracked_quota.take();
             let same = a.info.email.eq_ignore_ascii_case(&r.info.email);
             let incoming_fingerprint = r.info.team_fingerprint.clone();
-            let mut info = r.info.clone();
+            let mut info = r.info.profile.clone();
             info.team_fingerprint = None;
             info.team_subscription = None;
             a.info = info;
@@ -2963,8 +3043,25 @@ fn attach_report(
         let usage = ledger
             .map(|l| l.badge_usage(chrono::Local::now()))
             .or_else(|| last.usage.clone());
-        let report = DeviceReport { usage, login };
-        if report != last || (s.distribution && !presence_only) {
+        // Refresh the two-minute login marker at most once per minute.
+        // Switching or signing out must still be advertised immediately.
+        let login = match (login, &last.login) {
+            (Some(mut current), Some(old))
+                if current.wire == old.wire
+                    && current.group == old.group
+                    && current.at.checked_sub(old.at).is_some_and(|age| age < 60) =>
+            {
+                current.at = old.at;
+                Some(current)
+            }
+            (current, _) => current,
+        };
+        let report = DeviceReport {
+            usage,
+            login,
+            archive_and_skydive: true,
+        };
+        if report != last {
             let aad = format!("pass/1/{}/{}", s.book, s.device);
             if s.distribution {
                 pull["badgeOnly"] = json!(seal(
@@ -3213,6 +3310,7 @@ async fn sync_inner(
         }
     }
     original.retain(|id, _| !s.held.contains(id));
+    diagnostics::stage("merge");
     let Merge {
         shared: mut merged,
         conflicts,
@@ -3330,7 +3428,7 @@ async fn sync_inner(
     }
     let mut dirty =
         resolution.is_some() || res.registry.is_none() || digest(&merged)? != digest(&remote)?;
-    if dirty && diagnostics_enabled() {
+    if dirty {
         describe_changes(&merged, &remote);
     }
     let push_age = now().checked_sub(s.last_upload).unwrap_or(u64::MAX);
@@ -3343,7 +3441,7 @@ async fn sync_inner(
         && s.publishing.is_empty()
         && confirmed.is_none()
         && push_age < 300
-        && routine_samples(&merged, &remote, s.device, true)?
+        && routine_samples(&merged, &remote, s.device)?
     {
         // Keep the committed baseline equal to the server. The source observations
         // and activity ledger remain local and are reconsidered on each pull.
@@ -3352,15 +3450,20 @@ async fn sync_inner(
         let _ = ROUND.try_with(|r| r.borrow_mut().deferred = true);
     }
     let head = res.delta_sync.as_ref();
-    if dirty || head.is_some_and(|h| h.checkpoint || checkpoint && h.count > 0) {
+    let compatibility_snapshot = head.is_some_and(|h| !h.mixed() && (dirty || h.count > 0))
+        && delta::needs_snapshot(s, &wire_remote, &merged);
+    if dirty
+        || head
+            .is_some_and(|h| h.checkpoint || (checkpoint || compatibility_snapshot) && h.count > 0)
+    {
         let wire = s.on_wire(&merged)?;
         let data = Zeroizing::new(serde_json::to_vec(&wire).map_err(|_| BAD)?);
         if (data.len() + 28).saturating_mul(4).div_ceil(3) > 4 * 1024 * 1024 {
             return Err("账号簿超出同步容量，已保留本机记录。".into());
         }
-        let patch = if let Some(h) =
-            head.filter(|_| !checkpoint && resolution.is_none() && res.registry.is_some())
-        {
+        let patch = if let Some(h) = head.filter(|_| {
+            !checkpoint && !compatibility_snapshot && resolution.is_none() && res.registry.is_some()
+        }) {
             h.encode(s, res.version, &wire_remote, &wire, data.len())?
         } else {
             None
@@ -3480,6 +3583,7 @@ async fn sync_inner(
         }
         s.last_upload = now();
     }
+    diagnostics::stage("commit");
     s.sample_count = res.delta_sync.as_ref().map_or(0, delta::Head::cursor);
     unlocked(state, g, |v| {
         check(v, s)?;
@@ -3505,43 +3609,6 @@ async fn sync_inner(
         )
     })?;
     distribution::refresh(&client, s, &res, &s.base).await
-}
-
-pub async fn report(state: &AppState, g: u64, id: Uuid, quota: Quota) -> Result<bool> {
-    let _guard = state.devices.lock().await;
-    let Some(mut s) = unlocked(state, g, |v| {
-        let Some(mut s) = load(v, &state.path)? else {
-            return Ok(None);
-        };
-        if s.external() || s.leave_requested || !s.shared(&id) || s.held.contains(&id) {
-            return Ok(None);
-        }
-        let row = crate::get_account(&v.book.accounts, id)?;
-        if row.is_manually_unavailable() {
-            return Ok(None);
-        }
-        let Some(at) = row.observation().and_then(|o| o.online_verified_at) else {
-            return Ok(None);
-        };
-        s.pending.insert(
-            id,
-            (
-                row.info.email.clone(),
-                Reading {
-                    device: s.device,
-                    at,
-                    quota,
-                },
-            ),
-        );
-        store(v, &state.path, &s)?;
-        Ok(Some(s))
-    })?
-    else {
-        return Ok(false);
-    };
-    sync(state, g, &mut s).await?;
-    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -3678,52 +3745,39 @@ pub async fn device_action(
         Action::Sync { background: true } | Action::Heartbeat { .. }
     ) || (syncing && scheduled_retry == Some(true));
     let voluntary = matches!(action, Action::Detach);
-    let trace = (syncing && diagnostics_enabled()).then(std::time::Instant::now);
-    let (mut result, stats) = if syncing {
-        ROUND
-            .scope(Default::default(), async {
-                let result = process(&state, action, generation).await;
-                (result, ROUND.with(|r| r.take()))
-            })
-            .await
-    } else {
-        (
-            process(&state, action, generation).await,
-            RoundStats::default(),
-        )
-    };
-    if let Some(started) = trace {
-        // Keep a bounded record of command outcomes only. Never persist the
-        // response, server URL, raw error text, device IDs or account data.
+    let operation = diagnostics::operation(&action);
+    let started = std::time::Instant::now();
+    let (mut result, stats) = ROUND
+        .scope(Default::default(), async {
+            let result = process(&state, action, generation).await;
+            (result, ROUND.with(|r| r.take()))
+        })
+        .await;
+    let reply = result.as_ref().ok();
+    let reason = result.as_ref().err().map(String::as_str);
+    let event = json!({
+        "operation":operation, "at":now(), "durationMs":started.elapsed().as_millis(),
+        "outcome":diagnostics::outcome(reason),"retry":reason.and_then(retry_kind).filter(|_|automatic),
+        "phase":stats.phase,"stage":stats.stage, "requests":stats.requests,"lastHttpStatus":stats.http,"lockWaitMs":stats.lock_ms,
+        "uploads":stats.uploads,"encryptedBytes":stats.upload_bytes,"deltas":stats.deltas,"samples":stats.samples,
+        "changes":stats.changes,
+        "conflicts":stats.conflicts,"reconnects":stats.reconnects,"deferred":stats.deferred,
+        "conflictWaitMs":stats.conflict_wait_ms,"queueMs":stats.queue_ms,"rebases":stats.rebases,
+        "version":reply.and_then(|r|r["version"].as_i64()),
+        "protocol":reply.and_then(|r|r["protocol"].as_u64()),
+        "skipped":reply.and_then(|r|r["skipped"].as_object()).map(|m|m.len()),
+        "publishDecisions":reply.and_then(diagnostics::decisions),
+        "concurrentRefreshes":REFRESHES_DURING_SYNC.load(std::sync::atomic::Ordering::Relaxed),
+    });
+    state.sync_history.record(generation, event.clone());
+    if syncing && diagnostics_enabled() {
         static HISTORY: std::sync::Mutex<std::collections::VecDeque<Value>> =
             std::sync::Mutex::new(std::collections::VecDeque::new());
-        let outcome = match &result {
-            Ok(_) => "ok",
-            Err(e) if e == CHANGED => "changed",
-            Err(e) if e == LOCAL_EDIT => "local_edit",
-            Err(e) if e == OFFLINE => "offline",
-            Err(e) if e == CONNECT_FAILED => "connect_failed",
-            Err(e) if e == PUSH_TIMEOUT => "upload_timeout",
-            Err(e) if e == PULL_TIMEOUT => "pull_timeout",
-            Err(e) if e == INTERRUPTED => "interrupted",
-            Err(e) if e == GATEWAY_FAILED => "gateway_unavailable",
-            Err(e) if e == BAD => "validation",
-            Err(e) if e == CONFLICT_LIMIT => "revision_conflict",
-            Err(_) => "other_error",
-        };
         if let Ok(mut history) = HISTORY.lock() {
             if history.len() >= 12 {
                 history.pop_front();
             }
-            history.push_back(json!({
-                "at":now(), "durationMs":started.elapsed().as_millis(), "outcome":outcome,
-                "uploads":stats.uploads,"encryptedBytes":stats.upload_bytes,"deltas":stats.deltas,"samples":stats.samples,
-                "changes":stats.changes,
-                "conflicts":stats.conflicts,"reconnects":stats.reconnects,"deferred":stats.deferred,
-                "conflictWaitMs":stats.conflict_wait_ms,"queueMs":stats.queue_ms,"rebases":stats.rebases,
-                "version":result.as_ref().ok().and_then(|r|r["version"].as_i64()),
-                "concurrentRefreshes":REFRESHES_DURING_SYNC.load(std::sync::atomic::Ordering::Relaxed),
-            }));
+            history.push_back(event);
             if let Ok(data) = serde_json::to_vec(&*history) {
                 let _ = crate::vault::write_atomic(
                     &state.path.with_file_name("device-sync-status.json"),
@@ -3913,10 +3967,15 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
             Ok(())
         })?;
     }
-    Ok(json!({"cursor":cursor}))
+    // A hint only. A normal pull still validates and commits the revision.
+    let changed = cursor != (latest.version, latest.sample_count)
+        || res.claims != latest.claims
+        || res.delta_sync.as_ref().is_some_and(|h| h.checkpoint);
+    Ok(json!({"cursor":cursor,"changed":changed}))
 }
 
 async fn process(state: &AppState, action: Action, generation: u64) -> Result<Value> {
+    diagnostics::stage("local");
     if let Action::Heartbeat { cursor } = action {
         return heartbeat(state, generation, cursor).await;
     }
@@ -3925,7 +3984,9 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
         unlocked(state, generation, |_| Ok(()))?;
         state.cancel_background_sync.notify_waiters();
     }
+    let waiting = std::time::Instant::now();
     let _guard = state.devices.lock().await;
+    let _ = ROUND.try_with(|r| r.borrow_mut().lock_ms = waiting.elapsed().as_millis() as u64);
     match &action {
         Action::ScanDuplicates => return duplicates::run(state, generation, None),
         Action::MergeDuplicates {
@@ -4093,6 +4154,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     s.leave_requested = true;
                     unlocked(state, generation, |v| store(v, &state.path, &s))?;
                 }
+                diagnostics::stage("leave");
                 let result = crate::team::http_client()?
                     .post(format!("{}/v1/device-books", s.server))
                     .bearer_auth(&*s.token)
@@ -4180,7 +4242,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         let mut book = v.book.clone();
                         let updated = crate::get_account_mut(&mut book.accounts, account)?;
                         // Keep the verified owner and local UUID as historical anchors only.
-                        updated.info = incoming.info.clone();
+                        updated.info = incoming.info.profile.clone();
                         updated.info.team_subscription = None;
                         apply_archive(updated);
                         updated.password = incoming.password.clone();
@@ -4775,6 +4837,7 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(result["cursor"], json!([4, 0]));
+        assert_eq!(result["changed"], true);
         drop(guard);
         heartbeat(&state, g, Some((4, 0))).await.unwrap();
         let read = || {
@@ -5000,6 +5063,7 @@ pub(crate) mod tests {
         let mut r = s.portable(&a, None);
         r.activity.insert(s.device, 100);
         r.reading = Some(Reading {
+            extensions: BTreeMap::new(),
             device: s.device,
             at: 100,
             quota: crate::quota::Quota {
@@ -5016,9 +5080,8 @@ pub(crate) mod tests {
         r.activity.insert(s.device, 120);
         r.info.team_subscription.as_mut().unwrap().check.checked_at = 120;
         r.reading.as_mut().unwrap().at = 120;
-        let check = |r: Portable| {
-            routine_samples(&BTreeMap::from([(id, r)]), &remote, s.device, true).unwrap()
-        };
+        let check =
+            |r: Portable| routine_samples(&BTreeMap::from([(id, r)]), &remote, s.device).unwrap();
         assert!(check(r.clone()));
         for n in 0..6 {
             let mut changed = r.clone();
@@ -5037,7 +5100,7 @@ pub(crate) mod tests {
             }
             assert!(!check(changed));
         }
-        assert!(!routine_samples(&Rows::new(), &remote, s.device, true).unwrap());
+        assert!(!routine_samples(&Rows::new(), &remote, s.device).unwrap());
         let mut earlier = r.clone();
         earlier
             .reading
@@ -5051,20 +5114,19 @@ pub(crate) mod tests {
                 resets_at: Some(1000),
             });
         let baseline = BTreeMap::from([(id, earlier.clone())]);
-        for (used, reset, batch, expected) in [
-            (31.0, 1000, true, true),
-            (31.0, 1000, false, false),
-            (33.0, 1000, true, false),
-            (29.0, 1000, true, false),
-            (31.0, 1200, true, false),
+        for (used, reset, expected) in [
+            (30.0, 1000, true),
+            (31.0, 1000, false),
+            (33.0, 1000, false),
+            (29.0, 1000, false),
+            (31.0, 1200, false),
         ] {
             let mut current = earlier.clone();
             let window = &mut current.reading.as_mut().unwrap().quota.windows[0];
             window.used_percent = used;
             window.resets_at = Some(reset);
             assert_eq!(
-                routine_samples(&BTreeMap::from([(id, current)]), &baseline, s.device, batch)
-                    .unwrap(),
+                routine_samples(&BTreeMap::from([(id, current)]), &baseline, s.device).unwrap(),
                 expected
             );
         }
@@ -5591,8 +5653,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn repeated_quota_and_subscription_checks_do_not_dirty_the_wire() {
+        let mut s = test_local();
+        let mut a = subscription_account();
+        let id = a.info.id;
+        let obs = a.desktop.as_mut().unwrap();
+        obs.quota = Some(Quota {
+            windows: vec![crate::quota::QuotaWindow {
+                used_percent: 31.0,
+                duration_minutes: Some(300),
+                resets_at: Some(9000),
+            }],
+            status: crate::quota::QuotaStatus::Available,
+            reset_cards: Some(1),
+            next_card_expiry: Some(500),
+            card_expiries: vec![500],
+            cards_checked_at: Some(100),
+            skydive: None,
+        });
+        let mut old = s.portable(&a, None);
+        old.reading.as_mut().unwrap().device = Uuid::new_v4();
+        s.base.insert(id, old.clone());
+        let merge_one = |account: &Account| {
+            let local = BTreeMap::from([(id, s.portable(account, Some(&old)))]);
+            merge(&s, &local, &s.base, &HashSet::new())
+                .unwrap()
+                .shared
+                .remove(&id)
+                .unwrap()
+        };
+        let obs = a.desktop.as_mut().unwrap();
+        obs.online_verified_at = Some(1000);
+        obs.quota.as_mut().unwrap().cards_checked_at = Some(1000);
+        obs.subscription_check.as_mut().unwrap().checked_at = 1000;
+        assert_eq!(digest(&merge_one(&a)).unwrap(), digest(&old).unwrap());
+        a.info.notes = "local edit".into();
+        let row = merge_one(&a);
+        assert_eq!(row.info.notes, "local edit");
+        assert_eq!(digest(&row.reading).unwrap(), digest(&old.reading).unwrap());
+        for n in 0..5 {
+            let mut next = a.clone();
+            let q = next.desktop.as_mut().unwrap().quota.as_mut().unwrap();
+            match n {
+                0 => q.windows[0].used_percent += 0.1,
+                1 => q.windows[0].resets_at = Some(9500),
+                2 => q.reset_cards = Some(0),
+                3 => q.status = crate::quota::QuotaStatus::LimitReached,
+                _ => q.skydive = Some(crate::quota::SkydiveQuota::Shared),
+            }
+            assert_eq!(merge_one(&next).reading.unwrap().at, 1000);
+        }
+    }
+
+    #[test]
+    fn wire_extensions_survive_edits_without_becoming_local_login_fields() {
+        let mut s = test_local();
+        let mut a = subscription_account();
+        let id = a.info.id;
+        let old = s.portable(&a, None);
+        let mut value = serde_json::to_value(&old).unwrap();
+        // Old snapshots have no extensions and must retain their digest.
+        let plain: Portable = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(digest(&plain).unwrap(), digest(&old).unwrap());
+        assert_eq!(
+            digest(&plain.info).unwrap(),
+            digest(&plain.info.profile).unwrap()
+        );
+        value["futureMetadata"] = json!({"counter":7});
+        value["info"]["futureField"] = json!("optional");
+        value["info"]["link"] = json!("must stay opaque");
+        let peer: Portable = serde_json::from_value(value.clone()).unwrap();
+        assert!(peer.materialize().link.is_none());
+        s.base.insert(id, old.clone());
+        a.info.notes = "changed".into();
+        let mine = BTreeMap::from([(id, s.portable(&a, Some(&old)))]);
+        let rows = merge(&s, &mine, &BTreeMap::from([(id, peer)]), &HashSet::new())
+            .unwrap()
+            .shared;
+        let merged = serde_json::to_value(&rows[&id]).unwrap();
+        assert_eq!(merged["futureMetadata"], value["futureMetadata"]);
+        assert_eq!(merged["info"]["futureField"], "optional");
+        assert_eq!(merged["info"]["notes"], "changed");
+        value["info"]["availability"] = json!("notSupported");
+        assert!(serde_json::from_value::<Portable>(value).is_err());
+    }
+
+    #[test]
     fn quota_readings_keep_card_inventory_until_a_new_check() {
         let reading = |at, cards: Option<u32>| Reading {
+            extensions: BTreeMap::new(),
             device: Uuid::new_v4(),
             at,
             quota: Quota {

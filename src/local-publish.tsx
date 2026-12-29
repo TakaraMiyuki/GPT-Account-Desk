@@ -1,3 +1,4 @@
+import {SyncLog} from './sync-log';
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {AlertCircle,ArrowLeft,CheckCircle2,ChevronLeft,ChevronRight,CloudUpload,Search} from 'lucide-react';
 import {effectiveStatus,planGroup,plans,seconds,type Account,type DetailedFilters,type DeviceState} from './domain';
@@ -231,7 +232,8 @@ export function LocalPublish({local,team,space,sync,start,back,review,openAccoun
       const summary=[[added,'新增'],[merged,'合并'],[applied,'已提交审批'],[manual,'待核对'],[skipped,'跳过'],[failed,'未完成']]
         .filter(([n])=>n).map(([n,label])=>label+' '+n+' 个').join(' · ');
       setReport({summary,numbers,failed});
-      if(failed){tab('selected');go('issues');}
+      if(!header.current)sync.batchFinished('本地账号同步 · '+summary,!!failed);
+      else if(failed){tab('selected');go('issues');}
       else if(manual)review(same.length===1?key(same[0].a.email):'*');
       else tab('all');
       header.current?.scrollIntoView({block:'start'});
@@ -241,18 +243,18 @@ export function LocalPublish({local,team,space,sync,start,back,review,openAccoun
   return <>
     <div className="wb-actions wb-lead lp-title" ref={header}>
       <h3><CloudUpload size={18}/>同步本地账号</h3>
-      <Button kind="ghost" disabled={!!progress} onClick={back}><ArrowLeft size={15}/>返回团队账号</Button>
+      <Button kind="ghost" onClick={back}><ArrowLeft size={15}/>{progress?'后台继续，返回团队账号':'返回团队账号'}</Button>
     </div>
     <div className="pr-links">
       <Button aria-pressed={screen==='list'} onClick={()=>go('list')}>本机列表 {rows.length}</Button>
       <Button aria-pressed={screen==='issues'} onClick={()=>go('issues')}>同步问题 {problems.length}</Button>
       <Button aria-pressed={screen==='history'} onClick={()=>go('history')}>处理记录</Button>
     </div>
-    {(space.protocol??0)<2&&<div className="device-alert">当前服务不支持账号上传，请由管理员将同步服务升级至协议 2，再重新检查。</div>}
-    {report&&<div className="pr-summary"><div className="lp-report" role="status">{report.failed?<AlertCircle className="lp-error" size={16}/>:<CheckCircle2 size={16}/>}{report.summary}</div>
+    {(space.protocol??0)<2&&<div className="device-alert">当前服务不支持账号上传，请由管理员将同步服务升级至协议 2，再重新检查。 <SyncLog/></div>}
+    {report&&<div className="pr-summary"><div className="lp-report" role="status">{report.failed?<AlertCircle className="lp-error" size={16}/>:<CheckCircle2 size={16}/>}{report.summary}{!!report.failed&&<SyncLog/>}</div>
       {screen!=='history'&&<Button kind="ghost" onClick={()=>go('history')}>查看处理明细</Button>}</div>}
     {progress&&screen!=='list'&&<div role="status">{progress}</div>}
-    {checkMessage&&<p role="status">{checkMessage}</p>}
+    {checkMessage&&<p role="status">{checkMessage} <SyncLog/></p>}
     {screen==='history'?<PublishHistory events={events} team={team} space={space} back={()=>go('list')} issues={()=>go('issues')}/>:
       screen==='issues'?<PublishProblems problems={problems} initialSearch={focus} unsupported={(space.protocol??0)<2} limited={limited} busy={busy} back={()=>go('list')}
        refresh={()=>void recheck()} run={(items,action)=>void submit(items,action)} open={openAccount} review={review}/>:<>

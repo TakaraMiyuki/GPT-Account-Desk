@@ -37,6 +37,7 @@ import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
 import { legacyConflictPeer, monitorPlan } from './domain';
+import {SyncLog} from './sync-log';
 import { DeviceDesk, TeamAnnouncement, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
@@ -104,7 +105,7 @@ const HistoryView = lazy(() => import('./health-view'));
 
 const ClusterPage = lazy(()=>import('./cluster/ClusterPage'));
 type Page = 'accounts' | 'cluster' | 'archive' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
-type Notice = {text: string; error?: boolean};
+type Notice = {text: string; error?: boolean; sync?:boolean};
 type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
 const FINGERPRINT_WORKERS = 8;
 const strings: Record<Page, {title: string; subtitle: string}> = {
@@ -411,7 +412,7 @@ function App() {
         applySnapshot(snapshot);
         if(snapshot.phase==='unlocked'){
           setSavedFilters(restoredFilters(snapshot.accountFilters));
-          setNotice({text:event.payload});
+          setNotice({text:event.payload,sync:true});
         }
       });
     });
@@ -505,7 +506,7 @@ function App() {
     } catch (reason) {
       if (startedAt !== epoch.current) return;
       recordStatus(key==='switch-desktop'?'桌面换号':'账号簿','待核对',reasonFor(errText(reason)));
-      if (!quiet) setNotice({text: errText(reason), error: true});
+      if (!quiet) setNotice({text: errText(reason), error: true, sync:/团队|设备同步|配对/.test(errText(reason))});
       if (String(reason).includes('已锁定')) {
         invoke<Snapshot>('snapshot').then(applySnapshot).catch(() => {});
       }
@@ -582,7 +583,7 @@ function App() {
   const [origin,setOrigin]=useState('all');
   const currentAccounts=useRef({accounts,space:current?.devices,now:quotaNow});
   currentAccounts.current={accounts,space:current?.devices,now:quotaNow};
-  const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}),recordStatus);
+  const deviceSync = useDeviceSync(current,refreshSnapshot,(text,error)=>setNotice({text,error,sync:error}),recordStatus);
   const {deviceLabels, originOf, labelOf, numberColor, ownerColor} = useMemo(() => {
     const space = current?.devices;
     const deviceLabels = new Map(space?.devices?.map(d => [d.id, d.name]));
@@ -962,7 +963,7 @@ function App() {
     const {editVersion, ...account} = input;
     const result = await perform('save', () => invoke<Saved>('save_account', {account, editVersion, editor}));
     if (!result) return;
-    applySnapshot(result.snapshot); setEditing(null); setActiveId(result.id); setNotice({text: '账号已保存。'});
+    applySnapshot(result.snapshot); setEditing(null); setActiveId(result.id); setNotice({text: current.devices?.accounts?.[result.id]?'账号已保存到本机，团队改动将在后台同步。':'账号已保存。'});
   }
 
   function mark(ids: string[], status: Availability, freezeUntil?:number|null) {
@@ -1307,7 +1308,7 @@ function App() {
   }
 
   const alert = notice && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}>
-    {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>} <span>{notice.text}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
+    {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>} <span>{notice.text}</span>{notice.sync&&<SyncLog/>}<button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
   </div>;
   const fingerprintToastNode = <FingerprintToastStack items={fingerprintToasts} open={jumpToFingerprintAccount} dismiss={dismissFingerprintToast}/>;
   const notices = <>{alert}{fingerprintToastNode}</>;
@@ -1406,7 +1407,7 @@ function App() {
         if(!space||!target||deviceSync.busy||!source.hosts.some(h=>h.key===target&&h.target))return reject('目标设备不可用或同步正在进行，请稍后再试。');
         if(row.transferBlock)return reject(row.transferBlock);
         if(version!==space.version)return reject('团队数据已更新，请重新确认移交。');
-        return deviceSync.run({op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}},reject).then(Boolean);
+        return Promise.resolve(deviceSync.submit({op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}}));
       }
       case 'scan':
         if(fingerprintBlocked||row.scanBlock)return reject(fingerprintBlocked||row.scanBlock);
@@ -1445,6 +1446,7 @@ function App() {
           <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
           aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
           <Icon size={16}/><span>{strings[destination].title}</span>
+          {destination==='teamSettings'&&(deviceSync.error||deviceSync.waiting||Object.keys(deviceSync.failures).length>0)&&<small aria-hidden="true">!</small>}
           {destination === 'review' && attention.length > 0 && <small>{attention.length}</small>}
         </button>)}</div>)}
       </nav>
@@ -1512,6 +1514,7 @@ function App() {
             <section className="settings-card" aria-label="操作记录">
               <details className="settings-help"><summary>操作记录 · 本次解锁期间 {activity.length} 条</summary>
                 <p>显示最近 30 条异常与恢复记录，连续相同原因合并。锁定后清空。</p>
+                <p><SyncLog/>　仅含本次解锁期间最近 100 条团队请求的诊断信息，不含账号、凭据和服务地址。</p>
                 {activity.map((row,i)=><p key={i}><time>{new Date(row.at).toLocaleTimeString('zh-CN',{hour12:false})}</time>
                   {' · '}{row.source} · {row.stage}　{reasons[row.code]}{row.count>1?' × '+row.count:''}</p>)}
               </details>

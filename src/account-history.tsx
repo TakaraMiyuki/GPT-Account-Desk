@@ -1,3 +1,4 @@
+import {SyncLog} from './sync-log';
 import {invoke} from '@tauri-apps/api/core';
 import {ArrowRightLeft, Fingerprint, History, KeyRound, Monitor, PencilLine, Users} from 'lucide-react';
 import {useEffect, useState} from 'react';
@@ -119,7 +120,8 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
   const allowed=!conflict;
   const transfer=allowed&&(entry.canManage||space.primary);
   const changed=confirm==='number'?number.trim()!==account.number:target!==entry.manager;
-  const blocked=dirty||sync.busy;
+  const pending=sync.pending[account.id];
+  const blocked=dirty||sync.busy||!!pending;
   const editingNumber=number.trim()!==account.number;
   const editingManager=target!==entry.manager;
   const drafting=editingNumber||editingManager||!!confirm;
@@ -131,23 +133,29 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
     setAttempt(false);
   }
   function ask(which:'number'|'transfer'){setVersion(space.version);setAttempt(false);setConfirm(which);}
-  async function submit(){
+  function submit(){
     if(blocked||!changed||version!==space.version)return;
-    setAttempt(true);
-    const result=await sync.run(confirm==='number'?{op:'renumber',account:account.id,number:number.trim()}:
-      {op:'resolve',decision:{account:account.id,source:account.id,manager:target,version}});
-    if(result)onUpdate();
-    else setConfirm(undefined);
+    if(sync.submit(confirm==='number'?{op:'renumber',account:account.id,number:number.trim()}:
+      {op:'resolve',decision:{account:account.id,source:account.id,manager:target,version}})){
+      discard();
+      setAttempt(true);
+    }
   }
+  useEffect(()=>{
+    if(!attempt||pending)return;
+    setAttempt(false);
+    // Never remount a form the user has started editing during the request.
+    if(!dirty&&!drafting&&!sync.failures[account.id])onUpdate();
+  },[attempt,pending,dirty,drafting,sync.failures,account.id,onUpdate]);
   return <section className="team-controls" onKeyDown={e=>{if(e.key==='Enter'&&e.target instanceof HTMLInputElement)e.preventDefault();}}>
     <h3><Users size={17}/>团队管理
       {drafting&&!confirm&&<button type="button" disabled={sync.busy} onClick={discard}>撤销修改</button>}</h3>
     <label>团队编号</label><div>
-      <input aria-label="团队编号" value={number} maxLength={32} disabled={!allowed||!entry.canManage||!!confirm||dirty||editingManager}
+      <input aria-label="团队编号" value={number} maxLength={32} disabled={!!pending||!allowed||!entry.canManage||!!confirm||dirty||editingManager}
         onChange={e=>setNumber(e.target.value)}/>
       {allowed&&entry.canManage&&<button type="button" disabled={blocked||!number.trim()||number.trim()===account.number||!!confirm} onClick={()=>ask('number')}>改号</button>}</div>
     <label>管理设备</label><div>
-      <select aria-label="管理设备" value={target} onChange={e=>setTarget(e.target.value)} disabled={!transfer||!!confirm||dirty||editingNumber}>
+      <select aria-label="管理设备" value={target} onChange={e=>setTarget(e.target.value)} disabled={!!pending||!transfer||!!confirm||dirty||editingNumber}>
         {space.devices.filter(d=>d.id===entry.manager||(!d.external&&!d.suspended&&(!d.end||d.end>Date.now()/1000))).map(d=>
           <option key={d.id} value={d.id}>{d.name}{d.id===space.device?'（本机）':''}</option>)}
         {(space.idleManager||entry.manager===IDLE_OWNER)&&<option value={IDLE_OWNER}>空闲</option>}
@@ -160,6 +168,7 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
       <button type="button" disabled={blocked||!changed||version!==space.version} onClick={()=>void submit()}>{confirm==='number'?'确认改号':'确认移交'}</button>
     </div>:<small>{conflict?'请先在设备工作台处理待核对事项。':!transfer&&!entry.canManage?'当前设备仅可查看团队归属。':
       dirty?'请先保存资料，再执行团队操作。':'改号与移交需单独确认，确认后立即同步。'}</small>}
-    {attempt&&sync.error&&<small role="alert">{sync.error}</small>}
+    {pending&&<small role="status">{pending} · 等待确认，可以关闭此页</small>}
+    {sync.failures[account.id]&&<small role="alert">{sync.failures[account.id]} <SyncLog/></small>}
   </section>;
 }

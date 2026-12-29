@@ -1,3 +1,4 @@
+import {SyncLog} from './sync-log';
 import {useState} from 'react';
 import {CheckCircle2, GitMerge, RefreshCw, Search, ShieldCheck} from 'lucide-react';
 import {Button, Modal} from './ui';
@@ -89,7 +90,7 @@ export function DuplicateReview({sync,onMerged,inspect}:{
     {rows&&<Modal title={confirm?'确认合并 '+chosen.length+' 条记录':'批量安全合并'} close={close} variant="dup-modal">
       <div className="dup-body">
         {!!count&&<div className="dup-success" role="status"><CheckCircle2 size={16}/>已合并 {count} 条，保留本机登录关联和原管理设备。</div>}
-        {error?<p role="alert">{error}</p>:pending&&!confirm?<p role="status">正在核对本机与团队记录…</p>:!all.length?
+        {error?<p role="alert">{error} <SyncLog/></p>:pending&&!confirm?<p role="status">正在核对本机与团队记录…</p>:!all.length?
         <p>没有待处理的个人与团队同邮箱记录。</p>:<>
           <p>{confirm?'将以下个人记录关联到原团队账号，保留本机授权、设备身份和用量归属。管理设备不变，后续按团队规则同步。':
           '已扫描全部账号（含归档）。资料一致的默认选中，其他可合并项可在「采用团队资料」中批量勾选。'}</p>

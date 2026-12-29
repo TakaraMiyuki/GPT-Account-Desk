@@ -109,6 +109,7 @@ struct AppState {
     radar: radar::RadarStore,
     team: team::TeamSync,
     devices: tokio::sync::Mutex<()>,
+    sync_history: device_book::diagnostics::History,
     device_revoked: tokio::sync::Notify,
     cancel_background_sync: tokio::sync::Notify,
     clipboard: Mutex<Clipboard>,
@@ -190,6 +191,7 @@ impl AppState {
             radar: radar::RadarStore::new(directory.join("prodclub-radar.json")),
             team: team::TeamSync::new(directory),
             devices: tokio::sync::Mutex::new(()),
+            sync_history: Default::default(),
             device_revoked: tokio::sync::Notify::new(),
             cancel_background_sync: tokio::sync::Notify::new(),
             clipboard: Mutex::new(Clipboard::default()),
@@ -1603,6 +1605,7 @@ fn main() {
             usage_commands::local_usage,
             usage_commands::account_usage_totals,
             disconnect::disconnect_codex,
+            device_book::diagnostics::export_sync_log,
             device_book::device_action
         ]))
         .build(tauri::generate_context!());

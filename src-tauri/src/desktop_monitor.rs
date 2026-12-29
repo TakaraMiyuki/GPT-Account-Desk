@@ -678,7 +678,7 @@ pub async fn monitor_desktop(
     }) {
         return Err(CHANGED.into());
     }
-    let (id, quota) = {
+    let id = {
         let mut inner = state.guard()?;
         if inner.generation != generation {
             return Err(CHANGED.into());
@@ -713,7 +713,7 @@ pub async fn monitor_desktop(
         {
             return Ok(None);
         }
-        let quota = obs.quota.clone().ok_or(FAILED)?;
+        obs.quota.as_ref().ok_or(FAILED)?;
         let mut book = vault.book.clone();
         let row = crate::get_account_mut(&mut book.accounts, target)?;
         if row
@@ -729,25 +729,14 @@ pub async fn monitor_desktop(
         vault.commit(&state.path, book)?;
         inner.monitor.resume(target);
         inner.verified_desktop = Some(VerifiedDesktop::new(generation, target));
-        (id, quota)
+        id
     };
     drop(_desktop);
     drop(job);
     crate::health::verified(&state, generation, target);
     let _ = app.emit("personal-changed", ());
-    let mut team_checked = false;
-    let mut team_error = None;
-    if automatic != Some(true) {
-        match crate::device_book::report(&state, generation, target, quota).await {
-            Ok(sent) => team_checked = sent,
-            Err(reason) => {
-                if crate::device_book::ended(&reason) {
-                    crate::device_book::notify_disconnect(&app, &reason);
-                }
-                team_error = Some(reason);
-            }
-        }
-    }
+    // The committed observation is the durable source for the team's
+    // coalesced sync. Manual verification never waits for a network round.
     let inner = state.guard()?;
     if !inner
         .verified_desktop
@@ -758,7 +747,7 @@ pub async fn monitor_desktop(
         return Err(CHANGED.into());
     }
     Ok(Some(
-        json!({"email":id.email,"userId":id.user_id,"verifiedAccount":target,"teamChecked":team_checked,"teamError":team_error}),
+        json!({"email":id.email,"userId":id.user_id,"verifiedAccount":target}),
     ))
 }
 

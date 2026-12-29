@@ -1,3 +1,4 @@
+import {SyncLog} from './sync-log';
 import { TagEditor, isShortTag } from './account-labels';
 import { AccountHistory, TeamControls } from './account-history';
 import type {Sync} from './device-desk';
@@ -525,7 +526,7 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
           <AccountHistory account={account} book={book}/>
         </aside>}
       </div>
-      <div className="modal-footer">{teamDraft&&<small>请先确认或撤销团队修改</small>}{error&&!teamDraft&&<p className="form-error" role="alert">{error}</p>}<Button onClick={onClose}>取消</Button>
+      <div className="modal-footer">{teamDraft&&<small>请先确认或撤销团队修改</small>}{error&&!teamDraft&&<div className="form-error" role="alert">{error}{team&&<SyncLog/>}</div>}<Button onClick={onClose}>取消</Button>
         <Button type="submit" kind="primary" disabled={busy || saveBlocked}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
     </form>
   </Modal>;
@@ -647,7 +648,7 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
             团队邮箱已变更为 {account.pendingEmail}。此账号暂停同步。确认后将使用团队资料覆盖本机资料，保留历史用量。
             {account.linkProfile ? '请先清理旧邮箱的历史关联。' :
               <Button disabled={busyAny || syncBusy} onClick={acceptEmail}>确认换绑并采用团队资料</Button>}
-            {syncError && <p>{syncError}</p>}
+            {syncError && <p>{syncError} <SyncLog/></p>}
           </div>}
           {account.pendingDisconnect ? <>
             <ConnectionPill account={account}/>

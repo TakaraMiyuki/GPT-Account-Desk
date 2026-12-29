@@ -6,7 +6,7 @@ const dir='.qa/workbench-test';
 await mkdir(dir,{recursive:true});
 const bundle=await build({stdin:{contents:`
 import {createRoot} from "react-dom/client";
-import {DeviceDesk} from "./src/device-desk";
+import {DeviceDesk,useDeviceSync} from "./src/device-desk";
 import "./src/style.css";
 import "./src/fluent.css";
 import "./src/workspace.css";
@@ -82,7 +82,7 @@ window.addProblems=()=>{
   accounts.push({...accounts.find(a=>a.id==='a0'),id:'qa-legacy',editVersion:'mine',number:'L-legacy'});
   render();
 };
-const sync={busy:false,error:'',publishSession:{entries:[]},run:async action=>{
+const sync={busy:false,error:'',pending:{},failures:{},batchFinished(){},submit(action){void sync.run(action);return true;},publishSession:{entries:[]},run:async action=>{
   calls.push(action);
   if(action.op==='publish'){
     if(action.versions['qa-1']==='v1'){
@@ -117,6 +117,25 @@ const sync={busy:false,error:'',publishSession:{entries:[]},run:async action=>{
   return space;
 }};
 const root=createRoot(document.getElementById("root"));
+function SlowServer(){
+  const book={vaultGeneration:11,devices:space,accounts};
+  const session=useDeviceSync(book,async()=>{},(text)=>window.notices.push(text),()=>{});
+  window.session=session;
+  return <DeviceDesk book={book} sync={session} settings open={()=>{}}/>;
+}
+window.delayServer=()=>{
+  window.notices=[];
+  window.replies={};
+  window.__TAURI_INTERNALS__={invoke:(cmd,payload)=>{
+    if(cmd==='export_sync_log'){window.exported=true;return Promise.resolve(true)}
+    if(cmd!=='device_action')return Promise.reject(Error(cmd));
+    return new Promise((resolve,reject)=>{
+      const {action}=payload;
+      window.replies[action.op]={action,ok:()=>resolve(space),fail:()=>reject('等待上传确认超时')};
+    });
+  }};
+  root.render(<SlowServer/>);
+};
 let settings=true;
 window.largeUsage=()=>{
   const report=devices[2].performance;
@@ -445,6 +464,42 @@ for(const grade of [8,7,6,2]){
    await btn('翻转工牌').click();await page.locator('.pass-totals[data-compact=true]').waitFor();
    await shot('large-usage');
    assert(await page.locator('.pass-score, .pass-total, .pass-usd, .k-face').evaluateAll(nodes=>nodes.every(el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1)));
+ }
+ if(grade===8){
+   // Keep the unlock pull and both unrelated administration requests open.
+   await page.evaluate(()=>window.delayServer());
+   await page.waitForFunction(()=>window.replies.sync&&window.session.background);
+   await machine('随身电脑').click();
+   await btn(/^分发账号/).click();
+   await page.getByLabel('搜索分发账号').fill('GPT-005');
+   await page.locator('.wb-distribution-list input').check();
+   await btn('核对分发').click();
+   await btn('确认保存').click();
+   assert.equal(await page.getByRole('dialog').count(),0);
+   await page.waitForFunction(()=>!!window.replies.distribute);
+   assert.equal(await page.evaluate(()=>window.session.submit(window.replies.distribute.action)),false);
+   await machine('办公本').click();
+   await btn('管理权限').click();
+   await page.locator('.wb-options button').filter({hasText:'K8 主设备'}).click();
+   await btn('保存权限').click();
+   assert.equal(await page.getByRole('dialog').count(),0);
+   assert.deepEqual(await page.evaluate(()=>Object.keys(window.session.pending).sort()),['d1','d2']);
+   assert.equal(await page.evaluate(()=>window.notices.some(t=>t.includes('已更新'))),false);
+   await btn('服务器连接').click();
+   await page.evaluate(()=>{window.replies.distribute.fail();window.replies.access.ok();window.replies.sync.ok()});
+   await page.getByRole('alert').filter({hasText:'操作结果待确认'}).waitFor();
+   await btn('导出同步日志').click();
+   await page.waitForFunction(()=>window.exported);
+   assert.deepEqual(await page.evaluate(()=>Object.keys(window.session.pending)),[]);
+   assert.equal(await page.evaluate(()=>window.notices.some(t=>t.includes('权限与合同已更新'))),true);
+   await page.waitForFunction(()=>!window.session.background);
+   await btn('立即同步').click();
+   await page.waitForFunction(()=>window.session.background&&!window.replies.sync.action.background);
+   assert.equal(await page.evaluate(()=>window.session.busy),false);
+   assert.equal(await page.evaluate(()=>window.session.submit({op:'rename',name:'电脑'})),true);
+   await page.evaluate(()=>{window.replies.rename.ok();window.replies.sync.ok()});
+   await page.waitForFunction(()=>!window.session.background&&!Object.keys(window.session.pending).length);
+   console.log('PASS pending writes, manual sync, duplicate prevention, navigation and failed acknowledgement export');
  }
  assert.deepEqual(errors,[]);
  console.log('PASS K'+grade);

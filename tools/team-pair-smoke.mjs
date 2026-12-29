@@ -130,6 +130,18 @@ async function pull(p){
   await click(p,'立即同步');
   await until(()=>p.getByRole('button',{name:'立即同步',exact:true}).isEnabled(),'finish sync');
 }
+async function openTeamAccount(p,id){
+  await nav(p,'账号枢纽');
+  await click(p,'表格视图');
+  // The primary smoke fixture ships with a saved tag/connection filter.
+  await p.locator('.account-toolbar .detailed-filters summary').click();
+  await click(p.locator('.account-toolbar'),'恢复默认');
+  await p.keyboard.press('Escape');
+  const row=(await snap(p)).accounts.find(a=>a.id===id);
+  assert(row);
+  await p.getByLabel('搜索账号',{exact:true}).fill(row.email);
+  await p.locator('tr[data-row="'+id+'"] .detail-col button').click();
+}
 async function publish(p,emails,claim=false){
   await desk(p);
   await click(p,'同步本地账号');
@@ -169,7 +181,9 @@ async function start(name,resume=false) {
     // A restored personal book has the same record UUIDs but no pairing cache.
     await copyFile(join(dir,'A','accounts.vault'),join(data,'accounts.vault'));
   }
-  launch(desktop,['--data-dir',data],env);
+  // Allow a released or earlier build as the second peer, always on synthetic data.
+  const client=name==='B'&&process.env.ACCOUNT_DESK_SMOKE_PEER?resolve(process.env.ACCOUNT_DESK_SMOKE_PEER):desktop;
+  launch(client,['--data-dir',data],env);
   await until(async()=> {
     const response=await fetch(endpoint+'/json/list').catch(()=>null);
     return response?.ok && (await response.json()).some(tab=>tab.url.includes('tauri.localhost'));
@@ -516,8 +530,7 @@ exercise: try{
     const initial=await Promise.all([snap(a),snap(b)]);
     const ids=state=>state.accounts.map(r=>r.id).sort();
     async function changeNote(page,note){
-      await nav(page,'账号枢纽');
-      await page.locator('tr[data-row="'+id+'"] .detail-col button').click();
+      await openTeamAccount(page,id);
       await click(page,'编辑账号');
       const modal=page.getByRole('dialog',{name:'编辑账号'});
       await modal.getByLabel('备注',{exact:true}).fill(note);
@@ -586,6 +599,7 @@ exercise: try{
     await click(panel,'核对分发');
     await click(panel,'确认保存');
     await panel.waitFor({state:'hidden'});
+    await b.locator('.sync-pending').waitFor({state:'hidden'});
     await command(a,'heartbeat');
     assert.equal((await snap(a)).devices.grants[joined.device].length,2);
     await command(a,'access',{id:joined.device,external:true,end:Math.floor(Date.now()/1000)+7200});
@@ -640,8 +654,7 @@ exercise: try{
   if(stabilityOnly){
     const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
     const row=async p=>(await snap(p)).accounts.find(r=>r.id===id);
-    await nav(a,'账号枢纽');
-    await a.locator('tr[data-row="'+id+'"] .detail-col button').click();
+    await openTeamAccount(a,id);
     async function edit(note){
       await click(a,'编辑账号');
       const modal=a.getByRole('dialog',{name:'编辑账号'});
@@ -650,12 +663,12 @@ exercise: try{
       await modal.waitFor({state:'hidden'});
       assert.equal((await row(a)).notes,note);
     }
+    transfers.length=0;
     await edit('first draft');
     await edit('coalesced draft');
-    transfers.length=0;
-    await sleep(20000);
-    assert(!transfers.some(t=>t.delta||t.snapshot),'no early upload');
+    const savedAt=Date.now();
     await until(()=>transfers.some(t=>t.delta||t.snapshot),'automatic shared edit upload');
+    assert(Date.now()-savedAt<6000,'background upload should not require a 30s wait');
     await command(b,'sync');
     assert.equal((await row(b)).notes,'coalesced draft');
     assert.equal(transfers.filter(t=>t.delta||t.snapshot).length,1);
@@ -706,8 +719,7 @@ exercise: try{
     const initial=Math.max(...transfers.map(t=>t.snapshot??0));
     assert(initial>40,'non-empty baseline snapshot');
     const other=original.accounts.find(r=>r.email==='haven@example.com').id;
-    await nav(a,'账号枢纽');
-    await a.locator('tr[data-row="'+id+'"] .detail-col button').click();
+    await openTeamAccount(a,id);
     await click(a,'编辑账号');
     const modal=a.getByRole('dialog',{name:'编辑账号'});
     await modal.getByLabel('备注',{exact:true}).fill('concurrent edit A');
@@ -739,6 +751,7 @@ exercise: try{
     const pulse=await command(b,'heartbeat');
     const afterPulse=await snap(b);
     assert(pulse.cursor[0]>beforeEdit.devices.version);
+    if(!process.env.ACCOUNT_DESK_SMOKE_PEER)assert.equal(pulse.changed,true);
     assert.equal(afterPulse.devices.version,beforeEdit.devices.version);
     assert.equal(afterPulse.accounts.find(r=>r.id===id).number,beforeEdit.accounts.find(r=>r.id===id).number);
     await command(b,'sync');
@@ -1379,6 +1392,7 @@ async function checkDistribution(a,b,id,email,name){
     await click(modal,'核对分发');
     await click(modal,'确认保存');
     await modal.waitFor({state:'hidden'});
+    await a.locator('.sync-pending').waitFor({state:'hidden'});
     assert.deepEqual((await snap(a)).devices.grants[guest.device]??[],checked?[id]:[]);
   };
   await assign(true);
