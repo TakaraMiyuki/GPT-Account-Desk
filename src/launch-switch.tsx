@@ -1,15 +1,16 @@
 import {LockKeyhole, Power} from 'lucide-react';
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useId, useRef, useState} from 'react';
 
 type Point = [number,number];
 
 // Build the visible walls from a clockwise silhouette. Each face has one
 // colour, so the small bevels stay legible without gradients or textures.
 function camera(zoom:number) {
-  const yaw = .60*(1-zoom), pitch = Math.asin(.6)+Math.acos(.6)*zoom;
-  const cos = Math.cos(yaw), sin = Math.sin(yaw), elevation = Math.sin(pitch);
+  // Orbit at a fixed elevation, keeping the spindle at the same screen position.
+  const yaw = Math.PI/4*(1-zoom);
+  const cos = Math.cos(yaw), sin = Math.sin(yaw), elevation = .6;
   function project(x:number,y:number,z=0):Point {
-    return [cos*x-sin*y,(sin*x+cos*y)*elevation-z*Math.cos(pitch)];
+    return [cos*x-sin*y,(sin*x+cos*y)*elevation-z*.8];
   }
   function slab(half:number,cut:number):Point[] {
     const a = half-cut;
@@ -24,20 +25,19 @@ function camera(zoom:number) {
     });
   }
 
-  return {slab,disc,project,elevation,depth:Math.cos(pitch)/.8};
+  return {slab,disc,project,elevation};
 }
 type Camera = ReturnType<typeof camera>;
 
-function Solid({shape,y,depth,top,sides,view}: {
-  view:Camera; shape:Point[]; y:number; depth:number; top:string; sides:string[];
+function Solid({shape,y,depth,top,sides}: {
+  shape:Point[]; y:number; depth:number; top:string; sides:string[];
 }) {
-  depth *= view.depth;
-  return <g transform={`translate(0 ${y*view.depth})`}>
+  return <g transform={`translate(0 ${y})`}>
     {shape.map(([x1,y1],index)=>{
       const [x2,y2] = shape[(index+1)%shape.length];
       if (x1<=x2) return null;
       const slope = Math.atan2(y2-y1,x1-x2);
-      const shade = Math.floor((slope/Math.PI+.5)*sides.length);
+      const shade = Math.min(sides.length-1,Math.floor((slope/Math.PI+.5)*sides.length));
       const color = sides[shade];
       return <path key={index} d={`M${x1} ${y1}L${x2} ${y2}v${depth}L${x1} ${y1+depth}Z`}
         fill={color} stroke={color} strokeWidth=".55"/>;
@@ -47,36 +47,44 @@ function Solid({shape,y,depth,top,sides,view}: {
 }
 
 const porcelain = ['var(--ceramic-light)','var(--ceramic-side)','var(--ceramic-mid)','var(--ceramic-shade)'];
-const hinge:Point[] = [[-16,-2],[-10,-7],[16,2],[10,7]];
-function Mount({view,zoom}:{view:Camera;zoom:number}) {
-  const {slab,disc,project,depth} = view;
+function Mount({view}:{view:Camera}) {
+  const {slab,disc,project} = view;
+  const hinge = [[-16,-5],[16,-5],[16,5],[-16,5]].map(([x,y])=>project(x,y));
   return <>
-    <g opacity={1-zoom}>
     <polygon points={slab(131,16).join(' ')} transform="translate(14 24)" fill="var(--cast)"/>
-    <Solid view={view} shape={slab(120,12)} y={13} depth={9} top="var(--joint)" sides={['var(--ceramic-shade)','var(--joint)']}/>
-    <Solid view={view} shape={slab(127,13)} y={1} depth={16} top="var(--ceramic-light)" sides={porcelain}/>
-    <Solid view={view} shape={slab(123,11)} y={-3} depth={4} top="var(--ceramic)" sides={porcelain}/>
+    <Solid shape={slab(120,12)} y={13} depth={9} top="var(--joint)" sides={['var(--ceramic-shade)','var(--joint)']}/>
+    <Solid shape={slab(127,13)} y={1} depth={16} top="var(--ceramic-light)" sides={porcelain}/>
+    <Solid shape={slab(123,11)} y={-3} depth={4} top="var(--ceramic)" sides={porcelain}/>
     <polygon points={slab(106,4).join(' ')} fill="var(--well)" transform="translate(0 -3)"/>
     <polygon points={slab(101,4).join(' ')} fill="var(--ceramic-light)" transform="translate(0 -1)"/>
     {[-1,1].map(k=><g key={k} transform={`translate(${project(k*62,-104,6)})`}>
-      <Solid view={view} shape={hinge} y={-3} depth={9} top="var(--ceramic-light)" sides={porcelain}/>
+      <Solid shape={hinge} y={-3} depth={9} top="var(--ceramic-light)" sides={porcelain}/>
     </g>)}
-    </g>
     <g transform="translate(5 3)"><polygon points={disc(96).join(' ')} fill="var(--cast)"/></g>
-    <Solid view={view} shape={disc(94)} y={-10} depth={10} top="var(--ceramic)" sides={porcelain}/>
-    <polygon points={disc(84).join(' ')} transform={`translate(0 ${-10*depth})`} fill="var(--joint)"/>
-    <polygon points={disc(80).join(' ')} transform={`translate(0 ${-6*depth})`} fill="var(--well)"/>
+    <Solid shape={disc(94)} y={-10} depth={10} top="var(--ceramic)" sides={porcelain}/>
+    <polygon points={disc(84).join(' ')} transform="translate(0 -10)" fill="var(--joint)"/>
+    <polygon points={disc(80).join(' ')} transform="translate(0 -6)" fill="var(--well)"/>
   </>;
 }
 
 function RedButton({view}:{view:Camera}) {
-  const {disc,elevation,depth}=view;
-  return <g className="launcher-key">
-    <Solid view={view} shape={disc(77)} y={-45} depth={31} top="#fc625d"
-      sides={['#ff8172','#fc675e','#f75351','#ee4848','#e13d46','#d83442','#c83243','#b32e43']}/>
-    <Solid view={view} shape={disc(73)} y={-49} depth={5} top="#ff6860" sides={['#ff9b83','#ff8876','#ff7667','#f95750']}/>
-    <g transform={`translate(0 ${-49*depth}) scale(1 ${elevation})`} stroke="#fff8f1" strokeWidth="7" fill="none" strokeLinecap="round">
-      <path d="M-13-19A23 23 0 1 0 13-19M0-29V-3"/>
+  const {disc,elevation}=view;
+  const well = useId();
+  // The key slides into a fixed socket. Clip the side walls at the lip.
+  return <g>
+    <clipPath id={well}>
+      <polygon points={disc(77).map(([x,y])=>[x,y-10]).join(' ')}/>
+      <rect x="-78" y="-102" width="156" height="92"/>
+    </clipPath>
+    <g clipPath={`url(#${well})`}>
+      <g className="launcher-key">
+        <Solid shape={disc(77)} y={-45} depth={35} top="#fc625d"
+          sides={['#ff8172','#fc675e','#f75351','#ee4848','#e13d46','#d83442','#c83243','#b32e43']}/>
+        <Solid shape={disc(73)} y={-49} depth={5} top="#ff6860" sides={['#ff9b83','#ff8876','#ff7667','#f95750']}/>
+        <g transform={`translate(0 -49) scale(1 ${elevation})`} stroke="#fff8f1" strokeWidth="7" fill="none" strokeLinecap="round">
+          <path d="M-13-19A23 23 0 1 0 13-19M0-29V-3"/>
+        </g>
+      </g>
     </g>
   </g>;
 }
@@ -122,11 +130,11 @@ function Guard({progress,back,view}: {progress:number;back:boolean;view:Camera})
 
 const holdMs = 2000;
 type Props = {
-  armed:boolean; arm:(value:boolean)=>void; disabled:boolean; blocked:boolean; label:string;
+  armed:boolean; arm:(value:boolean)=>void; disabled:boolean; label:string;
   running:boolean; launch:()=>void; holding:(value:boolean)=>void;
 };
 
-export function LaunchSwitch({armed,arm,disabled,blocked,label,running,launch,holding}:Props) {
+export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:Props) {
   const [progress,setProgress] = useState(armed ? 1 : 0);
   const position = useRef(progress);
   const [pressed,setPressed] = useState(false);
@@ -135,7 +143,7 @@ export function LaunchSwitch({armed,arm,disabled,blocked,label,running,launch,ho
   const swallowClick = useRef(false);
   const open = progress===1 && armed;
   const moving = progress!==Number(armed);
-  const canHold = open && !disabled && !running && !blocked;
+  const canHold = open && !disabled && !running;
   function cancel() {
     window.clearTimeout(timer.current);
     timer.current=undefined;
@@ -168,10 +176,11 @@ export function LaunchSwitch({armed,arm,disabled,blocked,label,running,launch,ho
     const from=position.current, target=Number(armed);
     if (from===target) return;
     const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const duration=(armed ? 1020 : 740)*Math.abs(target-from);
     const start=performance.now();
     let frame:number;
     function animate(now:number) {
-      const t=reduced ? 1 : Math.min(1,Math.max(0,now-start)/(armed?930:620));
+      const t=reduced ? 1 : Math.min(1,Math.max(0,now-start)/duration);
       position.current=t===1 ? target : from+(target-from)*t;
       setProgress(position.current);
       if (t<1) frame=requestAnimationFrame(animate);
@@ -180,19 +189,16 @@ export function LaunchSwitch({armed,arm,disabled,blocked,label,running,launch,ho
     return ()=>cancelAnimationFrame(frame);
   },[armed]);
 
-  // Swing the guard clear before the camera tilts to the button's axis.
+  // Start the camera as the lid clears the key, with one ease for yaw and dolly.
   const ease=(v:number)=>v*v*(3-2*v);
-  const lid=ease(Math.min(1,progress/.46));
-  const zoom=ease(Math.max(0,(progress-.46)/.54));
+  const lid=ease(Math.min(1,progress/.48));
+  const zoom=ease(Math.max(0,(progress-.34)/.66));
   const view=camera(zoom);
-  const guard=(back:boolean)=>zoom<.55 && <g opacity={Math.max(0,1-zoom*2)}>
-    <Guard progress={lid} back={back} view={view}/>
-  </g>;
-  const rise=Math.sin(lid*Math.PI/2)*(1-zoom);
+  const guard=(back:boolean)=><Guard progress={lid} back={back} view={view}/>;
   return <div className="launcher" data-armed={armed} data-held={pressed} data-running={running || disabled}>
     <button type="button" className="launcher-control" disabled={disabled}
       aria-label={open ? label : '打开保护罩'} aria-describedby="fresh-timing fresh-readout"
-      aria-disabled={moving || disabled || (blocked && armed)}
+      aria-disabled={moving || disabled}
       onPointerDown={event=>{
         if (!event.isPrimary || event.button!==0) return;
         swallowClick.current=canHold;
@@ -225,23 +231,22 @@ export function LaunchSwitch({armed,arm,disabled,blocked,label,running,launch,ho
         else if (running) launch();
       }}>
       <svg viewBox="0 0 384 310" aria-hidden="true">
-        <g transform={`translate(192 ${165+57*rise-10*zoom}) scale(${1.01-.31*rise+.43*zoom})`}>
-          <Mount view={view} zoom={zoom}/>
+        <g transform={`translate(192 166) scale(${1.01+.18*zoom})`}>
+          <Mount view={view}/>
           {guard(true)}
           {lid>.45 && guard(false)}
           <RedButton view={view}/>
           {lid<=.45 && guard(false)}
           {open && <>
-            <circle className="launcher-impact" r="91" fill="none"/>
-            <circle className="launcher-progress" r="89" fill="none" pathLength="100" transform="rotate(-90)"/>
-            <circle className="launcher-hit" fill="transparent" r="77"/>
+            <ellipse className="launcher-impact" rx="93" ry="56" cy="-7" fill="none"/>
+            <ellipse className="launcher-hit" fill="transparent" rx="78" ry="63" cy="-31"/>
           </>}
         </g>
       </svg>
       <span className="launcher-prompt">
         {open ? <Power size={15}/> : <LockKeyhole size={15}/>}
         {moving ? (armed?'正在开罩…':'正在合罩…') : !open ? '打开保护罩' :
-          disabled ? '正在执行…' : blocked ? '仅限立即换新' : running ? label : pressed ? '继续按住…' : '长按红钮 2 秒启动'}
+          disabled ? '正在执行…' : running ? label : pressed ? '继续按住…' : '长按红钮 2 秒启动'}
       </span>
     </button>
     {open && !running && !disabled && <button type="button" className="launcher-close" disabled={pressed}

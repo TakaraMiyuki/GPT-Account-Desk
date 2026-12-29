@@ -88,8 +88,11 @@ export async function verify(page,data){
   const hold=name=>button(name).click({delay:2120});
   await fresh.click();
   assert.equal(await slider.inputValue(),'0');
-  await slider.press('ArrowRight');
-  await slider.press('ArrowRight');
+  await slider.press('End');
+  assert(await modal.getByRole('radio',{name:'立即换新'}).isChecked());
+  assert(await modal.getByRole('radio',{name:'每次换号'}).isDisabled());
+  await modal.getByRole('button',{name:'Cookie',exact:true}).click();
+  assert(await modal.getByRole('radio',{name:'下次换号'}).isChecked());
   assert.equal(await slider.inputValue(),'2');
   await modal.screenshot({path:join(data,'..','global-fresh.png'),animations:'disabled'});
   await button('打开保护罩').click();

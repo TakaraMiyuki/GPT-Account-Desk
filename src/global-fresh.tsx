@@ -1,5 +1,5 @@
-import {Fingerprint, ShieldCheck, SlidersHorizontal, TriangleAlert} from 'lucide-react';
-import {useState, type CSSProperties} from 'react';
+import {Fingerprint, LockKeyhole, ShieldCheck, SlidersHorizontal, TriangleAlert} from 'lucide-react';
+import {useRef, useState, type CSSProperties, type PointerEvent} from 'react';
 import {Button, Modal} from './ui';
 import {LaunchSwitch} from './launch-switch';
 
@@ -63,23 +63,90 @@ export function FreshButton({plan, open, disabled}: {plan:FreshPlan; open:()=>vo
   </button>;
 }
 
+// A native range keeps the keyboard and accessibility semantics. During a drag
+// the thumb follows the pointer between detents, while the value stays discrete.
+function StrengthSlider({level,locked,legacy,select}:{
+  level:number; locked:boolean; legacy?:string; select:(value:number)=>void;
+}) {
+  const drag = useRef<number|null>(null);
+  const [position,setPosition] = useState<number|null>(null);
+  const last=levels.length-1;
+  function move(event:PointerEvent<HTMLInputElement>) {
+    if (locked || drag.current!==event.pointerId) return;
+    const {left,width}=event.currentTarget.getBoundingClientRect();
+    const raw=last*Math.min(1,Math.max(0,(event.clientX-left-12)/(width-24)));
+    const nearest=Math.round(raw);
+    const distance=raw-nearest;
+    // A small flat spot at each stop, with a continuous pull on either side.
+    const pull=Math.min(1,Math.max(0,(Math.abs(distance)-.065)/.22));
+    setPosition(nearest+distance*pull);
+    select(nearest);
+  }
+  function finish(event:PointerEvent<HTMLInputElement>) {
+    if (drag.current!==event.pointerId) return;
+    drag.current=null;
+    setPosition(null);
+  }
+  return <div className="fresh-range" data-dragging={position!==null}
+    style={{'--fraction':(position??level)/last} as CSSProperties}>
+    <div className="fresh-rail" aria-hidden="true">
+      <div className="fresh-fill"/>
+      {levels.map((name,i)=><i key={name} style={{left:i/last*100+'%'}} data-filled={i<=level}/>)}
+      <span className="fresh-thumb"/>
+    </div>
+    <input type="range" aria-label="清理强度" aria-describedby="fresh-impact"
+      aria-valuetext={legacy??level+' 档，'+levels[level]} min={0} max={last} step={1}
+      disabled={locked} value={level} onChange={event=>select(event.target.valueAsNumber)}
+      onPointerDown={event=>{
+        if (!event.isPrimary || event.button!==0 || locked) return;
+        event.preventDefault();
+        event.currentTarget.focus({preventScroll:true});
+        event.currentTarget.setPointerCapture(event.pointerId);
+        drag.current=event.pointerId;
+        move(event);
+      }}
+      onPointerMove={move} onPointerUp={event=>{move(event);finish(event);}}
+      onPointerCancel={finish} onLostPointerCapture={finish}/>
+    <div className="fresh-steps">
+      {levels.map((name,i)=><button key={name} type="button" disabled={locked}
+        aria-pressed={i===level && !legacy} onClick={()=>select(i)}>{name}</button>)}
+    </div>
+  </div>;
+}
+
+function FlowField() {
+  return <div className="fresh-flow" aria-hidden="true">
+    <svg viewBox="0 0 704 740" preserveAspectRatio="none" fill="none" stroke="currentColor">
+      {[false,true].map(right=><g key={String(right)} transform={right?'translate(704 0) scale(-1 1)':undefined}>
+        {['M278 312H165L42 189V92L-8 42','M274 328H142L74 260H-10',
+          'M267 344H114L49 409H-10','M270 360H165L24 501V626L-8 658',
+          'M315 385L110 590V686L46 750'].map((d,i)=>
+          <g key={d}>
+            <path d={d} opacity=".15"/>
+            <path d={d} className="fresh-current" pathLength="100" style={{animationDelay:-(i*1.15+Number(right))+'s'}}/>
+          </g>)}
+      </g>)}
+    </svg>
+  </div>;
+}
+
 export function FreshDialog({plan,busy,save,reset,close}: {
   plan:FreshPlan; busy:boolean; save:(plan:FreshPlan)=>void;
   reset:(options:FreshOptions,confirmedCleanup?:ConfirmedCleanup)=>Promise<string>; close:()=>void;
 }) {
   const active=plan.mode!=='off';
-  const [when,setWhen]=useState<typeof modes[number]['key']>(plan.mode==='always'?'always':'once');
+  const [preferred,setPreferred]=useState<typeof modes[number]['key']>(plan.mode==='always'?'always':'once');
   const [level,setLevel]=useState(()=>initialLevel(plan.options));
   const [armed,setArmed]=useState(active);
   const [holding,setHolding]=useState(false);
   const [confirming,setConfirming]=useState(false);
   const [result,setResult]=useState('');
   const [error,setError]=useState('');
-  const mode=modes.find(m=>m.key===when)!;
   const running=active || !!result;
   const locked=running || busy || holding;
   const high=level>=4;
-  const blocked=high && when!=='now';
+  const when=high ? 'now' : preferred;
+  const mode=modes.find(m=>m.key===when)!;
   const options=optionsAt(level);
   const legacy=active && freshSummary(plan.options)!==freshSummary(options);
   const stopLabel=result ? '返回待机' : plan.mode==='always' ? '关闭自动换新' : '取消下次换新';
@@ -95,7 +162,7 @@ export function FreshDialog({plan,busy,save,reset,close}: {
     }
   }
   async function execute() {
-    if (busy || blocked || !armed) return;
+    if (busy || !armed) return;
     setError('');
     if (active) return change({mode:'off',options:plan.options});
     if (result) {
@@ -144,19 +211,23 @@ export function FreshDialog({plan,busy,save,reset,close}: {
   const detail=result || (active ? freshSummary(plan.options) :
     armed ? '启动时更换安装标识 · '+mode.label : '打开保护罩启用新身份，长按红钮后生效。');
   return <Modal key="console" title="新设备" caption="Codex 主窗口 · 所有账号通用" variant="fresh-modal" close={dismiss}>
-    <div className="modal-body">
-      <div className="fresh-deck" data-running={running || busy} data-holding={holding}>
-        <fieldset className="fresh-scope" disabled={locked}>
+    <div className="modal-body" onClick={event=>{
+      if (armed && !locked && !(event.target as Element).closest('button,input,label,.fresh-range')) setArmed(false);
+    }}>
+      {(running || busy) && <FlowField/>}
+      <div className="fresh-deck" data-running={running || busy} data-level={level} data-high={high}>
+        <fieldset className="fresh-scope" disabled={locked || high}>
           <legend>生效范围</legend>
           {modes.map(item=><label key={item.key}>
             <input type="radio" name="fresh-scope" checked={item.key===when}
-              onChange={()=>{setWhen(item.key);setError('');}}/>{item.label}
+              onChange={()=>{setPreferred(item.key);setError('');}}/>{item.label}{high && item.key==='now' && <LockKeyhole size={13} aria-hidden="true"/>}
           </label>)}
         </fieldset>
         <p className="fresh-help" id="fresh-timing">{running ? result ? '本次操作已经完成，返回待机不会撤销换新。' :
-          '关闭页面后计划仍生效。点击红钮可停用。' : mode.help}</p>
+          '关闭页面后计划仍生效。点击红钮可停用。' : high ?
+            '已锁定为立即换新。请先退出主窗口及所有独立实例，长按后需单独确认。' : mode.help}</p>
         <LaunchSwitch armed={armed} arm={value=>{setArmed(value);setError('');}}
-          disabled={busy} blocked={blocked} label={running ? stopLabel : mode.action}
+          disabled={busy} label={running ? stopLabel : mode.action}
           running={running} holding={setHolding} launch={()=>void execute()}/>
         <div className="fresh-display">
           <Fingerprint size={20}/>
@@ -172,17 +243,9 @@ export function FreshDialog({plan,busy,save,reset,close}: {
             <span className="fresh-level">{legacy?'原自选范围':level+' 档 · '+levels[level]}</span>
             <span>逐级累加 · 4、5 档仅限立即换新</span>
           </div>
-          <div className="fresh-range" data-high={high} style={{'--fraction':level/5} as CSSProperties}>
-            <input type="range" aria-label="清理强度" aria-describedby="fresh-impact"
-              aria-valuetext={legacy?freshSummary(plan.options):level+' 档，'+levels[level]} min={0} max={5} step={1}
-              disabled={locked} value={level} onChange={event=>select(event.target.valueAsNumber)}/>
-            <div className="fresh-steps">
-              {levels.map((name,i)=><button key={name} type="button" disabled={locked}
-                data-selected={(i===level || (i>0 && i<level)) && !legacy} onClick={()=>select(i)}>{name}</button>)}
-            </div>
-          </div>
+          <StrengthSlider level={level} locked={locked} legacy={legacy?freshSummary(plan.options):undefined} select={select}/>
           <p id="fresh-impact" role={high || level>=2?'alert':undefined}>
-            {high && <TriangleAlert size={14}/>}{blocked?'请选「立即换新」并在长按后单独确认。':legacy?freshSummary(plan.options):effects[level]}
+            {high && <TriangleAlert size={14}/>}{legacy?freshSummary(plan.options):effects[level]}
           </p>
         </div>
       </div>
