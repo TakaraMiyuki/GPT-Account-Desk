@@ -17,6 +17,7 @@ const changeLabels:Record<string,string>={
 };
 function describe(row:DuplicateRow){
   return row.changes.map(key=>{
+    if(key==='number')return '编号 '+row.number+' → '+row.teamNumbers[0];
     if(key==='archive')return row.teamArchived?'转入归档':'恢复显示';
     if(key==='availability')return '手动状态 '+availabilityLabels[row.localState]+' → '+availabilityLabels[row.teamState];
     if(key==='plan')return '套餐 '+plans[row.localPlan]+' → '+plans[row.teamPlan];
@@ -84,7 +85,7 @@ export function DuplicateReview({sync,onMerged,inspect}:{
     pick(next);
   }
   return <>
-    <Button disabled={sync.busy||pending} onClick={()=>void scan()}><GitMerge size={15}/>批量安全合并</Button>
+    <Button disabled={sync.busy||pending} onClick={()=>void scan()}><GitMerge size={15}/>查看同名差异</Button>
     {rows&&<Modal title={confirm?'确认合并 '+chosen.length+' 条记录':'批量安全合并'} close={close} variant="dup-modal">
       <div className="dup-body">
         {!!count&&<div className="dup-success" role="status"><CheckCircle2 size={16}/>已合并 {count} 条，保留本机登录关联和原管理设备。</div>}

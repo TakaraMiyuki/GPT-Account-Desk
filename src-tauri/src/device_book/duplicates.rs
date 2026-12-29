@@ -64,9 +64,8 @@ fn compare(s: &Local, a: &Account, remote: &Portable) -> Differences {
     }
     if !crate::model::validate_email(&a.info.email)
         || !a.info.email.eq_ignore_ascii_case(&remote.info.email)
-        || a.info.number != remote.info.number
     {
-        return Err("邮箱或编号不同");
+        return Err("邮箱不同");
     }
     if a.info
         .tags
@@ -85,6 +84,10 @@ fn compare(s: &Local, a: &Account, remote: &Portable) -> Differences {
     }
     let mut mine = a.info.clone();
     let theirs = &peer.info;
+    if mine.number != theirs.number {
+        changes.push("number");
+        mine.number.clone_from(&theirs.number);
+    }
     if mine.availability != theirs.availability {
         changes.push("availability");
     }
@@ -207,13 +210,7 @@ pub(super) fn reattach(
     Ok(changed)
 }
 
-fn team_data(
-    state: &AppState,
-    book: &Book,
-    s: &Local,
-    team: &Account,
-    usage: &HashSet<Uuid>,
-) -> bool {
+fn has_device_data(state: &AppState, book: &Book, team: &Account, usage: &HashSet<Uuid>) -> bool {
     let id = team.info.id;
     protected(team)
         || team.info.tracked_quota.is_some()
@@ -228,10 +225,6 @@ fn team_data(
             .any(|source| source.account_id == Some(id))
         || usage.contains(&id)
         || crate::quick_switch::has_local_files(state, id)
-        || s.owned
-            .as_ref()
-            .is_some_and(|owned| owned.contains_key(&id))
-        || s.pending.contains_key(&id)
 }
 
 struct Approved {
@@ -245,7 +238,7 @@ fn review(
     v: &Vault,
     s: &Local,
     g: u64,
-) -> Result<(Vec<Value>, BTreeMap<Uuid, Approved>)> {
+) -> Result<(Vec<Value>, BTreeMap<Uuid, Approved>, HashSet<Uuid>)> {
     let (k, file) = v.ledger_store(&state.path)?;
     let mut usage = crate::usage::Ledger::load(&k, &file)?.assigned_accounts();
     if let Some(cache) = state.usage_cache.lock().map_err(|_| BUSY)?.as_ref() {
@@ -291,7 +284,12 @@ fn review(
                     || t.archive_reason != remote.materialize().archive_reason
                 {
                     Err("团队记录有尚未同步的改动")
-                } else if team_data(state, &v.book, s, t, &usage) {
+                } else if has_device_data(state, &v.book, t, &usage)
+                    || s.owned
+                        .as_ref()
+                        .is_some_and(|owned| owned.contains_key(&tid))
+                    || s.pending.contains_key(&tid)
+                {
                     Err("团队副本另有本机授权、配置或用量")
                 } else if t.info.availability.blocked() && a.link.is_some() {
                     Err("团队状态会断开本机 CLI，请先核对授权")
@@ -346,7 +344,7 @@ fn review(
             }));
         }
     }
-    Ok((list, approved))
+    Ok((list, approved, usage))
 }
 
 // Called under state.devices. Both the preview and confirmation read the
@@ -363,11 +361,11 @@ pub(super) fn run(
         None
     };
     unlocked(state, g, |v| {
-        let mut s = load(v, &state.path)?.ok_or("请先连接团队空间。")?;
+        let s = load(v, &state.path)?.ok_or("请先连接团队空间。")?;
         if s.parked.is_some() || s.external() || s.leaving || s.leave_requested {
             return Err("设备访问受限，暂时无法核对。".into());
         }
-        let (list, allowed) = review(state, v, &s, g)?;
+        let (list, allowed, _) = review(state, v, &s, g)?;
         let Some((selected, use_team)) = selection else {
             return Ok(json!({"duplicates":list}));
         };
@@ -394,36 +392,165 @@ pub(super) fn run(
                 );
             }
         }
-        let mut book = v.book.clone();
-        let mut previous = s.clone();
-        book.accounts.retain(|a| !removed.contains(&a.info.id));
-        for a in &mut book.accounts {
-            let id = a.info.id;
-            if !selected.contains_key(&id) {
-                continue;
-            }
-            let tid = allowed[&id].team;
-            let remote = s.base.remove(&tid).ok_or(RESCAN)?;
-            let mapped = attach(&mut s, a, remote);
-            if s.base.insert(id, mapped).is_some() {
-                return Err(RESCAN.into());
-            }
-            if let Some(ids) = book.settings.auto_refresh_accounts.as_mut() {
-                if ids.remove(&tid) {
-                    ids.insert(id);
-                }
-            }
+        let linked = selected.keys().map(|id| (*id, allowed[id].team)).collect();
+        commit(state, v, s, linked, HashSet::new())?;
+        Ok(json!({"merged":selected.len()}))
+    })
+}
+
+fn commit(
+    state: &AppState,
+    v: &mut Vault,
+    mut s: Local,
+    linked: BTreeMap<Uuid, Uuid>,
+    hidden: HashSet<Uuid>,
+) -> Result<()> {
+    let removed: HashSet<_> = linked.values().copied().collect();
+    let mut previous = s.clone();
+    let mut book = v.book.clone();
+
+    book.accounts.retain(|a| {
+        let id = a.info.id;
+        if hidden.contains(&id) {
+            let group = s.tag("email/", &a.info.email);
+            s.intents.remove(&group);
+            s.private_collisions.remove(&id);
+            s.owned
+                .get_or_insert_with(BTreeMap::new)
+                .insert(id, a.info.number.clone());
+            s.saved.insert(id, a.clone());
+            return false;
         }
-        // The remapping must leave every wire record byte-for-byte identical.
-        if digest(&previous.on_wire(&previous.base)?)? != digest(&s.on_wire(&s.base)?)? {
+        !removed.contains(&id)
+    });
+    for a in &mut book.accounts {
+        let id = a.info.id;
+        if !linked.contains_key(&id) {
+            continue;
+        }
+        let tid = linked[&id];
+        let remote = s.base.remove(&tid).ok_or(RESCAN)?;
+        let mapped = attach(&mut s, a, remote);
+        if s.base.insert(id, mapped).is_some() {
             return Err(RESCAN.into());
         }
-        previous.journal = Some((digest(&book.accounts)?, Box::new(s.clone())));
-        store(v, &state.path, &previous)?;
-        v.commit(&state.path, book)?;
-        // load() also resolves the journal if compacting the cache fails.
-        let _ = store(v, &state.path, &s);
-        Ok(json!({"merged":selected.len()}))
+        if let Some(ids) = book.settings.auto_refresh_accounts.as_mut() {
+            if ids.remove(&tid) {
+                ids.insert(id);
+            }
+        }
+    }
+    // The remapping must leave every wire record byte-for-byte identical.
+    if digest(&previous.on_wire(&previous.base)?)? != digest(&s.on_wire(&s.base)?)? {
+        return Err(RESCAN.into());
+    }
+    previous.journal = Some((digest(&book.accounts)?, Box::new(s.clone())));
+    store(v, &state.path, &previous)?;
+    v.commit(&state.path, book)?;
+    // load() also resolves the journal if compacting the cache fails.
+    let _ = store(v, &state.path, &s);
+
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct Choice {
+    team: Uuid,
+    version: String,
+    #[serde(rename = "teamVersion")]
+    team_version: String,
+}
+
+// One selection, one vault commit. Original identities can be reattached;
+// independent personal copies stay recoverable without moving their login.
+pub(super) fn adopt(state: &AppState, g: u64, selection: &BTreeMap<Uuid, Choice>) -> Result<Value> {
+    let _scan = state.usage_scan.try_lock().map_err(|_| BUSY)?;
+    let _desktop = state.desktop_job.try_lock().map_err(|_| BUSY)?;
+    unlocked(state, g, |v| {
+        let s = load(v, &state.path)?.ok_or(RESCAN)?;
+        if !eligible_device(&s) {
+            return Err(RESCAN.into());
+        }
+        let (list, allowed, usage) = review(state, v, &s, g)?;
+        let mut linked = BTreeMap::new();
+        let mut hidden = HashSet::new();
+        let mut skipped = BTreeMap::new();
+        let mut guards = Vec::new();
+        let mut used = HashSet::new();
+        for (&id, choice) in selection {
+            let tid = choice.team;
+            let check = || -> Result<bool> {
+                let a = crate::get_account(&v.book.accounts, id)?;
+                let team = crate::get_account(&v.book.accounts, tid)?;
+                if s.shared(&id)
+                    || !s.shared(&tid)
+                    || key(a) != key(team)
+                    || used.contains(&tid)
+                    || v.check_edit_version(a, Some(&choice.version)).is_err()
+                    || v.check_edit_version(team, Some(&choice.team_version))
+                        .is_err()
+                {
+                    return Err("记录已更新，请重试。".into());
+                }
+                if allowed.get(&id).is_some_and(|item| item.team == tid) {
+                    return Ok(true);
+                }
+                let r = s.base.get(&tid).ok_or(CHANGED)?;
+                let group = s.group(r);
+                if s.held.contains(&tid)
+                    || s.submitted(&group)
+                    || s.saved.contains_key(&id)
+                    || s.intents
+                        .get(&group)
+                        .is_some_and(|i| i.id != id || !i.draft)
+                    || s.publishing.contains_key(&id)
+                    || s.receiving.contains(&id)
+                    || !a.info.email.eq_ignore_ascii_case(&r.info.email)
+                    || s.base.values().filter(|peer| same_email(peer, r)).count() != 1
+                {
+                    return Err("请先处理换绑、认领或多条团队记录。".into());
+                }
+                if has_device_data(state, &v.book, a, &usage)
+                    || s.pending.contains_key(&id)
+                    || a.pending_disconnect().is_some()
+                {
+                    let reason = list
+                        .iter()
+                        .find(|row| row["id"] == json!(id))
+                        .and_then(|row| row["reason"].as_str())
+                        .unwrap_or("本机另有登录或用量");
+                    return Err(format!("{reason}，请选择逐项核对。"));
+                }
+                Ok(false)
+            };
+            let attach = match check() {
+                Ok(value) => value,
+                Err(reason) => {
+                    skipped.insert(id, reason);
+                    continue;
+                }
+            };
+            let Ok(local_guard) = state.codex_jobs.start(crate::CodexJob::Remove(id)) else {
+                skipped.insert(id, BUSY.to_string());
+                continue;
+            };
+            let Ok(team_guard) = state.codex_jobs.start(crate::CodexJob::Remove(tid)) else {
+                skipped.insert(id, BUSY.to_string());
+                continue;
+            };
+            guards.extend([local_guard, team_guard]);
+            used.insert(tid);
+            if attach {
+                linked.insert(id, tid);
+            } else {
+                hidden.insert(id);
+            }
+        }
+        let count = linked.len() + hidden.len();
+        if count > 0 {
+            commit(state, v, s, linked, hidden)?;
+        }
+        Ok(json!({"merged":count,"skipped":skipped}))
     })
 }
 
@@ -604,10 +731,72 @@ mod tests {
         std::fs::write(&cache, b"mock-only").unwrap();
         let mut vault = Vault::new("qa-only-status").unwrap();
         vault.commit(&state.path, book).unwrap();
-        let (rows, allowed) = review(&state, &vault, &s, 0).unwrap();
+        let (rows, allowed, _) = review(&state, &vault, &s, 0).unwrap();
         assert!(allowed.is_empty());
         assert!(rows[0]["reason"].as_str().unwrap().contains("CLI"));
         assert!(rows[1]["reason"].as_str().unwrap().contains("清理本机授权"));
+    }
+
+    #[test]
+    fn mixed_selection_keeps_numbers_and_skips_only_unsafe_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let (mut s, mut book) = fixture(4);
+        book.accounts[0].info.number = "personal".into();
+        remember_local(&mut s, &book.accounts);
+        for i in [2, 4] {
+            s.wire.remove(&book.accounts[i + 1].info.id);
+        }
+        book.accounts[2].desktop = None;
+        book.accounts[2].owner = None;
+        let id = |i: usize| book.accounts[i].info.id;
+        let ids = [id(0), id(2), id(4), id(6)];
+        let mut vault = Vault::new("qa-only-batch").unwrap();
+        let selection = (0..8)
+            .step_by(2)
+            .map(|i| {
+                (
+                    id(i),
+                    Choice {
+                        team: id(i + 1),
+                        version: if i == 6 {
+                            "stale".into()
+                        } else {
+                            vault.edit_version(&book.accounts[i]).unwrap()
+                        },
+                        team_version: vault.edit_version(&book.accounts[i + 1]).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let before = digest(&s.on_wire(&s.base).unwrap()).unwrap();
+        vault.commit(&state.path, book).unwrap();
+        store(&vault, &state.path, &s).unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(vault);
+            inner.generation
+        };
+        let reply = adopt(&state, g, &selection).unwrap();
+        assert_eq!(reply["merged"], 2, "{reply}");
+        assert!(reply["skipped"][ids[2].to_string()].is_string());
+        assert!(reply["skipped"][ids[3].to_string()].is_string());
+        unlocked(&state, g, |v| {
+            let s = load(v, &state.path)?.unwrap();
+            assert_eq!(digest(&s.on_wire(&s.base)?)?, before);
+            let attached = crate::get_account(&v.book.accounts, ids[0])?;
+            assert!(attached.desktop.is_some());
+            assert_eq!(attached.info.number, "GPT-000");
+            assert!(crate::get_account(&v.book.accounts, ids[1]).is_err());
+            let personal = personal_book(&s, &v.book);
+            assert_eq!(personal.accounts.len(), 4);
+            assert_eq!(
+                crate::get_account(&personal.accounts, ids[0])?.info.number,
+                "personal"
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

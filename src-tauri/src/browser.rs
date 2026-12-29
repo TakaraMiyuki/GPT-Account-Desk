@@ -323,7 +323,9 @@ mod tests {
                 resolved.as_deref().and_then(Path::file_name),
                 Some(wanted.as_os_str())
             );
-            assert!(private_command("system", "https://auth.openai.com/fixture", false).is_some());
+            assert!(
+                private_command("system", "https://auth.openai.com/fixture", false, None).is_some()
+            );
         }
         let Some(executable) = resolved else {
             return;
@@ -332,11 +334,11 @@ mod tests {
             return;
         };
         let url = "https://auth.openai.com/fixture?example=a%20b&mode=test";
-        if let Some(command) = private_command("system", url, false) {
+        if let Some(command) = private_command("system", url, false, None) {
             assert_eq!(command.get_program(), executable.as_os_str());
             assert_eq!(command.get_args().collect::<Vec<_>>(), [mode.flag, url]);
         }
-        if let Some(command) = private_command("system", url, true) {
+        if let Some(command) = private_command("system", url, true, None) {
             let mut expected = vec![mode.flag];
             if mode.flag != "--private-window" {
                 expected.push("--new-window");

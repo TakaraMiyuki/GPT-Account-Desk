@@ -1577,23 +1577,46 @@ fn number(rows: &mut Rows, remote: &Rows) {
     }
 }
 
-fn next_available_team_number(remote: &Rows, book: &Book) -> String {
-    let mut next = 1u64;
-    loop {
-        let candidate = format!("GPT-{next:03}");
-        if !remote
-            .values()
-            .any(|r| r.info.number.eq_ignore_ascii_case(&candidate))
-            && !book
-                .accounts
-                .iter()
-                .any(|row| row.info.number.eq_ignore_ascii_case(&candidate))
-        {
-            return candidate;
+// Reserve team numbers on the proposed rows only. Until the server accepts
+// the batch, the personal number and its edit token must remain unchanged.
+fn allocate_numbers(
+    remote: &Rows,
+    book: &Book,
+    selected: &BTreeMap<Uuid, String>,
+    proposed: &mut Rows,
+) {
+    if selected.is_empty() {
+        return;
+    }
+    let mut taken: HashSet<_> = remote
+        .values()
+        .map(|r| r.info.number.trim().to_lowercase())
+        .collect();
+    let mut reserved = taken.clone();
+    reserved.extend(
+        book.accounts
+            .iter()
+            .map(|a| a.info.number.trim().to_lowercase()),
+    );
+    let mut n = 0;
+    for id in selected.keys() {
+        let Some(row) = proposed.get_mut(id) else {
+            continue;
+        };
+        if taken.insert(row.info.number.trim().to_lowercase()) {
+            continue;
         }
-        next += 1;
+        loop {
+            n += 1;
+            let number = format!("GPT-{n:03}");
+            if reserved.insert(number.to_lowercase()) {
+                row.info.number = number;
+                break;
+            }
+        }
     }
 }
+
 // Notes and tags are independent of the rest of a profile. Treat identity,
 // credentials and availability as a unit, including future profile fields.
 fn reconcile(base: &Portable, mine: &Portable, peer: &Portable) -> Option<Portable> {
@@ -2736,6 +2759,7 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
     }
 }
 enum IndexEdit {
+    PublishBatch,
     Checkpoint,
     Withdraw(Uuid),
     Renumber(Uuid, String),
@@ -3032,6 +3056,8 @@ async fn sync_inner(
     if s.parked.is_some() {
         park(state, g, s, false)?;
     }
+    let batch = matches!(&edit, Some(IndexEdit::PublishBatch));
+    let mut accepted = selected.clone();
     let ordinary = selected.is_empty() && edit.is_none() && resolve.is_none();
     // Recovery may retire an intent during this very pass. Keep the same
     // snapshot rules on both sides of the network request.
@@ -3056,32 +3082,29 @@ async fn sync_inner(
             .map(|r| r.info.email.trim().to_lowercase())
             .collect();
         for (id, version) in selected {
-            if s.shared(id) || s.receiving.contains(id) {
-                return Err(CHANGED.into());
-            }
-            let a = crate::get_account(&v.book.accounts, *id)?;
-            v.check_edit_version(a, Some(version))?;
-            if !emails.insert(a.info.email.trim().to_lowercase())
-                || remote.contains_key(id)
-                || s.wire.values().any(|wire| wire == id)
-            {
-                return Err("团队中已有同名账号，已暂缓同步。请刷新并发起认领。".into());
-            }
-            if remote.values().any(|r| {
-                r.info
-                    .number
-                    .trim()
-                    .eq_ignore_ascii_case(a.info.number.trim())
-                    && !r
-                        .info
-                        .email
-                        .trim()
-                        .eq_ignore_ascii_case(a.info.email.trim())
-            }) {
-                let candidate = next_available_team_number(&remote, &v.book);
-                let row = crate::get_account_mut(&mut v.book.accounts, *id)?;
-                row.info.number = candidate;
-                row.info.updated_at = now();
+            let check = || -> Result<String> {
+                if s.shared(id) || s.receiving.contains(id) {
+                    return Err(CHANGED.into());
+                }
+                let a = crate::get_account(&v.book.accounts, *id)?;
+                v.check_edit_version(a, Some(version))?;
+                let email = a.info.email.trim().to_lowercase();
+                if emails.contains(&email)
+                    || remote.contains_key(id)
+                    || s.wire.values().any(|wire| wire == id)
+                {
+                    return Err("团队中已有同名账号，请按同名规则处理。".into());
+                }
+                Ok(email)
+            };
+            match check() {
+                Ok(email) => {
+                    emails.insert(email);
+                }
+                Err(_) if batch => {
+                    accepted.remove(id);
+                }
+                Err(error) => return Err(error),
             }
         }
         let candidate = if let Some(action) = resolve {
@@ -3118,7 +3141,7 @@ async fn sync_inner(
         }
         Ok((
             {
-                let mut local = rows(s, &v.book.accounts, selected);
+                let mut local = rows(s, &v.book.accounts, &accepted);
                 for (id, row) in &mut local {
                     if s.shared(id) && !s.held.contains(id) {
                         if let Some(events) = v.book.history.get(id) {
@@ -3145,7 +3168,14 @@ async fn sync_inner(
             candidate,
         ))
     })?;
+    let selected = &accepted;
     let mut original = local.clone();
+    if !selected.is_empty() {
+        unlocked(state, g, |v| {
+            allocate_numbers(&remote, &v.book, selected, &mut local);
+            Ok(())
+        })?;
+    }
     // Recheck the fresh team role before publishing an offline action.
     for (id, r) in &remote {
         if let Some(a) = local.get_mut(id) {
@@ -3227,7 +3257,7 @@ async fn sync_inner(
         // Apply the number to the proposed snapshot only. A rejected write must
         // not leave an unsynced number in the local vault.
         match edit {
-            IndexEdit::Checkpoint => {}
+            IndexEdit::PublishBatch | IndexEdit::Checkpoint => {}
             IndexEdit::Withdraw(id) => {
                 checked_index_row(s, &remote, id)?;
                 merged.remove(&id);
@@ -3547,6 +3577,8 @@ pub enum Action {
         accounts: Vec<Uuid>,
     },
     Publish {
+        #[serde(default)]
+        partial: bool,
         versions: BTreeMap<Uuid, String>,
     },
     Withdraw {
@@ -3614,9 +3646,7 @@ pub enum Action {
         use_team: bool,
     },
     AdoptTeam {
-        account: Uuid,
-        team: Uuid,
-        version: String,
+        selection: BTreeMap<Uuid, duplicates::Choice>,
     },
     ClearClaims {
         #[serde(default)]
@@ -4210,84 +4240,8 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     })?;
                     return Ok(s.view());
                 }
-                Action::AdoptTeam {
-                    account,
-                    team,
-                    version,
-                } => {
-                    if s.end().is_some() || s.held.contains(&team) {
-                        return Err("临时设备请走认领审批，换绑待核对时请先确认邮箱。".into());
-                    }
-                    if s.shared(&account) || !s.shared(&team) {
-                        return Err("只有本机未共享的同邮箱账号可以按团队处理。".into());
-                    }
-                    unlocked(state, generation, |v| {
-                        let mut book = v.book.clone();
-                        let local = book
-                            .accounts
-                            .iter()
-                            .find(|a| a.info.id == account)
-                            .cloned()
-                            .ok_or(CHANGED)?;
-                        if protected(&local)
-                            || crate::quick_switch::has_local_files(state, account)
-                            || book.account_identity.contains_key(&account)
-                            || book.account_egress.contains_key(&account)
-                            || book
-                                .usage_sources
-                                .iter()
-                                .any(|source| source.account_id == Some(account))
-                        {
-                            return Err(
-                                "此记录有本机关联，请先尝试批量安全合并，或在认领清单中核对。"
-                                    .into(),
-                            );
-                        }
-                        let shared = book
-                            .accounts
-                            .iter()
-                            .find(|a| a.info.id == team)
-                            .cloned()
-                            .ok_or(CHANGED)?;
-                        v.check_edit_version(&local, Some(&version))?;
-                        if !local
-                            .info
-                            .email
-                            .trim()
-                            .eq_ignore_ascii_case(shared.info.email.trim())
-                        {
-                            return Err(CHANGED.into());
-                        }
-                        let original_number = s
-                            .owned
-                            .as_ref()
-                            .and_then(|owned| owned.get(&account))
-                            .cloned()
-                            .unwrap_or_else(|| local.info.number.clone());
-                        let mut saved = local.clone();
-                        saved.info.number = original_number.clone();
-                        s.owned
-                            .get_or_insert_with(BTreeMap::new)
-                            .entry(account)
-                            .or_insert(original_number);
-                        s.saved.entry(account).or_insert(saved);
-                        let group = s.group(&s.base[&team]);
-                        if s.submitted(&group)
-                            || s.intents.get(&group).is_some_and(|i| i.id != account)
-                        {
-                            return Err(CHANGED.into());
-                        }
-                        s.intents.remove(&group);
-                        s.private_collisions.remove(&account);
-                        book.accounts.retain(|a| a.info.id != account);
-                        let mut previous = load(v, &state.path)?.ok_or(BAD)?;
-                        previous.journal = Some((digest(&book.accounts)?, Box::new(s.clone())));
-                        store(v, &state.path, &previous)?;
-                        v.commit(&state.path, book)?;
-                        store(v, &state.path, &s)?;
-                        Ok(())
-                    })?;
-                    return Ok(s.view());
+                Action::AdoptTeam { selection } => {
+                    return duplicates::adopt(state, generation, &selection);
                 }
                 Action::ClearClaims { account } => {
                     if s.end().is_some() {
@@ -4305,9 +4259,23 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     };
                     Some(json!({"op":"clearClaims","group":group}))
                 }
-                Action::Publish { versions } if !versions.is_empty() => {
-                    sync_selection(state, generation, &mut s, &versions, None, false).await?;
-                    return Ok(s.view());
+                Action::Publish { versions, partial } if !versions.is_empty() => {
+                    let mode = partial.then_some(IndexEdit::PublishBatch);
+                    sync_selection(state, generation, &mut s, &versions, mode, false).await?;
+                    let mut reply = s.view();
+                    if partial {
+                        let assigned: BTreeMap<_, _> = versions
+                            .keys()
+                            .filter_map(|id| {
+                                s.base
+                                    .get(id)
+                                    .filter(|_| s.shared(id))
+                                    .map(|r| (*id, &r.info.number))
+                            })
+                            .collect();
+                        reply["assigned"] = json!(assigned);
+                    }
+                    return Ok(reply);
                 }
                 Action::Withdraw { account } => {
                     sync_selection(
@@ -4571,7 +4539,18 @@ pub(crate) mod tests {
         let mut team = Portable::local(&book.accounts[0], Uuid::new_v4(), None);
         team.info.number = "GPT-001".into();
         remote.insert(team.info.id, team);
-        assert_eq!(next_available_team_number(&remote, &book), "GPT-003");
+        let id = book.accounts[0].info.id;
+        let mut second = subscription_account();
+        second.info.number = "gpt-001".into();
+        let other = second.info.id;
+        book.accounts.push(second);
+        let selection = BTreeMap::from([(id, String::new()), (other, String::new())]);
+        let mut proposed = rows(&test_local(), &book.accounts, &selection);
+        allocate_numbers(&remote, &book, &selection, &mut proposed);
+        let assigned: HashSet<_> = proposed.values().map(|r| r.info.number.as_str()).collect();
+        assert_eq!(assigned, HashSet::from(["GPT-003", "GPT-004"]));
+        assert_eq!(book.accounts[0].info.number, "GPT-001");
+        assert_eq!(book.accounts[2].info.number, "gpt-001");
     }
 
     #[test]

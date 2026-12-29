@@ -39,6 +39,22 @@ if(grade===6){
   accounts.find(a=>a.id==='a4').email='long'.repeat(20)+'@example.com';
 }
 accounts.find(a=>a.id==='a3').editVersion='qa-version';
+window.addReviewFixture=()=>{
+  accounts.push({...accounts.find(a=>a.id==='a6'),id:'review-only',archivedAt:1});
+  render();
+};
+window.removeReviewFixture=()=>{accounts.splice(accounts.findIndex(a=>a.id==='review-only'),1);render()};
+window.addLocals=()=>{
+  for(let i=0;i<17;i++){
+    accounts.push({id:'qa-'+i,email:'local'+i+'@example.com',plan:i%2?'plus':'free',availability:'available',number:i?'L-'+i:'GPT-002',tags:['测试'],editVersion:'v'+i,notes:'',archivedAt:i===16?100:null});
+  }
+  for(const i of [6,7]){
+    const t=accounts.find(a=>a.id==='a'+i);
+    t.editVersion='peer-'+i;
+    accounts.push({...t,id:i===6?'qa-copy':'qa-error',number:'L-'+i+'a',editVersion:'l'+i});
+  }
+  render();
+};
 window.mockClaims=()=>{
   space.accounts.a0.claim.pending=[];
   accounts.find(a=>a.id==='a1').email='other@example.com';
@@ -60,6 +76,10 @@ window.calls=[];
 window.setClearClaims = enabled => {space.clearClaims=enabled;render()};
 const sync={busy:false,error:'',run:async action=>{
   calls.push(action);
+  if(action.op==='publish'){
+    for(const id of Object.keys(action.versions))space.accounts[id]={origin:local.id,manager:local.id};
+  }
+  if(action.op==='adoptTeam')return {merged:1,skipped:{'qa-error':'本机关联待核对'}};
   if(action.op==='scanDuplicates')return {duplicates:Array.from({length:112},(_,i)=>({
     id:'copy-'+i,number:'GPT-'+i,email:'simulated-'+i+'@example.com',teamNumbers:['GPT-'+i],
     changes:i<52||i>=104?[]:i%2===1?['availability','archive']:['archive'],
@@ -178,7 +198,8 @@ for(const grade of [8,7,6,2]){
  }else{
  await btn('同步本地账号').click();
  if(grade>=7){
-   await btn('批量安全合并').click();
+   await page.evaluate(()=>window.addReviewFixture());
+   await btn('查看同名差异').click();
    await btn('可自动合并 52').waitFor();
    await shot('duplicates');
    assert.equal(await page.locator('.dup-row').count(),52);
@@ -217,13 +238,48 @@ for(const grade of [8,7,6,2]){
    await btn('去核对').first().click();
    assert.equal(await page.getByLabel('工作台搜索').inputValue(),'simulated-104@example.com');
    await page.getByLabel('工作台搜索').fill('');
+   await page.evaluate(()=>window.removeReviewFixture());
  }
  assert.equal(await page.locator('.wb-item').count(),1);
  await page.getByRole('checkbox',{name:/选择同步/}).check();
  await shot('publish');
- await btn('核对清单').click();
- await btn('确认同步').click();
- assert.deepEqual(await call(),{op:'publish',versions:{a3:'qa-version'}});
+ await btn('同步所选 (1)').click();
+ await page.getByText('新增 1 个',{exact:true}).waitFor();
+ assert.deepEqual(await call(),{op:'publish',partial:true,versions:{a3:'qa-version'}});
+ await btn('返回团队账号').click();
+ if(grade===8){
+   await page.evaluate(()=>window.addLocals());
+   await btn('同步本地账号').click();
+   await page.getByLabel('全选筛选结果（18）').check();
+   await shot('batch');
+   await btn('下一页').click();
+   assert.equal(await page.locator('.lp-row input:checked').count(),6);
+   await page.getByLabel('工作台搜索').fill('local1@');
+   await btn('同步所选 (18)').waitFor();
+   await btn('清空').click();
+   await page.getByLabel('工作台搜索').fill('');
+   await btn('自动改号 1').click();
+   await page.locator('.lp-row').getByRole('button',{name:'同步'}).click();
+   assert.deepEqual(await call(),{op:'publish',partial:true,versions:{'qa-0':'v0'}});
+   await page.getByLabel('归档范围').selectOption('archive');
+   await page.getByText('local16@example.com').waitFor();
+   await btn('重置').click();
+   await page.locator('.detailed-filters summary').click();
+   await page.getByLabel('Free',{exact:true}).uncheck();
+   await page.keyboard.press('Escape');
+   await btn('全部 8').waitFor();
+   await btn('重置').click();
+   await btn('团队同名 2').click();
+   await page.getByLabel('全选筛选结果（2）').check();
+   await page.getByLabel('同名处理').selectOption('skip');
+   assert(await btn('同步所选').isDisabled());
+   await page.getByLabel('同名处理').selectOption('team');
+   await btn('同步所选 (2)').click();
+   await page.getByText('合并 1 个 · 未完成 1 个').waitFor();
+   assert.deepEqual(await call(),{op:'adoptTeam',selection:{'qa-copy':{team:'a6',version:'l6',teamVersion:'peer-6'},'qa-error':{team:'a7',version:'l7',teamVersion:'peer-7'}}});
+   assert.equal(await page.locator('.lp-row input:checked').count(),1);
+   await btn('返回团队账号').click();
+ }
  await btn('处理同名账号').click();
  assert.equal(await page.locator('.wb-group').count(),1);
  await shot('claims');
@@ -339,7 +395,7 @@ for(const grade of [8,7,6,2]){
  assert.equal(await page.locator('.pass-total b').textContent(),[10248,30642,12650,28784,72616,17476,39900].reduce((a,b)=>a+b).toLocaleString('en-US'));
  assert.equal(await page.locator('.pass-activity b').count(),3);
  assert.notEqual(await page.locator('.pass-activity b').first().textContent(),'—');
- assert.equal(await page.locator('.pass-activity b').nth(1).textContent(),grade===8?'8':'3');
+ assert.equal(await page.locator('.pass-activity b').nth(1).textContent(),grade===8?'8':grade===6?'4':'3');
  await page.waitForTimeout(650);await shot('pass-back');
  assert(await page.locator('.k-pass-back').evaluate(el=>el.scrollHeight<=el.clientHeight));
  await btn('查看工牌正面').click();await page.waitForTimeout(650);

@@ -12,12 +12,12 @@ import {
 import { createRoot } from 'react-dom/client';
 import { Fragment, FormEvent, lazy, startTransition, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
-  Account, AccountFilters, AccountInput, compareAccountNumbers, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, fingerprintFilterKey, formatDate, ImportOptions, ImportResult, isManuallyUnavailable,
+  Account, AccountFilters, AccountInput, compareAccountNumbers, Availability, Changed, Code, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, formatDate, ImportOptions, ImportResult, isManuallyUnavailable,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, reuseSnapshotAccounts, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { InboxButton, RebindEmail } from './rebind';
-import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
+import { defaultDetailedFilters, DetailedFilterPanel, matchesAccountFilters } from './detailed-filters';
 import { AccountRow, useRowActions } from './account-row';
 import { isShortTag } from './account-labels';
 import type { EditorOptions } from "./domain";
@@ -463,10 +463,10 @@ function App() {
     return () => window.removeEventListener('keydown', focusSearch);
   }, [activeId, receiptId, editing, confirmation, importOpen]);
 
-  const [publishLocal,setPublishLocal]=useState(false);
+  const [publishLocal,setPublishLocal]=useState<import('./local-publish').PublishStart>();
   function go(next: Page, preset?: typeof defaultQuickFilters) {
     window.scrollTo(0, 0);
-    setPublishLocal(false);setOrigin('all'); setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
+    setPublishLocal(undefined);setOrigin('all'); setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
     setLane('all'); setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
   }
 
@@ -783,17 +783,7 @@ function App() {
     const needle = query.trim().toLocaleLowerCase();
     const rows = (page === 'review' ? attention : accounts).filter(row => {
       if(page==='accounts'&&origin!=='all'&&(origin==='team'?originOf(row)==='personal':origin!==originOf(row)))return false;
-      const group = planGroup(row);
-      const status = effectiveStatus(row, quotaNow).kind;
-      if ((plan && plan !== group) || (detailed.planGroups && !detailed.planGroups.includes(group))) return false;
-      if ((availability && availability !== status) || (detailed.statuses && !detailed.statuses.includes(status))) return false;
-      if (detailed.rebinds && !detailed.rebinds.includes(row.rebind)) return false;
-      if (detailed.tags) {
-        const short=row.tags.filter(isShortTag);
-        if(!(short.length?short.some(tag=>detailed.tags?.includes(tag)):detailed.tags.includes('')))return false;
-      }
-      if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
-      if (detailed.fingerprints && !detailed.fingerprints.includes(fingerprintFilterKey(row.fingerprint))) return false;
+      if (!matchesAccountFilters(row,detailed,quotaNow,plan,availability)) return false;
       return !needle || [labelOf(row)+' '+row.number, row.email, row.previousEmail, row.notes, ...row.tags]
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
@@ -1481,7 +1471,11 @@ function App() {
               title={fingerprintBlocked || (selected.size ? '确认后测试已选账号' : '确认后测试所有已授权且可用的账号')}>
               <Fingerprint size={16}/>{fingerprintBatch ? '测试中 '+fingerprintBatch.done+'/'+fingerprintBatch.total : selected.size ? '测试已选（'+selected.size+'）' : '一键测试'}
             </Button>
-            {current.devices?.enabled&&!current.devices.external&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
+            {current.devices?.enabled&&!current.devices.external&&<Button onClick={()=>{const ids=accounts.filter(a=>selected.has(a.id)&&!current.devices?.accounts[a.id]);
+              go('teamSettings');
+              setPublishLocal({selected:Object.fromEntries(ids.map(a=>[a.id,a.editVersion??''])),query,
+                filters:{...detailed,planGroups:plan?[plan as Plan]:detailed.planGroups,
+                  statuses:availability?[availability as keyof typeof statusFilterLabels]:detailed.statuses}})}}>同步本地账号</Button>}</div>
           <section aria-label="账号概览" className="stats-grid">
           {stats.map(({label, count, icon: Icon, tone, action}) => {
             const contents = <><div className={`stat-icon stat-${tone}`}><Icon size={18} strokeWidth={1.9}/></div>

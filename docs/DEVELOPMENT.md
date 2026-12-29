@@ -60,9 +60,11 @@ git diff --cached --stat
 
 `node tools/device-workbench-test.mjs` 覆盖 112 组模拟账号的筛选、勾选、人工核对和确认。运行 `node tools/observation-test.mjs` 检查本机登录标记。Rust 测试 `device_book::duplicates` 验证原始标识、加密账本、过期清单、并发任务和重新配对。
 
-准备好桌面候选版及本机测试服务端后，用以下命令在两个隔离的模拟库中验证首次配对、后续同名记录的批量合并、退出与重新加入。仅使用回环地址。
+准备好桌面候选版及本机测试服务端后，用以下命令在两个隔离的模拟库中验证枢纽选择与筛选、同名覆盖、编号冲突和撤回、过期记录隔离，以及首次配对、后续同名记录的批量合并、退出与重新加入。仅使用回环地址。
 
 ```powershell
+$env:QA_PUBLISH_ONLY='1'
+try { node tools/team-pair-smoke.mjs } finally { Remove-Item Env:QA_PUBLISH_ONLY }
 $env:QA_DUPLICATES_ONLY='1'
 try { node tools/team-pair-smoke.mjs } finally { Remove-Item Env:QA_DUPLICATES_ONLY }
 ```

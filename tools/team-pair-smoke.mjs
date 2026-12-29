@@ -132,12 +132,14 @@ async function publish(p,emails,claim=false){
   await desk(p);
   await click(p,'同步本地账号');
   for(const email of emails)await p.getByRole('checkbox',{name:new RegExp('选择同步 '+email+' ')}).check();
-  await click(p,'核对清单');
-  await click(p,claim?'发起认领':'确认同步');
-  await p.locator('.wb-dialog').waitFor({state:'hidden'}).catch(async error=>{
-    console.error('Publish failed',await p.locator('.wb-dialog [role=alert]').allTextContents());
-    throw error;
-  });
+  if(claim)await p.getByLabel('同名处理').selectOption('review');
+  await click(p,'同步所选 ('+emails.length+')');
+  if(claim)await p.locator('.wb-group').first().waitFor();
+  else {
+    await p.locator('.lp-report').waitFor();
+    assert.equal(await p.locator('.lp-report').innerText(),'新增 '+emails.length+' 个');
+    await click(p,'返回团队账号');
+  }
 }
 async function issue(p){
   await desk(p);
@@ -250,14 +252,12 @@ exercise: try{
     assert.equal(changed.teamState,'available');
     await assert.rejects(()=>command(b,'mergeDuplicates',{selection:{[later.id]:plan.duplicates[0].version},useTeam:true}));
     await assert.rejects(()=>command(b,'mergeDuplicates',{selection:{[later.id]:changed.version}}));
+    // mark_accounts above bypassed the UI; refresh its snapshot as a normal edit would.
+    await pull(b);
     await click(b,'同步本地账号');
-    await click(b,'批量安全合并');
-    await b.getByLabel(/全选当前结果/).check();
-    await click(b,'核对所选 (1)');
-    await b.getByText('其中 1 条采用团队资料').waitFor();
-    await click(b,'确认合并所选');
-    await b.getByText(/已合并 1 条/).waitFor();
-    await click(b,'关闭清单');
+    await b.locator('.lp-row').filter({hasText:later.email}).getByRole('button',{name:'合并',exact:true}).click();
+    await b.locator('.lp-report').waitFor();
+    assert.equal(await b.locator('.lp-report').innerText(),'合并 1 个',await b.locator('.lp-row .lp-error').allTextContents().then(v=>v.join(' ')));
     await click(b,'返回团队账号');
     const result=await snap(b);
     assert.equal(result.devices.version,staged.devices.version);
@@ -360,6 +360,42 @@ exercise: try{
   const before=await snap(b);
   assert.equal(before.accounts.length,second.accounts.length+2);
   assert.equal(Object.keys(before.devices.accounts).length,2);
+  if(process.env.QA_PUBLISH_ONLY==='1'){
+    const local=second.accounts.find(a=>a.email==='second-atlas@example.com');
+    const peer=original.accounts.find(a=>a.email==='haven@example.com');
+    const personal=second.accounts.find(a=>a.email===peer.email);
+    await nav(b,'账号枢纽');
+    await b.getByLabel('搜索账号',{exact:true}).fill(local.email);
+    await b.locator('tr[data-row="'+local.id+'"] input[type=checkbox]').check();
+    await click(b,'同步本地账号');
+    assert.equal(await b.getByLabel('工作台搜索').inputValue(),local.email);
+    await b.getByRole('button',{name:'同步所选 (1)',exact:true}).waitFor();
+    await click(b,'重置');
+    await b.getByRole('checkbox',{name:/选择同步 haven@/}).check();
+    await b.getByLabel('同名处理').selectOption('local');
+    await b.screenshot({path:join(dir,'publish.png')});
+    await click(b,'同步并覆盖同名 (2)');
+    await b.locator('.lp-report').waitFor();
+    assert.equal(await b.locator('.lp-report').innerText(),'新增 1 个 · 合并 1 个');
+    await b.getByText('已自动改号 1 个').waitFor();
+    const result=await snap(b);
+    const added=result.accounts.find(a=>a.id===local.id);
+    assert.notEqual(added.number,local.number);
+    assert.equal(result.devices.accounts[local.id].personalNumber,local.number);
+    assert.equal(result.accounts.filter(a=>a.email===peer.email).length,1);
+    await pull(a);
+    const after=await snap(a);
+    assert.equal(after.accounts.find(a=>a.id===local.id).number,added.number);
+    assert.equal(after.accounts.find(a=>a.id===peer.id).notes,personal.notes);
+    assert.equal(after.devices.accounts[peer.id].manager,after.devices.device);
+    const other=result.accounts.filter(a=>a.email.startsWith('second-')&&a.id!==local.id);
+    const latest=await command(b,'publish',{partial:true,versions:{[other[0].id]:'stale',[other[1].id]:other[1].editVersion}});
+    assert(latest.accounts[other[1].id]&&!latest.accounts[other[0].id]);
+    await command(b,'withdraw',{account:local.id});
+    assert.equal((await snap(b)).accounts.find(a=>a.id===local.id).number,local.number);
+    console.log('PASS: hub selection and search, local overwrite with retained manager, automatic number and restore, stale row isolation');
+    break exercise;
+  }
   if (process.env.QA_LEGACY_CONFLICT_ONLY === '1') {
     const local = before.accounts.find(row => row.number === 'GPT-066');
     const peer = before.accounts.find(row => row.number === 'GPT-011');
