@@ -393,7 +393,7 @@ pub(super) fn run(
             }
         }
         let linked = selected.keys().map(|id| (*id, allowed[id].team)).collect();
-        commit(state, v, s, linked, HashSet::new())?;
+        commit(state, v, s, linked, BTreeMap::new())?;
         Ok(json!({"merged":selected.len()}))
     })
 }
@@ -403,7 +403,7 @@ fn commit(
     v: &mut Vault,
     mut s: Local,
     linked: BTreeMap<Uuid, Uuid>,
-    hidden: HashSet<Uuid>,
+    hidden: BTreeMap<Uuid, Uuid>,
 ) -> Result<()> {
     let removed: HashSet<_> = linked.values().copied().collect();
     let mut previous = s.clone();
@@ -411,9 +411,11 @@ fn commit(
 
     book.accounts.retain(|a| {
         let id = a.info.id;
-        if hidden.contains(&id) {
-            let group = s.tag("email/", &a.info.email);
-            s.intents.remove(&group);
+        if let Some(team) = hidden.get(&id) {
+            let wire = *s.wire.get(team).unwrap_or(team);
+            s.saved_targets.insert(id, wire);
+            s.intents
+                .retain(|_, intent| intent.id != id || !intent.draft);
             s.private_collisions.remove(&id);
             s.owned
                 .get_or_insert_with(BTreeMap::new)
@@ -463,7 +465,12 @@ pub struct Choice {
 
 // One selection, one vault commit. Original identities can be reattached;
 // independent personal copies stay recoverable without moving their login.
-pub(super) fn adopt(state: &AppState, g: u64, selection: &BTreeMap<Uuid, Choice>) -> Result<Value> {
+pub(super) fn adopt(
+    state: &AppState,
+    g: u64,
+    selection: &BTreeMap<Uuid, Choice>,
+    reviewed: bool,
+) -> Result<Value> {
     let _scan = state.usage_scan.try_lock().map_err(|_| BUSY)?;
     let _desktop = state.desktop_job.try_lock().map_err(|_| BUSY)?;
     unlocked(state, g, |v| {
@@ -473,7 +480,7 @@ pub(super) fn adopt(state: &AppState, g: u64, selection: &BTreeMap<Uuid, Choice>
         }
         let (list, allowed, usage) = review(state, v, &s, g)?;
         let mut linked = BTreeMap::new();
-        let mut hidden = HashSet::new();
+        let mut hidden = BTreeMap::new();
         let mut skipped = BTreeMap::new();
         let mut guards = Vec::new();
         let mut used = HashSet::new();
@@ -482,33 +489,58 @@ pub(super) fn adopt(state: &AppState, g: u64, selection: &BTreeMap<Uuid, Choice>
             let check = || -> Result<bool> {
                 let a = crate::get_account(&v.book.accounts, id)?;
                 let team = crate::get_account(&v.book.accounts, tid)?;
-                if s.shared(&id)
-                    || !s.shared(&tid)
-                    || key(a) != key(team)
-                    || used.contains(&tid)
-                    || v.check_edit_version(a, Some(&choice.version)).is_err()
-                    || v.check_edit_version(team, Some(&choice.team_version))
-                        .is_err()
+                if s.shared(&id) || !s.shared(&tid) {
+                    return Err("团队成员关系已变化，请重新检查当前对应关系。".into());
+                }
+                if key(a) != key(team) && !(reviewed && s.wire.get(&tid) == Some(&id)) {
+                    return Err("两边邮箱不再匹配，请重新检查并选择团队记录。".into());
+                }
+                if !reviewed && used.contains(&tid) {
+                    return Err("本批已有相同邮箱，请确认是否继续沿用同一条团队记录。".into());
+                }
+                if v.check_edit_version(a, Some(&choice.version)).is_err() {
+                    return Err("本机资料已变化，请核对后重试。".into());
+                }
+                if v.check_edit_version(team, Some(&choice.team_version))
+                    .is_err()
                 {
-                    return Err("记录已更新，请重试。".into());
+                    return Err("团队资料已变化，请核对最新团队记录后重试。".into());
                 }
                 if allowed.get(&id).is_some_and(|item| item.team == tid) {
                     return Ok(true);
                 }
                 let r = s.base.get(&tid).ok_or(CHANGED)?;
                 let group = s.group(r);
-                if s.held.contains(&tid)
-                    || s.submitted(&group)
-                    || s.saved.contains_key(&id)
-                    || s.intents
-                        .get(&group)
-                        .is_some_and(|i| i.id != id || !i.draft)
-                    || s.publishing.contains_key(&id)
-                    || s.receiving.contains(&id)
-                    || !a.info.email.eq_ignore_ascii_case(&r.info.email)
+                if s.held.contains(&tid) {
+                    return Err(
+                        "团队已换绑。请在账号枢纽打开团队账号详情，核对新邮箱并确认换绑。".into(),
+                    );
+                }
+                if s.publishing.contains_key(&id) || s.receiving.contains(&id) {
+                    return Err("上次同步还没有确认结果，请刷新团队记录。".into());
+                }
+                if s.saved.contains_key(&id) || s.base.contains_key(&id) {
+                    return Err("此记录仍有未恢复的个人资料，请刷新团队记录。".into());
+                }
+                if s.submitted(&group) || s.intents.values().any(|i| i.id == id && !i.draft) {
+                    return Err("本机已提交认领，请打开认领清单完成或撤回申请。".into());
+                }
+                if a.pending_disconnect().is_some() {
+                    return Err("断开授权正在进行，请在账号枢纽完成断开后重试。".into());
+                }
+                if reviewed {
+                    // The operator chose the existing team row, even if local
+                    // credentials or ownership differ. Park the complete private
+                    // row, never graft its login onto a different team identity.
+                    return Ok(false);
+                }
+                if s.intents.get(&group).is_some_and(|i| i.id != id) {
+                    return Err("另一条同邮箱记录正在认领。".into());
+                }
+                if !a.info.email.eq_ignore_ascii_case(&r.info.email)
                     || s.base.values().filter(|peer| same_email(peer, r)).count() != 1
                 {
-                    return Err("请先处理换绑、认领或多条团队记录。".into());
+                    return Err("团队有多条同名记录，请指定要沿用的团队账号。".into());
                 }
                 if has_device_data(state, &v.book, a, &usage)
                     || s.pending.contains_key(&id)
@@ -519,7 +551,9 @@ pub(super) fn adopt(state: &AppState, g: u64, selection: &BTreeMap<Uuid, Choice>
                         .find(|row| row["id"] == json!(id))
                         .and_then(|row| row["reason"].as_str())
                         .unwrap_or("本机另有登录或用量");
-                    return Err(format!("{reason}，请选择逐项核对。"));
+                    return Err(format!(
+                        "{reason}。可按团队资料同步并保留个人副本，或逐项核对。"
+                    ));
                 }
                 Ok(false)
             };
@@ -534,24 +568,62 @@ pub(super) fn adopt(state: &AppState, g: u64, selection: &BTreeMap<Uuid, Choice>
                 skipped.insert(id, BUSY.to_string());
                 continue;
             };
-            let Ok(team_guard) = state.codex_jobs.start(crate::CodexJob::Remove(tid)) else {
-                skipped.insert(id, BUSY.to_string());
-                continue;
-            };
-            guards.extend([local_guard, team_guard]);
-            used.insert(tid);
+            if !used.contains(&tid) {
+                let Ok(team_guard) = state.codex_jobs.start(crate::CodexJob::Remove(tid)) else {
+                    skipped.insert(id, BUSY.to_string());
+                    continue;
+                };
+                guards.push(team_guard);
+                used.insert(tid);
+            }
+            guards.push(local_guard);
             if attach {
                 linked.insert(id, tid);
             } else {
-                hidden.insert(id);
+                hidden.insert(id, tid);
             }
         }
         let count = linked.len() + hidden.len();
+        let parked = hidden.keys().copied().collect::<Vec<_>>();
         if count > 0 {
             commit(state, v, s, linked, hidden)?;
         }
-        Ok(json!({"merged":count,"skipped":skipped}))
+        Ok(json!({"merged":count,"skipped":skipped,"parked":parked}))
     })
+}
+
+// Derive current matches from the encrypted pairing. This also explains
+// older merges for which no per-attempt receipt was recorded.
+pub(super) fn personal_copies(s: &Local) -> Vec<Value> {
+    let inverse: BTreeMap<_, _> = s
+        .base
+        .keys()
+        .map(|id| (*s.wire.get(id).unwrap_or(id), *id))
+        .collect();
+    s.saved
+        .iter()
+        .filter_map(|(id, a)| {
+            let tid = if s.shared(id) {
+                *id
+            } else if let Some(wire) = s.saved_targets.get(id) {
+                *inverse.get(wire)?
+            } else {
+                let mut matches = s
+                    .base
+                    .values()
+                    .filter(|r| a.info.email.eq_ignore_ascii_case(&r.info.email));
+                let only = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                only.info.id
+            };
+            if !s.shared(&tid) {
+                return None;
+            }
+            Some(json!({"id":id,"number":a.info.number,"email":a.info.email,"team":tid}))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -777,10 +849,13 @@ mod tests {
             inner.current = Some(vault);
             inner.generation
         };
-        let reply = adopt(&state, g, &selection).unwrap();
+        let reply = adopt(&state, g, &selection, false).unwrap();
         assert_eq!(reply["merged"], 2, "{reply}");
         assert!(reply["skipped"][ids[2].to_string()].is_string());
         assert!(reply["skipped"][ids[3].to_string()].is_string());
+        let resolved = adopt(&state, g, &selection, true).unwrap();
+        assert_eq!(resolved["merged"], 1, "{resolved}");
+        assert_eq!(resolved["parked"], json!([ids[2]]));
         unlocked(&state, g, |v| {
             let s = load(v, &state.path)?.unwrap();
             assert_eq!(digest(&s.on_wire(&s.base)?)?, before);
@@ -790,10 +865,68 @@ mod tests {
             assert!(crate::get_account(&v.book.accounts, ids[1]).is_err());
             let personal = personal_book(&s, &v.book);
             assert_eq!(personal.accounts.len(), 4);
+            assert!(crate::get_account(&personal.accounts, ids[2])?
+                .desktop
+                .is_some());
+            assert!(crate::get_account(&v.book.accounts, ids[2]).is_err());
+            assert_eq!(personal_copies(&s).len(), 3);
             assert_eq!(
                 crate::get_account(&personal.accounts, ids[0])?.info.number,
                 "personal"
             );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn explicit_team_choice_follows_wire_and_restores_the_original_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let (s, mut book) = fixture(1);
+        let id = book.accounts[0].info.id;
+        let tid = book.accounts[1].info.id;
+        book.accounts[0].info.email = "old-address@example.com".into();
+        let mut v = Vault::new("only-fixture-data").unwrap();
+        let choice = BTreeMap::from([(
+            id,
+            Choice {
+                team: tid,
+                version: v.edit_version(&book.accounts[0]).unwrap(),
+                team_version: v.edit_version(&book.accounts[1]).unwrap(),
+            },
+        )]);
+        v.commit(&state.path, book).unwrap();
+        store(&v, &state.path, &s).unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(v);
+            inner.generation
+        };
+        assert_eq!(adopt(&state, g, &choice, false).unwrap()["merged"], 0);
+        assert_eq!(adopt(&state, g, &choice, true).unwrap()["merged"], 1);
+        unlocked(&state, g, |v| {
+            let mut s = load(v, &state.path)?.unwrap();
+            assert_eq!(personal_copies(&s)[0]["team"], json!(tid));
+            for withdraw in [false, true] {
+                let local = s.base.clone();
+                let merged = if withdraw { Rows::new() } else { local.clone() };
+                apply(
+                    v,
+                    &state,
+                    &mut s,
+                    SyncResult {
+                        merged,
+                        local,
+                        hidden: HashSet::new(),
+                        version: 2,
+                        conflicts: Rows::new(),
+                    },
+                )?;
+                assert_eq!(crate::get_account(&v.book.accounts, id).is_ok(), withdraw);
+            }
+            assert_eq!(v.book.accounts[0].info.email, "old-address@example.com");
+            assert!(s.saved_targets.is_empty());
             Ok(())
         })
         .unwrap();

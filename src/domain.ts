@@ -200,6 +200,7 @@ export interface DevicePerformance {
 export interface Machine {external?:boolean;login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
+  personalCopies?:{id:string;email:string;number:string;team:string}[];
   clusterLayouts?: boolean;
   layoutState?: 'synced' | 'pending' | 'invalid' | 'clearing' | 'local';
   layouts?: Record<string, {
@@ -236,7 +237,7 @@ export interface DeviceState {
   accounts:Record<string,{
     alternative?:{updatedAt:number;number:string;email:string;tags:string[];notes:string;credentialsDiffer:boolean}|null;
     origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
-    candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
+    conflictingLocal?:string;candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
     activity?:Record<string,number>;
     claim?:{pending:string[];approved?:string[];steward:string|null;history?:SpaceEvent[];introduced?:number}|null
   }>;

@@ -1506,7 +1506,7 @@ function App() {
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
         : page === 'team' || page==='teamSettings' ? <DeviceDesk key={current.vaultGeneration+'-'+page} book={current} settings={page==='teamSettings'}
-          sync={deviceSync} open={next=>go(next)} publishLocal={publishLocal}/>
+          sync={deviceSync} open={next=>go(next)} publishLocal={publishLocal} openAccount={setActiveId}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           quickPreferences={<><QuickPreferences value={quickDefaults} change={setQuickDefaults}/>
             <section className="settings-card" aria-label="操作记录">

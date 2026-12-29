@@ -74,12 +74,29 @@ window.setPeer=(primary,v2)=>{
 };
 window.calls=[];
 window.setClearClaims = enabled => {space.clearClaims=enabled;render()};
-const sync={busy:false,error:'',run:async action=>{
+window.clearProblems=()=>{delete space.accounts.a8.conflictingLocal;delete space.accounts['qa-1'];delete space.accounts['qa-2'];render()};
+window.addProblems=()=>{
+  space.accounts.a8.conflictingLocal='qa-2';
+  accounts.find(a=>a.id==='a8').editVersion='peer-8';
+  for(const id of ['a0','a1'])accounts.find(a=>a.id===id).editVersion='peer-'+id;
+  accounts.push({...accounts.find(a=>a.id==='a0'),id:'qa-legacy',editVersion:'mine',number:'L-legacy'});
+  render();
+};
+const sync={busy:false,error:'',publishSession:{entries:[]},run:async action=>{
   calls.push(action);
   if(action.op==='publish'){
+    if(action.versions['qa-1']==='v1'){
+      accounts.find(a=>a.id==='qa-1').editVersion='new-edit';
+      render();
+      return {...space,decisions:{'qa-1':'localChanged'}};
+    }
     for(const id of Object.keys(action.versions))space.accounts[id]={origin:local.id,manager:local.id};
   }
-  if(action.op==='adoptTeam')return {merged:1,skipped:{'qa-error':'本机关联待核对'}};
+  if(action.op==='adoptTeam'){
+    const skipped=action.reviewed?{}:{'qa-error':'本机关联待核对'};
+    for(const id of Object.keys(action.selection))if(!skipped[id])accounts.splice(accounts.findIndex(a=>a.id===id),1);
+    render();return {merged:1,skipped,parked:action.reviewed?Object.keys(action.selection):[]};
+  }
   if(action.op==='scanDuplicates')return {duplicates:Array.from({length:112},(_,i)=>({
     id:'copy-'+i,number:'GPT-'+i,email:'simulated-'+i+'@example.com',teamNumbers:['GPT-'+i],
     changes:i<52||i>=104?[]:i%2===1?['availability','archive']:['archive'],
@@ -277,7 +294,28 @@ for(const grade of [8,7,6,2]){
    await btn('同步所选 (2)').click();
    await page.getByText('合并 1 个 · 未完成 1 个').waitFor();
    assert.deepEqual(await call(),{op:'adoptTeam',selection:{'qa-copy':{team:'a6',version:'l6',teamVersion:'peer-6'},'qa-error':{team:'a7',version:'l7',teamVersion:'peer-7'}}});
-   assert.equal(await page.locator('.lp-row input:checked').count(),1);
+   assert.equal(await page.locator('.pr-case input:checked').count(),1);
+   await btn('按团队资料同步 (1)').click();
+   assert.deepEqual(await call(),{op:'adoptTeam',reviewed:true,selection:{'qa-error':{team:'a7',version:'l7',teamVersion:'peer-7'}}});
+   await btn('返回同步列表').click();
+   await page.locator('.lp-row').filter({hasText:'local1@'}).getByRole('button').click();
+   await btn('资料变化 1').waitFor();
+   await page.evaluate(()=>window.addProblems());
+   await btn('全部问题 3').click();
+   await shot('issues');
+   await btn('重试所选 (1)').click();
+   assert.deepEqual(await call(),{op:'publish',partial:true,versions:{'qa-1':'new-edit'}});
+   await btn('多条同名 1').click();
+   await page.getByLabel('选择团队记录 L-legacy').selectOption('a1');
+   await btn('按团队资料同步').click();
+   assert.deepEqual((await call()).selection['qa-legacy'],{team:'a1',version:'mine',teamVersion:'peer-a1'});
+   await btn('标识冲突 1').click();
+   await btn('作为独立账号新增').click();
+   assert.deepEqual(await call(),{op:'publish',partial:true,versions:{'qa-2':'v2'},independent:{'qa-2':'a8'}});
+   await btn('处理记录').click();
+   await page.getByText(/原个人副本已加密保留/).first().waitFor();
+   await shot('receipts');
+   await page.evaluate(()=>window.clearProblems());
    await btn('返回团队账号').click();
  }
  await btn('处理同名账号').click();

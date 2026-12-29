@@ -6,6 +6,7 @@ mod distribution;
 mod duplicates;
 mod layout;
 pub(crate) mod monitor;
+mod publish;
 use crate::account_activity::{combine, Event};
 use crate::{
     model::{now, Account, AccountInfo, Book, SubscriptionCheck, TeamArchive, TeamSubscription},
@@ -255,6 +256,10 @@ struct Local {
     wire: BTreeMap<Uuid, Uuid>,
     #[serde(default)]
     saved: BTreeMap<Uuid, Account>,
+    // A reviewed personal copy may have an old email. Restore it on
+    // withdrawal of the chosen team identity, even after another rebind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    saved_targets: BTreeMap<Uuid, Uuid>,
     // Latest alternative per shared identity, only in this encrypted pairing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     alternatives: Rows,
@@ -1076,6 +1081,15 @@ pub fn summary(v: &Vault, p: &Path) -> Value {
                 if let Some(subscription) = s.subscription_view(account) {
                     view["accounts"][account.info.id.to_string()]["subscription"] = subscription;
                 }
+            }
+            if !s.external() && s.parked.is_none() {
+                let ids: HashSet<_> = v.book.accounts.iter().map(|a| a.info.id).collect();
+                for (peer, wire) in &s.wire {
+                    if s.shared(peer) && !s.shared(wire) && ids.contains(wire) {
+                        view["accounts"][peer.to_string()]["conflictingLocal"] = json!(wire);
+                    }
+                }
+                view["personalCopies"] = Value::Array(duplicates::personal_copies(&s));
             }
             for (id, r) in &s.base {
                 if s.held.contains(id) {
@@ -2211,19 +2225,27 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             changed = true;
         }
     }
+    let active_wire: HashSet<_> = merged
+        .keys()
+        .map(|id| *s.wire.get(id).unwrap_or(id))
+        .collect();
     // Restore absorbed originals when the last shared row is withdrawn.
     let restore: Vec<_> = s
         .saved
         .iter()
         .filter(|(id, a)| {
             !merged.contains_key(id)
-                && !merged
-                    .values()
-                    .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email))
+                && match s.saved_targets.get(id) {
+                    Some(target) => !active_wire.contains(target),
+                    None => !merged
+                        .values()
+                        .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email)),
+                }
         })
         .map(|(id, _)| *id)
         .collect();
     for id in restore {
+        s.saved_targets.remove(&id);
         if let Some(a) = s.saved.remove(&id) {
             if !present.contains(&id) {
                 book.accounts.push(a);
@@ -2758,8 +2780,8 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
         })?;
     }
 }
-enum IndexEdit {
-    PublishBatch,
+enum IndexEdit<'a> {
+    PublishBatch(&'a mut publish::Batch),
     Checkpoint,
     Withdraw(Uuid),
     Renumber(Uuid, String),
@@ -2889,7 +2911,7 @@ async fn sync_selection(
     g: u64,
     s: &mut Local,
     selected: &BTreeMap<Uuid, String>,
-    edit: Option<IndexEdit>,
+    edit: Option<IndexEdit<'_>>,
     background: bool,
 ) -> Result<()> {
     if s.leaving {
@@ -2966,7 +2988,7 @@ async fn sync_inner(
     g: u64,
     s: &mut Local,
     selected: &BTreeMap<Uuid, String>,
-    edit: Option<IndexEdit>,
+    edit: Option<IndexEdit<'_>>,
     resolve: Option<&Resolve>,
     background: bool,
 ) -> Result<()> {
@@ -3056,8 +3078,8 @@ async fn sync_inner(
     if s.parked.is_some() {
         park(state, g, s, false)?;
     }
-    let batch = matches!(&edit, Some(IndexEdit::PublishBatch));
-    let mut accepted = selected.clone();
+    let mut edit = edit;
+    let mut accepted = BTreeMap::new();
     let ordinary = selected.is_empty() && edit.is_none() && resolve.is_none();
     // Recovery may retire an intent during this very pass. Keep the same
     // snapshot rules on both sides of the network request.
@@ -3077,36 +3099,11 @@ async fn sync_inner(
                 }
             }
         }
-        let mut emails: HashSet<_> = remote
-            .values()
-            .map(|r| r.info.email.trim().to_lowercase())
-            .collect();
-        for (id, version) in selected {
-            let check = || -> Result<String> {
-                if s.shared(id) || s.receiving.contains(id) {
-                    return Err(CHANGED.into());
-                }
-                let a = crate::get_account(&v.book.accounts, *id)?;
-                v.check_edit_version(a, Some(version))?;
-                let email = a.info.email.trim().to_lowercase();
-                if emails.contains(&email)
-                    || remote.contains_key(id)
-                    || s.wire.values().any(|wire| wire == id)
-                {
-                    return Err("团队中已有同名账号，请按同名规则处理。".into());
-                }
-                Ok(email)
-            };
-            match check() {
-                Ok(email) => {
-                    emails.insert(email);
-                }
-                Err(_) if batch => {
-                    accepted.remove(id);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let batch = match &mut edit {
+            Some(IndexEdit::PublishBatch(b)) => Some(&mut **b),
+            _ => None,
+        };
+        accepted = publish::select(s, v, &remote, selected, batch)?;
         let candidate = if let Some(action) = resolve {
             let r = remote.get(&action.account).ok_or(CHANGED)?;
             if let Some(i) = s.intents.get(&s.group(r)) {
@@ -3257,7 +3254,7 @@ async fn sync_inner(
         // Apply the number to the proposed snapshot only. A rejected write must
         // not leave an unsynced number in the local vault.
         match edit {
-            IndexEdit::PublishBatch | IndexEdit::Checkpoint => {}
+            IndexEdit::PublishBatch(_) | IndexEdit::Checkpoint => {}
             IndexEdit::Withdraw(id) => {
                 checked_index_row(s, &remote, id)?;
                 merged.remove(&id);
@@ -3398,7 +3395,7 @@ async fn sync_inner(
             check(v, s)?;
             if !selected.is_empty() {
                 let mut previous = load(v, &state.path)?.ok_or(BAD)?;
-                previous.publishing.extend(selected.clone());
+                publish::remember(&mut previous, s, selected);
                 store(v, &state.path, &previous)?;
             }
             Ok(())
@@ -3579,6 +3576,8 @@ pub enum Action {
     Publish {
         #[serde(default)]
         partial: bool,
+        #[serde(default)]
+        independent: BTreeMap<Uuid, Uuid>,
         versions: BTreeMap<Uuid, String>,
     },
     Withdraw {
@@ -3647,6 +3646,8 @@ pub enum Action {
     },
     AdoptTeam {
         selection: BTreeMap<Uuid, duplicates::Choice>,
+        #[serde(default)]
+        reviewed: bool,
     },
     ClearClaims {
         #[serde(default)]
@@ -4062,6 +4063,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 idle_manager: res.idle_manager,
                 wire: BTreeMap::new(),
                 saved: BTreeMap::new(),
+                saved_targets: BTreeMap::new(),
                 alternatives: Rows::new(),
                 intents: BTreeMap::new(),
                 protocol: 0,
@@ -4240,8 +4242,11 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     })?;
                     return Ok(s.view());
                 }
-                Action::AdoptTeam { selection } => {
-                    return duplicates::adopt(state, generation, &selection);
+                Action::AdoptTeam {
+                    selection,
+                    reviewed,
+                } => {
+                    return duplicates::adopt(state, generation, &selection, reviewed);
                 }
                 Action::ClearClaims { account } => {
                     if s.end().is_some() {
@@ -4259,8 +4264,16 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     };
                     Some(json!({"op":"clearClaims","group":group}))
                 }
-                Action::Publish { versions, partial } if !versions.is_empty() => {
-                    let mode = partial.then_some(IndexEdit::PublishBatch);
+                Action::Publish {
+                    versions,
+                    partial,
+                    independent,
+                } if !versions.is_empty() => {
+                    let mut batch = publish::Batch {
+                        independent,
+                        ..Default::default()
+                    };
+                    let mode = partial.then_some(IndexEdit::PublishBatch(&mut batch));
                     sync_selection(state, generation, &mut s, &versions, mode, false).await?;
                     let mut reply = s.view();
                     if partial {
@@ -4274,6 +4287,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                             })
                             .collect();
                         reply["assigned"] = json!(assigned);
+                        reply["decisions"] = json!(batch.decisions);
                     }
                     return Ok(reply);
                 }
@@ -6015,6 +6029,7 @@ pub(crate) mod tests {
             idle_manager: false,
             wire: BTreeMap::new(),
             saved: BTreeMap::new(),
+            saved_targets: BTreeMap::new(),
             alternatives: Rows::new(),
             intents: BTreeMap::new(),
             protocol: 0,

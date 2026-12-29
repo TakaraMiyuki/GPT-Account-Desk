@@ -11,14 +11,15 @@ import {badgeNo} from './grades';
 import {teamNumberStyle,OWNER_COLOR_PALETTE,IDLE_OWNER,defaultOwnerColor,hexToRgb,normalizeOwnerColor,rgbToHex,readOwnerColors} from './owner-colors';
 import './team-desk.css';
 import './device-desk.css';
+import type {PublishEvent,Decision} from './publish-results';
 import {LocalPublish,type PublishStart} from './local-publish';
 import {type DuplicateRow} from './duplicate-review';
 
-type Change={op:'scanDuplicates'}|{op:'mergeDuplicates';selection:Record<string,string>;useTeam:boolean}|{op:'distribute';id:string;version:number;expected:string[];accounts:string[]}|{op:'acceptEmail';account:string;email:string;version:number;edit:string}|{op:'publish';partial:true;versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync';background?:boolean}|{op:'cancel'|'detach'}|{op:'pair';external?:boolean;primary?:boolean;end:number|null}|{op:'access';external?:boolean;primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
+type Change={op:'scanDuplicates'}|{op:'mergeDuplicates';selection:Record<string,string>;useTeam:boolean}|{op:'distribute';id:string;version:number;expected:string[];accounts:string[]}|{op:'acceptEmail';account:string;email:string;version:number;edit:string}|{op:'publish';partial:true;independent?:Record<string,string>;versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync';background?:boolean}|{op:'cancel'|'detach'}|{op:'pair';external?:boolean;primary?:boolean;end:number|null}|{op:'access';external?:boolean;primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
   {op:'claim';account:string;local:string;version:string}|{op:'submitApproval';account:string;local:string}|{op:'retract';account:string}|
-  {op:'resolve';decision:{account:string;candidate?:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'localNumber';account:string;number:string}|{op:'adoptTeam';selection:Record<string,{team:string;version:string;teamVersion:string}>}|{op:'clearClaims';account?:string|null}|{op:'remove';id:string}|{op:'rename';name:string}|{op:'color';color:string|null}|
+  {op:'resolve';decision:{account:string;candidate?:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'localNumber';account:string;number:string}|{op:'adoptTeam';reviewed?:boolean;selection:Record<string,{team:string;version:string;teamVersion:string}>}|{op:'clearClaims';account?:string|null}|{op:'remove';id:string}|{op:'rename';name:string}|{op:'color';color:string|null}|
   {op:'create'|'join';name:string;server:string;code:string}|{op:'changeServer';server:string};
-type Reply=(DeviceState & {duplicates?:DuplicateRow[];merged?:number;skipped?:Record<string,string>;assigned?:Record<string,string>;code?:string;recovery?:{rebases:number;reconnects:number}})|null;
+type Reply=(DeviceState & {duplicates?:DuplicateRow[];merged?:number;decisions?:Record<string,Decision>;parked?:string[];skipped?:Record<string,string>;assigned?:Record<string,string>;code?:string;recovery?:{rebases:number;reconnects:number}})|null;
 
 const completed:Partial<Record<Change['op'],string>>={
   distribute:'已保存分发清单，K2 下次同步时生效',
@@ -38,6 +39,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const [announcementId,setAnnouncementId]=useState<string>();
   const dismissed=useRef<string|undefined>(undefined);
   const space=book?.devices;
+  const publishSession=useMemo<{entries:PublishEvent[]}>(()=>({entries:[]}),[generation,space?.device,enabled,space?.suspended]);
   const schedule=useMemo(()=>new DeviceSyncSchedule(),[generation,enabled,space?.device,space?.server]);
   const active=useRef<Change|null>(null);
   const epoch=useRef(generation);
@@ -183,7 +185,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
     }
     setAnnouncementId(undefined);
   }
-  return {busy,background,error:error||syncError||heartbeatError,syncError:syncError||heartbeatError,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id),closeAnnouncement,
+  return {publishSession,busy,background,error:error||syncError||heartbeatError,syncError:syncError||heartbeatError,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id),closeAnnouncement,
     announcement:announcement?.id===announcementId ? announcement : null};
 }
 
@@ -237,7 +239,7 @@ function Duration({value,onChange}:{value:string;onChange:(v:string)=>void}){
   return <label>合同到期时间<input type="datetime-local" aria-label="合同到期时间" value={value} required
     onChange={e=>onChange(e.target.value)}/></label>
 }
-type DeskActions={publishLocal?:PublishStart};
+type DeskActions={publishLocal?:PublishStart;openAccount?:(id:string)=>void};
 type Ticket={code:string;expires:number};
 function Access({d,sync,close,issue,replace,advanced,rolesV2,distribution,externalDevices}:{externalDevices?:boolean;distribution?:boolean;rolesV2?:boolean;advanced?:boolean;d?:Machine;sync:Sync;close:()=>void;issue?:(ticket:Ticket)=>void;replace?:boolean}){
   const [role,setRole]=useState(d?grade(d):7);
@@ -462,7 +464,7 @@ function ClaimTask({group,space,book,sync,name,finished,expanded}:{expanded:bool
   </details>
 }
 
-function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&{
+function Workbench({book,space,sync,deviceAction,publishLocal,openAccount,pair}:DeskActions&{
   pair:React.ReactNode;book:Unlocked;space:DeviceState;sync:Sync;deviceAction:(d:Machine)=>React.ReactNode;
 }){
   const [pane,setPane]=useState<'accounts'|'sync'>(publishLocal&&!space.external?'sync':'accounts');
@@ -617,7 +619,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const reviewing=tasks.find(g=>g.email===review);
   const shownTasks=reviewing?[reviewing]:tasks;
   if(pane==='sync'&&!space.external)return <div className="wb"><section className="wb-panel" ref={panel}>
-    <LocalPublish local={local} team={team} space={space} sync={sync} start={start}
+    <LocalPublish local={local} team={team} space={space} sync={sync} start={start} openAccount={openAccount}
       back={()=>choose('accounts')} review={reviewAccount}/>
   </section></div>;
   return <div className="wb">
@@ -758,7 +760,7 @@ function DeviceColorField({name,color,overridden,disabled,onChange,onReset}:{nam
   </fieldset>;
 }
 
-export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{book:Unlocked;settings:boolean;sync:Sync;open:(p:'teamSettings'|'team'|'accounts')=>void}){
+export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:DeskActions&{book:Unlocked;settings:boolean;sync:Sync;open:(p:'teamSettings'|'team'|'accounts')=>void}){
   const space=book.devices, ready=space?.enabled;
   const local=space?.devices?.find(d=>d.id===space.device);
   const ownerIds=space?.devices?.map(item=>item.id)??[];
@@ -963,7 +965,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
       <div hidden={connection}>
         {space.suspended?<section className="k-panel wb-form"><h3>团队库访问已冻结</h3>
           <p>本机仍已配对，个人账号可继续使用。主设备或辅助设备恢复权限后自动同步，合同到期仍将断开。</p>
-        </section>:<Workbench key={space.external?"limited":"full"} book={book} space={space} sync={sync} publishLocal={publishLocal} deviceAction={deviceAction}
+        </section>:<Workbench key={space.external?"limited":"full"} book={book} space={space} sync={sync} publishLocal={publishLocal} openAccount={openAccount} deviceAction={deviceAction}
           pair={space.primary&&<Button kind="ghost" disabled={busy} onClick={()=>setModal(active?'ticket':'pair')}>
             <KeyRound size={14}/>{active?'查看配对码':'配对新设备'}
           </Button>}/>}

@@ -28,6 +28,8 @@ async function port() {
 }
 const address = '127.0.0.1:' + await port();
 const origin = 'http://' + address;
+const issuesOnly=process.env.QA_ISSUES_ONLY==='1';
+let restoredIds='';
 const duplicatesOnly=process.env.QA_DUPLICATES_ONLY==='1';
 const lostReplies=process.env.QA_LOST_REPLIES==='1';
 const legacyClaims=process.env.QA_LEGACY_CLAIMS==='1';
@@ -161,7 +163,7 @@ async function start(name,resume=false) {
     WEBVIEW2_USER_DATA_FOLDER:join(data,'webview'),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-address=127.0.0.1 --remote-debugging-port='+debugPort};
   if(!resume)execFileSync(process.execPath,['tools/desktop-smoke.mjs',name==='A'?'fixture':'team-live-fixture',data],{windowsHide:true,
-    env:{...env,QA_TEAM_ACCOUNT_IDS:'',TEAM_JOIN_FIXTURE:'1',QA_SECOND_DEVICE:name==='B'?'1':'',
+    env:{...env,QA_TEAM_ACCOUNT_IDS:name==='B'?restoredIds:'',TEAM_JOIN_FIXTURE:'1',QA_SECOND_DEVICE:name==='B'?'1':'',
       QA_DISTINCT_PERSONAL:name==='C'&&process.env.QA_DISTRIBUTION_ONLY==='1'?'1':''}});
   if(duplicatesOnly&&name==='B'&&!resume){
     // A restored personal book has the same record UUIDs but no pairing cache.
@@ -218,6 +220,10 @@ exercise: try{
   }
   const a=await start('A');
   const aProcess=children.at(-1);
+  if(issuesOnly){
+    const accounts=(await snap(a)).accounts;
+    restoredIds=JSON.stringify(['atlas','lumen','poppy','mira','haven'].map(name=>accounts.find(r=>r.email===name+'@example.com').id));
+  }
   let b=await start('B');
   const original=await snap(a),second=await snap(b);
   if(lostReplies)await lose(a,'create',{server:url,name:'书房电脑',code:setup});
@@ -347,6 +353,50 @@ exercise: try{
     console.log('PASS: K8-only CLI preview and publish with running desktop, both popups, dismissal across reload, latest only and reconnect');
     break exercise;
   }
+  if(issuesOnly){
+    const local=second.accounts.find(r=>r.email==='second-atlas@example.com');
+    const separate=second.accounts.find(r=>r.email==='second-lumen@example.com');
+    await publish(a,['atlas@example.com','lumen@example.com','haven@example.com']);
+    await pull(b);
+    const before=await snap(b);
+    const target=before.accounts.find(r=>r.email==='atlas@example.com');
+    assert.equal(before.devices.accounts[target.id].conflictingLocal,local.id);
+    const rejected=await command(b,'publish',{partial:true,versions:{[local.id]:before.accounts.find(r=>r.id===local.id).editVersion}});
+    assert.equal(rejected.decisions[local.id],'identity');
+    await click(b,'同步本地账号');
+    await b.getByRole('button',{name:/^同步问题/}).click();
+    const entry=email=>b.locator('.pr-case').filter({hasText:email});
+    await click(b,'标识冲突 2');
+    await b.screenshot({path:join(dir,'issues.png')});
+    await click(entry(local.email),'按团队资料同步');
+    await entry(local.email).waitFor({state:'detached'});
+    const adopted=await snap(b);
+    assert(!adopted.accounts.some(r=>r.id===local.id));
+    assert(adopted.devices.personalCopies.some(r=>r.id===local.id&&r.team===target.id));
+    assert.equal(adopted.accounts.find(r=>r.id===target.id).linkProfile,target.linkProfile);
+    await click(entry(separate.email),'作为独立账号新增');
+    await entry(separate.email).waitFor({state:'detached'});
+    await click(b,'处理记录');
+    await b.locator('.pr-receipt').getByText('独立新增',{exact:true}).waitFor();
+    await click(b,'返回团队账号');
+    await pull(a);
+    await pull(b);
+    const synced=await snap(a),current=await snap(b);
+    assert(synced.accounts.some(r=>r.email===separate.email&&r.id!==separate.id));
+    assert(synced.accounts.some(r=>r.email==='lumen@example.com'&&r.id===separate.id));
+    assert.equal(current.accounts.find(r=>r.id===separate.id).linkProfile,separate.linkProfile);
+    assert(!current.accounts.some(r=>r.id===local.id));
+    await command(b,'detach');
+    const restored=(await snap(b)).accounts;
+    for(const row of [local,separate]){
+      const saved=restored.find(r=>r.id===row.id);
+      assert.equal(saved.email,row.email);
+      assert.equal(saved.number,row.number);
+      assert.equal(saved.linkProfile,row.linkProfile);
+    }
+    console.log('PASS: ID collision, use team record, independent publish, original identity and login restored');
+    break exercise;
+  }
   const secret=original.accounts[0];
   await assert.rejects(()=>command(a,'publish',{versions:{[secret.id]:'stale'}}));
   if(lostReplies){
@@ -391,6 +441,8 @@ exercise: try{
     const other=result.accounts.filter(a=>a.email.startsWith('second-')&&a.id!==local.id);
     const latest=await command(b,'publish',{partial:true,versions:{[other[0].id]:'stale',[other[1].id]:other[1].editVersion}});
     assert(latest.accounts[other[1].id]&&!latest.accounts[other[0].id]);
+    assert.equal(latest.decisions[other[0].id],'localChanged');
+    assert.equal(latest.decisions[other[1].id],'published');
     await command(b,'withdraw',{account:local.id});
     assert.equal((await snap(b)).accounts.find(a=>a.id===local.id).number,local.number);
     console.log('PASS: hub selection and search, local overwrite with retained manager, automatic number and restore, stale row isolation');
