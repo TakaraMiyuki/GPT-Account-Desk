@@ -181,7 +181,12 @@ fn registry_disables_private_mode(mode: &PrivateMode) -> bool {
     })
 }
 
-fn private_command(preference: &str, url: &str, fresh_window: bool) -> Option<Command> {
+fn private_command(
+    preference: &str,
+    url: &str,
+    fresh_window: bool,
+    proxy: Option<&crate::codex_proxy::ProxyPlan>,
+) -> Option<Command> {
     let executable = selected_browser(preference)?;
     let mode = private_mode(&executable)?;
     if registry_disables_private_mode(&mode) {
@@ -211,6 +216,15 @@ fn private_command(preference: &str, url: &str, fresh_window: bool) -> Option<Co
         // Autofill must not reuse an existing Chromium private window.
         command.arg("--new-window");
     }
+    // Chromium private windows can share the account's exit without touching
+    // the system proxy. Firefox has no equivalent command-line switch.
+    if mode.flag != "--private-window" {
+        if let Some(proxy) = proxy {
+            for arg in proxy.chromium_args() {
+                command.arg(arg);
+            }
+        }
+    }
     command
         .arg(url)
         .stdin(Stdio::null())
@@ -223,7 +237,7 @@ fn private_command(preference: &str, url: &str, fresh_window: bool) -> Option<Co
 pub fn open_authorization(preference: &str, url: &str, private_window: bool) -> bool {
     if private_window {
         // A direct process call sends the URL as one argument and avoids the shell and ordinary-mode fallback.
-        return private_command(preference, url, false)
+        return private_command(preference, url, false, None)
             .is_some_and(|mut command| command.spawn().is_ok());
     }
     if preference == "system" {
@@ -242,12 +256,27 @@ pub fn open_authorization(preference: &str, url: &str, private_window: bool) -> 
     false
 }
 
+/// Open the authorization page through the account's fixed egress when the
+/// selected browser is Chromium based. Other browsers keep system proxy behavior.
+pub fn open_authorization_with_proxy(
+    preference: &str,
+    url: &str,
+    private_window: bool,
+    proxy: Option<&crate::codex_proxy::ProxyPlan>,
+) -> bool {
+    if private_window {
+        return private_command(preference, url, false, proxy)
+            .is_some_and(|mut command| command.spawn().is_ok());
+    }
+    open_authorization(preference, url, false)
+}
+
 pub fn open_fresh_private_window(preference: &str, url: &str) -> bool {
-    private_command(preference, url, true).is_some_and(|mut command| command.spawn().is_ok())
+    private_command(preference, url, true, None).is_some_and(|mut command| command.spawn().is_ok())
 }
 
 pub fn private_browser_available(preference: &str) -> bool {
-    private_command(preference, "", false).is_some()
+    private_command(preference, "", false, None).is_some()
 }
 
 #[cfg(test)]

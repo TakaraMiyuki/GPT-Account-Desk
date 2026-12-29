@@ -890,7 +890,9 @@ impl<D: Desktop> Job<'_, D> {
             &self.target.proxy,
             &self.attempt,
             existing,
-            |url| browser::open_authorization(browser, url, true),
+            |url| {
+                browser::open_authorization_with_proxy(browser, url, true, Some(&self.target.proxy))
+            },
             (self.req.automatic && self.target.password).then_some(
                 |url: Zeroizing<String>| async move {
                     let filled = desktop_switch::fill_browser_login(
