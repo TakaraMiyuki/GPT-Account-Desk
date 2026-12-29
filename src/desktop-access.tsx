@@ -1,7 +1,7 @@
 import {reasonFor,type DesktopReply,type RecordStatus} from './operation-status';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { LoaderCircle, Monitor, ShieldCheck, PanelsTopLeft } from 'lucide-react';
+import { Unlink, LoaderCircle, Monitor, ShieldCheck, PanelsTopLeft } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Account, desktopAccessBlock, desktopSwitchBlock, formatDate } from './domain';
 import { Button, Modal } from './ui';
@@ -146,15 +146,15 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
           </div>
           <p>独立实例不会退出默认窗口。</p></>}
       </section>}
-      <section className="da-card">
+      <section className="da-card da-local">
         <div className="da-title"><ShieldCheck size={16}/> 本机桌面授权 <span>{!access?'读取中…':ready?state:canRevoke?'待核对':state}</span></div>
         {incompatible && <p>当前存储方式不支持快速切换。如使用系统钥匙串，请在 Codex 客户端退出登录。</p>}
         {!revoking && !incompatible && !sourceIssue && <p>{needsAuth?'在浏览器中完成一次授权。当前桌面登录不变。':
           access?.current?'已在默认客户端登录。可直接打开并核对账号。':
           '切换会重启默认客户端。请先确认其他窗口和后台任务可以中断。'}</p>}
         {!revoking && access?.instance && !access.saved && !access.current && <p>切换会关闭此独立实例，并将其授权转到默认窗口。</p>}
-        {canRevoke && !forget && <div className="da-actions">
-          <Button onClick={()=>setForget('revoke')}>解除本机授权</Button>
+        {canRevoke && !forget && <div className="da-actions da-revoke">
+          <Button onClick={()=>setForget('revoke')}><Unlink size={14}/>解除本机授权</Button>
         </div>}
         {target.subscriptionUntil && <p>订阅有效至 {formatDate(target.subscriptionUntil,true)}</p>}
       </section>
