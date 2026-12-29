@@ -8,6 +8,7 @@ pub(crate) enum Job {
     Browser,
     Restore,
     Install,
+    FreshCleanup,
     Refresh(Uuid),
     Fingerprint(Uuid),
     Subscription(Uuid),
@@ -33,13 +34,15 @@ impl Job {
             | Self::Outgoing(id)
             | Self::Identity(id)
             | Self::Routing(id) => Some(id),
-            Self::Browser | Self::Restore | Self::Install => None,
+            Self::Browser | Self::Restore | Self::Install | Self::FreshCleanup => None,
         }
     }
 
     fn conflict(self, requested: Self) -> Option<&'static str> {
         use Job::*;
         match (self, requested) {
+            (FreshCleanup, _) => Some("正在清理本机 Codex 授权，请稍后再试。"),
+            (_, FreshCleanup) => Some("仍有账号任务在运行，请等任务结束后再清理授权。"),
             (Restore, _) => Some("正在恢复账号库，请在恢复完成后重试。"),
             (Install, _) => Some("正在安装应用更新，请稍后再试。"),
             (_, Restore) => Some("仍有账号任务在运行，请在任务结束后恢复备份。"),

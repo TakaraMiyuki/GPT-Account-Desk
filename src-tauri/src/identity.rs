@@ -2,7 +2,7 @@
 //!
 //! Codex reads its installation identifier from `$CODEX_HOME/installation_id` and
 //! accepts any valid UUID there. Everything in this module is local file work; it
-//! never talks to the network and never touches `auth.json` or `config.toml`.
+//! never talks to the network. Only explicitly confirmed manual cleanup includes auth.
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -143,7 +143,7 @@ impl FreshOptions {
 }
 
 // Windows junctions must not redirect a selected cache to an unrelated directory.
-fn check_profile_path(path: &Path) -> Result<(), String> {
+pub(crate) fn check_profile_path(path: &Path) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     for part in path.ancestors() {
         match fs::symlink_metadata(part) {
@@ -176,11 +176,22 @@ impl MainChange {
         account_id: Option<&str>,
         fresh: Option<FreshOptions>,
     ) -> Result<Self, String> {
+        Self::apply_local(home, profile, account_id, fresh, Vec::new())
+    }
+
+    // Extra targets are built only by the confirmed manual command. They are
+    // never part of saved plans or of the switch request from the webview.
+    pub(crate) fn apply_local(
+        home: &Path,
+        profile: &Path,
+        account_id: Option<&str>,
+        fresh: Option<FreshOptions>,
+        extra: Vec<PathBuf>,
+    ) -> Result<Self, String> {
         let mut change = Self::default();
         if let Some(options) = fresh {
             options.validate()?;
-            for name in options.paths() {
-                let path = profile.join(name);
+            for path in options.paths().map(|name| profile.join(name)).chain(extra) {
                 match check_profile_path(&path).and_then(|_| move_aside(&path)) {
                     Ok(Some(item)) => change.moved.push(item),
                     Ok(None) => (),
@@ -344,7 +355,7 @@ fn display_name(instance: &Path, home: &Path, path: &Path) -> String {
     display.replace('\\', "/")
 }
 
-fn deep_state_targets(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn deep_state_targets(home: &Path) -> Result<Vec<PathBuf>, String> {
     let mut targets = [
         "sessions",
         "archived_sessions",
@@ -355,23 +366,27 @@ fn deep_state_targets(home: &Path) -> Vec<PathBuf> {
     .into_iter()
     .map(|name| home.join(name))
     .collect::<Vec<_>>();
-    if let Ok(entries) = fs::read_dir(home) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let sqlite = name.ends_with(".sqlite")
-                || name.ends_with(".sqlite-wal")
-                || name.ends_with(".sqlite-shm")
-                || name.contains(".sqlite.");
-            if sqlite
-                && (name.starts_with("state_")
-                    || name.starts_with("logs_")
-                    || name.starts_with("thread_history_"))
-            {
-                targets.push(entry.path());
-            }
+    let entries = match fs::read_dir(home) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(targets),
+        Err(_) => return Err("无法检查本地聊天和日志。".into()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|_| "无法列出本地聊天和日志。")?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let sqlite = name.ends_with(".sqlite")
+            || name.ends_with(".sqlite-wal")
+            || name.ends_with(".sqlite-shm")
+            || name.contains(".sqlite.");
+        if sqlite
+            && (name.starts_with("state_")
+                || name.starts_with("logs_")
+                || name.starts_with("thread_history_"))
+        {
+            targets.push(entry.path());
         }
     }
-    targets
+    Ok(targets)
 }
 
 fn tail(id: &str) -> String {
@@ -440,7 +455,7 @@ pub(crate) fn reset_identity(
     }
     let mut targets = vec![instance.join("window"), instance.join("browser")];
     if clear_local_state {
-        targets.extend(deep_state_targets(&home));
+        targets.extend(deep_state_targets(&home)?);
     }
     let mut moved = Vec::new();
     for target in &targets {

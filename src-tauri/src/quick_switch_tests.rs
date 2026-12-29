@@ -165,6 +165,9 @@ impl Desktop for Mock {
         if matches!(runtime.profile, DesktopProfile::Isolated(_)) {
             assert_ne!(runtime.home, self.home);
             if self.mode == "isolated-open" {
+                if op == "status" {
+                    return Ok("running".into());
+                }
                 if op == "inspect" {
                     return Ok("open:47".into());
                 }
@@ -1474,18 +1477,108 @@ async fn immediate_fresh_requires_idle_and_does_not_change_authorization() {
             installation: true,
             ..Default::default()
         };
-        assert!(fresh_closed_window(&f.state, &f.mock, 1, opts)
+        assert!(fresh_closed_window(&f.state, &f.mock, 1, opts, None)
             .await
             .is_err());
         assert!(
-            fresh_closed_window(&f.state, &f.mock, 0, FreshOptions::default())
+            fresh_closed_window(&f.state, &f.mock, 0, FreshOptions::default(), None)
                 .await
                 .is_err()
         );
-        let result = fresh_closed_window(&f.state, &f.mock, 0, opts).await;
+        let result = fresh_closed_window(&f.state, &f.mock, 0, opts, None).await;
         assert_eq!(result.is_ok(), mode == "ok");
         assert_eq!(f.current(), before);
         assert_eq!(f.mock.home.join("installation_id").exists(), mode == "ok");
         assert_eq!(*f.mock.events.lock().unwrap(), ["status"]);
+    }
+}
+
+#[tokio::test]
+async fn confirmed_cleanup_is_local_cumulative_and_atomic() {
+    let options = FreshOptions {
+        installation: true,
+        cache: true,
+        cookies: true,
+        storage: true,
+    };
+    assert!(serde_json::from_value::<FreshOptions>(
+        json!({"installation":true,"confirmedCleanup":"eraseHistory"})
+    )
+    .is_err());
+    for mode in ["running", "isolated-open", "bad-id", "disconnect", "erase"] {
+        let f = Fixture::new(mode);
+        let isolated = Runtime::isolated(&f.state, f.ids[0]);
+        let runtimes = [f.mock.default_runtime(false).unwrap(), isolated];
+        for runtime in &runtimes {
+            let home = &runtime.home;
+            fs::create_dir_all(home.join("sessions")).unwrap();
+            fs::create_dir_all(home.join("archived_sessions")).unwrap();
+            fs::create_dir_all(home.join("log")).unwrap();
+            fs::create_dir_all(runtime.profile.directory().join("logs")).unwrap();
+            for file in [
+                "sessions/session.jsonl",
+                "archived_sessions/a",
+                "history.jsonl",
+                "log/a",
+                "logs_2.sqlite-wal",
+                "session_index.jsonl",
+                "state_5.sqlite",
+                "notes.txt",
+            ] {
+                fs::write(home.join(file), b"fixture").unwrap();
+            }
+            fs::write(home.join("config.toml"), b"# keep").unwrap();
+        }
+        fs::write(runtimes[1].auth(), session("alice", "w1")).unwrap();
+        fs::write(root(&f.state).join("unrelated.dpapi"), b"keep").unwrap();
+        if mode == "bad-id" {
+            fs::write(f.mock.home.join("installation_id"), b"invalid").unwrap();
+        }
+        let high = if mode == "disconnect" {
+            ConfirmedCleanup::Disconnect
+        } else {
+            ConfirmedCleanup::EraseHistory
+        };
+        assert!(fresh_closed_window(
+            &f.state,
+            &f.mock,
+            0,
+            FreshOptions {
+                cookies: false,
+                ..options
+            },
+            Some(high)
+        )
+        .await
+        .is_err());
+        let result = fresh_closed_window(&f.state, &f.mock, 0, options, Some(high)).await;
+        let changed = matches!(mode, "erase" | "disconnect");
+        assert_eq!(result.is_ok(), changed, "{mode}: {result:?}");
+        assert_eq!(cache(&f.state, f.ids[1]).exists(), !changed);
+        assert!(root(&f.state).join("unrelated.dpapi").is_file());
+        for runtime in &runtimes {
+            assert_eq!(runtime.auth().exists(), !changed);
+            assert!(runtime.home.join("notes.txt").is_file());
+            assert!(runtime.home.join("config.toml").is_file());
+            for file in [
+                "sessions",
+                "archived_sessions",
+                "history.jsonl",
+                "log",
+                "logs_2.sqlite-wal",
+                "state_5.sqlite",
+                "session_index.jsonl",
+            ] {
+                assert_eq!(
+                    runtime.home.join(file).exists(),
+                    mode != "erase",
+                    "{mode}: {file}"
+                );
+            }
+            assert_eq!(
+                runtime.profile.directory().join("logs").exists(),
+                mode != "erase"
+            );
+        }
     }
 }

@@ -1964,13 +1964,78 @@ fn finish_saved_sample(
     Ok(true)
 }
 
-// Manual reset does not need an account or a login. It never stops a live
-// window. The ordinary switch flow already knows how to close one safely.
+// This confirmation is deliberately not part of FreshOptions. A switch request
+// (including a saved repeating plan) cannot specify either destructive level.
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ConfirmedCleanup {
+    Disconnect,
+    EraseHistory,
+}
+
+fn managed_ids(dir: &Path, suffix: &str) -> Result<Vec<Uuid>, String> {
+    crate::identity::check_profile_path(dir)?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("无法检查本机授权目录。".into()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| "无法检查本机授权条目。")?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let Some(id) = name
+            .strip_suffix(suffix)
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        if name != format!("{id}{suffix}") {
+            continue;
+        }
+        crate::identity::check_profile_path(&entry.path())?;
+        let ty = entry.file_type().map_err(|_| "无法确认本机授权类型。")?;
+        if (suffix.is_empty() && !ty.is_dir()) || (!suffix.is_empty() && !ty.is_file()) {
+            return Err("本机授权目录结构异常，未清理。".into());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn local_targets(
+    runtime: &Runtime,
+    cleanup: ConfirmedCleanup,
+    paths: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let home = &runtime.home;
+    crate::identity::check_profile_path(home)?;
+    file_store(home)?;
+    let auth = runtime.auth();
+    crate::identity::check_profile_path(&auth)?;
+    if auth.is_dir() {
+        return Err("本机授权文件类型异常。".into());
+    }
+    paths.push(auth);
+    if cleanup == ConfirmedCleanup::EraseHistory {
+        paths.extend(crate::identity::deep_state_targets(home)?);
+        paths.push(home.join("session_index.jsonl"));
+        paths.extend(
+            ["logs", "debug.log", "chrome_debug.log"]
+                .map(|name| runtime.profile.directory().join(name)),
+        );
+    }
+    Ok(())
+}
+
+// Manual reset never stops live clients. Check every affected runtime before
+// moving any data, then stage all selected paths in one rollback transaction.
 async fn fresh_closed_window(
     state: &AppState,
     desktop: &impl Desktop,
     generation: u64,
     options: FreshOptions,
+    confirmed: Option<ConfirmedCleanup>,
 ) -> Result<String, String> {
     options.validate()?;
     let check = || -> Result<(), String> {
@@ -1982,13 +2047,62 @@ async fn fresh_closed_window(
         Ok(())
     };
     check()?;
-    let _desktop = state
-        .desktop_job
-        .try_lock()
-        .map_err(|_| "已有桌面操作正在进行，请稍后再试。")?;
+    let _job = confirmed
+        .map(|_| state.codex_jobs.start(crate::CodexJob::FreshCleanup))
+        .transpose()?;
+    let _desktop = state.reserve_desktop()?;
     let runtime = desktop.default_runtime(false)?;
+    crate::identity::check_profile_path(&runtime.home)?;
     fs::create_dir_all(&runtime.home).map_err(|_| STORE)?;
     let _writer = lock_default_home(&runtime.home)?;
+    if let Some(cleanup) = confirmed {
+        if !(options.installation && options.cache && options.cookies && options.storage) {
+            return Err("高档清理仅允许确认后立即执行全部所选项目。".into());
+        }
+        let mut paths = Vec::new();
+        for id in managed_ids(&root(state).join("instances"), "")? {
+            let instance = Runtime::isolated(state, id);
+            if desktop.window(&instance, "status", None, "", None).await? != "closed" {
+                return Err("仍有独立实例在运行，请先保存工作并正常退出，未清理。".into());
+            }
+            local_targets(&instance, cleanup, &mut paths)?;
+        }
+        if desktop.window(&runtime, "status", None, "", None).await? != "closed" {
+            return Err("请先正常退出 Codex 主窗口和所有独立实例，未清理。".into());
+        }
+        local_targets(&runtime, cleanup, &mut paths)?;
+        paths.extend(
+            managed_ids(&root(state), ".dpapi")?
+                .into_iter()
+                .map(|id| cache(state, id)),
+        );
+        let _usage = state
+            .usage_scan
+            .try_lock()
+            .map_err(|_| "正在读取用量，请稍后重试。")?;
+        let mut health = state
+            .health_scan
+            .try_lock()
+            .map_err(|_| "正在读取健康记录，请稍后重试。")?;
+        let mut inner = state.guard()?;
+        if inner.generation != generation {
+            return Err(crate::LOCKED.into());
+        }
+        inner.vault()?.activity();
+        let change = MainChange::apply_local(
+            &runtime.home,
+            runtime.profile.directory(),
+            None,
+            Some(options),
+            paths,
+        )?;
+        drop(inner);
+        if cleanup == ConfirmedCleanup::EraseHistory {
+            state.clear_usage_cache();
+            *health = Default::default();
+        }
+        return change.finish();
+    }
     if desktop.window(&runtime, "status", None, "", None).await? != "closed" {
         return Err("主窗口仍在运行。请先正常退出 Codex，或改用“下次换号”。".into());
     }
@@ -2008,11 +2122,19 @@ pub(crate) async fn fresh_default(
     state: State<'_, AppState>,
     vault_generation: u64,
     options: FreshOptions,
+    confirmed_cleanup: Option<ConfirmedCleanup>,
 ) -> Result<String, String> {
     if window.label() != "main" {
         return Err(crate::LOCKED.into());
     }
-    fresh_closed_window(state.inner(), &window, vault_generation, options).await
+    fresh_closed_window(
+        state.inner(),
+        &window,
+        vault_generation,
+        options,
+        confirmed_cleanup,
+    )
+    .await
 }
 
 #[tauri::command]

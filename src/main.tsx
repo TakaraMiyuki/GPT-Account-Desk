@@ -561,7 +561,7 @@ function App() {
   }
 
   const current = book?.phase === 'unlocked' ? book : null;
-  const localLogin = useLocalLogin(current, busy === 'switch-desktop');
+  const localLogin = useLocalLogin(current, busy === 'switch-desktop' || busy === 'fresh-cleanup');
   const usageKey = useMemo(() => usageScope(current), [current]);
   const usageCache = useMemo(createUsageCache, [usageKey, current?.vaultGeneration]);
   const ledger = useLedger(usageCache.receipts, !!current);
@@ -1798,16 +1798,19 @@ function App() {
         <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : active.pendingDisconnect ? '仅清理本地关联' : '断开连接'}</Button></div>
     </Modal>}
     {freshOpen && <FreshDialog plan={freshPlan} busy={!!busy} close={()=>setFreshOpen(false)}
-      save={next=>{
-        setFreshPlan(next);
-        setFreshOpen(false);
-        setNotice({text:next.mode==='off'?'已取消换新计划。':next.mode==='always'?'每次快速换号时将按所选范围换新。':'下次快速换号时将按所选范围换新。'});
-      }}
-      reset={async options=>{
-        const summary = await perform('fresh-default',()=>invoke<string>('fresh_default',{options,vaultGeneration:current.vaultGeneration}));
-        if (summary!==undefined) {
-          setFreshOpen(false);
-          setNotice({text:'主窗口换新完成。'+summary+'。'});
+      save={setFreshPlan}
+      reset={async (options,confirmedCleanup)=>{
+        try {
+          const summary = await perform(confirmedCleanup?'fresh-cleanup':'fresh-default',()=>invoke<string>('fresh_default',{
+            options,confirmedCleanup,vaultGeneration:current.vaultGeneration
+          }));
+          if (summary===undefined) throw new Error('操作已中断，请重新核对状态。');
+          return summary;
+        } finally {
+          if (confirmedCleanup) {
+            savedChecks.current.clear(); subscriptionAttempts.current.clear();setDesktopIssues({});
+            void refreshSnapshot();
+          }
         }
       }}/>}
     {(confirmation === 'switch-desktop' || backgroundAuth) && switchTarget && <SwitchPrompt
