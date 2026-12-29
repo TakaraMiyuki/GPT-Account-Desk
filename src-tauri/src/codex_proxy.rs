@@ -475,6 +475,10 @@ pub struct ProxyPlan {
 }
 
 impl ProxyPlan {
+    pub fn is_explicit(&self) -> bool {
+        self.explicit
+    }
+
     pub fn for_account(global: Mode, egress: Option<&AccountEgress>) -> Result<Self, &'static str> {
         if let Some(egress) = egress {
             let raw = egress.url.trim();
