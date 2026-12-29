@@ -1,13 +1,20 @@
 use crate::{
-    browser, copy_and_clear, get_account, get_account_mut,
+    browser,
+    codex_proxy::Mode,
+    copy_and_clear, get_account, get_account_mut,
     model::{self, Book, Rebind},
     selected_path, AppState, Vault, LOCKED,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fs::File, io::Read};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::Read,
+    sync::{Arc, LazyLock, Mutex as StdMutex},
+};
 use std::{process::Stdio, time::Duration};
-use tauri::{Manager, State, WebviewWindow};
+use tauri::{Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -1015,6 +1022,390 @@ pub async fn copy_rebind_field(
     copy_and_clear(app.clone(), value)?;
     vault.activity();
     Ok(true)
+}
+
+/// Preflight candidate mailboxes with Account Desk's own Rust Graph reader
+/// (same code as the local inbox). The helper then receives an already checked
+/// list and does not have to probe the whole library sequentially.
+async fn scan_clean_protocol_mailboxes(
+    state_path: &std::path::Path,
+    used: &HashSet<String>,
+    retired: &std::collections::BTreeSet<String>,
+    max_try: usize,
+) -> Result<Vec<String>, String> {
+    let config = state_path.with_file_name("mail-library-path.txt");
+    let library_path =
+        std::fs::read_to_string(&config).map_err(|_| "请先选择邮箱库。".to_string())?;
+    let library_path = std::path::PathBuf::from(library_path.trim());
+    let (bytes, csv) = read_library(&library_path)?;
+    let rows = mailbox_rows(&bytes, csv)?;
+    let mut jobs: Vec<(String, String)> = Vec::new();
+    for (email, line) in rows {
+        if used.contains(&email.to_lowercase()) || retired.contains(&fingerprint(&email)) {
+            continue;
+        }
+        jobs.push((email, line.to_string()));
+        if jobs.len() >= 96 {
+            break;
+        }
+    }
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    let mut cursor = 0;
+    while cursor < jobs.len() && found.len() < max_try {
+        let end = (cursor + 12).min(jobs.len());
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(6));
+        let mut set = tokio::task::JoinSet::new();
+        for (offset, (email, line)) in jobs[cursor..end].iter().cloned().enumerate() {
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| "无法创建邮箱预检任务。".to_string())?;
+            let index = cursor + offset;
+            set.spawn(async move {
+                let _permit = permit;
+                let Some(mut mailbox) = crate::mail::GraphMailbox::from_line(&line) else {
+                    return None;
+                };
+                match mailbox.is_clean_for_rebind(15).await {
+                    Ok(true) => Some((index, email, line)),
+                    _ => None,
+                }
+            });
+        }
+        while let Some(result) = set.join_next().await {
+            if let Ok(Some(item)) = result {
+                found.push(item);
+            }
+        }
+        cursor = end;
+    }
+    found.sort_by_key(|(index, _, _)| *index);
+    Ok(found
+        .into_iter()
+        .take(max_try)
+        .map(|(_, _, line)| line)
+        .collect())
+}
+
+fn resolve_protocol_helper() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let helper = if let Ok(path) = std::env::var("ACCOUNT_DESK_REBIND_HELPER") {
+        std::path::PathBuf::from(path)
+    } else {
+        let exe = std::env::current_exe().map_err(|_| "无法定位账号簿程序目录。".to_string())?;
+        exe.parent()
+            .ok_or_else(|| "无法定位账号簿程序目录。".to_string())?
+            .join("gpt-rebind-helper")
+            .join("rebind_helper.py")
+    };
+    if !helper.is_file() {
+        return Err(
+            "未找到协议换绑助手：请把 gpt-rebind-helper 文件夹放在账号簿程序目录下。".into(),
+        );
+    }
+    let dir = helper
+        .parent()
+        .ok_or_else(|| "协议换绑助手路径无效。".to_string())?
+        .to_path_buf();
+    Ok((dir, helper))
+}
+
+fn protocol_rebind_error(value: &Value) -> String {
+    let code = value.get("code").and_then(Value::as_str).unwrap_or("");
+    let message = value.get("message").and_then(Value::as_str).unwrap_or("");
+    match code {
+        "login_challenge_required" => "该账号登录被邮箱验证码挑战拦住（login_challenge）。换出口节点或频繁重试会提高触发概率，建议固定节点冷却后再试。".into(),
+        "login_challenge_timeout" => "该账号登录要求邮箱验证码，但当前登录邮箱没有在时限内收到验证码。".into(),
+        "login_challenge_invalid" => "该账号登录要求的邮箱验证码校验未通过。".into(),
+        "account_deactivated" => "该账号已被停用或删除（account_deactivated）。".into(),
+        "reauth_required" => "登录态不是近期登录（reauth_required），请重试。".into(),
+        "not_eligible" => "该账号当前不具备换绑邮箱资格。".into(),
+        "challenge_start_failed" => "OpenAI 暂时无法发起登录挑战，请稍后再试。".into(),
+        "rate_limited" => "触发频率限制（429），请稍后再试。".into(),
+        "cooldown_24h" => format!("本次换绑被暂缓 24 小时（安全冷却）：{message}"),
+        "challenge_blocked" => "被 Cloudflare 拦截，请更换网络或代理后重试。".into(),
+        "no_candidate_mailbox" | "no_available_mailbox" => "邮箱库里没有可用且未被占用的新邮箱。".into(),
+        "code_timeout" => "新邮箱在限定时间内没有收到验证码。".into(),
+        "invalid_credentials" => "邮箱或密码错误。".into(),
+        _ => format!("协议换绑失败（{code}）：{message}"),
+    }
+}
+
+static PROTOCOL_CANCELS: LazyLock<StdMutex<HashMap<Uuid, Arc<tokio::sync::Notify>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+struct ProtocolCancelGuard(Uuid);
+
+impl Drop for ProtocolCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = PROTOCOL_CANCELS.lock() {
+            map.remove(&self.0);
+        }
+    }
+}
+
+async fn run_protocol_rebind_helper(
+    window: &WebviewWindow,
+    id: Uuid,
+    proxy_mode: Mode,
+    request: &str,
+) -> Result<Value, String> {
+    let window = window.clone();
+    let (dir, helper) = resolve_protocol_helper()?;
+    let mut candidates = Vec::new();
+    if let Ok(python) = std::env::var("ACCOUNT_DESK_PYTHON") {
+        if !python.trim().is_empty() {
+            candidates.push(python);
+        }
+    }
+    candidates.push("python".to_string());
+    candidates.push("py".to_string());
+    let mut child = None;
+    let mut launch_error = String::new();
+    for python in candidates {
+        let mut command = Command::new(&python);
+        command
+            .arg(&helper)
+            .arg("--stdin")
+            .current_dir(&dir)
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .kill_on_drop(true);
+        if let Err(error) = proxy_mode.apply_isolated(&mut command) {
+            launch_error = format!("无法应用账号簿的代理设置：{error}");
+            continue;
+        }
+        match command.spawn() {
+            Ok(process) => {
+                child = Some(process);
+                break;
+            }
+            Err(error) => launch_error = format!("{python}: {error}"),
+        }
+    }
+    let mut child = child.ok_or_else(|| {
+        format!("无法启动协议换绑助手（需要 Python 3 和 curl_cffi）：{launch_error}")
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|_| "无法把请求写入协议换绑助手。".to_string())?;
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取协议换绑助手输出。".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法读取协议换绑助手错误输出。".to_string())?;
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut map = PROTOCOL_CANCELS
+            .lock()
+            .map_err(|_| "无法登记协议换绑任务。".to_string())?;
+        map.insert(id, cancel.clone());
+    }
+    let _cancel_guard = ProtocolCancelGuard(id);
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut collected = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if collected.len() < 4000 {
+                collected.push_str(&line);
+                collected.push('\n');
+            }
+        }
+        collected
+    });
+    let mut reader = BufReader::new(stdout).lines();
+    let mut result: Option<Value> = None;
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            _ = cancel.notified() => {
+                if result.is_some() {
+                    break;
+                }
+                cancelled = true;
+                let _ = child.kill().await;
+                break;
+            }
+            line = reader.next_line() => {
+                match line {
+                    Ok(Some(line)) => {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Ok(value) = serde_json::from_str::<Value>(line) {
+                            let is_result =
+                                value.get("type").and_then(Value::as_str) == Some("result");
+                            if is_result {
+                                result = Some(value.clone());
+                            }
+                            let mut payload = value;
+                            if let Value::Object(map) = &mut payload {
+                                map.insert(
+                                    "id".to_string(),
+                                    Value::String(id.to_string()),
+                                );
+                            }
+                            let _ = window.emit("protocol-rebind-progress", payload);
+                            if is_result {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    if cancelled {
+        let _ = child.kill().await;
+    }
+    let _ = child.wait().await;
+    let stderr = stderr_task.await.unwrap_or_default();
+    if cancelled {
+        return Err("已取消协议换绑".into());
+    }
+    match result {
+        Some(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => Ok(value),
+        Some(value) => Err(protocol_rebind_error(&value)),
+        None => {
+            let detail: String = if stderr.trim().is_empty() {
+                "".into()
+            } else {
+                stderr.trim().chars().take(200).collect()
+            };
+            if detail.is_empty() {
+                Err("协议换绑助手没有返回结果。".into())
+            } else {
+                Err(format!("协议换绑助手没有返回结果。{detail}"))
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_protocol_rebind(window: WebviewWindow, id: Uuid) -> bool {
+    if window.label() != "main" {
+        return false;
+    }
+    if let Ok(map) = PROTOCOL_CANCELS.lock() {
+        if let Some(cancel) = map.get(&id) {
+            cancel.notify_one();
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub async fn protocol_rebind_email(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: Uuid,
+    vault_generation: u64,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("请在主窗口执行协议换绑。".into());
+    }
+    let (old_email, password, totp, proxy_mode, used, retired) = {
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        let account = get_account(&vault.book.accounts, id)?;
+        if account.archived_at.is_some() {
+            return Err("账号已归档，无法换绑。".into());
+        }
+        if account.password.is_empty() || account.totp.is_empty() {
+            return Err("账号缺少密码或 2FA 密钥，无法协议换绑。".into());
+        }
+        (
+            account.info.email.clone(),
+            Zeroizing::new(account.password.to_string()),
+            Zeroizing::new(account.totp.to_string()),
+            vault.book.settings.codex_proxy,
+            occupied(&vault.book),
+            vault.book.retired_email_hashes.clone(),
+        )
+    };
+    let library = {
+        let config = state.path.with_file_name("mail-library-path.txt");
+        let path = std::fs::read_to_string(&config).map_err(|_| {
+            "请先在换绑界面选择邮箱库（助手要从邮箱库挑新邮箱并收验证码）。".to_string()
+        })?;
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            return Err("邮箱库路径为空。".into());
+        }
+        path
+    };
+    let new_mailboxes = scan_clean_protocol_mailboxes(&state.path, &used, &retired, 12).await?;
+    if new_mailboxes.is_empty() {
+        return Err("邮箱库里没有可用且近期无 OpenAI 记录的新邮箱。".into());
+    }
+    let request = serde_json::json!({
+        "email": old_email,
+        "password": password.as_str(),
+        "totp_secret": totp.as_str(),
+        "mail_library_path": library,
+        "new_mailboxes": new_mailboxes,
+        "proxy": proxy_mode.effective_proxy_url().unwrap_or_default(),
+        "locale": "en-US",
+        "timeout": 40,
+        "code_timeout": 120,
+        "mail_library_max_try": 12
+    });
+    let request_text =
+        serde_json::to_string(&request).map_err(|_| "无法构建协议换绑请求。".to_string())?;
+
+    let result =
+        run_protocol_rebind_helper(&window, id, proxy_mode, &Zeroizing::new(request_text)).await?;
+    let new_email = result
+        .get("new_email")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if !valid_address(&new_email) {
+        return Err("协议换绑助手返回的新邮箱无效。".into());
+    }
+
+    let mut inner = state.guard()?;
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let current = get_account(&vault.book.accounts, id)?.info.email.clone();
+    if current != old_email {
+        return Err("账号邮箱在换绑期间已变化，请刷新后重试。".into());
+    }
+    let mut book = vault.book.clone();
+    update_book(&mut book, id, new_email)?;
+    book.log_change(
+        vault,
+        &state.path,
+        id,
+        &[crate::account_activity::Kind::Email],
+        crate::model::now(),
+    );
+    vault.commit(&state.path, book)?;
+    vault.activity();
+    state.cancel_active_login(Some(&[id]));
+    Ok(state.view(&inner))
 }
 
 fn update_book(book: &mut Book, id: Uuid, email: String) -> Result<(), String> {

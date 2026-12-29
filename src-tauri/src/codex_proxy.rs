@@ -231,6 +231,39 @@ impl Mode {
         self.apply(command)
     }
 
+    /// Resolve the effective proxy URL using the same precedence as Codex
+    /// child processes, for engines that accept one explicit proxy address.
+    pub fn effective_proxy_url(self) -> Option<String> {
+        let process = KEYS.map(std::env::var_os);
+        let user = match self {
+            Mode::User => user_group(),
+            Mode::Auto if process.iter().all(Option::is_none) => user_group(),
+            _ => None,
+        };
+        let system = match self {
+            Mode::Auto
+                if process.iter().all(Option::is_none)
+                    && user
+                        .as_ref()
+                        .is_none_or(|group| group.iter().all(Option::is_none)) =>
+            {
+                system_group()
+            }
+            _ => None,
+        };
+        let group = match source(self, &process, user.as_ref(), system.as_ref()) {
+            Source::Process => &process,
+            Source::User => user.as_ref()?,
+            Source::System => system.as_ref()?,
+            Source::Off => return None,
+        };
+        group[0]
+            .as_ref()
+            .or(group[1].as_ref())
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string_lossy().into_owned())
+    }
+
     pub fn report(self) -> Value {
         let process = KEYS.map(std::env::var_os);
         let user = user_group();

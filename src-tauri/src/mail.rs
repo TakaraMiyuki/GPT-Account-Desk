@@ -401,6 +401,13 @@ impl GraphMailbox {
         Ok(messages)
     }
 
+    /// Used by the protocol-rebind preflight: inbox and junk must both be
+    /// readable and neither may contain recent OpenAI mail.
+    pub(crate) async fn is_clean_for_rebind(&mut self, top: usize) -> Result<bool, MailError> {
+        let messages = self.fetch_recent_parsed(top).await?;
+        Ok(!messages.iter().any(|message| message.openai))
+    }
+
     pub(crate) async fn fetch_messages(
         &mut self,
         top: usize,

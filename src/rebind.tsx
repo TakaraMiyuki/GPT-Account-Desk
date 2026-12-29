@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Clipboard, ExternalLink, FileUp, Inbox, Shuffle, Cloud, Mail, RefreshCw } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { Check, CircleAlert, Clipboard, ExternalLink, FileUp, Inbox, Shuffle, Cloud, Mail, RefreshCw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { Account } from './domain';
+import { Account, Unlocked } from './domain';
 import { Button, Modal } from './ui';
 import './rebind.css';
 
@@ -21,6 +22,36 @@ type LocalMailMessage = {
 
 type LocalMailboxResult = { email: string; messages: LocalMailMessage[] };
 type MailboxCheck = { status: 'ok' | 'manual' | 'invalid' | 'unavailable'; message: string };
+type ProtocolEvent = {
+  id: string; type: string; stage?: string; email?: string; new_email?: string;
+  messages?: number; count?: number; scanned?: number; seconds?: number; plan?: string;
+  code?: string; message?: string; from?: string; subject?: string; reason?: string; ok?: boolean;
+  prechecked?: boolean;
+};
+type ProtocolStepKey =
+  | 'launch' | 'library' | 'probe' | 'filter'
+  | 'session' | 'email' | 'password' | 'totp' | 'challenge' | 'callback' | 'session_read'
+  | 'eligibility' | 'begin' | 'code' | 'verify' | 'commit';
+const protocolSteps: {key: ProtocolStepKey; group: string; label: string}[] = [
+  {key: 'launch', group: '准备', label: '启动协议换绑助手（Python 子进程）'},
+  {key: 'library', group: '准备', label: '读取邮箱库路径与邮箱列表'},
+  {key: 'probe', group: '准备', label: '探测候选 Hotmail：Graph 登录并读取收件箱'},
+  {key: 'filter', group: '准备', label: '筛选新邮箱：近期 15 封无 OpenAI 邮件'},
+  {key: 'session', group: '协议登录', label: '建立协议会话：NextAuth / CSRF / 授权地址'},
+  {key: 'email', group: '协议登录', label: '提交账号邮箱，确认可走密码通道'},
+  {key: 'password', group: '协议登录', label: '提交账号密码'},
+  {key: 'totp', group: '协议登录', label: '提交 TOTP 双因素验证码'},
+  {key: 'challenge', group: '协议登录', label: '如被要求邮箱验证码：读取当前登录邮箱并提交'},
+  {key: 'callback', group: '协议登录', label: '跟随授权回调，换取登录会话'},
+  {key: 'session_read', group: '协议登录', label: '读取 /api/auth/session 与 accessToken'},
+  {key: 'eligibility', group: '换绑', label: '调用 change_email/eligibility 检查换绑资格'},
+  {key: 'begin', group: '换绑', label: '调用 change_email/begin 向新邮箱发送验证码'},
+  {key: 'code', group: '换绑', label: '轮询新邮箱收件箱，读取 6 位验证码'},
+  {key: 'verify', group: '换绑', label: '调用 change_email/verify 提交验证码'},
+  {key: 'commit', group: '写回', label: '写回账号簿：更新邮箱、记录历史、清理旧状态'},
+];
+const protocolGroups = [...new Set(protocolSteps.map(step => step.group))];
+
 
 function folderLabel(folder: string) {
   return folder === 'junkemail' ? '垃圾箱' : '收件箱';
@@ -32,7 +63,9 @@ function formatMailTime(value: string | null) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-function LocalInbox({email = ''}: {email?: string}) {
+function LocalInbox({email = '', autoLoad = false, refreshKey = 0}: {
+  email?: string; autoLoad?: boolean; refreshKey?: number;
+}) {
   const [messages, setMessages] = useState<LocalMailMessage[]>([]);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -48,6 +81,10 @@ function LocalInbox({email = ''}: {email?: string}) {
     setLoading(false);
     setMessages([]); setLoaded(false); setError(''); setSelectedId(''); setCopied('');
   }, [email]);
+
+  useEffect(() => {
+    if (autoLoad && email) void load();
+  }, [email, autoLoad, refreshKey]);
 
   async function load() {
     if (!email) { setError('请先选择邮箱地址。'); return; }
@@ -209,8 +246,9 @@ export function InboxButton() {
 
 type RebindField = 'currentEmail' | 'currentPassword' | 'totpKey' | 'mailPassword' | 'clientId' | 'refreshToken';
 
-export function RebindEmail({account, vaultGeneration, close, save}: {
+export function RebindEmail({account, vaultGeneration, close, save, protocolRebound}: {
   account: Account; vaultGeneration: number; close: () => void; save: (account: Account, email: string) => Promise<void>;
+  protocolRebound: (result: Unlocked) => void;
 }) {
   const [source] = useState(account);
   const userEdited = useRef(false);
@@ -229,6 +267,14 @@ export function RebindEmail({account, vaultGeneration, close, save}: {
   const [mailCheck, setMailCheck] = useState<MailboxCheck | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkNonce, setCheckNonce] = useState(0);
+  const [protocolRunning, setProtocolRunning] = useState(false);
+  const [protocolCancelling, setProtocolCancelling] = useState(false);
+  const [protocolEmail, setProtocolEmail] = useState('');
+  const [protocolDetail, setProtocolDetail] = useState('');
+  const [protocolActive, setProtocolActive] = useState<ProtocolStepKey | ''>('');
+  const [protocolFinished, setProtocolFinished] = useState(false);
+  const [protocolError, setProtocolError] = useState('');
+  const [protocolInboxRefresh, setProtocolInboxRefresh] = useState(0);
   const email = input.trim();
   const index = options.indexOf(email);
   const unchanged = email.toLowerCase() === source.email.toLowerCase();
@@ -359,6 +405,159 @@ export function RebindEmail({account, vaultGeneration, close, save}: {
     });
   }
 
+  function advanceProtocolStep(key: ProtocolStepKey) {
+    setProtocolActive(previous => {
+      const previousIndex = protocolSteps.findIndex(step => step.key === previous);
+      const nextIndex = protocolSteps.findIndex(step => step.key === key);
+      return nextIndex > previousIndex ? key : previous;
+    });
+  }
+
+  function protocolEvent(event: ProtocolEvent) {
+    if (event.type === 'stage') {
+      const stage = String(event.stage || '');
+      if (stage === 'prepare_mailboxes') {
+        advanceProtocolStep('library');
+        setProtocolDetail('正在读取邮箱库路径，准备可用候选邮箱…');
+      } else if (stage === 'login') {
+        setProtocolDetail('候选邮箱已就绪，开始协议登录：先建立 NextAuth 会话…');
+      } else if (stage === 'eligibility') {
+        advanceProtocolStep('session_read');
+        advanceProtocolStep('eligibility');
+        setProtocolDetail('登录成功，正在调用 eligibility 检查换绑资格…');
+      } else if (stage === 'begin') {
+        advanceProtocolStep('eligibility');
+        advanceProtocolStep('begin');
+        setProtocolDetail(`正在调用 begin，向 ${event.new_email || '新邮箱'} 发送验证码…`);
+        if (event.new_email) setProtocolEmail(String(event.new_email));
+      } else if (stage === 'waiting_code') {
+        advanceProtocolStep('begin');
+        advanceProtocolStep('code');
+        setProtocolDetail(`验证码已发送，正在轮询 ${event.new_email || '新邮箱'} 的收件箱…`);
+      } else if (stage === 'verify') {
+        advanceProtocolStep('code');
+        advanceProtocolStep('verify');
+        setProtocolDetail('已拿到验证码，正在调用 verify 提交…');
+      }
+      return;
+    }
+    if (event.type === 'login_stage') {
+      const stage = String(event.stage || '');
+      if (stage === '连接 NextAuth' || stage === '获取 CSRF' || stage === '请求授权地址' || stage === '建立授权会话') {
+        advanceProtocolStep('session');
+        setProtocolDetail(`协议会话：${stage}…`);
+      } else if (stage === '提交邮箱') {
+        advanceProtocolStep('email');
+        setProtocolDetail('正在提交登录邮箱，确认下一步登录方式…');
+      } else if (stage === '提交密码') {
+        advanceProtocolStep('password');
+        setProtocolDetail('正在提交账号密码…');
+      } else if (stage === '提交 2FA') {
+        advanceProtocolStep('totp');
+        setProtocolDetail('正在提交 TOTP 双因素验证码…');
+      } else if (stage === '提交邮箱验证码') {
+        advanceProtocolStep('challenge');
+        setProtocolDetail('登录要求邮箱验证码，正在读取当前登录邮箱并提交…');
+      } else if (stage === '等待授权回调') {
+        advanceProtocolStep('callback');
+        setProtocolDetail('正在跟随授权回调，换取登录会话…');
+      } else if (stage === '读取 Session') {
+        advanceProtocolStep('session_read');
+        setProtocolDetail('正在读取 /api/auth/session 与 accessToken…');
+      }
+      return;
+    }
+    if (event.type === 'mailbox_ready') {
+      advanceProtocolStep('probe');
+      setProtocolDetail(event.prechecked
+        ? `账号簿已预检候选：${event.email || ''}（收件箱与垃圾箱可读，近期无 OpenAI 邮件）`
+        : `候选邮箱可读：${event.email || ''}（收件箱 ${event.messages ?? 0} 封，正在检查是否含 OpenAI 记录）`);
+    } else if (event.type === 'mail_candidates') {
+      advanceProtocolStep('filter');
+      setProtocolDetail(`筛选完成：扫描 ${event.scanned ?? 0} 行，选出 ${event.count ?? 0} 个可用候选邮箱`);
+    } else if (event.type === 'login_ok') {
+      advanceProtocolStep('session_read');
+      setProtocolDetail(`协议登录成功（${Number(event.seconds ?? 0).toFixed(1)} 秒，套餐 ${event.plan || '未知'}）`);
+    } else if (event.type === 'begin_ok') {
+      if (event.new_email) setProtocolEmail(String(event.new_email));
+      setProtocolInboxRefresh(n => n + 1);
+      advanceProtocolStep('code');
+      setProtocolDetail(`验证码已发送到 ${event.new_email || '新邮箱'}，正在等待邮件到达…`);
+    } else if (event.type === 'mailbox_rejected') {
+      setProtocolDetail(`新邮箱 ${event.new_email || ''} 不可用（${event.reason || '未知原因'}），正在换下一个候选…`);
+    } else if (event.type === 'code_found') {
+      setProtocolInboxRefresh(n => n + 1);
+      setProtocolDetail(`已收到验证码邮件（${event.from || '未知发件人'}）：${event.subject || ''}`);
+    } else if (event.type === 'log') {
+      if (event.message) setProtocolDetail(String(event.message));
+    } else if (event.type === 'result') {
+      if (event.ok) {
+        setProtocolActive('commit');
+        setProtocolDetail('换绑成功，正在把新邮箱写回账号簿…');
+      } else {
+        setProtocolDetail(String(event.message || '协议换绑失败。'));
+      }
+    }
+  }
+
+  async function protocolRebind() {
+    if (busy) return;
+    setBusy(true); setError(''); setStatus('');
+    setProtocolRunning(true); setProtocolCancelling(false);
+    setProtocolEmail(''); setProtocolDetail('正在启动协议换绑助手…');
+    setProtocolError(''); setProtocolFinished(false); setProtocolActive('launch');
+    let unlisten: (() => void) | undefined;
+    try {
+      unlisten = await listen<ProtocolEvent>('protocol-rebind-progress', ({payload}) => {
+        if (payload.id === source.id) protocolEvent(payload);
+      });
+      const result = await invoke<Unlocked>('protocol_rebind_email', { id: source.id, vaultGeneration });
+      setProtocolFinished(true);
+      setProtocolActive('commit');
+      setProtocolDetail('换绑成功：邮箱、历史记录与旧会话状态已写回账号簿（密码与 2FA 不变）。');
+      setStatus('协议换绑成功，账号簿已更新。');
+      protocolRebound(result);
+    } catch (reason) {
+      const text = String(reason);
+      if (text.includes('取消')) {
+        setProtocolDetail('已取消协议换绑，账号未改动。');
+        setStatus('已取消协议换绑。');
+      } else {
+        setProtocolDetail(text);
+        setProtocolError(text);
+      }
+    } finally {
+      unlisten?.();
+      setProtocolRunning(false);
+      setProtocolCancelling(false);
+      setBusy(false);
+    }
+  }
+
+  async function cancelProtocol() {
+    if (!protocolRunning || protocolCancelling || protocolActive === 'verify' || protocolActive === 'commit') return;
+    setProtocolCancelling(true);
+    try {
+      const cancelled = await invoke<boolean>('cancel_protocol_rebind', { id: source.id });
+      if (!cancelled) {
+        setProtocolDetail('取消信号未送达（可能尚未开始或已经结束）。');
+        setProtocolCancelling(false);
+      } else {
+        setProtocolDetail('正在取消协议换绑…');
+      }
+    } catch (reason) {
+      setProtocolCancelling(false);
+      setProtocolError(String(reason));
+    }
+  }
+
+  const stepIndex = protocolSteps.findIndex(step => step.key === protocolActive);
+  const currentStep = protocolSteps[stepIndex];
+  const locked = protocolActive === 'verify' || protocolActive === 'commit';
+  const phaseIndex = protocolGroups.indexOf(currentStep?.group);
+  const progressState = protocolFinished ? '已完成' : protocolCancelling ? '正在取消'
+    : protocolRunning ? '进行中' : protocolError ? '未完成' : currentStep ? '已取消' : '待开始';
+
   return <Modal title="换绑邮箱" variant="mail-modal" close={() => { if (!busy) close(); }}>
     <div className="modal-body small-modal-body mail-body">
       <div className="mail-source"><span>{source.number} · 当前登录邮箱</span><strong>{source.email}</strong></div>
@@ -376,6 +575,45 @@ export function RebindEmail({account, vaultGeneration, close, save}: {
         <label><input type="checkbox" disabled={busy} checked={privateWindow} onChange={e=>{setPrivateWindow(e.target.checked);setNavigation('');}}/> 使用无痕窗口</label>
         <small role="status">{navigation || (privateWindow ? '无痕窗口需要单独登录，将自动填写邮箱和已保存的密码，并点击「继续」。' : '使用浏览器已有登录。请核对当前账号，若出现登录页，将自动填写邮箱和已保存的密码，并点击「继续」。')}</small>
       </div>
+      <section className="protocol-panel" aria-label="协议换绑">
+        <div className="protocol-heading">
+          <strong>协议换绑</strong>
+          <span>{progressState}</span>
+          {protocolRunning
+            ? <Button kind="danger" disabled={protocolCancelling || locked} onClick={() => void cancelProtocol()}>
+                {protocolCancelling ? '正在取消…' : locked ? '不可取消' : '取消换绑'}
+              </Button>
+            : <Button kind="primary" disabled={busy || stale || protocolFinished} onClick={() => void protocolRebind()}>
+                {protocolError ? '重新开始' : '开始换绑'}
+              </Button>}
+        </div>
+        {!currentStep && <small>自动从邮箱库选择新邮箱并完成验证。登录时可能需要原邮箱验证码。</small>}
+        <ol className="protocol-phases">
+          {protocolGroups.map((group, index) => {
+            const done = protocolFinished || index < phaseIndex;
+            const active = !protocolFinished && index === phaseIndex;
+            return <li key={group} className={done ? 'done' : active ? 'active' : ''}
+              aria-current={active ? 'step' : undefined}>
+              <span>{done ? <Check size={13}/> : index + 1}</span>{group}
+            </li>;
+          })}
+        </ol>
+        {currentStep && <div className="protocol-detail" role="status">
+          <strong>{stepIndex + 1} / {protocolSteps.length} · {currentStep.label}</strong>
+          {!protocolError && <div>{protocolDetail}</div>}
+        </div>}
+        {protocolError && <div className="protocol-error" role="alert"><CircleAlert size={15}/><span>{protocolError}</span></div>}
+        {protocolEmail && <small className="protocol-mail">新邮箱　<strong>{protocolEmail}</strong> · 已关联下方收件箱</small>}
+        <details className="protocol-list">
+          <summary>查看全部 {protocolSteps.length} 个步骤</summary>
+          <ol>
+            {protocolSteps.map((step, index) =>
+              <li key={step.key} aria-current={!protocolFinished && stepIndex === index ? 'step' : undefined}>
+                {step.label}
+              </li>)}
+          </ol>
+        </details>
+      </section>
       <div className="mail-choices">
         <div className="mail-row">
           <Button disabled={busy || loading} onClick={() => { userEdited.current = false; load(); }}><FileUp size={16}/>{loading ? '读取邮箱库…' : options.length ? '重新选择邮箱库' : '选择邮箱库'}</Button>
@@ -430,8 +668,8 @@ export function RebindEmail({account, vaultGeneration, close, save}: {
       <div className="mail-choices">
         {status && <p role="status">{status}</p>}
         <p>「打开邮箱设置」会自动填写新邮箱并发送验证邮件。有可用授权时会自动填写验证码并点击「验证」。<br/>「手动换绑」只打开编辑框，请自行填写新邮箱并验证。</p>
-        <LocalInbox email={email}/>
-        <small>通过 Microsoft Graph 在本机读取收件箱和垃圾箱。换绑成功后，OpenAI 会退出所有设备。</small>
+        <LocalInbox email={protocolEmail || email} autoLoad={protocolRunning} refreshKey={protocolInboxRefresh}/>
+        <small>通过 Microsoft Graph 在本机读取收件箱和垃圾箱。协议换绑时会自动读取选中的新邮箱；换绑成功后，OpenAI 会退出所有设备。</small>
       </div>
       <label className="mail-confirm"><input type="checkbox" checked={confirmed} disabled={disabled}
         onChange={e => setConfirmed(e.target.checked)}/>我已在 ChatGPT 完成换绑，确认新邮箱正确</label>

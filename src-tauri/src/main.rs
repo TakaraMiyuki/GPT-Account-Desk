@@ -1264,6 +1264,8 @@ fn main() {
             keep_active,
             save_account,
             account_activity::account_history,
+            rebind::protocol_rebind_email,
+            rebind::cancel_protocol_rebind,
             rebind::choose_rebind_file,
             rebind::open_chatgpt_page,
             rebind::cancel_chatgpt_page,

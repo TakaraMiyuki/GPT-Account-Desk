@@ -1086,6 +1086,9 @@ if (mode === 'rebind') {
   await writeFile(library,'first@hotmail.com----ignore----ignore----ignore\nsecond@icloud.com\nFIRST@hotmail.com');
   await writeFile(join(data,'mail-library-path.txt'),library);
   await button('账号枢纽').click();
+  await page.locator('.detailed-filters summary').click();
+  await page.getByRole('region',{name:'详细筛选',exact:true}).getByRole('button',{name:'恢复默认',exact:true}).click();
+  await page.keyboard.press('Escape');
   const selectVisible = page.getByRole('checkbox',{name:'选择当前列表所有账号'});
   const batchExport = button('批量换绑导出');
   assert.equal(await batchExport.count(),0);
@@ -1156,6 +1159,15 @@ if (mode === 'rebind') {
   const privacy = page.getByLabel('使用无痕窗口',{exact:true});
   assert(await privacy.isChecked());
   await button('随机').waitFor();
+  const panel = page.getByRole('region',{name:'协议换绑'});
+  await panel.getByText('待开始').waitFor();
+  assert.equal(await panel.locator('.protocol-phases li').count(),4);
+  const steps = panel.locator('details ol');
+  assert(!await steps.isVisible());
+  await panel.locator('summary').click();
+  assert.equal(await steps.locator('li').count(),16);
+  assert(await steps.isVisible());
+  await panel.locator('summary').click();
   assert.equal(await page.getByLabel('可用邮箱顺位').locator('option').count(),2);
   await email.fill('');
   await button('打开邮箱设置').click();
