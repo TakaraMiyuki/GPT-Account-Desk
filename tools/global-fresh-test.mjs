@@ -55,6 +55,7 @@ try {
   };
   async function inspect(theme,filename) {
     await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);
+    await page.waitForTimeout(180); // Let the theme and selected label settle.
     await modal.screenshot({path:join(output,filename+'.png')});
     const overflow = await modal.locator('.modal-body').evaluate(body=>
       [body.scrollWidth-body.clientWidth,body.scrollHeight-body.clientHeight]);
@@ -63,6 +64,10 @@ try {
   await closed();
   await inspect('fluent','default');
   assert.equal(await modal.getByRole('switch').count(),0);
+  const card=await modal.getByRole('group',{name:'生效范围'}).boundingBox();
+  const stage=await modal.locator('.launcher-control').boundingBox();
+  assert(card.x+card.width<stage.x && card.y<=stage.y && card.width<140);
+  assert.equal(await modal.locator('.launcher-key [stroke-linecap],.lucide-power').count(),0);
   await button('打开保护罩').click();
   const frames=await modal.locator('.launcher-control svg').first().evaluate(async svg=>{
     const samples=[];
@@ -71,13 +76,19 @@ try {
       const {a,e,f}=g.transform.baseVal.getItem(0).matrix;
       const scale=g.transform.baseVal.getItem(1).matrix.a;
       const pitch=g.firstElementChild.points[0];
-      samples.push([a,e,f,scale,pitch.x]);
+      const lid=svg.querySelector('.launcher-lid').transform.baseVal.getItem(0).matrix;
+      samples.push([a,e,f,scale,pitch.x,lid.d]);
       await new Promise(requestAnimationFrame);
     }
     return samples;
   });
   assert(frames.length>3);
-  frames.forEach(([a,e,f,scale,x],i)=>{
+  frames.forEach(([a,e,f,scale,x,d],i)=>{
+    // Derive travel from the zoom and compare the actual projected lid edge.
+    const travel=(scale-1.01)/.18;
+    const angle=travel*Math.PI*.59;
+    const expected=.6*Math.cos((1-travel)*Math.PI/4)*Math.cos(angle)-.8*Math.sin(angle);
+    assert(Math.abs(d-expected)<.00001);
     assert.deepEqual([a,e,f],[1,192,166]);
     if (i) assert(scale>=frames[i-1][3] && x<=frames[i-1][4]);
   });
@@ -88,7 +99,19 @@ try {
   assert(box.width>box.height*1.15 && box.width>140);
   await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
   await page.mouse.down();
-  await page.waitForTimeout(810);
+  const shake=await key.evaluate(async el=>{
+    const samples=[];
+    const start=performance.now();
+    do {
+      await new Promise(requestAnimationFrame);
+      samples.push([performance.now()-start,el.getBoundingClientRect().x]);
+    } while (performance.now()-start<1100);
+    return samples;
+  });
+  const span=points=>Math.max(...points)-Math.min(...points);
+  const early=span(shake.filter(([t])=>t<280).map(([,x])=>x));
+  const late=span(shake.filter(([t])=>t>820).map(([,x])=>x));
+  assert(early<.12 && late>early+.15 && late<3);
   await inspect('fluent','pressed');
   const partial=await key.boundingBox();
   assert(Math.abs(partial.width-box.width)<1 && partial.y>box.y+6);
@@ -98,7 +121,7 @@ try {
   await page.mouse.down();
   await page.mouse.move(10,10);
   await page.mouse.up();
-  await modal.locator('.launcher').click({position:{x:22,y:78}});
+  await modal.locator('.launcher').click({position:{x:22,y:164}});
   await closed();
   await unlock('下次换号时换新');
   await button('合上保护罩').click();
@@ -146,6 +169,7 @@ try {
   await scope('立即换新').check();
   await range.press('End');
   await inspect('night','deep');
+  assert(await modal.locator('.fresh-scope label').last().evaluate(el=>el.clientHeight<=31 && el.scrollWidth===el.clientWidth));
   await unlock('确认立即换新');
   await inspect('fluent','warning');
   await hold('确认立即换新');
@@ -173,7 +197,7 @@ try {
   await modal.getByText('模拟主窗口仍在运行').waitFor();
   assert.equal(await page.evaluate(()=>window.calls[1].confirmedCleanup),'disconnect');
   assert.deepEqual(errors,[]);
-  console.log('PASS: camera, pressure, cancellation, scopes, toggle, reload, guarded manual cleanup, reduced motion and layouts');
+  console.log('PASS: synchronized hinge and camera, scope card, rising tremor, pressure, cancellation, scopes, toggle, reload, guarded manual cleanup, reduced motion and layouts');
 } finally {
   await browser.close();
 }

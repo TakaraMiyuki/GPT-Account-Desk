@@ -1,5 +1,5 @@
-import {LockKeyhole, Power} from 'lucide-react';
-import {useEffect, useId, useRef, useState} from 'react';
+import {LockKeyhole} from 'lucide-react';
+import {useEffect, useId, useRef, useState, type CSSProperties} from 'react';
 
 type Point = [number,number];
 
@@ -25,7 +25,7 @@ function camera(zoom:number) {
     });
   }
 
-  return {slab,disc,project,elevation};
+  return {slab,disc,project};
 }
 type Camera = ReturnType<typeof camera>;
 
@@ -68,7 +68,7 @@ function Mount({view}:{view:Camera}) {
 }
 
 function RedButton({view}:{view:Camera}) {
-  const {disc,elevation}=view;
+  const {disc}=view;
   const well = useId();
   // The key slides into a fixed socket. Clip the side walls at the lip.
   return <g>
@@ -81,9 +81,6 @@ function RedButton({view}:{view:Camera}) {
         <Solid shape={disc(77)} y={-45} depth={35} top="#fc625d"
           sides={['#ff8172','#fc675e','#f75351','#ee4848','#e13d46','#d83442','#c83243','#b32e43']}/>
         <Solid shape={disc(73)} y={-49} depth={5} top="#ff6860" sides={['#ff9b83','#ff8876','#ff7667','#f95750']}/>
-        <g transform={`translate(0 -49) scale(1 ${elevation})`} stroke="#fff8f1" strokeWidth="7" fill="none" strokeLinecap="round">
-          <path d="M-13-19A23 23 0 1 0 13-19M0-29V-3"/>
-        </g>
       </g>
     </g>
   </g>;
@@ -101,7 +98,7 @@ function Guard({progress,back,view}: {progress:number;back:boolean;view:Camera})
   function pane(origin:number[],right:number[],down:number[],lid=false,front=false) {
     const [x,y] = project(origin), [u,v] = project(right), [s,t] = project(down);
     const transform = `matrix(${(u-x)/208} ${(v-y)/208} ${(s-x)/208} ${(t-y)/208} ${x} ${y})`;
-    return <g transform={transform}>
+    return <g transform={transform} className={lid ? 'launcher-lid' : undefined}>
       <rect width="208" height="208" rx="3" fill="var(--glass)" fillOpacity={lid ? .12 : back ? .18 : .24}
         stroke="var(--glass-edge)" strokeWidth="2" vectorEffect="non-scaling-stroke"/>
       <rect x="2" y="2" width="204" height="204" rx="2" fill="none" stroke="#fff" strokeOpacity=".86"
@@ -181,7 +178,9 @@ export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:P
     let frame:number;
     function animate(now:number) {
       const t=reduced ? 1 : Math.min(1,Math.max(0,now-start)/duration);
-      position.current=t===1 ? target : from+(target-from)*t;
+      // The hinge, orbit and push-in share the same eased travel in either direction.
+      const eased=(1-Math.cos(Math.PI*t))/2;
+      position.current=t===1 ? target : from+(target-from)*eased;
       setProgress(position.current);
       if (t<1) frame=requestAnimationFrame(animate);
     }
@@ -189,13 +188,10 @@ export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:P
     return ()=>cancelAnimationFrame(frame);
   },[armed]);
 
-  // Start the camera as the lid clears the key, with one ease for yaw and dolly.
-  const ease=(v:number)=>v*v*(3-2*v);
-  const lid=ease(Math.min(1,progress/.48));
-  const zoom=ease(Math.max(0,(progress-.34)/.66));
-  const view=camera(zoom);
-  const guard=(back:boolean)=><Guard progress={lid} back={back} view={view}/>;
-  return <div className="launcher" data-armed={armed} data-held={pressed} data-running={running || disabled}>
+  const view=camera(progress);
+  const guard=(back:boolean)=><Guard progress={progress} back={back} view={view}/>;
+  return <div className="launcher" style={{'--hold-time':holdMs+'ms'} as CSSProperties}
+    data-armed={armed} data-held={pressed} data-running={running || disabled}>
     <button type="button" className="launcher-control" disabled={disabled}
       aria-label={open ? label : '打开保护罩'} aria-describedby="fresh-timing fresh-readout"
       aria-disabled={moving || disabled}
@@ -231,12 +227,12 @@ export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:P
         else if (running) launch();
       }}>
       <svg viewBox="0 0 384 310" aria-hidden="true">
-        <g transform={`translate(192 166) scale(${1.01+.18*zoom})`}>
+        <g transform={`translate(192 166) scale(${1.01+.18*progress})`}>
           <Mount view={view}/>
           {guard(true)}
-          {lid>.45 && guard(false)}
+          {progress>.45 && guard(false)}
           <RedButton view={view}/>
-          {lid<=.45 && guard(false)}
+          {progress<=.45 && guard(false)}
           {open && <>
             <ellipse className="launcher-impact" rx="93" ry="56" cy="-7" fill="none"/>
             <ellipse className="launcher-hit" fill="transparent" rx="78" ry="63" cy="-31"/>
@@ -244,7 +240,7 @@ export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:P
         </g>
       </svg>
       <span className="launcher-prompt">
-        {open ? <Power size={15}/> : <LockKeyhole size={15}/>}
+        {!open && <LockKeyhole size={15}/>}
         {moving ? (armed?'正在开罩…':'正在合罩…') : !open ? '打开保护罩' :
           disabled ? '正在执行…' : running ? label : pressed ? '继续按住…' : '长按红钮 2 秒启动'}
       </span>

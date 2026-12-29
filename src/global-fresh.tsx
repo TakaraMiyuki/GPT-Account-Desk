@@ -212,7 +212,7 @@ export function FreshDialog({plan,busy,save,reset,close}: {
     armed ? '启动时更换安装标识 · '+mode.label : '打开保护罩启用新身份，长按红钮后生效。');
   return <Modal key="console" title="新设备" caption="Codex 主窗口 · 所有账号通用" variant="fresh-modal" close={dismiss}>
     <div className="modal-body" onClick={event=>{
-      if (armed && !locked && !(event.target as Element).closest('button,input,label,.fresh-range')) setArmed(false);
+      if (armed && !locked && !(event.target as Element).closest('button,input,.fresh-scope,.fresh-range')) setArmed(false);
     }}>
       {(running || busy) && <FlowField/>}
       <div className="fresh-deck" data-running={running || busy} data-level={level} data-high={high}>
@@ -223,12 +223,12 @@ export function FreshDialog({plan,busy,save,reset,close}: {
               onChange={()=>{setPreferred(item.key);setError('');}}/>{item.label}{high && item.key==='now' && <LockKeyhole size={13} aria-hidden="true"/>}
           </label>)}
         </fieldset>
-        <p className="fresh-help" id="fresh-timing">{running ? result ? '本次操作已经完成，返回待机不会撤销换新。' :
-          '关闭页面后计划仍生效。点击红钮可停用。' : high ?
-            '已锁定为立即换新。请先退出主窗口及所有独立实例，长按后需单独确认。' : mode.help}</p>
         <LaunchSwitch armed={armed} arm={value=>{setArmed(value);setError('');}}
           disabled={busy} label={running ? stopLabel : mode.action}
           running={running} holding={setHolding} launch={()=>void execute()}/>
+        <p className="fresh-help" id="fresh-timing">{running ? result ? '本次操作已经完成，返回待机不会撤销换新。' :
+          '关闭页面后计划仍生效。点击红钮可停用。' : high ?
+            '已锁定为立即换新。请先退出主窗口及所有独立实例，长按后需单独确认。' : mode.help}</p>
         <div className="fresh-display">
           <Fingerprint size={20}/>
           <div id="fresh-readout" role="status" aria-atomic="true">
