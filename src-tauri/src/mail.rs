@@ -470,8 +470,20 @@ fn login_code(message: ParsedMessage, since: DateTime<Utc>) -> Option<Zeroizing<
     }) {
         return None;
     }
-    let code = Zeroizing::new(message.view.verification_code?);
-    (code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())).then_some(code)
+    // Inbox previews can highlight a bare number. Automatic submission requires
+    // an explicit label and agreement between the subject and message body.
+    let text = otp_text(&message.view.subject, &message.view.body);
+    let mut candidate = None;
+    for pattern in otp_patterns() {
+        for captures in pattern.captures_iter(&text) {
+            let code = captures.get(1)?.as_str();
+            if candidate.is_some_and(|previous| previous != code) {
+                return None;
+            }
+            candidate = Some(code);
+        }
+    }
+    Some(Zeroizing::new(candidate?.to_owned()))
 }
 
 fn normalize_whitespace(value: &str) -> String {
@@ -523,12 +535,19 @@ fn otp_patterns() -> &'static [Regex; 2] {
     })
 }
 
-fn extract_otp(subject: &str, body: &str) -> Option<String> {
+fn otp_text(subject: &str, body: &str) -> String {
     static URLS: OnceLock<Regex> = OnceLock::new();
-    static SIX: OnceLock<Regex> = OnceLock::new();
     let combined = format!("{subject}\n{body}");
     let urls = URLS.get_or_init(|| Regex::new(r"(?i)https?://\S+").expect("valid url regex"));
-    let without_urls = urls.replace_all(&combined, " ");
+    match urls.replace_all(&combined, " ") {
+        std::borrow::Cow::Borrowed(_) => combined,
+        std::borrow::Cow::Owned(clean) => clean,
+    }
+}
+
+fn extract_otp(subject: &str, body: &str) -> Option<String> {
+    static SIX: OnceLock<Regex> = OnceLock::new();
+    let without_urls = otp_text(subject, body);
     for pattern in otp_patterns() {
         if let Some(captures) = pattern.captures(&without_urls) {
             if let Some(code) = captures.get(1) {
@@ -743,6 +762,34 @@ mod tests {
         client.graph_base = format!("http://{addr}");
         client.token_url = format!("http://{addr}/token");
         client
+    }
+
+    #[test]
+    fn login_requires_an_unambiguous_labeled_code_even_for_known_senders() {
+        let since = "2024-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let message = |subject: &str, body: &str| {
+            parse_message(
+                &serde_json::json!({
+                    "from":{"emailAddress":{"address":"test@openai.com"}},
+                    "receivedDateTime":"2024-01-01T00:00:01Z",
+                    "subject":subject,"body":{"content":body}
+                }),
+                "inbox",
+            )
+            .unwrap()
+        };
+        let invoice = message("Invoice 123456", "Payment received");
+        assert_eq!(invoice.view.verification_code.as_deref(), Some("123456"));
+        assert!(login_code(invoice, since).is_none());
+        let subject = "Your ChatGPT code is 012345";
+        assert!(login_code(message(subject, "验证码为 654321"), since).is_none());
+        assert!(login_code(message("登录码", "https://example.test/123456"), since).is_none());
+        assert_eq!(
+            login_code(message(subject, "验证码为 012345"), since)
+                .unwrap()
+                .as_str(),
+            "012345"
+        );
     }
 
     #[tokio::test]
