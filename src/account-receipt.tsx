@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { backdropGesture } from './backdrop';
 import { AccountAvatar } from './account-avatar';
 import { formatDate, planGroup, subscriptionExpiryDate, type Account } from './domain';
 import { PlanPill } from './ui';
@@ -36,6 +37,7 @@ export function AccountReceipt({rows, accountId, close, select, ledger, connecte
   rows: Account[]; accountId: string; close: () => void; select: (id: string) => void;
   ledger: ReturnType<typeof useLedger>; connected: boolean;
 }) {
+  const [{clicked, ...pointerEvents}] = useState(backdropGesture);
   const dialog = useRef<HTMLDialogElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const wheel = useRef({delta: 0, lastEvent: 0, lastMove: -Infinity});
@@ -117,9 +119,12 @@ export function AccountReceipt({rows, accountId, close, select, ledger, connecte
   }
 
   return <dialog ref={dialog} className="account-receipt-dialog" data-closing={closing} aria-label="账号用量收据"
-    aria-description="滚轮或方向键切换账号，点击卡片或背景关闭，也可按 Esc。"
+    aria-description="滚轮或方向键切换账号，点击卡片或按 Esc 关闭。"
     onCancel={event => { event.preventDefault(); setClosing(true); }}
-    onClick={() => setClosing(true)}
+    {...pointerEvents}
+    onClick={event => {
+      if (clicked() || (event.target instanceof Element && event.target.closest('.receipt-sheet'))) setClosing(true);
+    }}
     onKeyDown={event => {
       if (['ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight'].includes(event.key)) {
         event.preventDefault();

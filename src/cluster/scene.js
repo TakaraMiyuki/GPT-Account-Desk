@@ -1,3 +1,4 @@
+import { backdropGesture } from '../backdrop';
 import { openSearch } from './filters';
 import {
   lenses,
@@ -3032,13 +3033,18 @@ export function mountScene(root, initial, saved, actions) {
       };
     if (!modal.open) modal.showModal();
   }
-  modal.onpointerdown = (e) => {
-    if (e.target === modal) {
+  const modalGesture = backdropGesture();
+  modal.onpointerdown = modalGesture.onPointerDownCapture;
+  modal.onpointermove = modalGesture.onPointerMoveCapture;
+  modal.onpointerup = modalGesture.onPointerUpCapture;
+  modal.onpointercancel = modalGesture.onPointerCancelCapture;
+  modal.addEventListener('click', (e) => {
+    if (modalGesture.clicked() && e.target === modal) {
       const b = modal.getBoundingClientRect();
       if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom)
         modal.close();
     }
-  };
+  });
   function confirmBox(label, desc, yes, caption = '确认') {
     popup(label, 'CircleCheck', '<p>' + esc(desc) + '</p>', yes, caption);
   }
