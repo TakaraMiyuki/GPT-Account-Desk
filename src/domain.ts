@@ -274,6 +274,7 @@ export interface Account {
   teamArchived?: boolean;
   pendingEmail?:string;
   numberLocked?:boolean;
+  rebindReview?:{oldEmail:string;newEmail:string;reportedAt:number;reason?:string};
   deleteLocked?:boolean;
   distributedReadOnly?:boolean;
   deviceName?:string;

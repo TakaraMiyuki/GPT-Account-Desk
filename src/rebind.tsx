@@ -52,6 +52,12 @@ const protocolSteps: {key: ProtocolStepKey; group: string; label: string}[] = [
 ];
 const protocolGroups = [...new Set(protocolSteps.map(step => step.group))];
 
+export function rebindReviewMessage(review?: {oldEmail:string; newEmail:string}) {
+  return review
+    ? `助手已报告换绑成功，但账号簿未能确认保存。请勿重复换绑。请核对网页上的实际邮箱和账号簿记录（${review.oldEmail} → ${review.newEmail}），确认后解除提示并手动更新账号簿。`
+    : '助手已报告换绑成功，但账号簿未能确认保存。请勿重复换绑。请先核对网页上的实际邮箱和账号簿记录，再手动确认。';
+}
+
 
 function folderLabel(folder: string) {
   return folder === 'junkemail' ? '垃圾箱' : '收件箱';
@@ -246,11 +252,13 @@ export function InboxButton() {
 
 type RebindField = 'currentEmail' | 'currentPassword' | 'totpKey' | 'mailPassword' | 'clientId' | 'refreshToken';
 
-export function RebindEmail({account, vaultGeneration, close, save, protocolRebound}: {
+export function RebindEmail({account, vaultGeneration, close, save, protocolRebound, reviewUpdated}: {
   account: Account; vaultGeneration: number; close: () => void; save: (account: Account, email: string) => Promise<void>;
   protocolRebound: (result: Unlocked) => void;
+  reviewUpdated?: () => void;
 }) {
   const [source] = useState(account);
+  const [review, setReview] = useState(account.rebindReview);
   const userEdited = useRef(false);
   const {options, loading, issue, load} = useLibrary(false, value => {
     if (!userEdited.current) choose(value, false);
@@ -273,8 +281,8 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
   const [protocolDetail, setProtocolDetail] = useState('');
   const [protocolActive, setProtocolActive] = useState<ProtocolStepKey | ''>('');
   const [protocolFinished, setProtocolFinished] = useState(false);
-  const [protocolError, setProtocolError] = useState('');
-  const [needsReview, setNeedsReview] = useState(false);
+  const [protocolError, setProtocolError] = useState(account.rebindReview ? rebindReviewMessage(account.rebindReview) : '');
+  const [needsReview, setNeedsReview] = useState(!!account.rebindReview);
   const [protocolInboxRefresh, setProtocolInboxRefresh] = useState(0);
   const email = input.trim();
   const index = options.indexOf(email);
@@ -523,7 +531,8 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
       if (text === 'LOCAL_RECONCILIATION_REQUIRED') {
         setNeedsReview(true);
         setProtocolActive('commit');
-        setProtocolError('助手已报告换绑成功，但账号簿未能确认保存。请勿重复换绑。请先核对网页上的实际邮箱和账号簿记录，再手动确认。');
+        setProtocolError(rebindReviewMessage());
+        reviewUpdated?.();
       } else if (text.includes('取消')) {
         setProtocolDetail('已取消协议换绑，账号未改动。');
         setStatus('已取消协议换绑。');
@@ -552,6 +561,26 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
       }
     } catch (reason) {
       setProtocolCancelling(false);
+      setProtocolError(String(reason));
+    }
+  }
+
+  async function confirmReview() {
+    if (busy) return;
+    try {
+      await invoke('confirm_rebind_review', {id: source.id});
+      setNeedsReview(false);
+      setProtocolError('');
+      setProtocolActive('');
+      setProtocolDetail('');
+      setStatus('已解除待核对提示。请按核对结果，在下方向账号簿手动更新实际邮箱。');
+      if (review?.newEmail) {
+        userEdited.current = true;
+        setInput(review.newEmail);
+        setConfirmed(false);
+      }
+      setReview(undefined);
+    } catch (reason) {
       setProtocolError(String(reason));
     }
   }
@@ -588,9 +617,11 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
             ? <Button kind="danger" disabled={protocolCancelling || locked} onClick={() => void cancelProtocol()}>
                 {protocolCancelling ? '正在取消…' : locked ? '不可取消' : '取消换绑'}
               </Button>
-            : <Button kind="primary" disabled={busy || stale || protocolFinished || needsReview} onClick={() => void protocolRebind()}>
-                {needsReview ? '请先核对' : protocolError ? '重新开始' : '开始换绑'}
-              </Button>}
+            : needsReview
+              ? <Button kind="primary" disabled={busy} onClick={() => void confirmReview()}>我已核对，解除提示</Button>
+              : <Button kind="primary" disabled={busy || stale || protocolFinished} onClick={() => void protocolRebind()}>
+                  {protocolError ? '重新开始' : '开始换绑'}
+                </Button>}
         </div>
         {!currentStep && <small>自动从邮箱库选择新邮箱并完成验证。登录时可能需要原邮箱验证码。</small>}
         <ol className="protocol-phases">

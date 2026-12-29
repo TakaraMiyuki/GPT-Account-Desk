@@ -1698,6 +1698,7 @@ function App() {
         setConfirmation(null);
         setNotice({text: '协议换绑成功：登录邮箱已更新，密码与 2FA 不变。'});
       }}
+      reviewUpdated={() => void refreshSnapshot()}
       close={() => setConfirmation(null)} save={async (source, email) => {
         const result = await perform('rebind', () => invoke<Unlocked>('record_rebind', {
           id: source.id, email, editVersion: source.editVersion, vaultGeneration: current.vaultGeneration,

@@ -8,7 +8,7 @@ use crate::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::Read,
     sync::{Arc, LazyLock, Mutex as StdMutex},
@@ -1091,21 +1091,95 @@ async fn scan_clean_protocol_mailboxes(
         .collect())
 }
 
-fn resolve_protocol_helper() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-    let helper = if let Ok(path) = std::env::var("ACCOUNT_DESK_REBIND_HELPER") {
-        std::path::PathBuf::from(path)
-    } else {
-        let exe = std::env::current_exe().map_err(|_| "无法定位账号簿程序目录。".to_string())?;
-        exe.parent()
-            .ok_or_else(|| "无法定位账号簿程序目录。".to_string())?
-            .join("gpt-rebind-helper")
-            .join("rebind_helper.py")
-    };
-    if !helper.is_file() {
-        return Err(
-            "未找到协议换绑助手：请把 gpt-rebind-helper 文件夹放在账号簿程序目录下。".into(),
-        );
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RebindReview {
+    pub(crate) old_email: String,
+    pub(crate) new_email: String,
+    pub(crate) reported_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
+fn rebind_review_path(state_path: &std::path::Path) -> std::path::PathBuf {
+    state_path.with_file_name("rebind-review.json")
+}
+
+/// Local-only markers for a reported remote rebind whose account-book save
+/// could not be confirmed. They contain email addresses but no credentials
+/// and are never synchronized to the team.
+pub(crate) fn pending_rebind_reviews(
+    state_path: &std::path::Path,
+) -> BTreeMap<String, RebindReview> {
+    std::fs::read(rebind_review_path(state_path))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_rebind_reviews(
+    state_path: &std::path::Path,
+    reviews: &BTreeMap<String, RebindReview>,
+) -> Result<(), String> {
+    let data = serde_json::to_vec(reviews).map_err(|_| "无法序列化换绑核对记录。".to_string())?;
+    crate::vault::write_atomic(&rebind_review_path(state_path), &data)
+}
+
+fn mark_rebind_review(
+    state_path: &std::path::Path,
+    id: Uuid,
+    old_email: &str,
+    new_email: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let mut reviews = pending_rebind_reviews(state_path);
+    reviews.insert(
+        id.to_string(),
+        RebindReview {
+            old_email: old_email.to_string(),
+            new_email: new_email.to_string(),
+            reported_at: model::now(),
+            reason: Some(reason.to_string()),
+        },
+    );
+    write_rebind_reviews(state_path, &reviews)
+}
+
+fn clear_rebind_review(state_path: &std::path::Path, id: Uuid) -> Result<(), String> {
+    let mut reviews = pending_rebind_reviews(state_path);
+    if reviews.remove(&id.to_string()).is_some() {
+        write_rebind_reviews(state_path, &reviews)?;
     }
+    Ok(())
+}
+
+fn resolve_protocol_helper() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let mut candidates = Vec::new();
+    if let Ok(path) = std::env::var("ACCOUNT_DESK_REBIND_HELPER") {
+        candidates.push(std::path::PathBuf::from(path));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut directory = exe.parent();
+        for _ in 0..8 {
+            let Some(current) = directory else {
+                break;
+            };
+            candidates.push(current.join("gpt-rebind-helper").join("rebind_helper.py"));
+            directory = current.parent();
+        }
+    }
+    candidates.push(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(|root| root.join("gpt-rebind-helper").join("rebind_helper.py"))
+            .unwrap_or_default(),
+    );
+    let helper = candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            "未找到协议换绑助手：请保留仓库中的 gpt-rebind-helper 文件夹，并安装 Python 依赖（python -m pip install -r gpt-rebind-helper/requirements.txt）。".to_string()
+        })?;
     let dir = helper
         .parent()
         .ok_or_else(|| "协议换绑助手路径无效。".to_string())?
@@ -1342,6 +1416,16 @@ pub async fn protocol_rebind_email(
             vault.book.retired_email_hashes.clone(),
         )
     };
+    if let Some(review) = pending_rebind_reviews(&state.path).get(&id.to_string()) {
+        if old_email.eq_ignore_ascii_case(&review.new_email) {
+            let _ = clear_rebind_review(&state.path, id);
+        } else {
+            return Err(format!(
+                "该账号上次协议换绑待核对（{} → {}），请先在换绑窗口核对网页邮箱和账号簿记录。",
+                review.old_email, review.new_email
+            ));
+        }
+    }
     let library = {
         let config = state.path.with_file_name("mail-library-path.txt");
         let path = std::fs::read_to_string(&config).map_err(|_| {
@@ -1375,8 +1459,22 @@ pub async fn protocol_rebind_email(
     let result =
         run_protocol_rebind_helper(&window, id, proxy_mode, &Zeroizing::new(request_text)).await?;
     // Never present a local failure after reported remote success as safe to retry.
-    save_reported_change(&state, id, vault_generation, &old_email, &result)
-        .map_err(|_| "LOCAL_RECONCILIATION_REQUIRED".to_string())
+    match save_reported_change(&state, id, vault_generation, &old_email, &result) {
+        Ok(view) => {
+            let _ = clear_rebind_review(&state.path, id);
+            Ok(view)
+        }
+        Err(reason) => {
+            let new_email = result
+                .get("new_email")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let _ = mark_rebind_review(&state.path, id, &old_email, &new_email, &reason);
+            Err("LOCAL_RECONCILIATION_REQUIRED".to_string())
+        }
+    }
 }
 
 fn save_reported_change(
@@ -1418,6 +1516,20 @@ fn save_reported_change(
     vault.activity();
     state.cancel_active_login(Some(&[id]));
     Ok(state.view(&inner))
+}
+
+/// Clear a persisted reconciliation marker after the user compared the real
+/// web login email with the account book.
+#[tauri::command]
+pub fn confirm_rebind_review(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: Uuid,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在主窗口确认换绑核对。".into());
+    }
+    clear_rebind_review(&state.path, id)
 }
 
 fn update_book(book: &mut Book, id: Uuid, email: String) -> Result<(), String> {
@@ -1474,12 +1586,41 @@ pub fn record_rebind(
     vault.commit(&state.path, book)?;
     vault.activity();
     state.cancel_active_login(Some(&[id]));
+    let _ = clear_rebind_review(&state.path, id);
     Ok(state.view(&inner))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_rebind_review_roundtrips_and_clears() {
+        let dir =
+            std::env::temp_dir().join(format!("account-desk-rebind-review-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = dir.join("accounts.vault");
+        let id = Uuid::new_v4();
+        assert!(pending_rebind_reviews(&vault).is_empty());
+        mark_rebind_review(&vault, id, "old@example.com", "new@example.com", "LOCKED").unwrap();
+        let reviews = pending_rebind_reviews(&vault);
+        let review = reviews.get(&id.to_string()).unwrap();
+        assert_eq!(review.old_email, "old@example.com");
+        assert_eq!(review.new_email, "new@example.com");
+        assert!(review.reported_at > 0);
+        clear_rebind_review(&vault, id).unwrap();
+        assert!(pending_rebind_reviews(&vault).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_protocol_helper_is_available_in_the_checkout() {
+        let (dir, helper) = resolve_protocol_helper().expect("bundled protocol helper");
+        assert_eq!(helper.file_name().unwrap(), "rebind_helper.py");
+        assert!(dir.join("rebind_core.py").is_file());
+        assert!(dir.join("engine").join("protocol_login.py").is_file());
+        assert!(dir.join("requirements.txt").is_file());
+    }
 
     #[test]
     fn copy_only_one_matching_mailbox_field() {
