@@ -1191,6 +1191,19 @@ async fn fresh_switch_is_scoped_and_restores_the_profile_on_failure() {
                     updated_at: None,
                 },
             );
+        // Enabled new-identity accounts require a fixed egress for every
+        // account-scoped entry; give the fixture one before switching.
+        {
+            let mut inner = f.state.guard().unwrap();
+            let book = &mut inner.vault().unwrap().book;
+            book.account_egress.insert(
+                f.ids[1],
+                crate::codex_proxy::AccountEgress {
+                    url: "http://127.0.0.1:18001".into(),
+                    ..Default::default()
+                },
+            );
+        }
         let mut request = f.request(1);
         request.fresh = Some(FreshOptions {
             installation: true,
