@@ -1,5 +1,7 @@
 use crate::{
-    browser, copy_and_clear, get_account, get_account_mut,
+    browser,
+    codex_proxy::Mode,
+    copy_and_clear, get_account, get_account_mut,
     model::{self, Book, Rebind},
     selected_path, AppState, Vault, LOCKED,
 };
@@ -1072,6 +1074,333 @@ pub fn record_rebind(
     vault.activity();
     state.cancel_active_login(Some(&[id]));
     Ok(state.view(&inner))
+}
+
+fn resolve_codex_export_helper() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let helper = if let Ok(path) = std::env::var("ACCOUNT_DESK_CODEX_EXPORT_HELPER") {
+        std::path::PathBuf::from(path)
+    } else {
+        let exe = std::env::current_exe().map_err(|_| "无法定位账号簿程序目录。".to_string())?;
+        exe.parent()
+            .ok_or_else(|| "无法定位账号簿程序目录。".to_string())?
+            .join("gpt-rebind-helper")
+            .join("codex_export_helper.py")
+    };
+    if !helper.is_file() {
+        return Err(
+            "未找到 Codex JSON 导出助手：请把 gpt-rebind-helper 文件夹放在账号簿程序目录下。"
+                .into(),
+        );
+    }
+    let dir = helper
+        .parent()
+        .ok_or_else(|| "Codex JSON 导出助手路径无效。".to_string())?
+        .to_path_buf();
+    Ok((dir, helper))
+}
+
+fn codex_export_error(value: &Value) -> String {
+    let code = value.get("code").and_then(Value::as_str).unwrap_or("");
+    let message = value.get("message").and_then(Value::as_str).unwrap_or("");
+    match code {
+        "login_challenge_required" => "协议登录被邮箱验证码挑战拦住，无法导出 Codex JSON。".into(),
+        "login_challenge_timeout" => {
+            "登录要求邮箱验证码，但当前登录邮箱没有在时限内收到验证码。".into()
+        }
+        "login_challenge_invalid" => "登录要求的邮箱验证码校验未通过。".into(),
+        "account_deactivated" => "账号已停用或删除，无法导出 Codex JSON。".into(),
+        "rate_limited" => "触发频率限制（429），请稍后再试。".into(),
+        "workspace_missing" | "workspace_select_failed" => {
+            "账号要求选择工作区，但当前响应没有可用工作区。".into()
+        }
+        "consent_required" => "Codex OAuth 出现未处理的授权确认页。".into(),
+        "token_exchange_failed" => "Codex OAuth 换取 token 失败。".into(),
+        _ => format!("导出 Codex JSON 失败（{code}）：{message}"),
+    }
+}
+
+async fn run_codex_export_helper(proxy_mode: Mode, request: &str) -> Result<Value, String> {
+    let (dir, helper) = resolve_codex_export_helper()?;
+    let mut candidates = Vec::new();
+    if let Ok(python) = std::env::var("ACCOUNT_DESK_PYTHON") {
+        if !python.trim().is_empty() {
+            candidates.push(python);
+        }
+    }
+    candidates.push("python".to_string());
+    candidates.push("py".to_string());
+    let mut child = None;
+    let mut launch_error = String::new();
+    for python in candidates {
+        let mut command = Command::new(&python);
+        command
+            .arg(&helper)
+            .arg("--stdin")
+            .current_dir(&dir)
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .kill_on_drop(true);
+        if let Err(error) = proxy_mode.apply_isolated(&mut command) {
+            launch_error = format!("无法应用账号簿的代理设置：{error}");
+            continue;
+        }
+        match command.spawn() {
+            Ok(process) => {
+                child = Some(process);
+                break;
+            }
+            Err(error) => launch_error = format!("{python}: {error}"),
+        }
+    }
+    let mut child = child.ok_or_else(|| {
+        format!("无法启动 Codex JSON 导出助手（需要 Python 3 和 curl_cffi）：{launch_error}")
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|_| "无法把请求写入 Codex JSON 导出助手。".to_string())?;
+    }
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|_| "等待 Codex JSON 导出助手结束失败。".to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut result: Option<Value> = None;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            if value.get("type").and_then(Value::as_str) == Some("result") {
+                result = Some(value);
+            }
+        }
+    }
+    match result {
+        Some(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => Ok(value),
+        Some(value) => Err(codex_export_error(&value)),
+        None => {
+            let detail: String = stderr.trim().chars().take(200).collect();
+            if detail.is_empty() {
+                Err("Codex JSON 导出助手没有返回结果。".into())
+            } else {
+                Err(format!("Codex JSON 导出助手没有返回结果。{detail}"))
+            }
+        }
+    }
+}
+
+/// One-click protocol login + Codex OAuth export for an account.
+///
+/// The exported JSON is saved under `data/codex-auth/<number>_auth.json` and
+/// also imported into the encrypted per-account desktop cache so Account
+/// Desk's existing “一键切换” can use it immediately.
+#[tauri::command]
+pub async fn export_codex_auth(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: Uuid,
+    vault_generation: u64,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("请在主窗口导出 Codex JSON。".into());
+    }
+    let (email, password, totp, number, workspace_kind, owner_workspace, proxy_mode) = {
+        let mut inner = state.guard()?;
+        if inner.generation != vault_generation {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        let account = get_account(&vault.book.accounts, id)?;
+        if account.archived_at.is_some() {
+            return Err("账号已归档，无法导出 Codex JSON。".into());
+        }
+        (
+            account.info.email.clone(),
+            Zeroizing::new(account.password.to_string()),
+            Zeroizing::new(account.totp.to_string()),
+            account.info.number.clone(),
+            if matches!(account.info.plan, model::Plan::Team) {
+                "organization"
+            } else {
+                "personal"
+            },
+            account
+                .owner
+                .as_ref()
+                .and_then(|owner| owner.workspace_id.clone())
+                .unwrap_or_default(),
+            vault.book.settings.codex_proxy,
+        )
+    };
+    let library = std::fs::read_to_string(state.path.with_file_name("mail-library-path.txt"))
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    let output_dir = state.path.with_file_name("codex-auth");
+    std::fs::create_dir_all(&output_dir)
+        .map_err(|_| "无法创建 Codex JSON 输出目录。".to_string())?;
+    let stem: String = number
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() {
+        id.to_string()
+    } else {
+        stem
+    };
+    let output_path = output_dir.join(format!("{stem}_auth.json"));
+    // Prefer an existing local authorization: exporting should not repeat a
+    // protocol login when this account is already authorized on this machine.
+    if let Some((bytes, plan)) = crate::quick_switch::read_matching_cached_auth(&state, id, &email)
+    {
+        std::fs::write(&output_path, &bytes)
+            .map_err(|_| "写入 Codex auth.json 失败。".to_string())?;
+        return Ok(serde_json::json!({
+            "type": "result",
+            "ok": true,
+            "code": "codex_auth_exported",
+            "message": "已从本机已保存的 Codex 授权直接导出",
+            "email": email,
+            "plan": plan,
+            "output_path": output_path.to_string_lossy(),
+            "imported": true,
+            "source": "local_cache",
+        }));
+    }
+    if let Some(home) = crate::codex::local_home() {
+        if let Ok(bytes) = std::fs::read(home.join("auth.json")) {
+            if let Some(identity) = crate::desktop_monitor::file_identity(&bytes) {
+                if identity.email.eq_ignore_ascii_case(&email) {
+                    std::fs::write(&output_path, &bytes)
+                        .map_err(|_| "写入 Codex auth.json 失败。".to_string())?;
+                    let _ = crate::quick_switch::import_cached_auth(&state, id, &bytes);
+                    return Ok(serde_json::json!({
+                        "type": "result",
+                        "ok": true,
+                        "code": "codex_auth_exported",
+                        "message": "已从本机当前 Codex 登录直接导出",
+                        "email": email,
+                        "plan": identity.plan,
+                        "output_path": output_path.to_string_lossy(),
+                        "imported": true,
+                        "source": "local_current",
+                    }));
+                }
+            }
+        }
+    }
+    if password.is_empty() || totp.is_empty() {
+        return Err("账号没有本机 Codex 授权，且缺少密码或 2FA 密钥，无法协议登录导出。".into());
+    }
+    let request = serde_json::json!({
+        "email": email,
+        "password": password.as_str(),
+        "totp_secret": totp.as_str(),
+        "mail_library_path": library,
+        "proxy": proxy_mode.effective_proxy_url().unwrap_or_default(),
+        "locale": "en-US",
+        "timeout": 40,
+        "code_timeout": 120,
+        "output_path": output_path.to_string_lossy(),
+        "preferred_workspace_kind": workspace_kind,
+        "preferred_workspace_id": owner_workspace,
+    });
+    let request_text = serde_json::to_string(&request)
+        .map_err(|_| "无法构建 Codex JSON 导出请求。".to_string())?;
+    let result = run_codex_export_helper(proxy_mode, &Zeroizing::new(request_text)).await?;
+    let result_email = result.get("email").and_then(Value::as_str).unwrap_or("");
+    if !result_email.eq_ignore_ascii_case(&email) {
+        return Err("导出的 Codex 凭证邮箱与账号当前邮箱不一致。".into());
+    }
+    let auth_bytes =
+        std::fs::read(&output_path).map_err(|_| "导出成功但读取 auth.json 失败。".to_string())?;
+    crate::quick_switch::import_cached_auth(&state, id, &auth_bytes)?;
+    let mut out = result;
+    if let Value::Object(map) = &mut out {
+        map.insert("imported".into(), Value::Bool(true));
+        map.insert("source".into(), Value::String("protocol".into()));
+        map.insert(
+            "output_path".into(),
+            Value::String(output_path.to_string_lossy().into_owned()),
+        );
+    }
+    Ok(out)
+}
+
+/// Export a portable Codex `auth.json` from the account's already-saved
+/// per-account desktop authorization. Other Codex clients can use the file
+/// directly by placing it in their own `CODEX_HOME`.
+#[tauri::command]
+pub fn export_codex_auth_file(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: Uuid,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("请在主窗口导出通用 Codex auth.json。".into());
+    }
+    let number = {
+        let mut inner = state.guard()?;
+        let vault = inner.vault()?;
+        get_account(&vault.book.accounts, id)?.info.number.clone()
+    };
+    let bytes = crate::quick_switch::read_cached_auth(&state, id).map_err(|_| {
+        "该账号尚无已保存的 Codex 授权，请先点「导出 Codex JSON」完成协议导出或浏览器授权。"
+            .to_string()
+    })?;
+    let output_dir = state.path.with_file_name("codex-auth");
+    std::fs::create_dir_all(&output_dir)
+        .map_err(|_| "无法创建 Codex JSON 输出目录。".to_string())?;
+    let stem: String = number
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() {
+        id.to_string()
+    } else {
+        stem
+    };
+    let output_path = output_dir.join(format!("{stem}_auth.json"));
+    std::fs::write(&output_path, &bytes)
+        .map_err(|_| "写入通用 Codex auth.json 失败。".to_string())?;
+    Ok(output_path.to_string_lossy().into_owned())
+}
+
+/// Open the portable Codex auth.json output folder in Windows Explorer.
+#[tauri::command]
+pub fn open_codex_auth_folder(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在主窗口打开导出文件夹。".into());
+    }
+    let output_dir = state.path.with_file_name("codex-auth");
+    std::fs::create_dir_all(&output_dir)
+        .map_err(|_| "无法创建 Codex JSON 输出目录。".to_string())?;
+    std::process::Command::new("explorer.exe")
+        .arg(&output_dir)
+        .spawn()
+        .map_err(|_| "无法打开资源管理器。".to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]

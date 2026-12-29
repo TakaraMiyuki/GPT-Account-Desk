@@ -23,6 +23,11 @@
 .desktop-access [data-cancel] {margin-right:auto}
 
 
+.da-card .da-file {margin-top:6px;border-top:1px solid var(--line);padding-top:12px;display:grid;gap:7px;}
+.da-card .da-file .da-actions {margin:0;}
+.da-card .da-file p {font-size:12px;line-height:1.6;}
+.da-card .da-file .button {background:var(--paper);color:var(--accent,var(--green));}
+
 .da-advanced summary,.cli-options summary {cursor:pointer;color:var(--muted);font-size:13px;padding:6px 0}
 .da-advanced[open] summary,.cli-options[open] summary {margin-bottom:8px}
 .da-advanced .da-row {margin:6px 0}

@@ -114,6 +114,9 @@ struct Mock {
     mode: &'static str,
 }
 impl Desktop for Mock {
+    fn pick_auth(&self) -> Result<Option<PathBuf>, String> {
+        Ok((self.mode != "cancel_picker").then(|| self.home.join("import.json")))
+    }
     fn progress(&self, _: Uuid, _: &str) {}
     fn default_runtime(&self, _launch: bool) -> Result<Runtime, String> {
         file_store(&self.home)?;
@@ -1048,5 +1051,48 @@ async fn repeated_gateway_failure_or_cancelled_recheck_cannot_stop_or_replace_th
             vec!["check"; if cancel { 1 } else { 2 }]
         );
         assert_eq!(before, f.current());
+    }
+}
+
+#[tokio::test]
+async fn import_auth_checks_identity_before_saving_and_leaves_desktop_untouched() {
+    let f = Fixture::new("ok");
+    let mut req = f.request(1);
+    req.action = Action::ImportAuth;
+    let file = f.mock.home.join("import.json");
+    let active = fs::read(f.mock.home.join("auth.json")).unwrap();
+    let path = cache(&f.state, req.id);
+    let before = fs::read(&path).unwrap();
+    for bad in [b"{}".to_vec(), session("alice", "w1"), vec![0; 1_048_577]] {
+        fs::write(&file, bad).unwrap();
+        assert!(f.job(&req).run().await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    assert!(f.mock.events.lock().unwrap().is_empty());
+    let raw = session("bob", "w2");
+    fs::write(&file, &raw).unwrap();
+    f.job(&req).run().await.unwrap();
+    assert_eq!(&*f.mock.events.lock().unwrap(), &["check"]);
+    assert_eq!(&*load(&path, req.id).unwrap(), &raw);
+    assert_ne!(fs::read(path).unwrap(), raw);
+    assert_eq!(fs::read(file).unwrap(), raw);
+    assert_eq!(fs::read(f.mock.home.join("auth.json")).unwrap(), active);
+}
+
+#[tokio::test]
+async fn cancelled_or_offline_import_preserves_cache() {
+    for mode in ["cancel_picker", "offline"] {
+        let f = Fixture::new(mode);
+        let mut req = f.request(1);
+        req.action = Action::ImportAuth;
+        let path = cache(&f.state, req.id);
+        let before = fs::read(&path).unwrap();
+        fs::write(f.mock.home.join("import.json"), session("bob", "w2")).unwrap();
+        assert!(f.job(&req).run().await.is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(
+            f.mock.events.lock().unwrap().len(),
+            usize::from(mode == "offline")
+        );
     }
 }

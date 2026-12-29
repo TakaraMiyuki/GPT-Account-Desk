@@ -6,7 +6,7 @@ import { clusterModel, type Dispatch as ClusterDispatch, type TaskResult } from 
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck, FileDown,
+  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck, FileDown, FolderOpen,
   ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
@@ -99,7 +99,7 @@ const HistoryView = lazy(() => import('./health-view'));
 
 const ClusterPage = lazy(()=>import('./cluster/ClusterPage'));
 type Page = 'accounts' | 'cluster' | 'archive' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
-type Notice = {text: string; error?: boolean};
+type Notice = {text: string; error?: boolean; folder?: {path:string; source?:string}};
 type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
 const FINGERPRINT_WORKERS = 8;
 const strings: Record<Page, {title: string; subtitle: string}> = {
@@ -419,7 +419,7 @@ function App() {
 
   useEffect(() => {
     if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), notice.error ? 7000 : 3200);
+    const timer = window.setTimeout(() => setNotice(null), notice.folder ? 12000 : notice.error ? 7000 : 3200);
     return () => window.clearTimeout(timer);
   }, [notice]);
 
@@ -1253,8 +1253,15 @@ function App() {
     }
   }
 
-  const alert = notice && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}>
-    {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>} <span>{notice.text}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
+  const alert = notice && <div className={`toast ${notice.error ? 'toast-error' : notice.folder ? 'toast-export' : ''}`} role={notice.error ? 'alert' : 'status'}>
+    {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>}
+    {notice.folder ? <div className="toast-result">
+      <strong>{notice.text}</strong>
+      {notice.folder.source && <small>{notice.folder.source}</small>}
+      <code>{notice.folder.path}</code>
+    </div> : <span>{notice.text}</span>}
+    {notice.folder && <button type="button" className="toast-folder" onClick={() => void invoke('open_codex_auth_folder').catch(reason => setNotice({text: String(reason), error: true}))}><FolderOpen size={14}/>打开文件夹</button>}
+    <button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
   </div>;
   const fingerprintToastNode = <FingerprintToastStack items={fingerprintToasts} open={jumpToFingerprintAccount} dismiss={dismissFingerprintToast}/>;
   const notices = <>{alert}{fingerprintToastNode}</>;
@@ -1641,6 +1648,13 @@ function App() {
       remove={() => setConfirmation('remove')} rebind={() => setConfirmation('rebind')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}
       switchDesktop={direct => {if(backgroundAuth){setNotice({text:'已有授权正在进行，请在标题栏查看。'});return;}setDirectDesktop(direct);setConfirmation('switch-desktop');}}
+      exportCodex={() => void run('export-codex', () => invoke<{output_path:string; imported?:boolean; plan?:string; source?:string}>('export_codex_auth', {id: active.id, vaultGeneration: current.vaultGeneration}), result => {
+        const sourceLabel = result.source === 'local_cache' ? '使用本机已保存的授权 · 未重新登录'
+          : result.source === 'local_current' ? '使用本机当前登录 · 未重新登录'
+          : '通过协议登录导出';
+        setNotice({text: '已导出 Codex JSON', folder: {path: result.output_path, source: sourceLabel}});
+        void refreshSnapshot();
+      })}
       reveal={() => invoke('reveal_password', {id: active.id})}
       code={() => readCode(active.id)} disconnect={() => setConfirmation('disconnect')}
       refresh={() => refreshOne(active.id)} refreshSubscription={()=>void checkSubscription(active,true)} subscriptionQueryId={subscriptionIds.has(active.id)?active.id:null} busy={busy} refreshing={sampling.has(active.id) || (localActiveId===active.id && localLogin.checking)} quotaNow={quotaNow}
@@ -1718,6 +1732,9 @@ function App() {
     {(confirmation === 'switch-desktop' || backgroundAuth) && switchTarget && <SwitchPrompt
       hidden={backgroundAuth} minimize={()=>{setQuickSwitchId(switchTarget.id);setBackgroundAuth(true);setConfirmation(null);setActiveId(null);}} key={switchTarget.id} direct={directDesktop} updated={()=>{savedChecks.current.delete(switchTarget.id);subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
       failed={()=>{if(clusterAuth.current===switchTarget.id)taskResult(switchTarget.id,'auth','failed','授权未完成，请查看登录提示');}}
+      exportAuthFile={() => void run('export-codex-file', () => invoke<string>('export_codex_auth_file', {id: switchTarget.id}), path => {
+        setNotice({text: '已导出通用 Codex auth.json', folder: {path}});
+      })}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
       recordStatus={recordStatus} perform={(key,action)=>key==='authorize'?action():perform(key,action)} switched={(message,changed)=>{
         if(!changed&&clusterAuth.current===switchTarget.id){

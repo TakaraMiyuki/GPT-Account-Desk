@@ -159,6 +159,7 @@ export async function verify(page,data,master) {
   assert(await button('退出并自动登录',prompt).isDisabled());
   assert(await button('授权 Codex',prompt).isEnabled());
   await prompt.getByText('首次需授权',{exact:true}).waitFor();
+  assert(await button('导入 auth.json',prompt).isEnabled());
   assert(await button('授权 Codex',prompt).isEnabled());
   await page.screenshot({path:join(data,'prompt.png'),animations:'disabled'});
   await button('取消',prompt).click();
