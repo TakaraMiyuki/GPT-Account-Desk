@@ -2548,6 +2548,7 @@ fn disconnect(state: &AppState, g: u64, s: &mut Local) -> Result<()> {
     store(v, &state.path, s)?;
     v.commit(&state.path, personal)?;
     std::fs::remove_file(file).map_err(|_| "无法清除配对文件，请重试。")?;
+    inner.gateway = None;
     inner.generation += 1;
     drop(inner);
     state.cancel_active_login(None);

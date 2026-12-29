@@ -18,6 +18,7 @@ mod device;
 mod device_book;
 mod disconnect;
 mod fingerprint;
+mod gateway;
 mod health;
 mod import;
 mod inbox;
@@ -59,6 +60,7 @@ use zeroize::Zeroizing;
 const LOCKED: &str = "账号库已锁定，请先解锁。";
 const ALREADY_OPEN: &str = "账号簿已打开，请切换到已有窗口。";
 struct Inner {
+    gateway: Option<gateway::Running>,
     verified_desktop: Option<desktop_monitor::VerifiedDesktop>,
     monitor: device_book::monitor::Schedule,
     current: Option<Vault>,
@@ -75,6 +77,7 @@ impl Inner {
     }
 
     fn lock(&mut self) {
+        self.gateway = None;
         if let Some(release) = self.monitor.take_release(self.current.as_ref()) {
             tauri::async_runtime::spawn(release);
         }
@@ -171,6 +174,7 @@ impl AppState {
             profiles: directory.join("codex"),
             device_token,
             inner: Mutex::new(Inner {
+                gateway: None,
                 verified_desktop: None,
                 monitor: Default::default(),
                 current,
@@ -476,6 +480,7 @@ async fn unlock(
             (Some(a), Some(b)) => Some(a + &b),
             (a, b) => a.or(b),
         };
+        inner.gateway = None;
         inner.current = Some(vault);
         inner.notify_lock = false;
         inner.generation += 1;
@@ -1126,6 +1131,7 @@ async fn restore_backup(
         } else {
             return Err(LOCKED.into());
         }
+        inner.gateway = None;
         inner.generation += 1;
         state.clear_usage_cache();
         let snapshot = state.view(&inner);
@@ -1281,6 +1287,7 @@ fn main() {
             save_settings,
             save_account_filters,
             account_cluster_layout,
+            gateway::cluster_gateway,
             read_editor_credentials,
             reveal_password,
             read_totp,
@@ -1334,6 +1341,7 @@ fn main() {
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = handle.state::<AppState>();
                 let release = state.guard().ok().and_then(|mut inner| {
+                    inner.gateway = None;
                     let Inner {
                         monitor, current, ..
                     } = &mut *inner;

@@ -2586,6 +2586,7 @@ export function mountScene(root, initial, saved, actions) {
       (z.list.some((a) => !currentFilter(a))
         ? rowButton('pickHidden', z.key, '包括隐藏项 · ' + z.list.length, '', '')
         : '') +
+      rowButton('zoneGateway', z.key, '本组本地反代', '', '') +
       rowButton('zoneScan', z.key, '加入指纹测试队列', '', '') +
       rowButton('zoneAuth', z.key, '加入账号授权队列', '', '') +
       (allowed(z)
@@ -3305,6 +3306,7 @@ export function mountScene(root, initial, saved, actions) {
         rowButton('enqueue', 'scan', '指纹测试') +
         rowButton('enqueue', 'auth', '账号授权') +
         rowButton('assign', '', '加入分组', normal() || lens === 'purpose' ? '' : '请切回设备视图') +
+        rowButton('gateway', '', '本地反代') +
         rowButton('deselect', '', '清空');
     let count = 0;
     for (const a of accounts) {
@@ -3705,6 +3707,9 @@ export function mountScene(root, initial, saved, actions) {
       case 'preset':
         applyFilter(presets[+id].filter);
         break;
+      case 'gateway':
+        actions.gateway(selectedRows().map((a) => a.uid));
+        break;
       case 'priority':
         setPriority();
         break;
@@ -3715,13 +3720,15 @@ export function mountScene(root, initial, saved, actions) {
       case 'pickZone':
       case 'pickOwn':
       case 'pickHidden':
+      case 'zoneGateway':
       case 'zoneScan':
       case 'zoneAuth': {
         const z = zones.find((g) => g.key === id);
         const list = (cmd === 'selectAll' ? accounts : cmd === 'pickOwn' ? z.own : z.list).filter(
           (a) => cmd === 'pickHidden' || currentFilter(a),
         );
-        if (cmd === 'zoneScan' || cmd === 'zoneAuth') enqueue(list, cmd === 'zoneScan' ? 'scan' : 'auth');
+        if (cmd === 'zoneGateway') actions.gateway(list.map((a) => a.uid));
+        else if (cmd === 'zoneScan' || cmd === 'zoneAuth') enqueue(list, cmd === 'zoneScan' ? 'scan' : 'auth');
         else pick(list);
         break;
       }

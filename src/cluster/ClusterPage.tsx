@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { mountScene } from './scene';
 import { clusterModel, type ClusterSource, type Dispatch } from './model';
+import GatewayDialog from './GatewayDialog';
 import './page.css';
 
 type Props = ClusterSource & {
@@ -24,6 +25,7 @@ export default function ClusterPage(props: Props) {
   const host = useRef<HTMLDivElement>(null);
   const scene = useRef<ReturnType<typeof mountScene> | null>(null);
   const [error, setError] = useState('');
+  const [pool, setPool] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
     let alive = true;
@@ -46,6 +48,7 @@ export default function ClusterPage(props: Props) {
       scene.current = mountScene(root, latest.current.data, saved, {
         textureWorker: () => new Worker(new URL('./texture-worker.js', import.meta.url), {type:'module'}),
         dispatch: (...args) => latest.current.props.dispatch(...args),
+        gateway: setPool,
         blocked: () => latest.current.props.blocked,
         save(layout) {
           if (!canSave) return;
@@ -81,6 +84,7 @@ export default function ClusterPage(props: Props) {
   return (
     <section className="cluster-page" aria-label="账号集群">
       <div className="cluster-host" ref={host} />
+      {pool && <GatewayDialog generation={generation} rows={data.rows} initial={pool} close={() => setPool(null)} />}
       {loading && (
         <div className="cluster-message" role="status">
           正在加载账号集群…

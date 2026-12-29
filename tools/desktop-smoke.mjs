@@ -268,7 +268,15 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     for(const [index,row] of accounts.entries()){
       const scenario=scenarios[index];
       if(!scenario.plan || scenario.revoked)continue;
-      await writeFile(join(data,'desktop-local',row.id+'.dpapi'),'mock-indicator-only');
+      if (endpoint === 'Cluster' && index === 4) {
+        const home = join(data, 'desktop-local', 'instances', row.id, 'home');
+        await mkdir(home, { recursive: true });
+        const jwt = obj => 'fixture.' + Buffer.from(JSON.stringify(obj)).toString('base64url') + '.mock';
+        await writeFile(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: {
+          id_token: jwt({ email: row.email }), account_id: 'fixture-4', refresh_token: 'fixture-only',
+          access_token: jwt({ 'https://api.openai.com/auth': { chatgpt_user_id: 'user_fixture_4', chatgpt_account_id: 'fixture-4' } }),
+        } }));
+      } else await writeFile(join(data,'desktop-local',row.id+'.dpapi'),'mock-indicator-only');
       row.desktop=endpoint==='Cluster'?{...row.link.observation,workspaceId:'fixture-'+index}:
         {state:'connected',email:row.email,userId:'user_fixture_'+index,
         workspaceId:'fixture-'+index,plan:scenario.plan,checkedAt:now,onlineVerifiedAt:now,lastSuccessAt:now,

@@ -673,6 +673,23 @@ async fn normal_exit_preserves_updated_session_for_same_identity() {
 }
 
 #[test]
+fn gateway_rechecks_saved_auth_generation_freeze_and_lock() {
+    let f = Fixture::new("offline");
+    let id = f.ids[1];
+    let allowed = |generation| crate::gateway::eligible(&f.state, generation, id);
+    assert!(allowed(0));
+    assert!(!allowed(1));
+    {
+        let mut inner = f.state.guard().unwrap();
+        let vault = inner.vault().unwrap();
+        vault.book.accounts[1].info.availability = crate::Availability::Frozen;
+    }
+    assert!(!allowed(0));
+    f.state.guard().unwrap().lock();
+    assert!(!allowed(1));
+}
+
+#[test]
 fn fingerprint_accepts_saved_auth_offline_and_rejects_changed_identity() {
     let f = Fixture::new("offline");
     let id = f.ids[1];
