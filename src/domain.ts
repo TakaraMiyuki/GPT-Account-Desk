@@ -197,7 +197,18 @@ export interface DevicePerformance {
   micros:number;priced:number;unpriced:number;
   days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
 }
-export interface Machine {external?:boolean;login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
+export interface DeviceTotals {
+  first:number;last:number;requests:number;tokens:number;micros:number;unpriced:number;
+}
+export interface DeviceTimeline {
+  version:string;trimmed:boolean;
+  day?: (DeviceTotals & {
+    date:string;scanned:number;minutes:number;accounts:number;partial:boolean;groups:number;
+    rows:(DeviceTotals & {account:string;model:string;effort:string})[];
+  })|null;
+  signals:{kind:string;at:number;target?:string;account?:string;counts?:[number,number];detail?:string}[];
+}
+export interface Machine {timeline?:DeviceTimeline|null;external?:boolean;login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
 export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
 export interface DeviceState {
   personalCopies?:{id:string;email:string;number:string;team:string}[];
@@ -239,6 +250,7 @@ export interface DeviceState {
     origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
     conflictingLocal?:string;candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
     activity?:Record<string,number>;
+    edits?:{id:string;kind:string;actor:string;at:number}[];
     claim?:{pending:string[];approved?:string[];steward:string|null;history?:SpaceEvent[];introduced?:number}|null
   }>;
 }

@@ -1,3 +1,4 @@
+import {DeviceTimelinePanel} from './device-timeline';
 import {cleanTokenInput,normalizeServerInput,sanitizeDeviceName} from './server-input';
 import {reasonFor,retryLabel,type RecordStatus,type RetryReply} from './operation-status';
 import {invoke} from '@tauri-apps/api/core';
@@ -299,7 +300,7 @@ export function TeamAnnouncement({sync,space}:{sync:Sync;space:DeviceState}){
 function Scope(){
   return <aside className="device-box device-scope">
     <h2><ShieldCheck size={20}/>同步范围</h2>
-    <div><LockKeyhole/><section><h3>端到端加密</h3><p>同步团队账号资料、手动保存的密码、二次验证密钥和每台设备最近一次已归属请求的时间。工牌同步设备累计绩效和近七天用量汇总。本机 Codex 核验后，团队账号的套餐、订阅到期日、额度和状态仅同步到有权接收该账号的设备。</p></section></div>
+    <div><LockKeyhole/><section><h3>端到端加密</h3><p>同步团队账号资料、手动保存的密码、二次验证密钥和每台设备最近一次已归属请求的时间。工牌同步累计绩效和近七天用量汇总。完整成员还可查看团队账号当日用量汇总（含模型与推理强度）、近期换号、设备管理及同步异常。本机 Codex 核验后，团队账号的套餐、订阅到期日、额度和状态仅同步到有权接收该账号的设备。</p></section></div>
     <div><Laptop/><section><h3>仅保留在本机</h3><p>Codex 会话、登录缓存、消费账本与日志。换号时只在当前设备授权。</p></section></div>
     <div><Cloud/><section><h3>服务端可见</h3><p>设备名称、身份和合同、最近连接时间、同步版本、密文大小，以及账号标识、编号和邮箱的比对值、认领关系及变更时间。</p></section></div>
   </aside>
@@ -666,11 +667,12 @@ function Workbench({book,space,sync,deviceAction,publishLocal,openAccount,pair}:
     </span>;
   }
   const presence=(d:Machine)=><span className="wb-presence" data-online={online(d)}>{d.suspended?'访问已冻结':online(d)?'近期在线':d.seen?'最近联系 '+shortDate(d.seen):'尚未联系'}</span>;
-  const {history,latest}=useMemo(()=>{
-    const history:(SpaceEvent&{email?:string})[]=device?team.flatMap(a=>spaceEvents(space,a).filter(e=>e.actor===device.id||e.target===device.id).map(e=>({...e,email:a.email}))):[];
-    if(device?.joined)history.push({kind:'join',at:device.joined,actor:device.id});
-    const latest=history.reduce<typeof history[number]|undefined>((last,e)=>!last||e.at>=last.at?e:last,undefined);
-    return {history,latest};
+  const history=useMemo(()=>{
+    if(!device)return [];
+    const rows:(SpaceEvent&{accountId?:string})[]=team.flatMap(a=>spaceEvents(space,a)
+      .filter(e=>e.actor===device.id||e.target===device.id).map(e=>({...e,accountId:a.id})));
+    if(device.joined)rows.push({kind:'join',at:device.joined,actor:device.id});
+    return rows;
   },[device,team,space]);
   const needsReview=account&&tasks.some(g=>g.email===keyOf(account));
   const accountDetails=account&&entry&&<div className="wb-profile">
@@ -739,11 +741,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,openAccount,pair}:
         <div className="wb-title"><div className="wb-copy"><h2>{device.name}</h2><small>{rank(device)} · № {badgeNo(device.badge)}</small></div>{deviceAction(device)}</div>
         <div className="wb-meta">{presence(device)}<span>{device.joined?'加入于 '+formatDate(device.joined):'加入时间未记录'}</span>
           <span>{device.end?'到期于 '+formatDate(device.end,true):'长期有效'}</span></div>
-        <details className="wb-recent">
-          <summary><History size={15}/><span>{latest?(labels[latest.kind]??latest.kind)+(latest.email?' · '+latest.email:''):'暂无设备活动'}</span>
-            {latest&&<time>{shortDate(latest.at)}</time>}<b>活动记录</b><ChevronRight size={14}/></summary>
-          <Timeline events={history} name={name}/>
-        </details>
+        <DeviceTimelinePanel device={device} team={team} space={space} history={history} labels={labels} name={name} openAccount={openAccount}/>
         <div className="wb-relations" role="group" aria-label="账号与设备的关系">
           {([['all','全部关联'],['origin','首次带入'],['manager','当前管理'],['used','使用过']] as const).map(([kind,label])=>
             <button key={kind} type="button" aria-pressed={kind===relation} onClick={()=>{setRelation(kind);search('')}}>{label} <b>{relations[kind].length}</b></button>)}
@@ -1042,7 +1040,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:De
           {nameField}
           <label>{join?'一次性配对码':'服务端开通码'}<input type="password" autoComplete="new-password" required value={code} onChange={e=>setCode(e.target.value)}/></label>
           {join&&<p>重新配对时，原始标识和资料一致的账号会沿用本机记录。存在差异时可在「同步本地账号」核对。</p>}
-          <label className="device-accept"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我确认这些设备都归本人使用，同意同步团队账号的加密资料和工牌用量汇总。</label>
+          <label className="device-accept"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我确认这些设备都归本人使用，同意加密同步团队账号资料、用量汇总和近期设备活动。</label>
           <Button type="submit" kind="primary" disabled={busy||!cleanTokenInput(code)||invalidName||!server.trim()||!consent||!!space?.error}>{join?'连接设备':'创建团队空间'}<ArrowRight size={15}/></Button>
         </form>
     </section><Scope/></div>:<>

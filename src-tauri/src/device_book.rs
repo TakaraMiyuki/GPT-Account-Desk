@@ -8,6 +8,7 @@ mod duplicates;
 mod layout;
 pub(crate) mod monitor;
 mod publish;
+pub(crate) mod timeline;
 use crate::account_activity::{combine, Event};
 use crate::{
     model::{now, Account, AccountInfo, Book, SubscriptionCheck, TeamArchive, TeamSubscription},
@@ -54,6 +55,7 @@ fn diagnostics_enabled() -> bool {
 
 #[derive(Default)]
 struct RoundStats {
+    device: Option<Uuid>,
     requests: usize,
     http: Option<u16>,
     phase: &'static str,
@@ -229,6 +231,8 @@ impl Portable {
 // Keep usage fields at the top level so old readers still see the same badge.
 #[derive(Serialize, Deserialize, PartialEq, Default)]
 struct DeviceReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeline: Option<String>,
     // Encrypted peer capability. Older readers ignore this optional field.
     #[serde(
         default,
@@ -761,6 +765,9 @@ impl Local {
                 let mut view = json!(d);
                 view["external"] = json!(is_external(d, self.distribution, self.external_devices));
                 let report = self.performance(d).unwrap_or_default();
+                if !self.external() || d.id == self.device {
+                    view["timeline"] = timeline::view(self, &report);
+                }
                 view["login"] = json!(report
                     .login
                     .as_ref()
@@ -788,6 +795,7 @@ impl Local {
                 })),
                 "candidate":self.intents.get(&self.group(r)).map(|i|i.id),
                 "localClaim":self.intents.get(&self.group(r)).is_some_and(|i| i.draft),
+                "edits":r.events.iter().rev().filter(|event| event.actor.is_some() && !self.held.contains(id)).take(64).collect::<Vec<_>>(),
                 "activity":r.activity,"reading":r.reading.as_ref().map(|x|json!({"at":x.at,"device":x.device,"quota":x.quota})),"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
@@ -3056,11 +3064,13 @@ fn attach_report(
             }
             (current, _) => current,
         };
-        let report = DeviceReport {
+        let mut report = DeviceReport {
+            timeline: None,
             usage,
             login,
             archive_and_skydive: true,
         };
+        timeline::attach(state, g, s, &last, &mut report, presence_only);
         if report != last {
             let aad = format!("pass/1/{}/{}", s.book, s.device);
             if s.distribution {
@@ -3746,6 +3756,7 @@ pub async fn device_action(
     ) || (syncing && scheduled_retry == Some(true));
     let voluntary = matches!(action, Action::Detach);
     let operation = diagnostics::operation(&action);
+    let signal = timeline::action(&action);
     let started = std::time::Instant::now();
     let (mut result, stats) = ROUND
         .scope(Default::default(), async {
@@ -3755,6 +3766,11 @@ pub async fn device_action(
         .await;
     let reply = result.as_ref().ok();
     let reason = result.as_ref().err().map(String::as_str);
+    if let Some(device) = stats.device {
+        state
+            .team_activity
+            .observe(generation, device, signal, reason, stats.requests > 0);
+    }
     let event = json!({
         "operation":operation, "at":now(), "durationMs":started.elapsed().as_millis(),
         "outcome":diagnostics::outcome(reason),"retry":reason.and_then(retry_kind).filter(|_|automatic),
@@ -3858,6 +3874,7 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
     let Some(s) = read()? else {
         return Ok(Value::Null);
     };
+    let _ = ROUND.try_with(|r| r.borrow_mut().device = Some(s.device));
     if s.leaving || s.leave_requested {
         return Ok(json!({"resume":true}));
     }
@@ -4005,6 +4022,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
         _ => {}
     }
     let current = unlocked(state, generation, |v| load(v, &state.path))?;
+    let _ = ROUND.try_with(|r| r.borrow_mut().device = current.as_ref().map(|s| s.device));
     let create = matches!(action, Action::Create { .. });
     let mut issued = None;
     let mut s = match action {

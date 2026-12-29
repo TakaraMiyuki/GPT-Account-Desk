@@ -20,6 +20,7 @@ const devices=['主机','办公本','随身电脑'].map((name,i)=>({id:'d'+i,nam
 devices[2].performance={micros:345670000,priced:64,unpriced:1,
  days:[10248,30642,12650,28784,72616,17476,39900].map((tokens,i)=>({tokens,date:'2026-12-'+(11+i),micros:1500000,priced:1,unpriced:i===6?1:0}))};
 devices[2].external=grade!==6;
+devices[2].joined=now-172800;
 const local=devices[grade===2?2:8-window.grade];
 devices[1].seen=now-600;
 const accounts=Array.from({length:grade===8?25:10},(_,i)=>({id:'a'+i,tags:[],notes:'',number:'GPT-'+String(i).padStart(3,'0'),email:(i<2?'atlas':'sample'+i)+'@example.com'}));
@@ -33,6 +34,16 @@ space.accounts.a2.claim={introduced:now-4200,steward:'d1',pending:[],history:[
 space.accounts.a2.manager='d1';
 space.accounts.a2.canManage=grade>=7;
 space.accounts.a2.activity={d1:now-120};
+space.accounts.a2.edits=[{id:'t1',actor:'d2',at:now-405,kind:'notes'},{id:'t2',actor:'d2',at:now-900,kind:'desktopVerified'}];
+if(grade!==6){
+ const totals={first:now-3900,last:now-128,tokens:384250,requests:38,micros:2498320,unpriced:1};
+ const date=new Date().toLocaleDateString('sv-SE');
+ devices[2].timeline={version:'2.4.0-beta.5',trimmed:false,day:{...totals,date,scanned:now-30,minutes:23,accounts:1,groups:1,
+   rows:[{...totals,account:'a2',model:'gpt-6.2-sol',effort:'high'}]},
+   signals:[{kind:'switch',account:'a2',at:now-73},{kind:'recovered',at:now-185},
+     {kind:'syncError',at:now-300,detail:'upload_timeout'},{kind:'failed',account:'a2',at:now-1500}]};
+ if(grade>=7)devices[0].timeline={version:'2.4.0-beta.5',signals:[{kind:'distribute',at:now-700,target:'d2',counts:[4,1]}]};
+}
 accounts.reverse();
 if(grade===6){
   devices[1].name='办公本 · '+'长设备名'.repeat(7);
@@ -376,6 +387,26 @@ for(const grade of [8,7,6,2]){
  await page.locator('.wb-fleet').screenshot({path:dir+'/'+grade+'-presence.png'});
  await page.locator('.wb-recent summary').click();
  await page.getByText('活动时间线',{exact:true}).waitFor();await shot('profile');
+ const trace=page.locator('.dt-panel');
+ assert(await trace.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+ await trace.screenshot({path:dir+'/'+grade+'-timeline.png'});
+ if(grade!==6){
+   assert.deepEqual(await trace.locator('dd').allTextContents(),['23','1','38','384,250','$2.498*']);
+   await trace.getByRole('button',{name:/消费行为/}).click();
+   await trace.getByText('gpt-6.2-sol · high').waitFor();
+   assert.equal(await trace.locator('li').count(),1);
+   await trace.getByRole('button',{name:'仅异常'}).click();
+   assert.equal(await trace.locator('li').count(),2);
+   await trace.getByText('上传超时').waitFor();
+   await trace.getByRole('button',{name:'仅异常'}).click();
+   if(grade>=7)await trace.getByText(/分发 4 个 · 收回 1 个/).waitFor();
+ }else await trace.getByText('暂无团队用量汇总').waitFor();
+ await trace.getByRole('searchbox').fill('备注');
+ await trace.getByText('修改备注',{exact:true}).waitFor();
+ assert.equal(await trace.locator('li').count(),1);
+ await trace.getByRole('searchbox').clear();
+ await trace.getByRole('button',{name:/设备状态/}).click();
+ await trace.locator('.dt-contact').getByText(/最近联系/).waitFor();
  await page.locator('.wb-recent summary').click();
  await page.locator('.wb-relations button').filter({hasText:'当前管理'}).click();
  assert.equal(await page.locator('.wb-target').filter({hasText:'GPT-002'}).count(),0);

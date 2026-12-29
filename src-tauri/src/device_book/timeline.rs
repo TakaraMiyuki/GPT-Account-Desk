@@ -1,0 +1,477 @@
+//! Additional encrypted device-pass data. Never include URLs, paths, raw
+//! errors, prompts, credentials, response IDs, or an individual request log.
+use super::*;
+use crate::usage::team_day::Day;
+use std::sync::Mutex;
+
+const PASS_BYTES: usize = 2048 / 4 * 3 - 28; // base64, nonce and GCM tag
+const MAX_PLAIN: usize = 16384;
+const KEEP: usize = 24;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Kind {
+    Connected,
+    Recovered,
+    SyncError,
+    Upgrade,
+    Distribute,
+    Access,
+    Freeze,
+    Resume,
+    Remove,
+    Rename,
+    Switch,
+    Reverted,
+    Unconfirmed,
+    Cleanup,
+    Failed,
+    Authorized,
+    Revoked,
+    LoginEnded,
+}
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(crate) struct Signal {
+    at: u64,
+    kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    counts: Option<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+impl Signal {
+    fn new(kind: Kind) -> Self {
+        Self {
+            at: now(),
+            kind,
+            target: None,
+            account: None,
+            counts: None,
+            detail: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    key: Option<(u64, Uuid)>,
+    connected: Option<bool>,
+    signals: Vec<Signal>,
+}
+#[derive(Default)]
+pub(crate) struct Journal(Mutex<Session>);
+
+impl Session {
+    fn push(&mut self, signal: Signal) {
+        self.signals.insert(0, signal);
+        self.signals.truncate(KEEP);
+    }
+}
+impl Journal {
+    fn update(&self, g: u64, device: Uuid, edit: impl FnOnce(&mut Session)) {
+        if let Ok(mut session) = self.0.lock() {
+            if session.key.is_some_and(|(generation, _)| generation > g) {
+                return;
+            }
+            if session.key != Some((g, device)) {
+                *session = Session {
+                    key: Some((g, device)),
+                    ..Default::default()
+                };
+            }
+            edit(&mut session)
+        }
+    }
+    pub(super) fn observe(
+        &self,
+        g: u64,
+        device: Uuid,
+        signal: Option<Signal>,
+        reason: Option<&str>,
+        network: bool,
+    ) {
+        self.update(g, device, |session| {
+            if network {
+                let ok = reason.is_none();
+                if session.connected != Some(ok) {
+                    let mut row = Signal::new(if !ok {
+                        Kind::SyncError
+                    } else if session.connected.is_some() {
+                        Kind::Recovered
+                    } else {
+                        Kind::Connected
+                    });
+                    if !ok {
+                        row.detail = Some(diagnostics::outcome(reason).into());
+                    }
+                    session.push(row);
+                    session.connected = Some(ok);
+                }
+            }
+            if let Some(mut signal) = signal.filter(|_| reason.is_none()) {
+                signal.at = now();
+                session.push(signal);
+            }
+        });
+    }
+    fn read(&self, g: u64, id: Uuid) -> Vec<Signal> {
+        self.0
+            .lock()
+            .ok()
+            .filter(|s| s.key == Some((g, id)))
+            .map(|s| s.signals.clone())
+            .unwrap_or_default()
+    }
+}
+
+pub(super) fn action(action: &Action) -> Option<Signal> {
+    let (kind, target) = match action {
+        Action::Distribute {
+            id,
+            expected,
+            accounts,
+            ..
+        } => {
+            let before: HashSet<_> = expected.iter().collect();
+            let after: HashSet<_> = accounts.iter().collect();
+            let mut row = Signal::new(Kind::Distribute);
+            row.target = Some(*id);
+            row.counts = Some((
+                after.difference(&before).count(),
+                before.difference(&after).count(),
+            ));
+            return Some(row);
+        }
+        Action::Access { id, .. } => (Kind::Access, Some(*id)),
+        Action::Suspend { id, suspended } => (
+            if *suspended {
+                Kind::Freeze
+            } else {
+                Kind::Resume
+            },
+            Some(*id),
+        ),
+        Action::Remove { id } => (Kind::Remove, Some(*id)),
+        Action::Rename { .. } => (Kind::Rename, None),
+        _ => return None,
+    };
+    let mut row = Signal::new(kind);
+    row.target = target;
+    Some(row)
+}
+
+pub(crate) fn desktop(state: &AppState, g: u64, id: Uuid, kind: Kind) {
+    // Associate only an eligible, current team account, using the team ID.
+    let _ = unlocked(state, g, |v| {
+        if let Some(s) = load(v, &state.path)?
+            .filter(|s| s.parked.is_none() && !s.leaving && s.shared(&id) && !s.held.contains(&id))
+        {
+            let mut row = Signal::new(kind);
+            row.account = Some(*s.wire.get(&id).unwrap_or(&id));
+            state
+                .team_activity
+                .update(g, s.device, |session| session.push(row));
+        }
+        Ok(())
+    });
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct Pulse {
+    version: String,
+    day: Option<Day>,
+    signals: Vec<Signal>,
+    trimmed: bool,
+}
+
+fn decode(report: &DeviceReport) -> Option<Pulse> {
+    let bytes = B64.decode(report.timeline.as_ref()?.as_bytes()).ok()?;
+    let data = zstd::bulk::decompress(&bytes, MAX_PLAIN).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+// Trimming the optional extension must never fail a normal sync. Preserve
+// totals and the newest detail on each side before dropping the extension.
+fn fit(mut data: Pulse, report: &mut DeviceReport) {
+    data.trimmed |= data.signals.len() > KEEP;
+    data.signals.truncate(KEEP);
+    if let Some(day) = &mut data.day {
+        day.rows.truncate(12);
+    }
+    let Ok(base) = serde_json::to_vec(&report) else {
+        return;
+    };
+    let available = PASS_BYTES.saturating_sub(base.len() + r#","timeline":"""#.len());
+    loop {
+        let Ok(raw) = serde_json::to_vec(&data) else {
+            return;
+        };
+        if raw.len() <= MAX_PLAIN {
+            let Ok(bytes) = zstd::bulk::compress(&raw, 1) else {
+                return;
+            };
+            let encoded = B64.encode(&bytes);
+            if encoded.len() <= available {
+                report.timeline = Some(encoded);
+                return;
+            }
+        }
+        let rows = data.day.as_ref().map_or(0, |d| d.rows.len());
+        if data.signals.len() > rows.max(2) || rows == 0 && !data.signals.is_empty() {
+            data.signals.pop();
+        } else if let Some(day) = data.day.as_mut().filter(|_| rows > 0) {
+            day.rows.pop();
+        } else {
+            return;
+        }
+        data.trimmed = true;
+    }
+}
+
+fn local_id(s: &Local, wire: Uuid) -> Option<Uuid> {
+    let id = s
+        .wire
+        .iter()
+        .find_map(|(id, w)| (*w == wire).then_some(*id))
+        .unwrap_or(wire);
+    (s.shared(&id) && !s.held.contains(&id) && *s.wire.get(&id).unwrap_or(&id) == wire)
+        .then_some(id)
+}
+
+pub(super) fn view(s: &Local, report: &DeviceReport) -> Value {
+    let Some(mut data) = decode(report) else {
+        return Value::Null;
+    };
+    if let Some(day) = &mut data.day {
+        day.rows.retain_mut(|row| {
+            if let Some(id) = local_id(s, row.account) {
+                row.account = id;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    data.signals.retain_mut(|row| {
+        if let Some(wire) = row.account {
+            row.account = local_id(s, wire);
+            return row.account.is_some();
+        }
+        true
+    });
+    json!(data)
+}
+
+pub(super) fn attach(
+    state: &AppState,
+    g: u64,
+    s: &Local,
+    last: &DeviceReport,
+    report: &mut DeviceReport,
+    presence_only: bool,
+) {
+    let mut pulse = decode(last).unwrap_or_default();
+    let mut signals = state.team_activity.read(g, s.device);
+    let version = env!("CARGO_PKG_VERSION");
+    if !pulse.version.is_empty() && pulse.version != version {
+        let mut update = Signal::new(Kind::Upgrade);
+        update.detail = Some(version.into());
+        signals.push(update);
+    }
+    pulse.version = version.into();
+    if let Some(previous) = last
+        .login
+        .as_ref()
+        .filter(|old| report.login.as_ref().is_none_or(|new| new.wire != old.wire))
+    {
+        let mut ended = Signal::new(Kind::LoginEnded);
+        ended.account = Some(previous.wire);
+        signals.push(ended);
+    }
+    signals.extend(pulse.signals);
+    signals.retain(|item| {
+        item.account.is_none_or(|wire| local_id(s, wire).is_some())
+            && now().saturating_sub(item.at) < 7 * 86400
+    });
+    signals.sort_by_key(|e| std::cmp::Reverse(e.at));
+    pulse.signals = Vec::new();
+    for signal in signals {
+        if !pulse.signals.contains(&signal) {
+            pulse.signals.push(signal);
+        }
+    }
+    if !presence_only {
+        let joined = s
+            .devices
+            .iter()
+            .find(|d| d.id == s.device)
+            .map_or(0, |d| d.joined);
+        let eligible = s
+            .base
+            .iter()
+            .filter_map(|(id, row)| {
+                if !s.shared(id) || s.held.contains(id) {
+                    return None;
+                }
+                let since = s.claims[&s.group(row)]["introduced"].as_u64()?.max(joined);
+                Some((*id, (*s.wire.get(id).unwrap_or(id), since)))
+            })
+            .collect();
+        if let Some(day) = state
+            .usage_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.as_ref()?.team_day(g, &eligible))
+        {
+            pulse.day = Some(day);
+            pulse.trimmed = false;
+        }
+    }
+    if let Some(day) = &mut pulse.day {
+        day.rows.retain(|row| local_id(s, row.account).is_some());
+    }
+    fit(pulse, report);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn populated_pass_hides_peer_details_after_withdrawal_or_role_change() {
+        use super::super::tests::{subscription_account, test_local};
+        let mut space = test_local();
+        let peer = Uuid::new_v4();
+        let account = subscription_account();
+        let id = account.info.id;
+        let wire = Uuid::new_v4();
+        space.base.insert(id, Portable::local(&account, peer, None));
+        space.wire.insert(id, wire);
+        let at = now();
+        let days = (11..18).map(|i| json!({"date":format!("2026-12-{i}"),"tokens":123456789,"micros":987654321,"priced":1234,"unpriced":10})).collect::<Vec<_>>();
+        let mut report = DeviceReport {
+            archive_and_skydive: true,
+            usage: Some(
+                serde_json::from_value(
+                    json!({"days":days,"micros":9999999999u64,"priced":10000,"unpriced":70}),
+                )
+                .unwrap(),
+            ),
+            login: Some(DesktopLogin {
+                wire,
+                group: space.group(&space.base[&id]),
+                at,
+            }),
+            ..Default::default()
+        };
+        let totals = json!({"requests":769,"tokens":98765432,"micros":217836518,"unpriced":3,"first":at-3600,"last":at});
+        let mut row = totals.clone();
+        row["account"] = json!(wire);
+        row["model"] = json!("gpt-6.2-sol");
+        row["effort"] = json!("high");
+        let mut day = totals;
+        for (k,v) in json!({"date":"2026-12-17","scanned":at,"minutes":32,"accounts":1,"groups":1,"partial":false,"rows":[row]}).as_object().unwrap() {
+            day[k] = v.clone();
+        }
+        let mut switch = Signal::new(Kind::Switch);
+        switch.account = Some(wire);
+        fit(
+            Pulse {
+                version: env!("CARGO_PKG_VERSION").into(),
+                day: Some(serde_json::from_value(day).unwrap()),
+                signals: vec![switch, Signal::new(Kind::Connected)],
+                trimmed: false,
+            },
+            &mut report,
+        );
+        let encrypted = seal(
+            &space.key,
+            &format!("pass/1/{}/{peer}", space.book),
+            &serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        assert!(encrypted.len() <= 2048);
+        let mut machine: Machine =
+            serde_json::from_value(json!({"id":peer,"name":"peer","primary":false,"seen":at}))
+                .unwrap();
+        machine.performance = Some(encrypted);
+        space.devices.push(machine);
+        let timeline = space.view()["devices"][0]["timeline"].clone();
+        assert_eq!(timeline["day"]["rows"][0]["account"], json!(id));
+        assert_eq!(timeline["signals"][0]["account"], json!(id));
+        space.held.insert(id);
+        let hidden = space.view()["devices"][0]["timeline"].clone();
+        assert_eq!(hidden["day"]["rows"], json!([]));
+        assert!(!hidden.to_string().contains(&id.to_string()));
+        space.held.clear();
+        space.private_collisions.insert(id);
+        assert_eq!(
+            space.view()["devices"][0]["timeline"]["day"]["rows"],
+            json!([])
+        );
+        space.devices.push(
+            serde_json::from_value(
+                json!({"id":space.device,"name":"self","primary":false,"external":true,"seen":at}),
+            )
+            .unwrap(),
+        );
+        assert!(space.view()["devices"][0]["timeline"].is_null());
+    }
+    #[test]
+    fn bounded_pass_roundtrips_without_breaking_badge_or_old_clients() {
+        let usage = crate::usage::BadgeUsage::default();
+        let mut report = DeviceReport {
+            usage: Some(usage.clone()),
+            archive_and_skydive: true,
+            login: Some(DesktopLogin {
+                wire: Uuid::new_v4(),
+                group: "a".repeat(64),
+                at: now(),
+            }),
+            ..Default::default()
+        };
+        assert!(decode(&report).is_none());
+        let data = Pulse {
+            version: "fixture".into(),
+            signals: (0..24)
+                .map(|_| {
+                    let mut s = Signal::new(Kind::Switch);
+                    s.account = Some(Uuid::new_v4());
+                    s
+                })
+                .collect(),
+            ..Default::default()
+        };
+        fit(data, &mut report);
+        let bytes = serde_json::to_vec(&report).unwrap();
+        assert!(seal(&random(), "test", &bytes).unwrap().len() <= 2048);
+        assert_eq!(
+            serde_json::from_slice::<crate::usage::BadgeUsage>(&bytes).unwrap(),
+            usage
+        );
+        let decoded = decode(&serde_json::from_slice(&bytes).unwrap()).unwrap();
+        assert!(!decoded.signals.is_empty());
+        assert!(decoded.trimmed);
+        report.timeline = Some("not-a-frame".into());
+        assert!(decode(&report).is_none());
+    }
+    #[test]
+    fn session_scopes_failures_and_never_records_raw_error() {
+        let journal = Journal::default();
+        let id = Uuid::new_v4();
+        for _ in 0..3 {
+            journal.observe(2, id, None, Some("secret"), true);
+        }
+        journal.observe(2, id, None, None, true);
+        let rows = journal.read(2, id);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, Kind::Recovered);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("secret"));
+        assert!(journal.read(3, id).is_empty());
+        assert!(journal.read(2, Uuid::new_v4()).is_empty());
+    }
+}

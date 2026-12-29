@@ -2212,6 +2212,22 @@ pub async fn quick_desktop(
         }
     }
     let outcome = phase.outcome(&result);
+    use device_book::timeline::Kind as Activity;
+    let signal = match request.action {
+        Action::Switch => Some(match outcome {
+            "success" => Activity::Switch,
+            "cleanup" => Activity::Cleanup,
+            "restored" => Activity::Reverted,
+            "submitted" => Activity::Unconfirmed,
+            _ => Activity::Failed,
+        }),
+        Action::Revoke if result.is_ok() => Some(Activity::Revoked),
+        Action::Authorize if result.is_ok() => Some(Activity::Authorized),
+        _ => None,
+    };
+    if let Some(kind) = signal {
+        device_book::timeline::desktop(&state, request.vault_generation, request.id, kind);
+    }
     if request.action == Action::Revoke || (result.is_ok() && request.action == Action::Authorize) {
         let _ = window.emit("personal-changed", ());
     } else if result.is_ok() || phase == SwitchPhase::Verified {
