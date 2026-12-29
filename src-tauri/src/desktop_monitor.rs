@@ -616,6 +616,13 @@ pub async fn monitor_desktop(
             vault.book.settings.codex_proxy,
             vault.book.account_egress.get(&row.info.id),
         )?;
+        if crate::quick_switch::unified_egress_required(&vault.book, row.info.id)
+            && !proxy.is_explicit()
+        {
+            return Err(
+                "该账号已启用新身份但尚未配置固定出口，已暂停额度检查，避免走共享出口。".into(),
+            );
+        }
         (row.info.id, vault.edit_version(row)?, proxy)
     };
     if expected_account.is_some_and(|expected| expected != target) {

@@ -603,8 +603,7 @@ pub async fn run_fingerprint_test(
     };
     if !proxy.is_explicit() {
         return Err(
-            "请先在该账号的“设备身份”中保存固定出口，再运行模型指纹测试；当前会走共享出口。"
-                .into(),
+            "请先在该账号的“设备身份”中保存固定出口，再运行模型指纹测试；当前会走共享出口。".into(),
         );
     }
     let cancelled = async {

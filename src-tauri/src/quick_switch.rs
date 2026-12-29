@@ -183,6 +183,17 @@ impl Request {
             vault.book.settings.codex_proxy,
             vault.book.account_egress.get(&row.info.id),
         )?;
+        if matches!(
+            self.action,
+            Action::Authorize | Action::Switch | Action::Instance
+        ) && unified_egress_required(&vault.book, self.id)
+            && !proxy.is_explicit()
+        {
+            return Err(
+                "该账号已启用新身份，请先在“设备身份”中保存固定出口；否则授权、切换和额度请求会走共享出口。"
+                    .into(),
+            );
+        }
         Ok(Target {
             email: row.info.email.clone(),
             browser: vault.book.settings.browser.clone(),
@@ -287,6 +298,15 @@ fn default_installation_for(book: &crate::model::Book, account: Uuid) -> Option<
         .filter(|entry| entry.enabled)
         .and_then(|entry| entry.installation_id.clone())
         .or_else(|| book.default_installation_id.clone())
+}
+
+/// Accounts that opted into the unified new-identity standard may only talk to
+/// upstream through their own fixed egress. Unenabled accounts keep legacy
+/// behavior so existing single-account flows are unaffected.
+pub(crate) fn unified_egress_required(book: &crate::model::Book, account: Uuid) -> bool {
+    book.account_identity
+        .get(&account)
+        .is_some_and(|entry| entry.enabled)
 }
 
 pub(crate) fn lock_default_home(home: &Path) -> Result<fs::File, String> {
