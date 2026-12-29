@@ -1,0 +1,11 @@
+{
+  "email": "old@example.com",
+  "password": "PLACEHOLDER_PASSWORD",
+  "totp_secret": "PLACEHOLDER_BASE32_TOTP_SECRET",
+  "mail_library_path": "D:\\下载\\邮箱 (1).txt",
+  "proxy": "http://127.0.0.1:7897",
+  "locale": "en-US",
+  "timeout": 40,
+  "code_timeout": 120,
+  "mail_library_max_try": 12
+}

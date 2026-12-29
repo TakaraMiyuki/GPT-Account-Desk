@@ -1077,21 +1077,39 @@ pub fn record_rebind(
 }
 
 fn resolve_codex_export_helper() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-    let helper = if let Ok(path) = std::env::var("ACCOUNT_DESK_CODEX_EXPORT_HELPER") {
-        std::path::PathBuf::from(path)
-    } else {
-        let exe = std::env::current_exe().map_err(|_| "无法定位账号簿程序目录。".to_string())?;
-        exe.parent()
-            .ok_or_else(|| "无法定位账号簿程序目录。".to_string())?
-            .join("gpt-rebind-helper")
-            .join("codex_export_helper.py")
-    };
-    if !helper.is_file() {
-        return Err(
-            "未找到 Codex JSON 导出助手：请把 gpt-rebind-helper 文件夹放在账号簿程序目录下。"
-                .into(),
-        );
+    let mut candidates = Vec::new();
+    if let Ok(path) = std::env::var("ACCOUNT_DESK_CODEX_EXPORT_HELPER") {
+        candidates.push(std::path::PathBuf::from(path));
     }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut directory = exe.parent();
+        for _ in 0..8 {
+            let Some(current) = directory else {
+                break;
+            };
+            candidates.push(
+                current
+                    .join("gpt-rebind-helper")
+                    .join("codex_export_helper.py"),
+            );
+            directory = current.parent();
+        }
+    }
+    candidates.push(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(|root| {
+                root.join("gpt-rebind-helper")
+                    .join("codex_export_helper.py")
+            })
+            .unwrap_or_default(),
+    );
+    let helper = candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            "未找到 Codex JSON 导出助手：请保留仓库中的 gpt-rebind-helper 文件夹，并安装 Python 依赖（python -m pip install -r gpt-rebind-helper/requirements.txt）。".to_string()
+        })?;
     let dir = helper
         .parent()
         .ok_or_else(|| "Codex JSON 导出助手路径无效。".to_string())?
@@ -1576,5 +1594,14 @@ mod tests {
             ),
             ["free@example.org"]
         );
+    }
+
+    #[test]
+    fn bundled_codex_export_helper_is_available_in_the_checkout() {
+        let (dir, helper) = resolve_codex_export_helper().expect("bundled export helper");
+        assert_eq!(helper.file_name().unwrap(), "codex_export_helper.py");
+        assert!(dir.join("rebind_core.py").is_file());
+        assert!(dir.join("engine").join("protocol_login.py").is_file());
+        assert!(dir.join("requirements.txt").is_file());
     }
 }
