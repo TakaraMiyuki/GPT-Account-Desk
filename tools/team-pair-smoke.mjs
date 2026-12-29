@@ -462,6 +462,41 @@ exercise: try{
     console.log('PASS: hub selection and search, local overwrite with retained manager, automatic number and restore, stale row isolation');
     break exercise;
   }
+  if(process.env.QA_LEAVE_ONLY==='1'){
+    const peer=before.devices.device;
+    const ids=Object.keys((await snap(a)).devices.accounts);
+    for(const account of ids){
+      const {version}=(await snap(a)).devices;
+      await command(a,'resolve',{decision:{account,source:account,manager:peer,version}});
+    }
+    await pull(b);
+    await command(b,'detach');
+    await pull(a);
+    await pull(a);
+    const {devices}=await snap(a);
+    assert.equal(devices.devices.length,1);
+    for(const id of ids){
+      const entry=devices.accounts[id];
+      assert.equal(entry.manager,'idle');
+      assert.equal(entry.origin,devices.device);
+      const returns=entry.claim.history.filter(e=>e.kind==='return');
+      assert.equal(returns.length,1);
+      assert.equal(returns[0].actor,peer);
+      assert.equal(returns[0].target,'idle');
+    }
+    await nav(a,'账号枢纽');
+    // The fixture restores detailed filters which can hide the released accounts.
+    await a.locator('.detailed-filters summary').click();
+    await click(a.getByRole('region',{name:'详细筛选',exact:true}),'恢复默认');
+    await a.keyboard.press('Escape');
+    await a.getByLabel('账号来源',{exact:true}).selectOption({label:'空闲'});
+    await a.locator('tr[data-row="'+ids[0]+'"] .detail-col button').click();
+    await click(a,'编辑账号');
+    await a.getByLabel('筛选账号历史').selectOption('team');
+    await a.locator('.history-panel li').filter({hasText:'离开团队'}).getByText(/→ 空闲/).waitFor();
+    console.log('PASS: leaving releases both transferred accounts and records one return to idle per account');
+    break exercise;
+  }
   if (process.env.QA_LEGACY_CONFLICT_ONLY === '1') {
     const local = before.accounts.find(row => row.number === 'GPT-066');
     const peer = before.accounts.find(row => row.number === 'GPT-011');

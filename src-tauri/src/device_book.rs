@@ -3947,6 +3947,15 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
     if let Some(leases) = &res.leases {
         monitor::accept(state, g, &latest, leases, started)?;
     }
+    // Presence-only updates would drop the departing device but leave its old
+    // claims in the cache. Refresh membership, ownership and history together.
+    if s.claims != res.claims
+        && s.devices
+            .iter()
+            .any(|old| !res.devices.iter().any(|d| d.id == old.id))
+    {
+        return Ok(json!({"resume":true}));
+    }
     let cursor = (
         res.version,
         res.delta_sync.as_ref().map_or(0, delta::Head::cursor),
@@ -4804,15 +4813,21 @@ pub(crate) mod tests {
         s.last = 123;
         s.sample_count = 2;
         s.claims = json!({"original":true});
+        let peer = Uuid::new_v4();
         let reply = json!({
             "book":s.book,"device":s.device,"primary":true,"claims":{"new":true},
-            "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+            "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()},
+                {"id":peer,"name":"Peer","primary":false,"seen":now()}],
             "version":4
         });
+        let mut departed = reply.clone();
+        departed["devices"].as_array_mut().unwrap().pop();
+        departed["claims"] = json!({"original":{"steward":"idle"}});
         let (url, worker) = retry_fixture(
             vec![
                 (200, reply.clone()),
                 (200, reply),
+                (200, departed),
                 (423, json!({"error":{"code":"suspended"}})),
             ],
             |_| {},
@@ -4849,6 +4864,9 @@ pub(crate) mod tests {
         assert_eq!(after.devices[0].name, "QA");
         assert_eq!((after.version, after.sample_count, after.last), (1, 2, 123));
         assert_eq!(after.claims, s.claims);
+        assert_eq!(heartbeat(&state, g, None).await.unwrap()["resume"], true);
+        assert_eq!(read().devices.len(), 2);
+        assert_eq!(read().claims, s.claims);
         assert_eq!(heartbeat(&state, g, None).await.unwrap_err(), SUSPENDED);
         assert!(read().parked.is_some());
         let requests = worker.join().unwrap();

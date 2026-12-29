@@ -188,6 +188,8 @@ node tools/observation-test.mjs
 
 双端回归默认两台设备都用候选构建。设置 `$env:ACCOUNT_DESK_SMOKE_PEER` 为另一份可执行文件的绝对路径，可让设备 B 使用旧构建，仍使用 `.qa` 下的模拟账号、登录和 WebView 数据。分别设置 `QA_DELTA_ONLY=1`、`QA_CONFLICT_ONLY=1` 运行 `node tools/team-pair-smoke.mjs`，检查增量上传、响应丢失和冲突保留。测试后清除场景变量和 `ACCOUNT_DESK_SMOKE_PEER`。同一候选构建可另设 `QA_STABILITY_ONLY=1` 检查连续编辑、离线重启和恢复同步。
 
+设置 `$env:QA_LEAVE_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，将两个账号移交给第二台模拟设备，让它退出团队。第一台设备连续同步两次，核对两个账号均为空闲、首次来源不变、每个账号只新增一条退组记录，并在账号历史中检查归属变化。运行其他场景前清除该变量。
+
 设置 `$env:QA_CONFLICT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，验证两台模拟设备并发修改同一账号的备注后不会增加个人记录，并检查团队详情中的冲突资料仅在本机可见。运行其他场景前清除该变量。
 
 设置 `$env:QA_ANNOUNCEMENT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，在隔离双端模拟库测试公告预览、K8 权限、自动弹窗、本机关闭、重新查看与重连收取最新公告。运行其他场景前清除该变量。

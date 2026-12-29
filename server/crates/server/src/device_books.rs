@@ -28,6 +28,12 @@ struct Claim {
     merged: BTreeSet<String>,
 }
 impl Claim {
+    fn return_to(&mut self, now: i64, target: &str) {
+        if let Some(previous) = self.steward.replace(target.to_owned()) {
+            self.log(now, "return", &previous, Some(target));
+        }
+    }
+
     fn log(&mut self, at: i64, kind: &str, actor: &str, target: Option<&str>) {
         self.history
             .push(json!({"at":at,"kind":kind,"actor":actor,"target":target}));
@@ -50,6 +56,24 @@ fn contains(reg: &Registry, tag: &str) -> bool {
     reg.values().any(|p| p[1] == tag)
 }
 type Claims = BTreeMap<String, Claim>;
+
+async fn save_claims(
+    db: &mut sqlx::SqliteConnection,
+    book: &str,
+    raw: &str,
+    claims: &Claims,
+) -> Result<(), ApiError> {
+    let encoded = serde_json::to_string(claims).map_err(ApiError::internal)?;
+    if encoded != raw {
+        sqlx::query("UPDATE device_books SET claims=? WHERE id=?")
+            .bind(encoded)
+            .bind(book)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
 fn duplicate(reg: &Registry, tag: &str) -> bool {
     reg.values().filter(|pair| pair[1] == tag).take(2).count() == 2
 }
@@ -571,6 +595,16 @@ pub async fn handle(
                 return Err(ApiError::forbidden());
             }
             distribution::remove_orphans(&mut tx, &book).await?;
+            // Leave returns before normal sync cleanup. Commit ownership and the
+            // receipt together, even when no remaining device is online.
+            for claim in claims.values_mut() {
+                claim.pending.remove(&device);
+                claim.approved.remove(&device);
+                if claim.steward.as_ref() == Some(&device) {
+                    claim.return_to(now, IDLE_MANAGER);
+                }
+            }
+            save_claims(&mut tx, &book, &raw, &claims).await?;
             sqlx::query("INSERT OR REPLACE INTO book_leave_receipts(auth,expires) VALUES(?,?)")
                 .bind(&digest)
                 .bind(now + 86400)
@@ -877,7 +911,12 @@ pub async fn handle(
                     {
                         return Err(ApiError::conflict("已有同名账号，请先认领。"));
                     }
-                    if registry.is_some() && !old.contains_key(id) && !contains(old, g) {
+                    // A new book can lose its first publisher before any legacy
+                    // backfill. Never infer ownership for a pre-existing snapshot.
+                    if (registry.is_some() || (version == 0 && groups[g.as_str()] == 1))
+                        && !old.contains_key(id)
+                        && !contains(old, g)
+                    {
                         let c = claims.entry(g.clone()).or_default();
                         c.introduced = Some(now);
                         c.steward = Some(device.clone());
@@ -1074,28 +1113,26 @@ pub async fn handle(
     claims.retain(|tag, c| {
         c.pending.retain(|id| eligible(id));
         c.approved.retain(|id| c.pending.contains(id));
-        if c.steward
+        if let Some(id) = c
+            .steward
             .as_deref()
-            .is_some_and(|id| id != IDLE_MANAGER && !eligible(id))
+            .filter(|&id| id != IDLE_MANAGER && !eligible(id))
         {
-            c.log(
-                now,
-                "return",
-                c.steward.clone().as_deref().unwrap_or_default(),
-                primary_id,
-            );
-            c.steward = primary_id.map(str::to_owned);
+            // A downgrade to K2 keeps the device in the team. Preserve the
+            // existing handoff in that case only, never on removal or expiry.
+            let target = if devices
+                .iter()
+                .any(|d| d["id"] == id && d["external"] == true)
+            {
+                primary_id.unwrap_or(IDLE_MANAGER)
+            } else {
+                IDLE_MANAGER
+            };
+            c.return_to(now, target);
         }
         registry.as_ref().is_some_and(|r| contains(r, tag))
     });
-    let encoded = serde_json::to_string(&claims).map_err(ApiError::internal)?;
-    if encoded != raw {
-        sqlx::query("UPDATE device_books SET claims=? WHERE id=?")
-            .bind(encoded)
-            .bind(&book)
-            .execute(&mut *tx)
-            .await?;
-    }
+    save_claims(&mut tx, &book, &raw, &claims).await?;
     let leases = if let Some(offer) = monitor {
         Some(monitors::coordinate(&mut tx, &book, &device, &devices, offer, now_seconds()).await?)
     } else {
