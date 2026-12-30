@@ -541,9 +541,9 @@ function App() {
     };
     try {
       const result = await perform('export-codex', () =>
-        invoke<{output_path:string; source?:string}>('export_codex_auth',
+        invoke<{output_path:string; source?:string} | null>('export_codex_auth',
           {id: account.id, vaultGeneration: generation, progress}));
-      if (!result) return;
+      if (!result) { if (epoch.current === started) { setShowExport(false); setExportView(null); } return; }
       const source = result.source === 'local_cache' ? '本机已保存的授权'
         : result.source === 'local_current' ? '本机当前登录' : '协议登录';
       const visited = result.source === 'local_cache' ? [0,1,2,9]
@@ -1878,7 +1878,7 @@ function App() {
       hidden={backgroundAuth} minimize={()=>{setQuickSwitchId(switchTarget.id);setBackgroundAuth(true);setConfirmation(null);setActiveId(null);}} key={switchTarget.id} direct={directDesktop} updated={()=>{subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
       failed={()=>{if(clusterAuth.current===switchTarget.id)taskResult(switchTarget.id,'auth','failed','授权未完成，请查看登录提示');}}
       exportAuthFile={() => void run('export-codex-file', () => invoke<string>('export_codex_auth_file', {id: switchTarget.id}), path => {
-        setNotice({text: '已导出通用 Codex auth.json', folder: {path}});
+        if (path) setNotice({text: '已导出通用 Codex auth.json', folder: {path}});
       })}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
       recordStatus={recordStatus} perform={(key,action)=>key==='authorize'?action():perform(key,action)} switched={(message,changed)=>{

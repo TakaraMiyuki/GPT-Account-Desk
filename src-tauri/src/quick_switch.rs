@@ -783,11 +783,17 @@ trait Desktop {
 }
 impl Desktop for WebviewWindow {
     fn pick_auth(&self) -> Result<Option<PathBuf>, String> {
+        use tauri::Manager;
         use tauri_plugin_dialog::DialogExt;
+        let state = self.state::<AppState>();
+        let Some(dir) = crate::rebind::ensure_json_dir(self, &state.path, false)? else {
+            return Ok(None);
+        };
         crate::selected_path(
             self.dialog()
                 .file()
                 .set_parent(self)
+                .set_directory(dir)
                 .set_title("选择本人的 Codex auth.json")
                 .add_filter("Codex 授权文件", &["json"])
                 .blocking_pick_file(),

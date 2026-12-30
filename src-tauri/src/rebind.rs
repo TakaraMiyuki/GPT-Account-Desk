@@ -1744,6 +1744,60 @@ async fn run_codex_export_helper(
 /// The exported JSON is saved under `data/codex-auth/<number>_auth.json` and
 /// also imported into the encrypted per-account desktop cache so Account
 /// Desk's existing “一键切换” can use it immediately.
+fn saved_json_dir(vault: &Path) -> Result<Option<PathBuf>, String> {
+    match std::fs::read_to_string(vault.with_file_name("codex-json-dir.txt")) {
+        Ok(raw) => {
+            let path = PathBuf::from(raw);
+            Ok((is_local_disk_path(&path) && path.is_dir()).then_some(path))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("无法读取本机 JSON 目录设置。".into()),
+    }
+}
+
+pub(crate) fn ensure_json_dir(
+    window: &WebviewWindow,
+    vault: &Path,
+    change: bool,
+) -> Result<Option<PathBuf>, String> {
+    let current = saved_json_dir(vault)?;
+    if !change && current.is_some() {
+        return Ok(current);
+    }
+    let initial = current.unwrap_or_else(|| vault.with_file_name("codex-auth"));
+    let mut picker = window.dialog().file().set_parent(window)
+        .set_title("设置 Codex JSON 导入和导出目录（请选择本机私密文件夹）");
+    if initial.is_dir() {
+        picker = picker.set_directory(initial);
+    }
+    let Some(dir) = selected_path(picker.blocking_pick_folder())? else {
+        return Ok(None);
+    };
+    if !is_local_disk_path(&dir) || !dir.is_dir() {
+        return Err("请选择有效的本机文件夹。".into());
+    }
+    let path = dir.to_str().ok_or("无法保存该路径，请更换文件夹。")?;
+    crate::vault::write_atomic(&vault.with_file_name("codex-json-dir.txt"), path.as_bytes())
+        .map_err(|_| "无法保存本机 JSON 目录设置。")?;
+    Ok(Some(dir))
+}
+
+#[tauri::command]
+pub async fn codex_json_dir(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    choose: bool,
+) -> Result<Option<PathBuf>, String> {
+    if window.label() != "main" {
+        return Err("请在主窗口设置 JSON 目录。".into());
+    }
+    if choose {
+        ensure_json_dir(&window, &state.path, true)
+    } else {
+        saved_json_dir(&state.path)
+    }
+}
+
 #[tauri::command]
 pub async fn export_codex_auth(
     window: WebviewWindow,
@@ -1755,6 +1809,9 @@ pub async fn export_codex_auth(
     if window.label() != "main" {
         return Err("请在主窗口导出 Codex JSON。".into());
     }
+    let Some(output_dir) = ensure_json_dir(&window, &state.path, false)? else {
+        return Ok(Value::Null);
+    };
     // Only stage numbers cross the progress channel, never helper payloads.
     let stage = |step: u8| {
         let _ = progress.send(step);
@@ -1791,9 +1848,7 @@ pub async fn export_codex_auth(
         .map(|value| value.trim().to_string())
         .unwrap_or_default();
     stage(1);
-    let output_dir = state.path.with_file_name("codex-auth");
-    std::fs::create_dir_all(&output_dir)
-        .map_err(|_| "无法创建 Codex JSON 输出目录。".to_string())?;
+
     let stem: String = number
         .chars()
         .map(|c| {
@@ -1899,7 +1954,7 @@ pub async fn export_codex_auth(
 /// per-account desktop authorization. Other Codex clients can use the file
 /// directly by placing it in their own `CODEX_HOME`.
 #[tauri::command]
-pub fn export_codex_auth_file(
+pub async fn export_codex_auth_file(
     window: WebviewWindow,
     state: State<'_, AppState>,
     id: Uuid,
@@ -1907,6 +1962,9 @@ pub fn export_codex_auth_file(
     if window.label() != "main" {
         return Err("请在主窗口导出通用 Codex auth.json。".into());
     }
+    let Some(output_dir) = ensure_json_dir(&window, &state.path, false)? else {
+        return Ok(String::new());
+    };
     let number = {
         let mut inner = state.guard()?;
         let vault = inner.vault()?;
@@ -1916,9 +1974,7 @@ pub fn export_codex_auth_file(
         "该账号尚无已保存的 Codex 授权，请先点「导出 Codex JSON」完成协议导出或浏览器授权。"
             .to_string()
     })?;
-    let output_dir = state.path.with_file_name("codex-auth");
-    std::fs::create_dir_all(&output_dir)
-        .map_err(|_| "无法创建 Codex JSON 输出目录。".to_string())?;
+
     let stem: String = number
         .chars()
         .map(|c| {
@@ -1949,9 +2005,7 @@ pub fn open_codex_auth_folder(
     if window.label() != "main" {
         return Err("请在主窗口打开导出文件夹。".into());
     }
-    let output_dir = state.path.with_file_name("codex-auth");
-    std::fs::create_dir_all(&output_dir)
-        .map_err(|_| "无法创建 Codex JSON 输出目录。".to_string())?;
+    let output_dir = saved_json_dir(&state.path)?.ok_or("请先设置 JSON 导入和导出目录。")?;
     std::process::Command::new("explorer.exe")
         .arg(&output_dir)
         .spawn()
@@ -1962,6 +2016,20 @@ pub fn open_codex_auth_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_directory_is_explicit_local_and_rechecked() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let target = root.join("历史 JSON");
+        std::fs::create_dir_all(&target).unwrap();
+        let vault = root.join("accounts.vault");
+        assert_eq!(saved_json_dir(&vault).unwrap(), None);
+        std::fs::write(root.join("codex-json-dir.txt"), target.to_str().unwrap()).unwrap();
+        assert_eq!(saved_json_dir(&vault).unwrap().as_ref(), Some(&target));
+        std::fs::remove_dir(&target).unwrap();
+        assert_eq!(saved_json_dir(&vault).unwrap(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn persisted_rebind_review_roundtrips_and_clears() {
