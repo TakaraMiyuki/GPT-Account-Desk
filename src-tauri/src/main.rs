@@ -1630,6 +1630,7 @@ fn main() {
             rebind::copy_rebind_field,
             rebind::export_rebind_batch,
             rebind::record_rebind,
+            rebind::codex_json_dir,
             rebind::export_codex_auth,
             rebind::export_codex_auth_file,
             rebind::open_codex_auth_folder,

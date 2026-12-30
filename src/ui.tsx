@@ -901,6 +901,37 @@ function WindowSetting({busy}: {busy: boolean}) {
   </>;
 }
 
+function JsonDirectory({busy}: {busy: boolean}) {
+  const [path, setPath] = useState<string | null>(null);
+  const [pending, setPending] = useState(true);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    void invoke<string | null>('codex_json_dir', {choose:false}).then(setPath)
+      .catch(reason => setError(String(reason))).finally(() => setPending(false));
+  }, []);
+  async function update(choose: boolean) {
+    setPending(true);
+    setError('');
+    try {
+      if (choose) {
+        const next = await invoke<string | null>('codex_json_dir', {choose:true});
+        if (next) setPath(next);
+      } else await invoke('open_codex_auth_folder');
+    } catch (reason) { setError(String(reason)); }
+    finally { setPending(false); }
+  }
+  return <div className="settings-row">
+    <span className="path-info" style={{minWidth:0,flex:1}}>
+      <strong>Codex JSON 导入和导出目录</strong>
+      <small style={{whiteSpace:'normal',overflowWrap:'anywhere'}}>{path || (pending ? '正在读取…' : '未设置，首次导入或导出时会提示选择。')}</small>
+      <small>仅本机生效，选择后立即保存。请使用私密目录，原文件不会移动。</small>
+      {error && <small role="alert">{error}</small>}
+    </span>
+    {path && <Button disabled={busy || pending} onClick={()=>void update(false)}>打开目录</Button>}
+    <Button disabled={busy || pending} onClick={()=>void update(true)}>{path ? '更改目录' : '选择目录'}</Button>
+  </div>;
+}
+
 export function SettingsView({quickPreferences, book, onSave, trust, exportBackup, restore, busy, updateCard, theme, setTheme}:
   {quickPreferences: ReactNode; book: Unlocked; onSave: (settings: Settings) => Promise<void>; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
@@ -993,6 +1024,7 @@ export function SettingsView({quickPreferences, book, onSave, trust, exportBacku
       </div>}
     </section>
     <section id="pref-2" className="settings-card" aria-label="账号授权"><div className="settings-heading"><div className="section-icon"><Code2 size={21}/></div><h3>账号授权</h3></div>
+      <JsonDirectory busy={!!busy}/>
       <label className="settings-row"><span className="path-info"><strong>登录浏览器</strong>
         <small>授权时使用无痕窗口。</small></span>
         <span className="select-wrap"><select aria-label="登录浏览器" value={settings.browser} disabled={!!busy}
