@@ -1,4 +1,5 @@
 import {SyncLog} from './sync-log';
+import { backdropEnabled, backdropGesture, setBackdropEnabled } from './backdrop';
 import { TagEditor, isShortTag } from './account-labels';
 import { AccountHistory, TeamControls } from './account-history';
 import type {Sync} from './device-desk';
@@ -229,6 +230,7 @@ export function Modal({title, caption, children, close, variant = '', onPresent}
   title: string; caption?:string; children: ReactNode; close: () => void; variant?: string; onPresent?: (dialog: HTMLDialogElement) => (() => void) | undefined;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const [{clicked, ...pointerEvents}] = useState(backdropGesture);
   const activeNotice = useContext(NoticeContext);
   const present = useRef(onPresent);
   useLayoutEffect(() => {
@@ -239,7 +241,8 @@ export function Modal({title, caption, children, close, variant = '', onPresent}
   }, []);
   return <dialog ref={dialog} className={`modal ${variant}`} aria-label={title}
     onCancel={event => { event.preventDefault(); close(); }}
-    onClick={event => { if (event.target === event.currentTarget) close(); }}>
+    {...pointerEvents}
+    onClick={event => { if (clicked() && event.target === event.currentTarget) close(); }}>
     <div className="modal-frame">
       <div className="modal-heading"><h2>{title}</h2>{caption&&<span className="editor-caption" data-hint={caption}>{caption}</span>}<Button kind="ghost" className="icon-button" aria-label="关闭" onClick={close}><X size={19}/></Button></div>
       {children}
@@ -894,6 +897,7 @@ export function SettingsView({quickPreferences, book, onSave, trust, exportBacku
   {quickPreferences: ReactNode; book: Unlocked; onSave: (settings: Settings) => Promise<void>; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
+  const [dismissOutside, setDismissOutside] = useState(backdropEnabled);
   const proxy = book.proxyReport;
   const proxySource = {process: '启动环境', user: 'Windows 用户环境', system: 'Windows 系统代理', off: '已关闭传递'}[proxy.source];
   const variables = (names: string[] | null) => names === null ? '无法读取' : names.join('、') || '未设置';
@@ -925,6 +929,15 @@ export function SettingsView({quickPreferences, book, onSave, trust, exportBacku
           </select><ChevronDown size={14}/></span>
       </div>
       <WindowSetting busy={!!busy}/>
+      <label className="settings-row">
+        <span className="path-info"><strong>点击空白区域关闭弹窗</strong>
+          <small>仅在本机生效。长按或拖选文字时不会关闭弹窗。</small></span>
+        <input type="checkbox" aria-label="点击空白区域关闭弹窗" checked={dismissOutside}
+          onChange={event => {
+            setBackdropEnabled(event.target.checked);
+            setDismissOutside(event.target.checked);
+          }}/>
+      </label>
       <StartupSetting busy={!!busy}/>
     </section>
     {updateCard}
