@@ -68,6 +68,20 @@
 .dt-copy strong {font-size:13px;font-weight:650;color:var(--accent);}
 .dt-copy strong[data-missing=true] {font-weight:450;color:var(--muted);}
 .dt-copy>span {display:block;margin-top:3px;}
+.dt-copy .dt-disclose {display:inline-flex;align-items:center;gap:2px;color:var(--accent);font-size:12px;font-weight:600;padding:3px 5px;border-radius:6px;}
+.dt-disclose:hover {background:var(--accent-soft);}
+.dt-disclose svg {transition:transform .16s;}
+.dt-disclose[aria-expanded=true] svg {transform:rotate(90deg);}
+.dt-diagnosis {grid-column:1/-1;min-width:0;margin:12px 0 0 46px;padding:14px 16px;border-radius:11px;background:var(--paper);border:1px solid var(--line);user-select:text;}
+.dt-diagnosis header,.dt-export {display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;}
+.dt-diagnosis header {justify-content:space-between;}
+.dt-diagnosis strong {color:var(--ink);font-weight:650;}
+.dt-diagnosis header span,.dt-diagnosis dt {font-size:12px;color:var(--muted);}
+.dt-diagnosis p {margin:6px 0 10px;line-height:1.65;}
+.dt-diagnosis dl {display:flex;flex-wrap:wrap;gap:10px 24px;border-top:1px solid var(--line);padding-top:10px;margin:0;}
+.dt-diagnosis dd {margin:3px 0 0;text-align:left;font-variant-numeric:tabular-nums;}
+.dt-export {margin-top:10px;}
+.dt-export .sync-log button {color:var(--accent);padding-left:0;text-decoration:none;font-size:12px;}
 .dt-panel .dt-account {display:grid;gap:2px;min-width:0;padding:0;text-align:left;color:var(--accent);font-size:13px;}
 .dt-account:disabled {cursor:default;opacity:1;}
 .dt-account:not(:disabled):hover b {text-decoration:underline;}
@@ -89,6 +103,7 @@
   .dt-columns {display:none;}
   .dt-scroll li {grid-template-columns:minmax(0,1fr) auto;row-gap:7px;}
   .dt-event {grid-column:1/-1;}
+  .dt-diagnosis {margin:2px 0 0;padding:12px;}
   .dt-scroll li>:nth-child(2){padding-left:42px;}
   .dt-tools h3 {display:none;}
   .dt-search {flex:1;}

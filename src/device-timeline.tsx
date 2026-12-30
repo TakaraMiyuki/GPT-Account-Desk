@@ -4,23 +4,18 @@ import {Modal} from './ui';
 import {Fingerprint,Gauge,Activity,ArrowRightLeft,ChevronRight,Clock3,FilePenLine,History,Monitor,Search,TriangleAlert} from 'lucide-react';
 import {formatDate,type Account,type DeviceState,type Machine,type SpaceEvent} from './domain';
 import {accountActions,eventTime,quotaDetail,quotaLabel,verdictParts} from './account-event-labels';
+import {syncFailure,SyncFailureDetails} from './sync-failure';
 import './device-timeline.css';
 
 const categories=['全部活动','指纹测试','账号使用','消费行为','账号管理','团队操作','设备状态','额度快照'] as const;
 type Category=typeof categories[number];
-type Item={at:number;title:string;category:Category;actor:string;target?:string|null;account?:Account;info?:string;outcome?:string;warning?:boolean};
+type Item={at:number;title:string;category:Category;actor:string;target?:string|null;account?:Account;info?:string;outcome?:string;warning?:boolean;failure?:ReturnType<typeof syncFailure>};
 const icons={全部活动:History,指纹测试:Fingerprint,额度快照:Gauge,账号使用:Clock3,消费行为:Activity,账号管理:FilePenLine,团队操作:ArrowRightLeft,设备状态:Monitor};
 const signals:Record<string,string>={
   connected:'已连接同步服务',recovered:'同步恢复',syncError:'同步异常',upgrade:'客户端版本更新',
   distribute:'调整账号分发',access:'调整权限或合同',freeze:'冻结团队访问',resume:'恢复团队访问',remove:'移除设备',rename:'修改设备名称',
   switch:'换号成功',reverted:'换号已回滚',unconfirmed:'换号结果待核验',cleanup:'换号成功，清理未完成',failed:'换号失败',
   authorized:'已完成授权',revoked:'已断开授权',loginEnded:'登录标记结束',
-};
-const problems:Record<string,string>={
-  offline:'网络离线',connect_failed:'连接失败',upload_timeout:'上传超时',pull_timeout:'拉取超时',interrupted:'请求中断',
-  gateway_unavailable:'网关不可用',validation:'数据校验失败',revision_conflict:'版本冲突',throttled:'服务繁忙',
-  expired:'合同到期',removed:'设备已移除',suspended:'访问已冻结',upgrade_required:'需要升级',permission:'权限不足',
-  version:'版本不兼容',capacity:'容量不足',conflict:'数据冲突',local_edit:'本地资料已变更',changed:'数据已更新',
 };
 const n=(value:number)=>value.toLocaleString('zh-CN');
 const cost=(micros:number,missing:number,count:number)=>missing>=count && count>0?'未计价':
@@ -78,16 +73,21 @@ function assemble({device,space,team,history,labels}:Props){
     }
   }
   for(const source of space.devices){
+    // Pair each recovery with the previous outage before filtering the log.
+    let recovered:number|undefined;
     for(const e of source.timeline?.signals??[]){
       if(source.id!==device.id&&e.target!==device.id)continue;
+      if(e.kind==='recovered')recovered=e.at;
+      const failure=e.kind==='syncError'?syncFailure(e.detail,e.diagnosis,recovered):undefined;
+      if(failure)recovered=undefined;
       const account=e.account?accounts.get(e.account):undefined;
       if(e.account&&!account)continue;
       const group:Category=account?'账号使用':e.target?'团队操作':'设备状态';
       const warning=['failed','unconfirmed','reverted','cleanup','syncError'].includes(e.kind);
       const info=e.counts?'分发 '+e.counts[0]+' 个 · 收回 '+e.counts[1]+' 个':
-        e.kind==='syncError'?problems[e.detail??'']??'操作未完成':e.kind==='upgrade'?e.detail:
+        failure?failure.summary:e.kind==='upgrade'?e.detail:
         e.kind==='loginEnded'?'可能已退出、换号或核验过期':undefined;
-      events.push({actor:source.id,at:e.at,category:group,title:signals[e.kind]??'设备活动',target:e.target,account,warning,info});
+      events.push({actor:source.id,at:e.at,category:group,title:signals[e.kind]??'设备活动',target:e.target,account,warning,info,failure});
     }
   }
   for(const row of device.timeline?.day?.rows??[]){
@@ -114,13 +114,14 @@ export function DeviceTimelinePanel(props:Props){
   </>;
 }
 
-function ActivityDialog({events,device,name,team,close,openAccount}:Props&{events:Item[];close:()=>void}){
+function ActivityDialog({events,device,name,team,space,close,openAccount}:Props&{events:Item[];close:()=>void}){
+  const [expanded,expand]=useState('');
   const [category,select]=useState<Category>('全部活动');
   const [query,search]=useState('');
   const [issues,flag]=useState(false);
   const [limit,more]=useState(30);
   const q=query.trim().toLowerCase();
-  const matching=events.filter(row=>!q||[row.title,row.outcome,row.info,row.account?.email,row.account?.number,
+  const matching=events.filter(row=>!q||[row.title,row.outcome,row.info,row.failure?.facts.flat().join(' '),row.account?.email,row.account?.number,
     name(row.actor),row.target&&name(row.target)].some(value=>value?.toLowerCase().includes(q)));
   const counts=new Map<Category,number>();
   const warnings=matching.filter(e=>e.warning).length;
@@ -163,11 +164,19 @@ function ActivityDialog({events,device,name,team,close,openAccount}:Props&{event
           const a=row.account;
           const source=row.actor===device.id?device.name:name(row.actor);
           const related=row.target?source+' → '+name(row.target):source;
-          return <li key={i} data-warning={row.warning} data-category={row.category}>
+          const key=row.failure?JSON.stringify([row.actor,row.at,row.info,row.failure.facts]):String(i);
+          const open=expanded===key;
+          return <li key={key} data-warning={row.warning} data-category={row.category}>
             <div className="dt-event">
               <span className="dt-icon"><Icon size={17}/></span>
               <div className="dt-copy">
-                <div><b>{row.title}</b>{row.outcome&&<strong data-missing={!row.info&&!row.warning}>{row.outcome}</strong>}</div>
+                <div><b>{row.title}</b>{row.outcome&&<strong data-missing={!row.info&&!row.warning}>{row.outcome}</strong>}
+                  {row.failure&&<button type="button" className="dt-disclose" aria-expanded={open} onClick={event=>{
+                    const item=event.currentTarget.closest('li');
+                    expand(open?'':key);
+                    if(!open)requestAnimationFrame(()=>item?.scrollIntoView({block:'nearest'}));
+                  }}>{open?'收起详情':'查看详情'}<ChevronRight size={14}/></button>}
+                </div>
                 {row.info&&<span>{row.info}</span>}
               </div>
             </div>
@@ -175,6 +184,7 @@ function ActivityDialog({events,device,name,team,close,openAccount}:Props&{event
               <b>{a.number}</b><span>{a.email}</span>
             </button>:<span className="dt-related">{related}</span>}
             <time>{eventTime(row.at)}</time>
+            {open&&row.failure&&<SyncFailureDetails failure={row.failure} local={row.actor===space.device}/>}
           </li>;
         })}</ol>
         {!filtered.length&&<p className="dt-blank">{!events.length?'暂无活动记录':issues?'没有符合条件的异常':'没有符合条件的记录'}</p>}

@@ -123,6 +123,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
         awaitingSync.current=true;
         setWaiting(retryLabel(reply.kind));
         recordStatus('设备同步','等待重试',reply.kind);
+        void refresh();
         return;
       }
       if(syncing){
@@ -222,7 +223,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
           'device_action',{generation,action:{op:'heartbeat',cursor}});
         if(disposed||!reply)return;
         if('retry' in reply){
-          if(!missed)recordStatus('后台联机检查','等待重试',reply.kind);
+          if(!missed){recordStatus('后台联机检查','等待重试',reply.kind);void refresh();}
           setHeartbeatError('设备联机检查未完成。'+retryLabel(reply.kind));
           missed=true;
           return;

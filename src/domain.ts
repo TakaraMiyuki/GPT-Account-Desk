@@ -200,13 +200,17 @@ export interface DevicePerformance {
 export interface DeviceTotals {
   first:number;last:number;requests:number;tokens:number;micros:number;unpriced:number;
 }
+export interface SyncDiagnosis {
+  operation:string;phase:string;stage:string;durationMs:number;requests:number;
+  http:number|null;retry:string|null;conflicts:number;reconnects:number;
+}
 export interface DeviceTimeline {
   version:string;trimmed:boolean;
   day?: (DeviceTotals & {
     date:string;scanned:number;minutes:number;accounts:number;partial:boolean;groups:number;
     rows:(DeviceTotals & {account:string;model:string;effort:string})[];
   })|null;
-  signals:{kind:string;at:number;target?:string;account?:string;counts?:[number,number];detail?:string}[];
+  signals:{kind:string;at:number;target?:string;account?:string;counts?:[number,number];detail?:string;diagnosis?:SyncDiagnosis}[];
 }
 export interface Machine {timeline?:DeviceTimeline|null;external?:boolean;login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
 export type SpaceEvent={id?:string;actor:string;target?:string|null;at:number;kind:string;verdict?:FingerprintVerdict;reading?:Reading};

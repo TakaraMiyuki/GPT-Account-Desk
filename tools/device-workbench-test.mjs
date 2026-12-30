@@ -49,7 +49,10 @@ if(grade!==6){
  devices[2].timeline={version:'2.4.0-beta.5',trimmed:false,day:{...totals,date,scanned:now-30,minutes:23,accounts:1,groups:1,
    rows:[{...totals,account:'a2',model:'gpt-6.2-sol',effort:'high'}]},
    signals:[{kind:'switch',account:'a2',at:now-73},{kind:'recovered',at:now-185},
-     {kind:'syncError',at:now-300,detail:'upload_timeout'},{kind:'failed',account:'a2',at:now-1500}]};
+     {kind:'syncError',at:now-300,detail:'gateway_unavailable',
+       diagnosis:{operation:'scheduledSync',phase:'pull',stage:'httpResponse',durationMs:1340,requests:2,http:502,retry:'network',conflicts:0,reconnects:1}},
+     {kind:'syncError',at:now-480,detail:'upload_timeout'},{kind:'syncError',at:now-930,detail:'other_error'},
+     {kind:'failed',account:'a2',at:now-1500}]};
  if(grade>=7)devices[0].timeline={version:'2.4.0-beta.5',signals:[{kind:'distribute',at:now-700,target:'d2',counts:[4,1]}]};
 }
 accounts.reverse();
@@ -428,8 +431,29 @@ for(const grade of [8,7,6,2]){
    await trace.getByText('gpt-6.2-sol · high').waitFor();
    assert.equal(await trace.locator('li').count(),1);
    await trace.getByRole('button',{name:/仅异常/}).click();
-   assert.equal(await trace.locator('li').count(),3);
+   assert.equal(await trace.locator('li').count(),5);
    await trace.getByText('上传超时').waitFor();
+   const details=trace.getByRole('region',{name:'同步异常详情'});
+   const expand=trace.getByRole('button',{name:'查看详情'});
+   assert.equal(await expand.count(),3);
+   await expand.first().click();
+   await details.getByText('HTTP 502',{exact:true}).waitFor();
+   await details.getByText('1.34 秒').waitFor();
+   await details.getByText(/后续联机成功/).waitFor();
+   assert.equal(await details.getByText('导出同步日志').count(),grade===2?1:0);
+   assert(await details.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+   await trace.screenshot({path:dir+'/'+grade+'-sync-detail.png'});
+   await expand.first().click();
+   await details.getByText(/请勿重复提交/).waitFor();
+   await details.getByText(/历史记录未保存/).waitFor();
+   assert.equal(await details.getByText(/HTTP 502|后续联机成功/).count(),0);
+   await expand.last().click();
+   await details.getByText(/无法确定失败原因/).waitFor();
+   await trace.getByRole('button',{name:'收起详情'}).click();
+   assert.equal(await details.count(),0);
+   await trace.getByRole('searchbox').fill('502');
+   assert.equal(await trace.locator('li').count(),1);
+   await trace.getByRole('searchbox').clear();
    await trace.getByRole('button',{name:/仅异常/}).click();
    if(grade>=7)await trace.getByText(/分发 4 个 · 收回 1 个/).waitFor();
  }else await trace.getByText('暂无团队用量汇总').waitFor();

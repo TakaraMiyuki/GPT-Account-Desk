@@ -755,6 +755,10 @@ impl Local {
     }
 
     fn view(&self) -> Value {
+        self.view_with_signals(&[])
+    }
+
+    fn view_with_signals(&self, live: &[timeline::Signal]) -> Value {
         if self.parked.is_some() {
             let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"external":self.external(),"primary":false,"suspended":true,"color":d.color})).collect();
             return json!({"external":self.external(),"externalDevices":self.external_devices,"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"idleManager":self.idle_manager,"accounts":{}});
@@ -768,7 +772,7 @@ impl Local {
                 view["external"] = json!(is_external(d, self.distribution, self.external_devices));
                 let report = self.performance(d).unwrap_or_default();
                 if !self.external() || d.id == self.device {
-                    view["timeline"] = timeline::view(self, d, &report, &mut tests);
+                    view["timeline"] = timeline::view(self, d, &report, &mut tests, live);
                 }
                 view["login"] = json!(report
                     .login
@@ -1121,10 +1125,13 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
         }
     }
 }
-pub fn summary(v: &Vault, p: &Path) -> Value {
+pub fn summary(v: &Vault, p: &Path, session: Option<(&timeline::Journal, u64)>) -> Value {
     match load(v, p) {
         Ok(Some(s)) => {
-            let mut view = s.view();
+            let live = session
+                .map(|(journal, g)| journal.read(g, s.device))
+                .unwrap_or_default();
+            let mut view = s.view_with_signals(&live);
             if s.parked.is_some() {
                 return view;
             }
@@ -1477,6 +1484,13 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         .send()
         .await
         .map_err(|err| {
+            diagnostics::stage(if err.is_connect() {
+                "connect"
+            } else if err.is_timeout() {
+                "timeout"
+            } else {
+                "send"
+            });
             if !is_sync {
                 OFFLINE
             } else if err.is_connect() {
@@ -1492,6 +1506,7 @@ async fn exchange<T: serde::de::DeserializeOwned>(
             }
         })?;
     let _ = ROUND.try_with(|r| r.borrow_mut().http = Some(res.status().as_u16()));
+    diagnostics::stage("httpResponse");
     match res.status().as_u16() {
         200 => {}
         410 => return Err(EXPIRED.into()),
@@ -3758,14 +3773,20 @@ pub async fn device_action(
         .await;
     let reply = result.as_ref().ok();
     let reason = result.as_ref().err().map(String::as_str);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let retry = reason.and_then(retry_kind).filter(|_| automatic);
     if let Some(device) = stats.device {
-        state
-            .team_activity
-            .observe(generation, device, signal, reason, stats.requests > 0);
+        state.team_activity.observe(
+            generation,
+            device,
+            signal.filter(|_| reason.is_none()),
+            reason.map(|r| timeline::Signal::failure(r, &stats, operation, duration_ms, retry)),
+            stats.requests > 0,
+        );
     }
     let event = json!({
-        "operation":operation, "at":now(), "durationMs":started.elapsed().as_millis(),
-        "outcome":diagnostics::outcome(reason),"retry":reason.and_then(retry_kind).filter(|_|automatic),
+        "operation":operation, "at":now(), "durationMs":duration_ms,
+        "outcome":diagnostics::outcome(reason),"retry":retry,
         "phase":stats.phase,"stage":stats.stage, "requests":stats.requests,"lastHttpStatus":stats.http,"lockWaitMs":stats.lock_ms,
         "uploads":stats.uploads,"encryptedBytes":stats.upload_bytes,"deltas":stats.deltas,"samples":stats.samples,
         "changes":stats.changes,

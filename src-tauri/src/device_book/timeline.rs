@@ -42,6 +42,24 @@ pub(crate) struct Signal {
     counts: Option<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnosis: Option<Diagnosis>,
+}
+
+// Capture values from the very same round. Never correlate a separate
+// session export by timestamp or forward the server's error text.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Diagnosis {
+    operation: String,
+    phase: String,
+    stage: String,
+    duration_ms: u64,
+    requests: usize,
+    http: Option<u16>,
+    retry: Option<String>,
+    conflicts: usize,
+    reconnects: usize,
 }
 
 impl Signal {
@@ -53,7 +71,30 @@ impl Signal {
             account: None,
             counts: None,
             detail: None,
+            diagnosis: None,
         }
+    }
+    pub(super) fn failure(
+        reason: &str,
+        stats: &RoundStats,
+        operation: &'static str,
+        duration_ms: u64,
+        retry: Option<&'static str>,
+    ) -> Self {
+        let mut row = Self::new(Kind::SyncError);
+        row.detail = Some(diagnostics::outcome(Some(reason)).into());
+        row.diagnosis = Some(Diagnosis {
+            operation: operation.into(),
+            phase: stats.phase.into(),
+            stage: stats.stage.into(),
+            duration_ms,
+            requests: stats.requests,
+            http: stats.http,
+            retry: retry.map(Into::into),
+            conflicts: stats.conflicts,
+            reconnects: stats.reconnects,
+        });
+        row
     }
 }
 
@@ -92,34 +133,31 @@ impl Journal {
         g: u64,
         device: Uuid,
         signal: Option<Signal>,
-        reason: Option<&str>,
+        failure: Option<Signal>,
         network: bool,
     ) {
         self.update(g, device, |session| {
             if network {
-                let ok = reason.is_none();
+                let ok = failure.is_none();
                 if session.connected != Some(ok) {
-                    let mut row = Signal::new(if !ok {
-                        Kind::SyncError
-                    } else if session.connected.is_some() {
-                        Kind::Recovered
-                    } else {
-                        Kind::Connected
+                    let row = failure.unwrap_or_else(|| {
+                        Signal::new(if session.connected.is_some() {
+                            Kind::Recovered
+                        } else {
+                            Kind::Connected
+                        })
                     });
-                    if !ok {
-                        row.detail = Some(diagnostics::outcome(reason).into());
-                    }
                     session.push(row);
                     session.connected = Some(ok);
                 }
             }
-            if let Some(mut signal) = signal.filter(|_| reason.is_none()) {
+            if let Some(mut signal) = signal {
                 signal.at = now();
                 session.push(signal);
             }
         });
     }
-    fn read(&self, g: u64, id: Uuid) -> Vec<Signal> {
+    pub(super) fn read(&self, g: u64, id: Uuid) -> Vec<Signal> {
         self.0
             .lock()
             .ok()
@@ -256,10 +294,19 @@ pub(super) fn view(
     device: &Machine,
     report: &DeviceReport,
     tests: &mut BTreeMap<Uuid, Vec<Event>>,
+    live: &[Signal],
 ) -> Value {
-    let Some(mut data) = decode(report) else {
-        return Value::Null;
+    let mut data = match decode(report) {
+        Some(data) => data,
+        None if device.id == s.device && !live.is_empty() => Pulse::default(),
+        None => return Value::Null,
     };
+    // An outage cannot publish its own report. Show this session's signals
+    // locally before the next successful upload, without duplicating echoes.
+    if device.id == s.device && !live.is_empty() {
+        data.merge_signals(live.to_vec());
+        data.signals.truncate(KEEP);
+    }
     for (wire, event) in std::mem::take(&mut data.tests) {
         if device.suspended
             || !is_external(device, s.distribution, s.external_devices)
@@ -295,6 +342,18 @@ pub(super) fn view(
         true
     });
     json!(data)
+}
+
+impl Pulse {
+    fn merge_signals(&mut self, mut signals: Vec<Signal>) {
+        signals.append(&mut self.signals);
+        signals.sort_by_key(|e| std::cmp::Reverse(e.at));
+        for signal in signals {
+            if !self.signals.contains(&signal) {
+                self.signals.push(signal);
+            }
+        }
+    }
 }
 
 pub(super) fn attach(
@@ -352,18 +411,11 @@ pub(super) fn attach(
         ended.account = Some(previous.wire);
         signals.push(ended);
     }
-    signals.extend(pulse.signals);
-    signals.retain(|item| {
+    pulse.merge_signals(signals);
+    pulse.signals.retain(|item| {
         item.account.is_none_or(|wire| local_id(s, wire).is_some())
             && now().saturating_sub(item.at) < 7 * 86400
     });
-    signals.sort_by_key(|e| std::cmp::Reverse(e.at));
-    pulse.signals = Vec::new();
-    for signal in signals {
-        if !pulse.signals.contains(&signal) {
-            pulse.signals.push(signal);
-        }
-    }
     if !presence_only {
         let joined = s
             .devices
@@ -569,11 +621,57 @@ mod tests {
         assert!(decode(&report).is_none());
     }
     #[test]
+    fn failure_context_is_scoped_and_deduplicated_after_upload() {
+        let s = super::super::tests::test_local();
+        let mut machine: Machine = serde_json::from_value(
+            json!({"id":s.device,"name":"local","primary":true,"seen":now()}),
+        )
+        .unwrap();
+        let stats = RoundStats {
+            phase: "pull",
+            stage: "httpResponse",
+            requests: 2,
+            http: Some(503),
+            ..Default::default()
+        };
+        let failure = Signal::failure(
+            GATEWAY_FAILED,
+            &stats,
+            "scheduledSync",
+            935,
+            Some("network"),
+        );
+        let live = vec![failure.clone()];
+        let mut report = DeviceReport::default();
+        let read = |d: &Machine, r: &DeviceReport| view(&s, d, r, &mut BTreeMap::new(), &live);
+        let local = read(&machine, &report);
+        assert_eq!(local["signals"][0]["diagnosis"]["http"], 503);
+        machine.id = Uuid::new_v4();
+        assert!(read(&machine, &report).is_null());
+        let legacy = serde_json::from_value(json!({
+            "kind":"syncError","at":now()-15,"detail":"upload_timeout"
+        }))
+        .unwrap();
+        fit(
+            Pulse {
+                signals: vec![failure, legacy],
+                ..Default::default()
+            },
+            &mut report,
+        );
+        let peer = read(&machine, &report);
+        assert_eq!(peer["signals"][0], local["signals"][0]);
+        assert!(peer["signals"][1]["diagnosis"].is_null());
+        machine.id = s.device;
+        assert_eq!(read(&machine, &report)["signals"], peer["signals"]);
+    }
+    #[test]
     fn session_scopes_failures_and_never_records_raw_error() {
         let journal = Journal::default();
         let id = Uuid::new_v4();
         for _ in 0..3 {
-            journal.observe(2, id, None, Some("secret"), true);
+            let failure = Signal::failure("secret", &RoundStats::default(), "sync", 250, None);
+            journal.observe(2, id, None, Some(failure), true);
         }
         journal.observe(2, id, None, None, true);
         let rows = journal.read(2, id);

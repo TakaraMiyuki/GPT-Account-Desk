@@ -215,7 +215,11 @@ impl AppState {
                     .verified_desktop
                     .as_ref()
                     .and_then(|v| v.account(inner.generation));
-                let devices = device_book::summary(vault, &self.path);
+                let devices = device_book::summary(
+                    vault,
+                    &self.path,
+                    Some((&self.team_activity, inner.generation)),
+                );
                 let desktop_flags = quick_switch::snapshot_flags(self, vault.book.accounts.len());
                 let frozen_login = vault
                     .book
@@ -645,7 +649,7 @@ fn update_import_batch(
     let mut book = vault.book.clone();
     let mut personal = device_book::personal_for_import(vault, &state.path)?;
     import::update_batch(&mut personal.accounts, &ids, &options)?;
-    let devices = device_book::summary(vault, &state.path);
+    let devices = device_book::summary(vault, &state.path, None);
     for id in ids {
         if !devices["accounts"][id.to_string()].is_null() {
             return Err("账号已加入团队，请在设备工作台修改团队编号。".into());
