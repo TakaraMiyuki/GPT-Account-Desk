@@ -568,6 +568,25 @@ export function legacyConflictPeer(row: Account, book: Unlocked): Pick<Account, 
   return {number, archivedAt, teamArchived};
 }
 
+// Saved authorization, instance login and primary login can coexist.
+// A previous quota observation says nothing about credentials on this device.
+export const localAuthLabels = {
+  saved: '已授权', instance: '多开授权', current: '仅本机登录', none: '未授权',
+} as const;
+
+export function localAuthState(account: Pick<Account,'desktopSaved'|'instanceReady'|'desktopCurrent'>) {
+  if (account.desktopSaved) return 'saved';
+  if (account.instanceReady) return 'instance';
+  return account.desktopCurrent ? 'current' : 'none';
+}
+
+export function restoreAuthFilter(values?: string[] | null): string[] | null {
+  if (!values) return null;
+  // Old error states describe a check, not possession of a local credential.
+  const next = values.map(key => key === 'connected' ? 'saved' : key === 'unlinked' ? 'none' : key);
+  return next.every(key => Object.hasOwn(localAuthLabels,key)) ? next : null;
+}
+
 export function connectionState(account: Account): ConnectionState | undefined {
   if (!account.observed) return;
   return account.observed.email && account.email.toLowerCase() !== account.observed.email.toLowerCase()

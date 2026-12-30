@@ -89,6 +89,6 @@ export function RefreshResults({report, visible, teamNumbers, close}:{
         </div>;
       })}
     </div>
-    <p className="report-note">「已连接」表示授权连接状态。已用为 Codex 返回值，零用量表示所有返回周期的已用值均为 0%。</p>
+    <p className="report-note">已用为 Codex 返回值，零用量表示所有返回周期的已用值均为 0%。</p>
   </Modal>;
 }

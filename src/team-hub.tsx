@@ -36,7 +36,7 @@ export function TeamHubRows({rows,candidates,open}:{rows:Resource[];candidates:T
           <strong>{local?.email||r.label}</strong><small><span className="account-number team-number">{label}</span></small></span></button>
       </div></td>
       <td data-caption="套餐">{plans[teamPlan(r)]}</td><td data-caption="状态">{statusFilterLabels[teamStatus(r)]}</td>
-      <td data-caption="邮箱改绑">—</td><td data-caption="Codex 连接">{r.observedAt?'曾核验':'未核验'}</td>
+      <td data-caption="邮箱改绑">—</td><td data-caption="Codex 授权">{r.observedAt?'曾核验':'未核验'}</td>
       <td className="quota-column">{quota(r)}</td>
       <td className="detail-col"><button type="button" aria-label={'查看 '+label+' 详情'} onClick={()=>select(r.id)}><ChevronRight size={17}/></button></td>
     </tr>;

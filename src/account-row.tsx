@@ -93,7 +93,7 @@ const ConnectionCells = memo(function ConnectionCells({
 }: Pick<Props, 'row' | 'actions' | 'defaults' | 'blocked' | 'running'>) {
   return <>
     <td data-caption="邮箱改绑"><RebindPill account={row}/></td>
-    <td data-caption="Codex 连接"><ConnectionPill account={row}/></td>
+    <td data-caption="Codex 授权"><ConnectionPill account={row}/></td>
     <td className="fingerprint-column">
       <QuickFingerprint account={row} defaults={defaults} blocked={fingerprintBlock(row) || blocked}
         running={running} start={() => actions.current.fingerprint(row)}>

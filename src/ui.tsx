@@ -80,14 +80,17 @@ export function ConnectionPill({account}: {account: Account}) {
   if (account.pendingDisconnect) return <Pill tone="warm" title="请在账号详情中核对断开状态">断开待核对</Pill>;
   const status = connectionState(account);
   if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm" title="目前仅匹配邮箱，账号身份尚未核验">身份待核对</Pill>;
-  if(!local && (account.desktopSaved || account.instanceReady) && !isManuallyUnavailable(account)){
+  if (!account.desktopSaved && account.instanceReady) {
+    return <span className="plain-indicator" data-hint="多开实例有授权，账号簿未保存换号缓存。"><i/>多开授权</span>;
+  }
+  if(!local && account.desktopSaved){
     if(account.desktopIssue)return <span className="plain-indicator text-warm" data-hint={account.desktopIssue}><i/>额度待核验</span>;
-    return <span className="plain-indicator text-good" data-hint-heading="Codex 连接"
-      data-hint-rows={JSON.stringify([['授权状态','本机已保存授权'],['最近核验',account.observed?.onlineVerifiedAt ? formatDate(account.observed.onlineVerifiedAt,true) : '尚未核验']])}><i/>{account.observed?.onlineVerifiedAt?'已授权':'已保存'}</span>;
+    return <span className="plain-indicator text-good" data-hint-heading="Codex 授权"
+      data-hint-rows={JSON.stringify([['授权状态','本机已保存授权'],['最近核验',account.observed?.onlineVerifiedAt ? formatDate(account.observed.onlineVerifiedAt,true) : '尚未核验']])}><i/>已授权</span>;
   }
   const label=local?'本机登录中':'未授权';
   return <span className="plain-indicator" data-hint-heading="账号授权"
-    data-hint-rows={JSON.stringify([['状态',label],
+    data-hint-rows={JSON.stringify([['状态',label],['本机授权',account.desktopSaved?'已保存':'未保存'],
       ['最近核验',account.observed?.onlineVerifiedAt ? formatDate(account.observed.onlineVerifiedAt,true) : '尚未核验']])}
     data-hint-note={local?undefined:'授权后可刷新额度和测试指纹。'}><i />{label}</span>;
 }
@@ -691,7 +694,7 @@ export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError
         {account.rebindReview && <div className="connection-note" role="alert">
           上次协议换绑已完成，但本地保存未获确认：{account.rebindReview.oldEmail} → {account.rebindReview.newEmail}。请打开「换绑」核对网页实际邮箱与账号簿记录，确认前不要重复换绑。
         </div>}
-      <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
+      <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 授权</h4>
         <div className="connection-panel">
           {account.pendingDisconnect ? <>
             <ConnectionPill account={account}/>
@@ -1004,7 +1007,7 @@ export function SettingsView({quickPreferences, book, onSave, trust, exportBacku
         <span className="select-wrap"><select aria-label="后台检查范围" disabled={!!busy}
           value={selection === null ? 'all' : 'selected'}
           onChange={event => setSettings({...settings, autoRefreshAccounts: event.target.value === 'all' ? null : book.settings.autoRefreshAccounts ?? []})}>
-          <option value="all">全部已连接账号</option><option value="selected">仅指定账号</option>
+          <option value="all">全部已授权或已登录账号</option><option value="selected">仅指定账号</option>
         </select><ChevronDown size={14}/></span>
       </label>
       {selection !== null && <div className="refresh-scope">
@@ -1018,7 +1021,7 @@ export function SettingsView({quickPreferences, book, onSave, trust, exportBacku
             <span data-hint={row.email}>{row.number} · {row.email}</span>
             <small>{row.pendingDisconnect ? '断开待核对' : isManuallyUnavailable(row) ? (row.availability==='frozen'?'冻结中':'已停用') :
               row.observed?.state === 'reauth' || row.observed?.state === 'identityMismatch' ? '已暂停' :
-              row.desktopCurrent || row.desktopSaved || row.instanceReady ? '' : '未连接'}</small>
+              row.desktopCurrent || row.desktopSaved || row.instanceReady ? '' : '未授权'}</small>
           </label>)}
         </div>}
       </div>}
