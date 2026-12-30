@@ -34,6 +34,37 @@ pub enum Kind {
     #[serde(other)]
     Other,
 }
+// Only the verdict is shared with a history event. Never include raw failures,
+// request contents or candidate output in this summary.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Verdict {
+    model: String,
+    effort: String,
+    status: String,
+    prediction: String,
+    probability_milli: Option<u16>,
+    used_outputs: u32,
+}
+impl From<&crate::fingerprint::FingerprintRecord> for Verdict {
+    fn from(r: &crate::fingerprint::FingerprintRecord) -> Self {
+        Self {
+            model: r.model.clone(),
+            effort: r.effort.clone(),
+            status: r.status.clone(),
+            prediction: if r.prediction_name.is_empty() {
+                r.prediction.clone()
+            } else {
+                r.prediction_name.clone()
+            },
+            probability_milli: r
+                .probability
+                .filter(|v| (0.0..=1.0).contains(v))
+                .map(|v| (v * 1000.).round() as u16),
+            used_outputs: r.used_outputs,
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Event {
     pub id: Uuid,
@@ -41,16 +72,38 @@ pub struct Event {
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
 }
 
 pub fn combine(events: &mut Vec<Event>, more: impl IntoIterator<Item = Event>, limit: usize) {
     events.extend(more);
-    events.sort_by_key(|e| (e.at, e.id));
+    events.sort_by_key(|e| (e.at, e.id, e.verdict.is_none()));
     events.dedup_by_key(|e| e.id);
     events.drain(..events.len().saturating_sub(limit));
 }
 
 impl Book {
+    pub fn log_fingerprint(
+        &mut self,
+        v: &Vault,
+        path: &Path,
+        id: Uuid,
+        record: &crate::fingerprint::FingerprintRecord,
+    ) {
+        let actor = crate::device_book::event_actors(v, path)(id);
+        combine(
+            self.history.entry(id).or_default(),
+            [Event {
+                id: Uuid::new_v4(),
+                at: record.detected_at,
+                kind: Kind::Fingerprint,
+                actor,
+                verdict: Some(record.into()),
+            }],
+            500,
+        );
+    }
     pub fn log_change(&mut self, v: &Vault, path: &Path, id: Uuid, kinds: &[Kind], at: u64) {
         if kinds.is_empty() {
             return;
@@ -65,6 +118,7 @@ impl Book {
             history,
             kinds.iter().map(|&kind| Event {
                 id: Uuid::new_v4(),
+                verdict: None,
                 at,
                 kind,
                 actor: match kind {

@@ -8,6 +8,7 @@ pub(crate) enum Job {
     Browser,
     Restore,
     Install,
+    FreshCleanup,
     Refresh(Uuid),
     Fingerprint(Uuid),
     Subscription(Uuid),
@@ -16,6 +17,8 @@ pub(crate) enum Job {
     Desktop(Uuid),
     Cleanup(Uuid),
     Outgoing(Uuid),
+    Identity(Uuid),
+    Routing(Uuid),
 }
 
 impl Job {
@@ -28,14 +31,18 @@ impl Job {
             | Self::Remove(id)
             | Self::Desktop(id)
             | Self::Cleanup(id)
-            | Self::Outgoing(id) => Some(id),
-            Self::Browser | Self::Restore | Self::Install => None,
+            | Self::Outgoing(id)
+            | Self::Identity(id)
+            | Self::Routing(id) => Some(id),
+            Self::Browser | Self::Restore | Self::Install | Self::FreshCleanup => None,
         }
     }
 
     fn conflict(self, requested: Self) -> Option<&'static str> {
         use Job::*;
         match (self, requested) {
+            (FreshCleanup, _) => Some("正在清理本机 Codex 授权，请稍后再试。"),
+            (_, FreshCleanup) => Some("仍有账号任务在运行，请等任务结束后再清理授权。"),
             (Restore, _) => Some("正在恢复账号库，请在恢复完成后重试。"),
             (Install, _) => Some("正在安装应用更新，请稍后再试。"),
             (_, Restore) => Some("仍有账号任务在运行，请在任务结束后恢复备份。"),
@@ -49,6 +56,10 @@ impl Job {
             }
             (Browser, _) | (_, Browser) => None,
             _ if self.account() != requested.account() => None,
+            // A successful routing edit cancels the old fingerprint task.
+            // A desktop launch, logout or rollback must keep its route until done.
+            (Fingerprint(_), Routing(_)) => None,
+            (Routing(_), _) => Some("正在保存此账号的出口或身份，请稍后重试。"),
             (Refresh(_), _) => Some("此账号正在检查额度，请在检查完成后重试。"),
             (Fingerprint(_), _) => Some("此账号正在运行指纹测试，请等待完成或先取消测试。"),
             (Subscription(_), _) => Some("此账号正在查询订阅，请稍后再试。"),
@@ -57,6 +68,7 @@ impl Job {
             (Desktop(_) | Cleanup(_) | Outgoing(_), _) => {
                 Some("此账号正在处理桌面授权或换号，请稍后再试。")
             }
+            (Identity(_), _) => Some("此账号正在重置设备身份，请稍后再试。"),
         }
     }
 }
@@ -108,7 +120,8 @@ impl Jobs {
         let mut readers = Vec::new();
         for running in active.iter() {
             if let Some(reason) = running.job.conflict(job) {
-                if foreground && matches!(job, Job::Desktop(_) | Job::Outgoing(_)) {
+                if foreground && matches!(job, Job::Desktop(_) | Job::Outgoing(_) | Job::Routing(_))
+                {
                     if let Some(tx) = &running.interrupt {
                         readers.push(tx.clone());
                         continue;

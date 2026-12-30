@@ -1,5 +1,22 @@
-// Only timers live here. Unsent account edits remain in the encrypted vault,
+// Unsent account edits remain in the encrypted vault,
 // so a new session always starts by reconciling against the committed baseline.
+import type {Account, DeviceState} from './domain';
+
+// Watch verified local values only. Verification clocks and reporter IDs
+// never schedule an upload. Rust checks identity again before merging.
+export function quotaSignature(accounts: Account[], space: DeviceState) {
+  if(space.external||space.suspended)return '';
+  const rows:string[]=[];
+  for(const a of accounts){
+    const o=a.observed, q=o?.quota;
+    if(!Object.hasOwn(space.accounts,a.id)||a.pendingEmail)continue;
+    if(a.manualQuota)rows.push(JSON.stringify([a.id,a.manualQuota]));
+    if(!a.desktopCurrent||!q||!o?.onlineVerifiedAt||o.state!=='connected'||o.identityUnverified||!o.userId)continue;
+    rows.push(JSON.stringify([a.id,q.status,q.windows,q.skydive,q.resetCards,q.nextCardExpiry,q.cardExpiries]));
+  }
+  return rows.sort().join('|');
+}
+
 export class DeviceSyncSchedule {
   private periodic = 0;
   private edited = Infinity;
@@ -11,7 +28,13 @@ export class DeviceSyncSchedule {
     this.random = random;
   }
   changed(now: number) {
-    this.edited = now + 30_000;
+    this.edited = now + 1_000;
+  }
+  quotaChanged(now:number) {
+    this.edited = Math.min(this.edited, now + 10_000);
+  }
+  remoteChanged(now:number) {
+    this.periodic = Math.min(this.periodic, now + 90_000 + this.random()*60_000);
   }
   reconnect(now: number) {
     this.retry = 0;
@@ -27,7 +50,7 @@ export class DeviceSyncSchedule {
   finish(now: number, failed: boolean) {
     if (!failed) {
       this.failures = this.retry = 0;
-      this.periodic = Math.min(this.periodic, now + 180_000 + this.random() * 120_000);
+      this.periodic = Math.min(this.periodic, now + 480_000 + this.random() * 240_000);
       return false;
     }
     this.failures++;

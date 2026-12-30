@@ -84,19 +84,19 @@ assert.equal(accountValue(row,now).usable,0);
   const config = {settings:{desktopMonitor:true,cooperativeMonitor:true,smartMonitor:true},
     devices:{enabled:true,monitorLeases:true,accounts:{one:{activity:{a:now-86401}}}}};
   const saved = {...row,desktopSaved:true,deviceReading:null};
-  const owned = {...saved,monitor:{name:'工作电脑',mine:true,device:'a',until:now+89}};
+  const owned = {...saved,desktopCurrent:true,monitor:{name:'工作电脑',mine:true,device:'a',until:now+89}};
   const peer = {...owned,monitor:{...owned.monitor,mine:false}};
   const plan = (a,book=config)=>domain.monitorPlan(a,book,now);
   assert.equal(plan(saved).canPoll,false);
   assert.equal(plan(peer).canPoll,false);
   assert.equal(plan(owned).canPoll,true);
   assert.match(plan(peer).monitorStatus,/工作电脑/);
-  assert.equal(plan(owned).due,now-100+900);
+  assert.equal(plan({...owned,desktopCurrent:false}).canPoll,false);
   assert.equal(plan({...owned,desktopCurrent:true}).due,now-100+60);
   assert.equal(plan({...owned,observed:{...observed,quota:quota(100)}}).due,now+3540);
   const trial={kind:'separate',trial:true,willReset:true,windows:[{usedPercent:33,resetsAt:now+1600}]};
   const withTrial={...owned,observed:{...observed,quota:{...quota(100),skydive:trial}}};
-  assert.equal(plan(withTrial).due,now-100+900);
+  assert.equal(plan(withTrial).due,now-100+60);
   assert.equal(domain.effectiveStatus(withTrial,now).kind,'limitReached');
   trial.windows[0].usedPercent=100;
   assert.equal(plan(withTrial).due,now+1540);
@@ -108,8 +108,11 @@ assert.equal(accountValue(row,now).usable,0);
   assert.equal(plan({...owned,monitor:{...owned.monitor,until:now}}).canPoll,false);
   assert.equal(plan({...owned,availability:'frozen'}).canPoll,false);
   const legacy = {...config,devices:{...config.devices,monitorLeases:false}};
-  assert.equal(plan(saved,legacy).canPoll,true);
-  assert.equal(plan(saved,{settings:config.settings}).canPoll,true);
+  assert.equal(plan(saved,legacy).canPoll,false);
+  assert.equal(plan(saved,{settings:config.settings}).canPoll,false);
+  assert.equal(plan(saved,{settings:config.settings}).canSubscribe,true);
+  assert.equal(plan(owned,legacy).canPoll,true);
+  assert.equal(plan(owned,{settings:config.settings}).canPoll,true);
   const due=[owned,peer].map(a=>plan({...a,observed:{...observed,onlineVerifiedAt:now-1200}}))
     .filter(p=>p.canPoll && p.due<=now);
   assert.equal(due.length,1);
@@ -192,14 +195,16 @@ const mock={
   }}
 };
 const {useLocalLogin}=load('local-login.tsx',{...deps,...mock});
-function render(){
+function render(accounts=[row]){
   cursor=0;effects=[];
-  return useLocalLogin({accounts:[row],vaultGeneration:1,settings:{desktopMonitor:true}},false);
+  return useLocalLogin({accounts,vaultGeneration:1,settings:{desktopMonitor:true}},false);
 }
 render();effects.forEach(fn=>fn());
 for(const expected of ['one',undefined,'one',undefined]){
   await callbacks.shift()();
   assert.equal(render().accountId,expected);
+  assert.equal(render([{...row,id:'other'},row]).accountId,expected);
+  assert.equal(render([{...row,id:'other'},{...row,id:'third'}]).accountId,undefined);
 }
 console.log('PASS: empty and unsuccessful samples clear the previous desktop badge');
 // An explicit check supersedes the initial 1.5s sample. The next normal poll

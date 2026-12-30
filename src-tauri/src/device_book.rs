@@ -2,12 +2,17 @@
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
 mod announcement;
 mod delta;
+pub(crate) mod diagnostics;
 mod distribution;
+mod duplicates;
 mod layout;
 pub(crate) mod monitor;
+mod publish;
+pub(crate) mod timeline;
+mod verdicts;
 use crate::account_activity::{combine, Event};
 use crate::{
-    model::{now, Account, AccountInfo, SubscriptionCheck, TeamArchive, TeamSubscription},
+    model::{now, Account, AccountInfo, Book, SubscriptionCheck, TeamArchive, TeamSubscription},
     quota::Quota,
     AppState, Vault, LOCKED,
 };
@@ -51,6 +56,12 @@ fn diagnostics_enabled() -> bool {
 
 #[derive(Default)]
 struct RoundStats {
+    device: Option<Uuid>,
+    requests: usize,
+    http: Option<u16>,
+    phase: &'static str,
+    stage: &'static str,
+    lock_ms: u64,
     uploads: usize,
     deltas: usize,
     samples: usize,
@@ -72,14 +83,37 @@ type Key = Zeroizing<[u8; 32]>;
 type Rows = BTreeMap<Uuid, Portable>;
 
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
 struct Reading {
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
     device: Uuid,
     at: u64,
     quota: Quota,
 }
 
 impl Reading {
+    fn checked(a: &Account, device: Uuid, source: &str) -> Option<Self> {
+        if a.is_manually_unavailable()
+            || a.archived_at.is_some()
+            || a.pending_disconnect().is_some()
+        {
+            return None;
+        }
+        let obs = a.desktop.as_ref()?;
+        if !matches!(obs.state, crate::model::ConnectionState::Connected)
+            || obs.identity_unverified
+            || obs.user_id.is_none()
+            || !obs.email.as_ref()?.eq_ignore_ascii_case(&a.info.email)
+        {
+            return None;
+        }
+        Some(Self {
+            extensions: BTreeMap::from([("source".into(), json!(source))]),
+            device,
+            at: obs.online_verified_at?,
+            quota: obs.quota.clone()?,
+        })
+    }
     fn merge(self, other: Self) -> Self {
         let (mut newest, older) = if self.at > other.at {
             (self, other)
@@ -93,11 +127,33 @@ impl Reading {
     }
 }
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
+struct WireInfo {
+    #[serde(flatten)]
+    profile: AccountInfo,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
+}
+impl std::ops::Deref for WireInfo {
+    type Target = AccountInfo;
+    fn deref(&self) -> &Self::Target {
+        &self.profile
+    }
+}
+impl std::ops::DerefMut for WireInfo {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.profile
+    }
+}
+
+// Keep additive fields on the encrypted wire, never flatten them into a local
+// Account (which also has local-only credentials and authorization fields).
+#[derive(Serialize, Deserialize, Clone)]
 struct Portable {
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     events: Vec<Event>,
-    info: AccountInfo,
+    info: WireInfo,
     password: Secret,
     totp: Secret,
     origin: Uuid,
@@ -117,30 +173,13 @@ impl Portable {
             .and_then(|r| r.reading.clone());
         if a.is_manually_unavailable() {
             reading = None;
-        } else if let Some(obs) = a.observation().filter(|o| {
-            matches!(o.state, crate::model::ConnectionState::Connected)
-                && !o.identity_unverified
-                && o.user_id.is_some()
-                && o.email
-                    .as_ref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(&info.email))
-        }) {
-            if let (Some(at), Some(quota)) = (obs.online_verified_at, obs.quota.as_ref()) {
-                if reading.as_ref().is_none_or(|r| at > r.at) {
-                    let sample = Reading {
-                        device,
-                        at,
-                        quota: quota.clone(),
-                    };
-                    reading = Some(match reading.take() {
-                        Some(old) => old.merge(sample),
-                        None => sample,
-                    });
-                }
-            }
         }
         Self {
-            info,
+            extensions: old.map(|r| r.extensions.clone()).unwrap_or_default(),
+            info: WireInfo {
+                profile: info,
+                extensions: old.map(|r| r.info.extensions.clone()).unwrap_or_default(),
+            },
             password: a.password.clone(),
             totp: a.totp.clone(),
             origin: old.map_or(device, |r| r.origin),
@@ -150,7 +189,7 @@ impl Portable {
         }
     }
     fn materialize(&self) -> Account {
-        let mut info = self.info.clone();
+        let mut info = self.info.profile.clone();
         let fingerprint = info.team_fingerprint.take();
         info.team_subscription = None;
         Account {
@@ -177,8 +216,8 @@ impl Portable {
             && self.info.team_fingerprint == other.info.team_fingerprint
     }
     fn same_core(&self, other: &Self) -> bool {
-        let mut mine = self.info.clone();
-        let mut theirs = other.info.clone();
+        let mut mine = self.info.profile.clone();
+        let mut theirs = other.info.profile.clone();
         for info in [&mut mine, &mut theirs] {
             info.team_fingerprint = None;
             info.team_subscription = None;
@@ -193,6 +232,15 @@ impl Portable {
 // Keep usage fields at the top level so old readers still see the same badge.
 #[derive(Serialize, Deserialize, PartialEq, Default)]
 struct DeviceReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeline: Option<String>,
+    // Encrypted peer capability. Older readers ignore this optional field.
+    #[serde(
+        default,
+        rename = "archiveAndSkydive",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    archive_and_skydive: bool,
     #[serde(flatten)]
     usage: Option<crate::usage::BadgeUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,6 +302,10 @@ struct Local {
     wire: BTreeMap<Uuid, Uuid>,
     #[serde(default)]
     saved: BTreeMap<Uuid, Account>,
+    // A reviewed personal copy may have an old email. Restore it on
+    // withdrawal of the chosen team identity, even after another rebind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    saved_targets: BTreeMap<Uuid, Uuid>,
     // Latest alternative per shared identity, only in this encrypted pairing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     alternatives: Rows,
@@ -303,7 +355,7 @@ struct Local {
     sample_count: i64,
     base: Rows,
     // A restored personal record can have the same UUID as an existing
-    // remote row. Keep both independent until explicit enrollment.
+    // remote row. Never collapse unresolved legacy collisions by email.
     #[serde(default)]
     private_collisions: HashSet<Uuid>,
     #[serde(default)]
@@ -703,10 +755,15 @@ impl Local {
     }
 
     fn view(&self) -> Value {
+        self.view_with_signals(&[])
+    }
+
+    fn view_with_signals(&self, live: &[timeline::Signal]) -> Value {
         if self.parked.is_some() {
             let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"external":self.external(),"primary":false,"suspended":true,"color":d.color})).collect();
             return json!({"external":self.external(),"externalDevices":self.external_devices,"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"idleManager":self.idle_manager,"accounts":{}});
         }
+        let mut tests = BTreeMap::new();
         let devices: Vec<_> = self
             .devices
             .iter()
@@ -714,6 +771,9 @@ impl Local {
                 let mut view = json!(d);
                 view["external"] = json!(is_external(d, self.distribution, self.external_devices));
                 let report = self.performance(d).unwrap_or_default();
+                if !self.external() || d.id == self.device {
+                    view["timeline"] = timeline::view(self, d, &report, &mut tests, live);
+                }
                 view["login"] = json!(report
                     .login
                     .as_ref()
@@ -741,7 +801,8 @@ impl Local {
                 })),
                 "candidate":self.intents.get(&self.group(r)).map(|i|i.id),
                 "localClaim":self.intents.get(&self.group(r)).is_some_and(|i| i.draft),
-                "activity":r.activity,"reading":r.reading,"claim":self.claims.get(self.tag("email/",&r.info.email)),
+                "edits":r.visible_history(self.held.contains(id),tests.remove(id).unwrap_or_default()),
+                "activity":r.activity,"reading":r.reading.as_ref().map(|x|json!({"at":x.at,"device":x.device,"quota":x.quota,"source":x.extensions.get("source")})),"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
         json!({"external":self.external(),"externalDevices":self.external_devices,"distribution":self.distribution,"grants":distribution::view(self),"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
@@ -897,10 +958,12 @@ fn store(vault: &Vault, path: &Path, local: &Local) -> Result<()> {
     key.write(&file, local)
 }
 fn wire_rows(local: &Local, reply: &Response) -> Result<Rows> {
+    diagnostics::stage("decodeSnapshot");
     if reply.external() {
         return distribution::decode(local, reply);
     }
     let rows = if let Some(head) = &reply.delta_sync {
+        diagnostics::stage("restoreDelta");
         head.restore(local, reply)?
     } else if reply.version == local.version {
         local.on_wire(&local.base)?
@@ -912,6 +975,7 @@ fn wire_rows(local: &Local, reply: &Response) -> Result<Rows> {
         )?;
         serde_json::from_slice(&data).map_err(|_| BAD)?
     };
+    diagnostics::stage("verifyRegistry");
     if reply
         .registry
         .as_ref()
@@ -934,7 +998,7 @@ pub fn team_events(v: &Vault, path: &Path, id: Uuid) -> Result<Vec<Event>> {
     Ok(load(v, path)?
         .filter(|s| s.shared(&id) && s.parked.is_none() && !s.held.contains(&id))
         .and_then(|mut s| s.base.remove(&id))
-        .map(|r| r.events)
+        .map(|r| r.history())
         .unwrap_or_default())
 }
 pub fn save_personal(
@@ -1007,6 +1071,7 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
     }
     if let Some(email) = entry["pendingEmail"].as_str() {
         out["pendingEmail"] = json!(email);
+        out["canKeepEmail"] = entry["canKeepEmail"].clone();
         out["numberLocked"] = json!(true);
         out["deleteLocked"] = json!(true);
         return;
@@ -1061,10 +1126,13 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
         }
     }
 }
-pub fn summary(v: &Vault, p: &Path) -> Value {
+pub fn summary(v: &Vault, p: &Path, session: Option<(&timeline::Journal, u64)>) -> Value {
     match load(v, p) {
         Ok(Some(s)) => {
-            let mut view = s.view();
+            let live = session
+                .map(|(journal, g)| journal.read(g, s.device))
+                .unwrap_or_default();
+            let mut view = s.view_with_signals(&live);
             if s.parked.is_some() {
                 return view;
             }
@@ -1076,10 +1144,29 @@ pub fn summary(v: &Vault, p: &Path) -> Value {
                     view["accounts"][account.info.id.to_string()]["subscription"] = subscription;
                 }
             }
+            if !s.external() && s.parked.is_none() {
+                let ids: HashSet<_> = v.book.accounts.iter().map(|a| a.info.id).collect();
+                for (peer, wire) in &s.wire {
+                    if s.shared(peer) && !s.shared(wire) && ids.contains(wire) {
+                        view["accounts"][peer.to_string()]["conflictingLocal"] = json!(wire);
+                    }
+                }
+                view["personalCopies"] = Value::Array(duplicates::personal_copies(&s));
+            }
             for (id, r) in &s.base {
                 if s.held.contains(id) {
                     let entry = &mut view["accounts"][id.to_string()];
                     entry["pendingEmail"] = json!(r.info.email);
+                    entry["canKeepEmail"] = json!(v
+                        .book
+                        .accounts
+                        .iter()
+                        .find(|a| a.info.id == *id)
+                        .is_some_and(|a| a.pending_disconnect().is_none()
+                            && a.link
+                                .as_ref()
+                                .is_none_or(|l| l.email.eq_ignore_ascii_case(&a.info.email))
+                            && may_rebind(&s, &s.base, *id, &a.info.email)));
                     entry["reading"] = Value::Null;
                     entry["canManage"] = json!(false);
                 }
@@ -1273,6 +1360,7 @@ fn replacement_server(input: &str) -> Result<String> {
 async fn verify_replacement_server(local: &Local, server: &str) -> Result<i64> {
     // Check the service before presenting the existing device credential.
     // The shared client validates certificates and refuses redirects.
+    diagnostics::stage("checkAddress");
     let ready = crate::team::http_client()?
         .get(format!("{server}/readyz"))
         .send()
@@ -1380,6 +1468,21 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         Some("sync" | "prepareSync" | "distribute" | "refreshCopies")
     );
     let upload = body.get("payload").is_some() || body.get("delta").is_some();
+    let _ = ROUND.try_with(|r| {
+        let mut stats = r.borrow_mut();
+        stats.requests += 1;
+        stats.stage = "send";
+        stats.http = None;
+        stats.phase = if upload {
+            "upload"
+        } else {
+            match body["op"].as_str() {
+                Some("sync") => "pull",
+                Some("prepareSync") => "prepare",
+                _ => "control",
+            }
+        };
+    });
     // Even a small pull can receive an entire encrypted snapshot. Keep the
     // normal connection deadline and the shorter limits on control operations.
     if is_sync {
@@ -1392,6 +1495,13 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         .send()
         .await
         .map_err(|err| {
+            diagnostics::stage(if err.is_connect() {
+                "connect"
+            } else if err.is_timeout() {
+                "timeout"
+            } else {
+                "send"
+            });
             if !is_sync {
                 OFFLINE
             } else if err.is_connect() {
@@ -1406,6 +1516,8 @@ async fn exchange<T: serde::de::DeserializeOwned>(
                 INTERRUPTED
             }
         })?;
+    let _ = ROUND.try_with(|r| r.borrow_mut().http = Some(res.status().as_u16()));
+    diagnostics::stage("httpResponse");
     match res.status().as_u16() {
         200 => {}
         410 => return Err(EXPIRED.into()),
@@ -1451,14 +1563,18 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         500 | 502 | 504 | 520..=530 => return Err(GATEWAY_FAILED.into()),
         _ => return Err("服务未开通设备同步或请求无效，请检查地址和输入。".into()),
     }
-    let mut bytes = vec![];
+    diagnostics::stage("readResponse");
+    let mut bytes = Vec::new();
     while let Some(part) = res.chunk().await.map_err(|_| INTERRUPTED)? {
         if bytes.len() + part.len() > 5 * 1024 * 1024 + 512 * 1024 {
             return Err(BAD.into());
         }
         bytes.extend_from_slice(&part);
     }
-    serde_json::from_slice(&bytes).map_err(|_| BAD.into())
+    diagnostics::stage("decodeResponse");
+    let reply = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
+    diagnostics::stage("verifyResponse");
+    Ok(reply)
 }
 fn unlocked<T>(
     state: &AppState,
@@ -1575,6 +1691,47 @@ fn number(rows: &mut Rows, remote: &Rows) {
         }
     }
 }
+
+// Reserve team numbers on the proposed rows only. Until the server accepts
+// the batch, the personal number and its edit token must remain unchanged.
+fn allocate_numbers(
+    remote: &Rows,
+    book: &Book,
+    selected: &BTreeMap<Uuid, String>,
+    proposed: &mut Rows,
+) {
+    if selected.is_empty() {
+        return;
+    }
+    let mut taken: HashSet<_> = remote
+        .values()
+        .map(|r| r.info.number.trim().to_lowercase())
+        .collect();
+    let mut reserved = taken.clone();
+    reserved.extend(
+        book.accounts
+            .iter()
+            .map(|a| a.info.number.trim().to_lowercase()),
+    );
+    let mut n = 0;
+    for id in selected.keys() {
+        let Some(row) = proposed.get_mut(id) else {
+            continue;
+        };
+        if taken.insert(row.info.number.trim().to_lowercase()) {
+            continue;
+        }
+        loop {
+            n += 1;
+            let number = format!("GPT-{n:03}");
+            if reserved.insert(number.to_lowercase()) {
+                row.info.number = number;
+                break;
+            }
+        }
+    }
+}
+
 // Notes and tags are independent of the rest of a profile. Treat identity,
 // credentials and availability as a unit, including future profile fields.
 fn reconcile(base: &Portable, mine: &Portable, peer: &Portable) -> Option<Portable> {
@@ -1616,6 +1773,84 @@ fn reconcile(base: &Portable, mine: &Portable, peer: &Portable) -> Option<Portab
 struct Merge {
     shared: Rows,
     conflicts: Rows,
+}
+
+// Resolve identity before the generic profile merge. An offline note edit
+// must never be interpreted as a request to restore a previous address.
+fn isolate_rebinds(s: &mut Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) {
+    s.held.retain(|id| {
+        local
+            .get(id)
+            .zip(remote.get(id))
+            .is_some_and(|(a, b)| !same_email(a, b))
+    });
+    for (id, mine) in local {
+        let (Some(base), Some(peer)) = (s.base.get(id), remote.get(id)) else {
+            continue;
+        };
+        if same_email(mine, peer) || !s.shared(id) {
+            continue;
+        }
+        let local_change = !same_email(base, mine);
+        let team_change = !same_email(base, peer);
+        let deliberate = mine.events.iter().any(|e| {
+            e.actor == Some(s.device)
+                && matches!(e.kind, crate::account_activity::Kind::Email)
+                && !base.events.iter().any(|old| old.id == e.id)
+        });
+        // A stale peer can publish an old address without recording any
+        // explicit rebind. Never silently undo this device's own last edit.
+        let unrecorded_rollback = base
+            .events
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, crate::account_activity::Kind::Email))
+            .is_some_and(|e| e.actor == Some(s.device))
+            && !peer.events.iter().any(|e| {
+                matches!(e.kind, crate::account_activity::Kind::Email)
+                    && !base.events.iter().any(|old| old.id == e.id)
+            });
+        if team_change && (protected.contains(id) || !mine.same_core(base) || unrecorded_rollback)
+            || local_change && (!deliberate || !may_rebind(s, remote, *id, &mine.info.email))
+        {
+            s.held.insert(*id);
+        }
+    }
+}
+
+fn keep_email(s: &Local, remote: &Rows, merged: &mut Rows, mine: &Portable) -> Result<()> {
+    let id = mine.info.id;
+    if !s.held.contains(&id)
+        || !may_rebind(s, remote, id, &mine.info.email)
+        || merged.iter().any(|(k, r)| *k != id && same_email(mine, r))
+    {
+        return Err("无法保留本机邮箱，请核对管理权限、认领申请及重复邮箱。".into());
+    }
+    let row = merged.get_mut(&id).ok_or(CHANGED)?;
+    // Keep team notes, status, numbering and archive. Credentials belong
+    // with the selected address, never splice them from a different login.
+    row.info.email.clone_from(&mine.info.email);
+    row.info
+        .previous_email
+        .clone_from(&mine.info.previous_email);
+    row.info.rebind = mine.info.rebind.clone();
+    row.info.rebind_date.clone_from(&mine.info.rebind_date);
+    row.info.two_factor = mine.info.two_factor.clone();
+    row.password = mine.password.clone();
+    row.totp = mine.totp.clone();
+    row.info.updated_at = now();
+    // A confirmed address change is not a foreground quota sample.
+    row.reading = None;
+    row.info.team_subscription = mine.info.team_subscription.clone();
+    row.info.team_fingerprint = mine.info.team_fingerprint.clone();
+    row.merge_history([Event {
+        id: Uuid::new_v4(),
+        actor: Some(s.device),
+        kind: crate::account_activity::Kind::Email,
+        at: now(),
+        verdict: None,
+    }]);
+    Ok(())
 }
 
 fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> Result<Merge> {
@@ -1697,10 +1932,12 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
                 .filter_map(|r| r.info.team_subscription.as_ref()),
         )
         .cloned();
+        row.extensions.clone_from(&other.extensions);
+        row.info.extensions.clone_from(&other.info.extensions);
         row.origin = other.origin;
         row.activity = other.activity.clone();
-        row.events = other.events.clone();
-        combine(&mut row.events, mine.events.iter().cloned(), 64);
+        row.events.clear();
+        row.merge_history(other.history().into_iter().chain(mine.history()));
         row.reading = [mine, other]
             .iter()
             .filter(|r| r.info.email.eq_ignore_ascii_case(&row.info.email))
@@ -1708,22 +1945,15 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
             .reduce(Reading::merge);
         out.insert(*id, row);
     }
-    for (id, (email, reading)) in &s.pending {
-        if !s.shared(id) || s.held.contains(id) {
-            continue;
-        }
-        if let Some(r) = out
-            .get_mut(id)
-            .filter(|r| r.info.email.eq_ignore_ascii_case(email))
-        {
-            r.reading = Some(match r.reading.take() {
-                Some(old) => old.merge(reading.clone()),
-                None => reading.clone(),
-            });
-        }
-    }
+    // Pre-upgrade pending observations carry no proof of a foreground
+    // session or explicit refresh. The next commit retires them locally.
     for r in out.values_mut().filter(|r| r.info.availability.blocked()) {
         r.reading = None;
+    }
+    for (id, row) in &mut out {
+        if let Some(previous) = remote.get(id).filter(|old| same_email(row, old)) {
+            retain_unchanged_observations(row, previous)?;
+        }
     }
     number(&mut out, remote);
     Ok(Merge {
@@ -1732,7 +1962,30 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
     })
 }
 
-// Track categories only, never the changed records or their identifiers.
+// Verification time and the reporting device are local evidence. Keep the
+// server's original sample when the actual values did not change, even when
+// another profile in the same transaction requires a full upload.
+fn retain_unchanged_observations(row: &mut Portable, old: &Portable) -> Result<()> {
+    if let (Some(current), Some(previous)) = (&mut row.reading, &old.reading) {
+        let mut values = current.quota.clone();
+        values.cards_checked_at = previous.quota.cards_checked_at;
+        if digest(&values)? == digest(&previous.quota)? {
+            current.clone_from(previous);
+        }
+    }
+    if let (Some(current), Some(previous)) =
+        (&mut row.info.team_subscription, &old.info.team_subscription)
+    {
+        if current.scope == previous.scope
+            && current.check.until == previous.check.until
+            && current.check.source == previous.check.source
+        {
+            current.clone_from(previous);
+        }
+    }
+    Ok(())
+}
+
 fn describe_changes(merged: &Rows, remote: &Rows) {
     let _ = ROUND.try_with(|stats| {
         let mut stats = stats.borrow_mut();
@@ -1765,10 +2018,8 @@ fn describe_changes(merged: &Rows, remote: &Rows) {
     });
 }
 
-// Compare against the last server value, not the last sample. Minor consumption
-// accumulates until the next batch. A reset, limit, card, plan, or profile
-// change must never be normalized away.
-fn routine_samples(merged: &Rows, remote: &Rows, device: Uuid, batch_usage: bool) -> Result<bool> {
+// Coalesce only recent activity. Even a fractional quota change is significant.
+fn routine_samples(merged: &Rows, remote: &Rows, device: Uuid) -> Result<bool> {
     if merged.len() != remote.len() {
         return Ok(false);
     }
@@ -1787,19 +2038,6 @@ fn routine_samples(merged: &Rows, remote: &Rows, device: Uuid, batch_usage: bool
         }
         if let (Some(r), Some(previous)) = (&mut comparable.reading, &old.reading) {
             if r.device == device && r.at >= previous.at {
-                if batch_usage
-                    && r.device == previous.device
-                    && r.quota.status == crate::quota::QuotaStatus::Available
-                {
-                    for (current, prior) in r.quota.windows.iter_mut().zip(&previous.quota.windows)
-                    {
-                        if current.used_percent < 90.0
-                            && (0.0..=2.0).contains(&(current.used_percent - prior.used_percent))
-                        {
-                            current.used_percent = prior.used_percent;
-                        }
-                    }
-                }
                 r.at = previous.at;
                 if r.quota.cards_checked_at >= previous.quota.cards_checked_at {
                     r.quota.cards_checked_at = previous.quota.cards_checked_at;
@@ -1953,6 +2191,7 @@ fn resolve_rows(
     selected.origin = current.origin;
     for id in ids {
         let r = merged.remove(&id).ok_or(CHANGED)?;
+        selected.merge_history(r.history());
         if r.reading.as_ref().map(|r| r.at) > selected.reading.as_ref().map(|r| r.at) {
             selected.reading = r.reading;
         }
@@ -1964,7 +2203,6 @@ fn resolve_rows(
                 .chain(&r.info.team_subscription),
         )
         .cloned();
-        combine(&mut selected.events, r.events, 64);
         for (dev, t) in r.activity {
             let v = selected.activity.entry(dev).or_default();
             *v = (*v).max(t);
@@ -2080,7 +2318,7 @@ struct SyncResult {
 
 fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> Result<()> {
     let SyncResult {
-        merged,
+        mut merged,
         local,
         hidden,
         version,
@@ -2136,7 +2374,7 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             let tracked = a.info.tracked_quota.take();
             let same = a.info.email.eq_ignore_ascii_case(&r.info.email);
             let incoming_fingerprint = r.info.team_fingerprint.clone();
-            let mut info = r.info.clone();
+            let mut info = r.info.profile.clone();
             info.team_fingerprint = None;
             info.team_subscription = None;
             a.info = info;
@@ -2157,6 +2395,9 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             changed = true;
         }
     }
+    // Only reattach newly received, identical originals before materializing
+    // temporary rows. Existing duplicates always require a reviewed selection.
+    changed |= duplicates::reattach(s, &mut book, &mut merged, &conflicts)?;
     // A previous receive may have committed the vault before its final sync
     // state. Replaying it must not append the same ID twice.
     let present: HashSet<_> = book.accounts.iter().map(|a| a.info.id).collect();
@@ -2166,19 +2407,27 @@ fn apply(v: &mut Vault, state: &AppState, s: &mut Local, result: SyncResult) -> 
             changed = true;
         }
     }
+    let active_wire: HashSet<_> = merged
+        .keys()
+        .map(|id| *s.wire.get(id).unwrap_or(id))
+        .collect();
     // Restore absorbed originals when the last shared row is withdrawn.
     let restore: Vec<_> = s
         .saved
         .iter()
         .filter(|(id, a)| {
             !merged.contains_key(id)
-                && !merged
-                    .values()
-                    .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email))
+                && match s.saved_targets.get(id) {
+                    Some(target) => !active_wire.contains(target),
+                    None => !merged
+                        .values()
+                        .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email)),
+                }
         })
         .map(|(id, _)| *id)
         .collect();
     for id in restore {
+        s.saved_targets.remove(&id);
         if let Some(a) = s.saved.remove(&id) {
             if !present.contains(&id) {
                 book.accounts.push(a);
@@ -2301,6 +2550,30 @@ pub fn guard_rebind_key(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
     Ok(())
 }
 
+fn may_rebind(s: &Local, rows: &Rows, id: Uuid, target: &str) -> bool {
+    let Some(current) = rows.get(&id) else {
+        return false;
+    };
+    let manager = s.manager(current);
+    s.shared(&id)
+        && !s.leaving
+        && !s.leave_requested
+        && s.parked.is_none()
+        && crate::model::validate_email(target)
+        && s.index_allowed(
+            current,
+            !rows
+                .iter()
+                .any(|(key, r)| *key != id && same_email(current, r)),
+        )
+        && (s.device_roles_v2
+            || manager == s.device.to_string()
+            || (s.primary && s.primary_account_control && manager == IDLE_MANAGER))
+        && !rows
+            .values()
+            .any(|r| r.info.email.eq_ignore_ascii_case(target))
+}
+
 pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
     let Some(s) = load(v, path)? else {
         return Ok(());
@@ -2315,14 +2588,8 @@ pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
         return Err(distribution::LIMITED.into());
     }
     let previous = &s.base[&a.info.id];
-    let manager = s.manager(previous);
-    let idle_primary = s.primary && s.primary_account_control && manager == IDLE_MANAGER;
     if !previous.info.email.eq_ignore_ascii_case(&a.info.email)
-        && (!s.can_manage(a.info.id)
-            || (!s.device_roles_v2 && manager != s.device.to_string() && !idle_primary)
-            || s.base
-                .values()
-                .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email)))
+        && !may_rebind(&s, &s.base, a.info.id, &a.info.email)
     {
         return Err("改绑前请确认管理权，并先处理团队中的同名账号。".into());
     }
@@ -2713,7 +2980,14 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
         })?;
     }
 }
-enum IndexEdit {
+enum IndexEdit<'a> {
+    PublishBatch(&'a mut publish::Batch),
+    KeepEmail {
+        account: Uuid,
+        email: String,
+        version: i64,
+        edit: String,
+    },
     Checkpoint,
     Withdraw(Uuid),
     Renumber(Uuid, String),
@@ -2843,7 +3117,7 @@ async fn sync_selection(
     g: u64,
     s: &mut Local,
     selected: &BTreeMap<Uuid, String>,
-    edit: Option<IndexEdit>,
+    edit: Option<IndexEdit<'_>>,
     background: bool,
 ) -> Result<()> {
     if s.leaving {
@@ -2895,8 +3169,27 @@ fn attach_report(
         let usage = ledger
             .map(|l| l.badge_usage(chrono::Local::now()))
             .or_else(|| last.usage.clone());
-        let report = DeviceReport { usage, login };
-        if report != last || (s.distribution && !presence_only) {
+        // Refresh the two-minute login marker at most once per minute.
+        // Switching or signing out must still be advertised immediately.
+        let login = match (login, &last.login) {
+            (Some(mut current), Some(old))
+                if current.wire == old.wire
+                    && current.group == old.group
+                    && current.at.checked_sub(old.at).is_some_and(|age| age < 60) =>
+            {
+                current.at = old.at;
+                Some(current)
+            }
+            (current, _) => current,
+        };
+        let mut report = DeviceReport {
+            timeline: None,
+            usage,
+            login,
+            archive_and_skydive: true,
+        };
+        timeline::attach(state, g, s, &last, &mut report, presence_only);
+        if report != last {
             let aad = format!("pass/1/{}/{}", s.book, s.device);
             if s.distribution {
                 pull["badgeOnly"] = json!(seal(
@@ -2920,7 +3213,7 @@ async fn sync_inner(
     g: u64,
     s: &mut Local,
     selected: &BTreeMap<Uuid, String>,
-    edit: Option<IndexEdit>,
+    edit: Option<IndexEdit<'_>>,
     resolve: Option<&Resolve>,
     background: bool,
 ) -> Result<()> {
@@ -3010,11 +3303,34 @@ async fn sync_inner(
     if s.parked.is_some() {
         park(state, g, s, false)?;
     }
+    let mut edit = edit;
+    let mut accepted = BTreeMap::new();
     let ordinary = selected.is_empty() && edit.is_none() && resolve.is_none();
     // Recovery may retire an intent during this very pass. Keep the same
     // snapshot rules on both sides of the network request.
     let reviewed = s.intents.values().map(|intent| intent.id).collect();
     let (mut local, protected_ids, initial, full_snapshot, candidate) = unlocked(state, g, |v| {
+        if let Some(IndexEdit::KeepEmail {
+            account,
+            email,
+            version,
+            edit,
+        }) = &edit
+        {
+            let a = crate::get_account(&v.book.accounts, *account)?;
+            v.check_edit_version(a, Some(edit))?;
+            if s.version != *version
+                || res.version != *version
+                || !s.held.contains(account)
+                || !remote.get(account).is_some_and(|r| r.info.email == *email)
+                || a.pending_disconnect().is_some()
+                || a.link
+                    .as_ref()
+                    .is_some_and(|l| !l.email.eq_ignore_ascii_case(&a.info.email))
+            {
+                return Err("资料已变化或本机关联待清理，请重新同步后核对邮箱。".into());
+            }
+        }
         // Record personal ownership before recovering a first upload into the shared baseline.
         remember_local(s, &v.book.accounts);
         // An earlier push may have committed on the server but lost its reply.
@@ -3029,39 +3345,11 @@ async fn sync_inner(
                 }
             }
         }
-        let mut emails: HashSet<_> = remote
-            .values()
-            .map(|r| r.info.email.trim().to_lowercase())
-            .collect();
-        for (id, version) in selected {
-            if s.shared(id) || s.receiving.contains(id) {
-                return Err(CHANGED.into());
-            }
-            let a = crate::get_account(&v.book.accounts, *id)?;
-            v.check_edit_version(a, Some(version))?;
-            if !emails.insert(a.info.email.trim().to_lowercase())
-                || remote.contains_key(id)
-                || s.wire.values().any(|wire| wire == id)
-            {
-                return Err("团队中已有同名账号，已暂缓同步。请刷新并发起认领。".into());
-            }
-            if let Some(other) = remote.values().find(|r| {
-                r.info
-                    .number
-                    .trim()
-                    .eq_ignore_ascii_case(a.info.number.trim())
-                    && !r
-                        .info
-                        .email
-                        .trim()
-                        .eq_ignore_ascii_case(a.info.email.trim())
-            }) {
-                return Err(format!(
-                    "{} 的编号 {} 已被团队账号 {} 占用，请先修改编号再同步。",
-                    a.info.email, a.info.number, other.info.email
-                ));
-            }
-        }
+        let batch = match &mut edit {
+            Some(IndexEdit::PublishBatch(b)) => Some(&mut **b),
+            _ => None,
+        };
+        accepted = publish::select(s, v, &remote, selected, batch)?;
         let candidate = if let Some(action) = resolve {
             let r = remote.get(&action.account).ok_or(CHANGED)?;
             if let Some(i) = s.intents.get(&s.group(r)) {
@@ -3083,8 +3371,8 @@ async fn sync_inner(
                 && (!s.base.contains_key(&id) || s.private_collisions.contains(&id))
                 && !s.receiving.contains(&id)
             {
-                // A restored vault may already have the server UUID. Stage the team
-                // record under a fresh local ID until the user explicitly claims it.
+                // Stage a collision separately. On re-pair, apply() can prove
+                // exact continuity against the latest locked vault.
                 let mut team = remote.remove(&id).ok_or(BAD)?;
                 let temp = Uuid::new_v4();
                 team.info.id = temp;
@@ -3096,16 +3384,14 @@ async fn sync_inner(
         }
         Ok((
             {
-                let mut local = rows(s, &v.book.accounts, selected);
-                for (id, row) in &mut local {
-                    if s.shared(id) && !s.held.contains(id) {
-                        if let Some(events) = v.book.history.get(id) {
-                            combine(
-                                &mut row.events,
-                                events.iter().filter(|e| e.actor == Some(s.device)).cloned(),
-                                64,
-                            );
-                        }
+                let mut local = rows(s, &v.book.accounts, &accepted);
+                for account in &v.book.accounts {
+                    let id = &account.info.id;
+                    if !s.shared(id) || s.held.contains(id) {
+                        continue;
+                    }
+                    if let (Some(row), Some(events)) = (local.get_mut(id), v.book.history.get(id)) {
+                        row.merge_local_history(s.device, account, events);
                     }
                 }
                 local
@@ -3123,7 +3409,14 @@ async fn sync_inner(
             candidate,
         ))
     })?;
+    let selected = &accepted;
     let mut original = local.clone();
+    if !selected.is_empty() {
+        unlocked(state, g, |v| {
+            allocate_numbers(&remote, &v.book, selected, &mut local);
+            Ok(())
+        })?;
+    }
     // Recheck the fresh team role before publishing an offline action.
     for (id, r) in &remote {
         if let Some(a) = local.get_mut(id) {
@@ -3149,21 +3442,11 @@ async fn sync_inner(
             }
         }
     }
-    // A verified local association must not move to a different address implicitly.
-    // Keep the remote baseline current, but isolate this row from both directions.
-    s.held
-        .retain(|id| remote.contains_key(id) && local.contains_key(id));
-    for (id, mine) in &local {
-        if protected_ids.contains(id)
-            && remote.get(id).is_some_and(|r| !same_email(mine, r))
-            && s.base
-                .get(id)
-                .is_some_and(|b| same_email(mine, b) || !same_email(b, &remote[id]))
-        {
-            s.held.insert(*id);
-        }
-    }
+    isolate_rebinds(s, &local, &remote, &protected_ids);
     original.retain(|id, _| !s.held.contains(id));
+    diagnostics::stage("merge");
+    // Authorizations and saved instance snapshots are never an automatic source.
+    let manual = monitor::prepare(state, g, s, &mut local)?;
     let Merge {
         shared: mut merged,
         conflicts,
@@ -3201,11 +3484,18 @@ async fn sync_inner(
             }
         }
     }
+    let mut kept_email = None;
     if let Some(edit) = edit {
         // Apply the number to the proposed snapshot only. A rejected write must
         // not leave an unsynced number in the local vault.
         match edit {
-            IndexEdit::Checkpoint => {}
+            IndexEdit::PublishBatch(_) | IndexEdit::Checkpoint => {}
+            IndexEdit::KeepEmail { account, .. } => {
+                let mine = local.get(&account).ok_or(CHANGED)?;
+                keep_email(s, &remote, &mut merged, mine)?;
+                original.insert(account, mine.clone());
+                kept_email = Some(account);
+            }
             IndexEdit::Withdraw(id) => {
                 checked_index_row(s, &remote, id)?;
                 merged.remove(&id);
@@ -3281,7 +3571,7 @@ async fn sync_inner(
     }
     let mut dirty =
         resolution.is_some() || res.registry.is_none() || digest(&merged)? != digest(&remote)?;
-    if dirty && diagnostics_enabled() {
+    if dirty {
         describe_changes(&merged, &remote);
     }
     let push_age = now().checked_sub(s.last_upload).unwrap_or(u64::MAX);
@@ -3290,11 +3580,12 @@ async fn sync_inner(
         && background
         && ordinary
         && res.registry.is_some()
+        && manual.is_empty()
         && s.pending.is_empty()
         && s.publishing.is_empty()
         && confirmed.is_none()
         && push_age < 300
-        && routine_samples(&merged, &remote, s.device, true)?
+        && routine_samples(&merged, &remote, s.device)?
     {
         // Keep the committed baseline equal to the server. The source observations
         // and activity ledger remain local and are reconsidered on each pull.
@@ -3303,15 +3594,20 @@ async fn sync_inner(
         let _ = ROUND.try_with(|r| r.borrow_mut().deferred = true);
     }
     let head = res.delta_sync.as_ref();
-    if dirty || head.is_some_and(|h| h.checkpoint || checkpoint && h.count > 0) {
+    let compatibility_snapshot = head.is_some_and(|h| !h.mixed() && (dirty || h.count > 0))
+        && delta::needs_snapshot(s, &wire_remote, &merged);
+    if dirty
+        || head
+            .is_some_and(|h| h.checkpoint || (checkpoint || compatibility_snapshot) && h.count > 0)
+    {
         let wire = s.on_wire(&merged)?;
         let data = Zeroizing::new(serde_json::to_vec(&wire).map_err(|_| BAD)?);
         if (data.len() + 28).saturating_mul(4).div_ceil(3) > 4 * 1024 * 1024 {
             return Err("账号簿超出同步容量，已保留本机记录。".into());
         }
-        let patch = if let Some(h) =
-            head.filter(|_| !checkpoint && resolution.is_none() && res.registry.is_some())
-        {
+        let patch = if let Some(h) = head.filter(|_| {
+            !checkpoint && !compatibility_snapshot && resolution.is_none() && res.registry.is_some()
+        }) {
             h.encode(s, res.version, &wire_remote, &wire, data.len())?
         } else {
             None
@@ -3346,7 +3642,7 @@ async fn sync_inner(
             check(v, s)?;
             if !selected.is_empty() {
                 let mut previous = load(v, &state.path)?.ok_or(BAD)?;
-                previous.publishing.extend(selected.clone());
+                publish::remember(&mut previous, s, selected);
                 store(v, &state.path, &previous)?;
             }
             Ok(())
@@ -3431,6 +3727,7 @@ async fn sync_inner(
         }
         s.last_upload = now();
     }
+    diagnostics::stage("commit");
     s.sample_count = res.delta_sync.as_ref().map_or(0, delta::Head::cursor);
     unlocked(state, g, |v| {
         check(v, s)?;
@@ -3438,6 +3735,9 @@ async fn sync_inner(
             if digest(&v.book.accounts)? != before {
                 REFRESHES_DURING_SYNC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+        }
+        if let Some(id) = kept_email {
+            s.held.remove(&id);
         }
         let hidden = fold_local(s, &v.book.accounts, &mut merged, &mut original, confirmed)?;
         s.private_collisions
@@ -3455,44 +3755,8 @@ async fn sync_inner(
             },
         )
     })?;
+    monitor::acknowledge(state, g, &manual);
     distribution::refresh(&client, s, &res, &s.base).await
-}
-
-pub async fn report(state: &AppState, g: u64, id: Uuid, quota: Quota) -> Result<bool> {
-    let _guard = state.devices.lock().await;
-    let Some(mut s) = unlocked(state, g, |v| {
-        let Some(mut s) = load(v, &state.path)? else {
-            return Ok(None);
-        };
-        if s.external() || s.leave_requested || !s.shared(&id) || s.held.contains(&id) {
-            return Ok(None);
-        }
-        let row = crate::get_account(&v.book.accounts, id)?;
-        if row.is_manually_unavailable() {
-            return Ok(None);
-        }
-        let Some(at) = row.observation().and_then(|o| o.online_verified_at) else {
-            return Ok(None);
-        };
-        s.pending.insert(
-            id,
-            (
-                row.info.email.clone(),
-                Reading {
-                    device: s.device,
-                    at,
-                    quota,
-                },
-            ),
-        );
-        store(v, &state.path, &s)?;
-        Ok(Some(s))
-    })?
-    else {
-        return Ok(false);
-    };
-    sync(state, g, &mut s).await?;
-    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -3525,6 +3789,10 @@ pub enum Action {
         accounts: Vec<Uuid>,
     },
     Publish {
+        #[serde(default)]
+        partial: bool,
+        #[serde(default)]
+        independent: BTreeMap<Uuid, Uuid>,
         versions: BTreeMap<Uuid, String>,
     },
     Withdraw {
@@ -3585,10 +3853,16 @@ pub enum Action {
         account: Uuid,
         number: String,
     },
+    ScanDuplicates,
+    MergeDuplicates {
+        selection: BTreeMap<Uuid, String>,
+        #[serde(default, rename = "useTeam")]
+        use_team: bool,
+    },
     AdoptTeam {
-        account: Uuid,
-        team: Uuid,
-        version: String,
+        selection: BTreeMap<Uuid, duplicates::Choice>,
+        #[serde(default)]
+        reviewed: bool,
     },
     ClearClaims {
         #[serde(default)]
@@ -3596,6 +3870,12 @@ pub enum Action {
     },
     Remove {
         id: Uuid,
+    },
+    KeepEmail {
+        account: Uuid,
+        email: String,
+        version: i64,
+        edit: String,
     },
     AcceptEmail {
         account: Uuid,
@@ -3619,52 +3899,51 @@ pub async fn device_action(
         Action::Sync { background: true } | Action::Heartbeat { .. }
     ) || (syncing && scheduled_retry == Some(true));
     let voluntary = matches!(action, Action::Detach);
-    let trace = (syncing && diagnostics_enabled()).then(std::time::Instant::now);
-    let (mut result, stats) = if syncing {
-        ROUND
-            .scope(Default::default(), async {
-                let result = process(&state, action, generation).await;
-                (result, ROUND.with(|r| r.take()))
-            })
-            .await
-    } else {
-        (
-            process(&state, action, generation).await,
-            RoundStats::default(),
-        )
-    };
-    if let Some(started) = trace {
-        // Keep a bounded record of command outcomes only. Never persist the
-        // response, server URL, raw error text, device IDs or account data.
+    let operation = diagnostics::operation(&action);
+    let signal = timeline::action(&action);
+    let started = std::time::Instant::now();
+    let (mut result, stats) = ROUND
+        .scope(Default::default(), async {
+            let result = process(&state, action, generation).await;
+            (result, ROUND.with(|r| r.take()))
+        })
+        .await;
+    let reply = result.as_ref().ok();
+    let reason = result.as_ref().err().map(String::as_str);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let retry = reason.and_then(retry_kind).filter(|_| automatic);
+    if let Some(device) = stats.device {
+        state.team_activity.observe(
+            generation,
+            device,
+            signal.filter(|_| reason.is_none()),
+            reason.map(|r| timeline::Signal::failure(r, &stats, operation, duration_ms, retry)),
+            stats.requests > 0,
+        );
+    }
+    let event = json!({
+        "operation":operation, "at":now(), "durationMs":duration_ms,
+        "outcome":diagnostics::outcome(reason),"retry":retry,
+        "phase":stats.phase,"stage":stats.stage, "requests":stats.requests,"lastHttpStatus":stats.http,"lockWaitMs":stats.lock_ms,
+        "uploads":stats.uploads,"encryptedBytes":stats.upload_bytes,"deltas":stats.deltas,"samples":stats.samples,
+        "changes":stats.changes,
+        "conflicts":stats.conflicts,"reconnects":stats.reconnects,"deferred":stats.deferred,
+        "conflictWaitMs":stats.conflict_wait_ms,"queueMs":stats.queue_ms,"rebases":stats.rebases,
+        "version":reply.and_then(|r|r["version"].as_i64()),
+        "protocol":reply.and_then(|r|r["protocol"].as_u64()),
+        "skipped":reply.and_then(|r|r["skipped"].as_object()).map(|m|m.len()),
+        "publishDecisions":reply.and_then(diagnostics::decisions),
+        "concurrentRefreshes":REFRESHES_DURING_SYNC.load(std::sync::atomic::Ordering::Relaxed),
+    });
+    state.sync_history.record(generation, event.clone());
+    if syncing && diagnostics_enabled() {
         static HISTORY: std::sync::Mutex<std::collections::VecDeque<Value>> =
             std::sync::Mutex::new(std::collections::VecDeque::new());
-        let outcome = match &result {
-            Ok(_) => "ok",
-            Err(e) if e == CHANGED => "changed",
-            Err(e) if e == LOCAL_EDIT => "local_edit",
-            Err(e) if e == OFFLINE => "offline",
-            Err(e) if e == CONNECT_FAILED => "connect_failed",
-            Err(e) if e == PUSH_TIMEOUT => "upload_timeout",
-            Err(e) if e == PULL_TIMEOUT => "pull_timeout",
-            Err(e) if e == INTERRUPTED => "interrupted",
-            Err(e) if e == GATEWAY_FAILED => "gateway_unavailable",
-            Err(e) if e == BAD => "validation",
-            Err(e) if e == CONFLICT_LIMIT => "revision_conflict",
-            Err(_) => "other_error",
-        };
         if let Ok(mut history) = HISTORY.lock() {
             if history.len() >= 12 {
                 history.pop_front();
             }
-            history.push_back(json!({
-                "at":now(), "durationMs":started.elapsed().as_millis(), "outcome":outcome,
-                "uploads":stats.uploads,"encryptedBytes":stats.upload_bytes,"deltas":stats.deltas,"samples":stats.samples,
-                "changes":stats.changes,
-                "conflicts":stats.conflicts,"reconnects":stats.reconnects,"deferred":stats.deferred,
-                "conflictWaitMs":stats.conflict_wait_ms,"queueMs":stats.queue_ms,"rebases":stats.rebases,
-                "version":result.as_ref().ok().and_then(|r|r["version"].as_i64()),
-                "concurrentRefreshes":REFRESHES_DURING_SYNC.load(std::sync::atomic::Ordering::Relaxed),
-            }));
+            history.push_back(event);
             if let Ok(data) = serde_json::to_vec(&*history) {
                 let _ = crate::vault::write_atomic(
                     &state.path.with_file_name("device-sync-status.json"),
@@ -3745,6 +4024,7 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
     let Some(s) = read()? else {
         return Ok(Value::Null);
     };
+    let _ = ROUND.try_with(|r| r.borrow_mut().device = Some(s.device));
     if s.leaving || s.leave_requested {
         return Ok(json!({"resume":true}));
     }
@@ -3834,6 +4114,15 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
     if let Some(leases) = &res.leases {
         monitor::accept(state, g, &latest, leases, started)?;
     }
+    // Presence-only updates would drop the departing device but leave its old
+    // claims in the cache. Refresh membership, ownership and history together.
+    if s.claims != res.claims
+        && s.devices
+            .iter()
+            .any(|old| !res.devices.iter().any(|d| d.id == old.id))
+    {
+        return Ok(json!({"resume":true}));
+    }
     let cursor = (
         res.version,
         res.delta_sync.as_ref().map_or(0, delta::Head::cursor),
@@ -3854,10 +4143,15 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
             Ok(())
         })?;
     }
-    Ok(json!({"cursor":cursor}))
+    // A hint only. A normal pull still validates and commits the revision.
+    let changed = cursor != (latest.version, latest.sample_count)
+        || res.claims != latest.claims
+        || res.delta_sync.as_ref().is_some_and(|h| h.checkpoint);
+    Ok(json!({"cursor":cursor,"changed":changed}))
 }
 
 async fn process(state: &AppState, action: Action, generation: u64) -> Result<Value> {
+    diagnostics::stage("local");
     if let Action::Heartbeat { cursor } = action {
         return heartbeat(state, generation, cursor).await;
     }
@@ -3866,8 +4160,19 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
         unlocked(state, generation, |_| Ok(()))?;
         state.cancel_background_sync.notify_waiters();
     }
+    let waiting = std::time::Instant::now();
     let _guard = state.devices.lock().await;
+    let _ = ROUND.try_with(|r| r.borrow_mut().lock_ms = waiting.elapsed().as_millis() as u64);
+    match &action {
+        Action::ScanDuplicates => return duplicates::run(state, generation, None),
+        Action::MergeDuplicates {
+            selection,
+            use_team,
+        } => return duplicates::run(state, generation, Some((selection, *use_team))),
+        _ => {}
+    }
     let current = unlocked(state, generation, |v| load(v, &state.path))?;
+    let _ = ROUND.try_with(|r| r.borrow_mut().device = current.as_ref().map(|s| s.device));
     let create = matches!(action, Action::Create { .. });
     let mut issued = None;
     let mut s = match action {
@@ -3996,6 +4301,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 idle_manager: res.idle_manager,
                 wire: BTreeMap::new(),
                 saved: BTreeMap::new(),
+                saved_targets: BTreeMap::new(),
                 alternatives: Rows::new(),
                 intents: BTreeMap::new(),
                 protocol: 0,
@@ -4025,6 +4331,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     s.leave_requested = true;
                     unlocked(state, generation, |v| store(v, &state.path, &s))?;
                 }
+                diagnostics::stage("leave");
                 let result = crate::team::http_client()?
                     .post(format!("{}/v1/device-books", s.server))
                     .bearer_auth(&*s.token)
@@ -4090,6 +4397,31 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 } => Some(distribution::distribute(
                     &s, id, version, expected, accounts,
                 )?),
+                Action::KeepEmail {
+                    account,
+                    email,
+                    version,
+                    edit,
+                } => {
+                    if !s.held.contains(&account) || s.version != version {
+                        return Err(CHANGED.into());
+                    }
+                    sync_selection(
+                        state,
+                        generation,
+                        &mut s,
+                        &BTreeMap::new(),
+                        Some(IndexEdit::KeepEmail {
+                            account,
+                            email,
+                            version,
+                            edit,
+                        }),
+                        false,
+                    )
+                    .await?;
+                    return Ok(s.view());
+                }
                 Action::AcceptEmail {
                     account,
                     email,
@@ -4112,7 +4444,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         let mut book = v.book.clone();
                         let updated = crate::get_account_mut(&mut book.accounts, account)?;
                         // Keep the verified owner and local UUID as historical anchors only.
-                        updated.info = incoming.info.clone();
+                        updated.info = incoming.info.profile.clone();
                         updated.info.team_subscription = None;
                         apply_archive(updated);
                         updated.password = incoming.password.clone();
@@ -4175,72 +4507,10 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     return Ok(s.view());
                 }
                 Action::AdoptTeam {
-                    account,
-                    team,
-                    version,
+                    selection,
+                    reviewed,
                 } => {
-                    if s.end().is_some() || s.held.contains(&team) {
-                        return Err("临时设备请走认领审批，换绑待核对时请先确认邮箱。".into());
-                    }
-                    if s.shared(&account) || !s.shared(&team) {
-                        return Err("只有本机未共享的同邮箱账号可以按团队处理。".into());
-                    }
-                    unlocked(state, generation, |v| {
-                        let mut book = v.book.clone();
-                        let local = book
-                            .accounts
-                            .iter()
-                            .find(|a| a.info.id == account)
-                            .cloned()
-                            .ok_or(CHANGED)?;
-                        if protected(&local) {
-                            return Err("此记录与本机登录关联，请在认领清单中确认合并。".into());
-                        }
-                        let shared = book
-                            .accounts
-                            .iter()
-                            .find(|a| a.info.id == team)
-                            .cloned()
-                            .ok_or(CHANGED)?;
-                        v.check_edit_version(&local, Some(&version))?;
-                        if !local
-                            .info
-                            .email
-                            .trim()
-                            .eq_ignore_ascii_case(shared.info.email.trim())
-                        {
-                            return Err(CHANGED.into());
-                        }
-                        let original_number = s
-                            .owned
-                            .as_ref()
-                            .and_then(|owned| owned.get(&account))
-                            .cloned()
-                            .unwrap_or_else(|| local.info.number.clone());
-                        let mut saved = local.clone();
-                        saved.info.number = original_number.clone();
-                        s.owned
-                            .get_or_insert_with(BTreeMap::new)
-                            .entry(account)
-                            .or_insert(original_number);
-                        s.saved.entry(account).or_insert(saved);
-                        let group = s.group(&s.base[&team]);
-                        if s.submitted(&group)
-                            || s.intents.get(&group).is_some_and(|i| i.id != account)
-                        {
-                            return Err(CHANGED.into());
-                        }
-                        s.intents.remove(&group);
-                        s.private_collisions.remove(&account);
-                        book.accounts.retain(|a| a.info.id != account);
-                        let mut previous = load(v, &state.path)?.ok_or(BAD)?;
-                        previous.journal = Some((digest(&book.accounts)?, Box::new(s.clone())));
-                        store(v, &state.path, &previous)?;
-                        v.commit(&state.path, book)?;
-                        store(v, &state.path, &s)?;
-                        Ok(())
-                    })?;
-                    return Ok(s.view());
+                    return duplicates::adopt(state, generation, &selection, reviewed);
                 }
                 Action::ClearClaims { account } => {
                     if s.end().is_some() {
@@ -4258,9 +4528,32 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     };
                     Some(json!({"op":"clearClaims","group":group}))
                 }
-                Action::Publish { versions } if !versions.is_empty() => {
-                    sync_selection(state, generation, &mut s, &versions, None, false).await?;
-                    return Ok(s.view());
+                Action::Publish {
+                    versions,
+                    partial,
+                    independent,
+                } if !versions.is_empty() => {
+                    let mut batch = publish::Batch {
+                        independent,
+                        ..Default::default()
+                    };
+                    let mode = partial.then_some(IndexEdit::PublishBatch(&mut batch));
+                    sync_selection(state, generation, &mut s, &versions, mode, false).await?;
+                    let mut reply = s.view();
+                    if partial {
+                        let assigned: BTreeMap<_, _> = versions
+                            .keys()
+                            .filter_map(|id| {
+                                s.base
+                                    .get(id)
+                                    .filter(|_| s.shared(id))
+                                    .map(|r| (*id, &r.info.number))
+                            })
+                            .collect();
+                        reply["assigned"] = json!(assigned);
+                        reply["decisions"] = json!(batch.decisions);
+                    }
+                    return Ok(reply);
                 }
                 Action::Withdraw { account } => {
                     sync_selection(
@@ -4513,6 +4806,32 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn local_number_collision_allocates_next_free_team_number() {
+        let mut book = Book::default();
+        let mut local = subscription_account();
+        local.info.number = "GPT-001".into();
+        let mut other = subscription_account();
+        other.info.number = "GPT-002".into();
+        book.accounts = vec![local, other];
+        let mut remote = Rows::new();
+        let mut team = Portable::local(&book.accounts[0], Uuid::new_v4(), None);
+        team.info.number = "GPT-001".into();
+        remote.insert(team.info.id, team);
+        let id = book.accounts[0].info.id;
+        let mut second = subscription_account();
+        second.info.number = "gpt-001".into();
+        let other = second.info.id;
+        book.accounts.push(second);
+        let selection = BTreeMap::from([(id, String::new()), (other, String::new())]);
+        let mut proposed = rows(&test_local(), &book.accounts, &selection);
+        allocate_numbers(&remote, &book, &selection, &mut proposed);
+        let assigned: HashSet<_> = proposed.values().map(|r| r.info.number.as_str()).collect();
+        assert_eq!(assigned, HashSet::from(["GPT-003", "GPT-004"]));
+        assert_eq!(book.accounts[0].info.number, "GPT-001");
+        assert_eq!(book.accounts[2].info.number, "gpt-001");
+    }
+
+    #[test]
     fn retry_reasons_exclude_permission_and_data_errors() {
         for reason in [
             BAD,
@@ -4687,15 +5006,21 @@ pub(crate) mod tests {
         s.last = 123;
         s.sample_count = 2;
         s.claims = json!({"original":true});
+        let peer = Uuid::new_v4();
         let reply = json!({
             "book":s.book,"device":s.device,"primary":true,"claims":{"new":true},
-            "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+            "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()},
+                {"id":peer,"name":"Peer","primary":false,"seen":now()}],
             "version":4
         });
+        let mut departed = reply.clone();
+        departed["devices"].as_array_mut().unwrap().pop();
+        departed["claims"] = json!({"original":{"steward":"idle"}});
         let (url, worker) = retry_fixture(
             vec![
                 (200, reply.clone()),
                 (200, reply),
+                (200, departed),
                 (423, json!({"error":{"code":"suspended"}})),
             ],
             |_| {},
@@ -4720,6 +5045,7 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(result["cursor"], json!([4, 0]));
+        assert_eq!(result["changed"], true);
         drop(guard);
         heartbeat(&state, g, Some((4, 0))).await.unwrap();
         let read = || {
@@ -4731,6 +5057,9 @@ pub(crate) mod tests {
         assert_eq!(after.devices[0].name, "QA");
         assert_eq!((after.version, after.sample_count, after.last), (1, 2, 123));
         assert_eq!(after.claims, s.claims);
+        assert_eq!(heartbeat(&state, g, None).await.unwrap()["resume"], true);
+        assert_eq!(read().devices.len(), 2);
+        assert_eq!(read().claims, s.claims);
         assert_eq!(heartbeat(&state, g, None).await.unwrap_err(), SUSPENDED);
         assert!(read().parked.is_some());
         let requests = worker.join().unwrap();
@@ -4945,6 +5274,7 @@ pub(crate) mod tests {
         let mut r = s.portable(&a, None);
         r.activity.insert(s.device, 100);
         r.reading = Some(Reading {
+            extensions: BTreeMap::new(),
             device: s.device,
             at: 100,
             quota: crate::quota::Quota {
@@ -4961,9 +5291,8 @@ pub(crate) mod tests {
         r.activity.insert(s.device, 120);
         r.info.team_subscription.as_mut().unwrap().check.checked_at = 120;
         r.reading.as_mut().unwrap().at = 120;
-        let check = |r: Portable| {
-            routine_samples(&BTreeMap::from([(id, r)]), &remote, s.device, true).unwrap()
-        };
+        let check =
+            |r: Portable| routine_samples(&BTreeMap::from([(id, r)]), &remote, s.device).unwrap();
         assert!(check(r.clone()));
         for n in 0..6 {
             let mut changed = r.clone();
@@ -4982,7 +5311,7 @@ pub(crate) mod tests {
             }
             assert!(!check(changed));
         }
-        assert!(!routine_samples(&Rows::new(), &remote, s.device, true).unwrap());
+        assert!(!routine_samples(&Rows::new(), &remote, s.device).unwrap());
         let mut earlier = r.clone();
         earlier
             .reading
@@ -4996,20 +5325,19 @@ pub(crate) mod tests {
                 resets_at: Some(1000),
             });
         let baseline = BTreeMap::from([(id, earlier.clone())]);
-        for (used, reset, batch, expected) in [
-            (31.0, 1000, true, true),
-            (31.0, 1000, false, false),
-            (33.0, 1000, true, false),
-            (29.0, 1000, true, false),
-            (31.0, 1200, true, false),
+        for (used, reset, expected) in [
+            (30.0, 1000, true),
+            (31.0, 1000, false),
+            (33.0, 1000, false),
+            (29.0, 1000, false),
+            (31.0, 1200, false),
         ] {
             let mut current = earlier.clone();
             let window = &mut current.reading.as_mut().unwrap().quota.windows[0];
             window.used_percent = used;
             window.resets_at = Some(reset);
             assert_eq!(
-                routine_samples(&BTreeMap::from([(id, current)]), &baseline, s.device, batch)
-                    .unwrap(),
+                routine_samples(&BTreeMap::from([(id, current)]), &baseline, s.device).unwrap(),
                 expected
             );
         }
@@ -5298,7 +5626,7 @@ pub(crate) mod tests {
         assert!(fallback.contains("HTTP 409"));
     }
 
-    fn fingerprint(at: u64, prediction: &str) -> crate::fingerprint::FingerprintRecord {
+    pub(super) fn fingerprint(at: u64, prediction: &str) -> crate::fingerprint::FingerprintRecord {
         crate::fingerprint::FingerprintRecord {
             model: "gpt-6.3-astra".into(),
             effort: "low".into(),
@@ -5368,7 +5696,7 @@ pub(crate) mod tests {
         assert!(decoded.login.is_some() && decoded.usage.as_ref() == Some(&usage));
     }
 
-    fn subscription_account() -> Account {
+    pub(super) fn subscription_account() -> Account {
         let mut a = crate::import::plan("sub@example.com----example----", &[], &Default::default())
             .unwrap()
             .0
@@ -5536,8 +5864,99 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn repeated_quota_and_subscription_checks_do_not_dirty_the_wire() {
+        let mut s = test_local();
+        let mut a = subscription_account();
+        let id = a.info.id;
+        let obs = a.desktop.as_mut().unwrap();
+        obs.quota = Some(Quota {
+            windows: vec![crate::quota::QuotaWindow {
+                used_percent: 31.0,
+                duration_minutes: Some(300),
+                resets_at: Some(9000),
+            }],
+            status: crate::quota::QuotaStatus::Available,
+            reset_cards: Some(1),
+            next_card_expiry: Some(500),
+            card_expiries: vec![500],
+            cards_checked_at: Some(100),
+            skydive: None,
+        });
+        let mut old = s.portable(&a, None);
+        assert!(old.reading.is_none());
+        old.reading = Reading::checked(&a, s.device, "main");
+        old.reading.as_mut().unwrap().device = Uuid::new_v4();
+        s.base.insert(id, old.clone());
+        let merge_one = |account: &Account| {
+            let mut sample = s.portable(account, Some(&old));
+            sample.reading = Reading::checked(account, s.device, "main");
+            let local = BTreeMap::from([(id, sample)]);
+            merge(&s, &local, &s.base, &HashSet::new())
+                .unwrap()
+                .shared
+                .remove(&id)
+                .unwrap()
+        };
+        let obs = a.desktop.as_mut().unwrap();
+        obs.online_verified_at = Some(1000);
+        obs.quota.as_mut().unwrap().cards_checked_at = Some(1000);
+        obs.subscription_check.as_mut().unwrap().checked_at = 1000;
+        assert_eq!(digest(&merge_one(&a)).unwrap(), digest(&old).unwrap());
+        a.info.notes = "local edit".into();
+        let row = merge_one(&a);
+        assert_eq!(row.info.notes, "local edit");
+        assert_eq!(digest(&row.reading).unwrap(), digest(&old.reading).unwrap());
+        for n in 0..5 {
+            let mut next = a.clone();
+            let q = next.desktop.as_mut().unwrap().quota.as_mut().unwrap();
+            match n {
+                0 => q.windows[0].used_percent += 0.1,
+                1 => q.windows[0].resets_at = Some(9500),
+                2 => q.reset_cards = Some(0),
+                3 => q.status = crate::quota::QuotaStatus::LimitReached,
+                _ => q.skydive = Some(crate::quota::SkydiveQuota::Shared),
+            }
+            assert_eq!(merge_one(&next).reading.unwrap().at, 1000);
+        }
+    }
+
+    #[test]
+    fn wire_extensions_survive_edits_without_becoming_local_login_fields() {
+        let mut s = test_local();
+        let mut a = subscription_account();
+        let id = a.info.id;
+        let old = s.portable(&a, None);
+        let mut value = serde_json::to_value(&old).unwrap();
+        // Old snapshots have no extensions and must retain their digest.
+        let plain: Portable = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(digest(&plain).unwrap(), digest(&old).unwrap());
+        assert_eq!(
+            digest(&plain.info).unwrap(),
+            digest(&plain.info.profile).unwrap()
+        );
+        value["futureMetadata"] = json!({"counter":7});
+        value["info"]["futureField"] = json!("optional");
+        value["info"]["link"] = json!("must stay opaque");
+        let peer: Portable = serde_json::from_value(value.clone()).unwrap();
+        assert!(peer.materialize().link.is_none());
+        s.base.insert(id, old.clone());
+        a.info.notes = "changed".into();
+        let mine = BTreeMap::from([(id, s.portable(&a, Some(&old)))]);
+        let rows = merge(&s, &mine, &BTreeMap::from([(id, peer)]), &HashSet::new())
+            .unwrap()
+            .shared;
+        let merged = serde_json::to_value(&rows[&id]).unwrap();
+        assert_eq!(merged["futureMetadata"], value["futureMetadata"]);
+        assert_eq!(merged["info"]["futureField"], "optional");
+        assert_eq!(merged["info"]["notes"], "changed");
+        value["info"]["availability"] = json!("notSupported");
+        assert!(serde_json::from_value::<Portable>(value).is_err());
+    }
+
+    #[test]
     fn quota_readings_keep_card_inventory_until_a_new_check() {
         let reading = |at, cards: Option<u32>| Reading {
+            extensions: BTreeMap::new(),
             device: Uuid::new_v4(),
             at,
             quota: Quota {
@@ -5768,6 +6187,162 @@ pub(crate) mod tests {
         assert!(a.key == b.key && a.token == b.token);
     }
 
+    #[tokio::test]
+    async fn confirm_local_email_waits_for_server_ack() {
+        for success in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = AppState::new(dir.path()).unwrap();
+            let mut s = test_local();
+            s.protocol = 2;
+            s.device_roles_v2 = true;
+            let account = subscription_account();
+            let id = account.info.id;
+            let chosen = s.portable(&account, None);
+            let mut incoming = chosen.clone();
+            incoming.info.email = "stale@example.com".into();
+            incoming.info.notes = "team".into();
+            s.base.insert(id, incoming.clone());
+            s.held.insert(id);
+            let reply = |version: i64, row: Portable| {
+                json!({"protocol":2,"book":s.book,"device":s.device,
+                "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+                "primary":true,"deviceRolesV2":true,"claims":{},"version":version,
+                "registry":s.registry(&Rows::from([(id,row)]))})
+            };
+            let ack = if success {
+                (200, reply(2, chosen.clone()))
+            } else {
+                (409, json!({}))
+            };
+            let (url, worker) = retry_fixture(vec![(200, reply(1, incoming.clone())), ack], |_| {});
+            s.server = url;
+            let mut vault = Vault::new("rebind-fixture").unwrap();
+            vault
+                .commit(
+                    &state.path,
+                    crate::model::Book {
+                        accounts: vec![account],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let edit = vault.edit_version(&vault.book.accounts[0]).unwrap();
+            store(&vault, &state.path, &s).unwrap();
+            let g = {
+                let mut inner = state.guard().unwrap();
+                inner.current = Some(vault);
+                inner.generation
+            };
+            let result = process(
+                &state,
+                Action::KeepEmail {
+                    account: id,
+                    email: incoming.info.email.clone(),
+                    version: 1,
+                    edit,
+                },
+                g,
+            )
+            .await;
+            assert_eq!(result.is_ok(), success, "{:?}", result.err());
+            let requests = worker.join().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1]["payload"].is_string());
+            let saved = unlocked(&state, g, |v| load(v, &state.path))
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.held.contains(&id), !success);
+            assert_eq!(
+                saved.base[&id].info.email,
+                if success {
+                    chosen.info.email.as_str()
+                } else {
+                    incoming.info.email.as_str()
+                }
+            );
+            assert_eq!(saved.base[&id].info.notes, "team");
+        }
+    }
+
+    #[test]
+    fn stale_notes_never_revert_a_remote_rebind() {
+        let mut s = test_local();
+        let a = subscription_account();
+        let id = a.info.id;
+        s.base.insert(id, s.portable(&a, None));
+        let mut mine = s.base.clone();
+        mine.get_mut(&id).unwrap().info.notes = "offline edit".into();
+        let mut remote = s.base.clone();
+        remote.get_mut(&id).unwrap().info.email = "new@example.com".into();
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::new());
+        assert!(s.held.contains(&id));
+        let out = merge(&s, &mine, &remote, &HashSet::new()).unwrap().shared;
+        assert!(out[&id].same_core(&remote[&id]));
+        s.base = remote.clone();
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::new());
+        assert!(s.held.contains(&id));
+        isolate_rebinds(&mut s, &mine, &mine, &HashSet::new());
+        assert!(s.held.is_empty());
+    }
+
+    #[test]
+    fn only_an_unsynced_local_email_edit_can_change_the_team_address() {
+        let mut s = test_local();
+        s.device_roles_v2 = true;
+        let a = subscription_account();
+        let id = a.info.id;
+        s.base.insert(id, s.portable(&a, None));
+        let remote = s.base.clone();
+        let mut mine = s.base.clone();
+        mine.get_mut(&id).unwrap().info.email = "chosen@example.com".into();
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::new());
+        assert!(s.held.remove(&id));
+        let event = Event {
+            id: Uuid::new_v4(),
+            kind: crate::account_activity::Kind::Email,
+            actor: Some(s.device),
+            at: now(),
+            verdict: None,
+        };
+        mine.get_mut(&id).unwrap().events.push(event.clone());
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::from([id]));
+        assert!(s.held.is_empty());
+        s.base.get_mut(&id).unwrap().events.push(event);
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::new());
+        assert!(s.held.contains(&id));
+    }
+
+    #[test]
+    fn keep_email_preserves_team_fields_and_checks_permissions_and_duplicates() {
+        let mut s = test_local();
+        s.device_roles_v2 = true;
+        let a = subscription_account();
+        let id = a.info.id;
+        let mine = s.portable(&a, None);
+        let mut peer = mine.clone();
+        peer.info.email = "team@example.com".into();
+        peer.info.notes = "team notes".into();
+        peer.info.availability = crate::model::Availability::Frozen;
+        s.base.insert(id, peer);
+        let mut out = s.base.clone();
+        assert!(keep_email(&s, &s.base, &mut out, &mine).is_err());
+        s.held.insert(id);
+        keep_email(&s, &s.base, &mut out, &mine).unwrap();
+        assert!(same_email(&out[&id], &mine));
+        assert_eq!(out[&id].info.notes, "team notes");
+        assert!(out[&id].info.availability.blocked() && out[&id].reading.is_none());
+        assert!(s.held.contains(&id));
+        assert_eq!(out[&id].events.last().unwrap().actor, Some(s.device));
+        s.devices = serde_json::from_value(
+            json!([{"id":s.device,"name":"QA","primary":false,"seen":1,"external":true}]),
+        )
+        .unwrap();
+        assert!(keep_email(&s, &s.base, &mut out, &mine).is_err());
+        s.devices.clear();
+        s.base.insert(Uuid::new_v4(), mine.clone());
+        assert!(keep_email(&s, &s.base, &mut out, &mine).is_err());
+    }
+
     #[test]
     fn held_rebind_does_not_block_independent_changes_or_publish_stale_data() {
         let mut s = test_local();
@@ -5937,7 +6512,7 @@ pub(crate) mod tests {
         assert!(listener.accept().is_err());
     }
 
-    fn test_local() -> Local {
+    pub(super) fn test_local() -> Local {
         Local {
             distribution: false,
             external_devices: false,
@@ -5974,6 +6549,7 @@ pub(crate) mod tests {
             idle_manager: false,
             wire: BTreeMap::new(),
             saved: BTreeMap::new(),
+            saved_targets: BTreeMap::new(),
             alternatives: Rows::new(),
             intents: BTreeMap::new(),
             protocol: 0,

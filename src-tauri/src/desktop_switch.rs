@@ -20,7 +20,28 @@ pub(crate) const PASSWORD_SUBMIT: &str =
     "已找到密码框，但未能确认提交。请在无痕登录页检查密码和登录按钮。";
 pub(crate) const PASSWORD_NEXT: &str =
     "已尝试提交密码，但未进入验证码或完成登录。请检查登录页显示的提示。";
+pub(crate) const EMAIL_CODE_MANUAL: &str = "未能自动填写邮箱验证码，请在当前登录页手动完成验证。";
 static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
+
+fn can_use_login_mailbox(account: &model::Account, email: &str) -> bool {
+    account.info.rebind == model::Rebind::Changed && account.info.email.eq_ignore_ascii_case(email)
+}
+
+async fn wait_for_email_code(
+    path: &Path,
+    email: &str,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Result<Zeroizing<String>, String> {
+    let row = crate::rebind::library_line(path, email).ok_or(EMAIL_CODE_MANUAL)?;
+    let mut mailbox = crate::mail::GraphMailbox::from_line(&row).ok_or(EMAIL_CODE_MANUAL)?;
+    loop {
+        match mailbox.login_code_since(since).await {
+            Ok(Some(code)) => return Ok(code),
+            Err(error) if error.fatal => return Err(EMAIL_CODE_MANUAL.into()),
+            _ => tokio::time::sleep(Duration::from_secs(3)).await,
+        }
+    }
+}
 
 // Windows launches the Store app by its app ID, while the package execution
 // alias otherwise gets a separate "chatgpt-desktop" single-instance lock.
@@ -58,6 +79,7 @@ fn switch_target<'a>(
     id: Uuid,
     expected_generation: Option<u64>,
     version: Option<&str>,
+    staged_proxy: Option<&crate::codex_proxy::ProxyPlan>,
 ) -> Result<&'a model::Account, String> {
     inner.expire();
     let generation = inner.generation;
@@ -78,13 +100,27 @@ fn switch_target<'a>(
     {
         return Err("账号库或目标账号已更改，请重新确认换号。".into());
     }
+    if let Some(proxy) = staged_proxy {
+        proxy.check_current(&vault.book, id)?;
+    } else if crate::codex_proxy::ProxyPlan::resolve(&vault.book, id)?.is_explicit() {
+        // This flow signs out an already running desktop. Its network settings
+        // cannot be changed by opening a browser with different arguments.
+        return Err(
+            "浏览器换号无法更改当前 Codex 窗口的出口。请使用「授权 Codex」或「一键切换」。".into(),
+        );
+    }
     Ok(account)
 }
 
 pub enum LoginTarget<'a> {
     Desktop(&'a str),
     TeamDesktop,
-    Staging(&'a str, &'a str),
+    Staging {
+        url: &'a str,
+        version: &'a str,
+        proxy: &'a crate::codex_proxy::ProxyPlan,
+        opened: &'a mut bool,
+    },
 }
 
 #[tauri::command]
@@ -106,12 +142,19 @@ pub async fn switch_desktop_account(
     let _desktop = state.reserve_desktop()?;
     let (email, browser, generation) = {
         let mut inner = state.guard()?;
-        let email = switch_target(&mut inner, id, vault_generation, edit_version.as_deref())?
-            .info
-            .email
-            .clone();
+        let email = switch_target(
+            &mut inner,
+            id,
+            vault_generation,
+            edit_version.as_deref(),
+            None,
+        )?
+        .info
+        .email
+        .clone();
         crate::device_book::guard_desktop(inner.vault()?, &state.path, id)
             .map_err(|e| format!("目标账号：{e}"))?;
+        state.upstream_limits.check(id)?;
         if tasks_confirmed != Some(true) {
             return Err("无法确认全部任务状态。请先检查 Codex 中的任务，再确认换号。".into());
         }
@@ -154,18 +197,32 @@ pub async fn fill_browser_login(
     browser: &str,
     target: LoginTarget<'_>,
 ) -> Result<(), String> {
-    let authorization_url = match target {
-        LoginTarget::Desktop(_) | LoginTarget::TeamDesktop => None,
-        LoginTarget::Staging(url, _) => Some(url),
+    let mut desktop_opened = false;
+    let (staging, version, private_opened) = match target {
+        LoginTarget::Desktop(version) => (None, Some(version), &mut desktop_opened),
+        LoginTarget::TeamDesktop => (None, None, &mut desktop_opened),
+        LoginTarget::Staging {
+            url,
+            version,
+            proxy,
+            opened,
+        } => (Some((url, proxy)), Some(version), opened),
     };
+    let authorization_url = staging.map(|(url, _)| url);
     let validate = || -> Result<(), String> {
         let id = match &source {
             LoginSource::Team(login) => return login.check(state),
             LoginSource::Local(id) => *id,
         };
         let mut inner = state.guard()?;
-        if let LoginTarget::Desktop(version) | LoginTarget::Staging(_, version) = target {
-            switch_target(&mut inner, id, Some(generation), Some(version))?;
+        if let Some(version) = version {
+            switch_target(
+                &mut inner,
+                id,
+                Some(generation),
+                Some(version),
+                staging.map(|(_, proxy)| proxy),
+            )?;
             crate::device_book::guard_desktop(inner.vault()?, &state.path, id)
                 .map_err(|e| format!("目标账号：{e}"))?;
         } else {
@@ -186,13 +243,13 @@ pub async fn fill_browser_login(
     if authorization_url.is_some_and(|url| !is_oauth_issuer_url(url)) {
         return Err("授权链接的来源无法确认。".into());
     }
-    let prefer_team = match &source {
+    let (prefer_team, email_otp) = match &source {
         LoginSource::Local(id) => {
             let mut inner = state.guard()?;
             let row = get_account(&inner.vault()?.book.accounts, *id)?;
-            row.prefers_team()
+            (row.prefers_team(), can_use_login_mailbox(row, email))
         }
-        LoginSource::Team(login) => login.prefers_team(state),
+        LoginSource::Team(login) => (login.prefers_team(state), false),
     };
     let (browser_wait_seconds, total_seconds) = if authorization_url.is_some() {
         // The loopback OAuth attempt times out after 180 seconds.
@@ -234,6 +291,7 @@ pub async fn fill_browser_login(
             include_str!("desktop_switch.ps1"),
         )
         .env("ACCOUNT_DESK_RUNTIME", include_str!("desktop_runtime.ps1"))
+        .env("ACCOUNT_DESK_OTP", include_str!("desktop_otp.ps1"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -250,6 +308,7 @@ pub async fn fill_browser_login(
         profile: Option<DesktopProfile>,
         browser_wait_seconds: u64,
         prefer_team: bool,
+        email_otp: bool,
     }
     let mut request = Zeroizing::new(
         serde_json::to_vec(&Request {
@@ -258,6 +317,7 @@ pub async fn fill_browser_login(
             profile,
             browser_wait_seconds,
             prefer_team,
+            email_otp,
         })
         .map_err(|_| "无法准备自动登录。")?,
     );
@@ -270,8 +330,9 @@ pub async fn fill_browser_login(
 
     let mut timer = tokio::time::interval(Duration::from_millis(400));
     let mut password_sent = false;
+    let mut password_at = None;
+    let mut email_code_sent = false;
     let mut otp_sent = false;
-    let mut private_opened = false;
     let flow = async {
         loop {
             let line = tokio::select! {
@@ -284,7 +345,7 @@ pub async fn fill_browser_login(
             validate()?;
             // The helper must ask again immediately before each destructive UI action.
             if line.as_deref() == Some("before-logout") {
-                if !matches!(target, LoginTarget::Desktop(_) | LoginTarget::TeamDesktop) {
+                if staging.is_some() {
                     return Err("当前操作不允许退出桌面账号。".into());
                 }
                 input
@@ -297,17 +358,18 @@ pub async fn fill_browser_login(
                 .as_deref()
                 .and_then(|line| line.strip_prefix("authorize "))
             {
-                let opened = !private_opened
-                    && match authorization_url {
-                        Some(expected) => {
-                            expected == url && browser::open_fresh_private_window(browser, url)
+                let opened = !*private_opened
+                    && match staging {
+                        Some((expected, proxy)) => {
+                            expected == url
+                                && browser::open_account_authorization(browser, url, true, proxy)
                         }
                         None => {
                             is_authorization_link(url)
                                 && browser::open_authorization(browser, url, true)
                         }
                     };
-                private_opened |= opened;
+                *private_opened |= opened;
                 input
                     .write_all(if opened { b"true\n" } else { b"false\n" })
                     .await
@@ -323,13 +385,16 @@ pub async fn fill_browser_login(
                 continue;
             }
             match line.as_deref() {
-                Some("password" | "otp") => {
-                    if !private_opened {
+                Some("password" | "otp" | "email-otp") => {
+                    if !*private_opened {
                         return Err("尚未打开无痕登录窗口。".into());
                     }
                     let is_password = line.as_deref() == Some("password");
+                    let is_email_code = line.as_deref() == Some("email-otp");
                     let sent = if is_password {
                         &mut password_sent
+                    } else if is_email_code {
+                        &mut email_code_sent
                     } else {
                         &mut otp_sent
                     };
@@ -337,7 +402,7 @@ pub async fn fill_browser_login(
                         return Err("登录页重复请求凭据，自动登录已停止。".into());
                     }
                     *sent = true;
-                    if !is_password {
+                    if !is_password && !is_email_code {
                         let remaining = 30 - model::now() % 30;
                         if remaining <= 5 {
                             tokio::time::sleep(Duration::from_secs(remaining)).await;
@@ -345,6 +410,21 @@ pub async fn fill_browser_login(
                     }
                     validate()?;
                     let mut value = match &source {
+                        LoginSource::Local(_) if is_email_code && email_otp => {
+                            let since = password_at.ok_or(EMAIL_CODE_MANUAL)?;
+                            let poll = tokio::time::timeout(
+                                Duration::from_secs(45),
+                                wait_for_email_code(&state.path, email, since),
+                            );
+                            tokio::pin!(poll);
+                            loop {
+                                tokio::select! {
+                                    result = &mut poll => break result.map_err(|_| EMAIL_CODE_MANUAL)??,
+                                    _ = timer.tick() => validate()?,
+                                }
+                            }
+                        }
+                        _ if is_email_code => return Err(EMAIL_CODE_MANUAL.into()),
                         LoginSource::Team(login) => login.field(state, email, is_password).await?,
                         LoginSource::Local(id) => {
                             let mut inner = state.guard()?;
@@ -379,6 +459,9 @@ pub async fn fill_browser_login(
                     );
                     zeroize::Zeroize::zeroize(&mut *value);
                     wire.push(b'\n');
+                    if is_password {
+                        password_at = Some(chrono::Utc::now());
+                    }
                     input
                         .write_all(&wire)
                         .await
@@ -388,7 +471,7 @@ pub async fn fill_browser_login(
                 // check during online verification remain the only way to finish linking.
                 Some("await-callback")
                     if authorization_url.is_some()
-                        && (otp_sent || (prefer_team && password_sent)) =>
+                        && (otp_sent || email_code_sent || (prefer_team && password_sent)) =>
                 {
                     return Ok(())
                 }
@@ -443,6 +526,7 @@ pub async fn fill_browser_login(
                 Some("password-field") => return Err(PASSWORD_FIELD.into()),
                 Some("password-submit") => return Err(PASSWORD_SUBMIT.into()),
                 Some("password-next") => return Err(PASSWORD_NEXT.into()),
+                Some("email-manual") => return Err(EMAIL_CODE_MANUAL.into()),
                 Some("identity") => return Err(LOGIN_SUBMITTED.into()),
                 Some("unsupported") | None => {
                     return Err("自动换号提前结束，请查看 Codex 当前的登录状态。".into())
@@ -497,6 +581,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_changed_accounts_can_use_their_current_mailbox() {
+        let (mut accounts, _) =
+            crate::import::plan("new@example.com----example----", &[], &Default::default())
+                .unwrap();
+        let account = &mut accounts[0];
+        account.info.previous_email = "old@example.com".into();
+        for state in [model::Rebind::Unchanged, model::Rebind::Native] {
+            account.info.rebind = state;
+            assert!(!can_use_login_mailbox(account, "new@example.com"));
+        }
+        account.info.rebind = model::Rebind::Changed;
+        assert!(!can_use_login_mailbox(account, "old@example.com"));
+        assert!(can_use_login_mailbox(account, "NEW@example.com"));
+    }
+
+    #[tokio::test]
+    async fn missing_library_falls_back_without_contacting_a_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.vault");
+        let error = wait_for_email_code(&path, "new@example.com", chrono::Utc::now())
+            .await
+            .unwrap_err();
+        assert_eq!(error, EMAIL_CODE_MANUAL);
+    }
+
+    #[test]
     fn revalidates_the_confirmed_target_and_vault_before_each_logout() {
         let mut vault = crate::Vault::new("synthetic-switch-test").unwrap();
         let (accounts, _) = crate::import::plan(
@@ -516,10 +626,32 @@ mod tests {
             monitor: Default::default(),
         };
         let check =
-            |i: &mut crate::Inner| switch_target(i, id, Some(2), Some(&version)).map(|_| ());
+            |i: &mut crate::Inner| switch_target(i, id, Some(2), Some(&version), None).map(|_| ());
         check(&mut inner).unwrap();
-        assert!(switch_target(&mut inner, id, Some(1), Some(&version)).is_err());
-        assert!(switch_target(&mut inner, id, Some(2), None).is_err());
+        assert!(switch_target(&mut inner, id, Some(1), Some(&version), None).is_err());
+        assert!(switch_target(&mut inner, id, Some(2), None, None).is_err());
+        inner.vault().unwrap().book.account_identity.insert(
+            id,
+            crate::identity::AccountIdentity {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        assert!(check(&mut inner).unwrap_err().contains("固定出口"));
+        inner.vault().unwrap().book.account_egress.insert(
+            id,
+            crate::codex_proxy::AccountEgress {
+                url: "http://route.test:8111".into(),
+                ..Default::default()
+            },
+        );
+        let fixed =
+            crate::codex_proxy::ProxyPlan::resolve(&inner.vault().unwrap().book, id).unwrap();
+        assert!(check(&mut inner).unwrap_err().contains("浏览器换号"));
+        assert!(switch_target(&mut inner, id, Some(2), Some(&version), Some(&fixed)).is_ok());
+        inner.vault().unwrap().book.account_egress.remove(&id);
+        assert!(switch_target(&mut inner, id, Some(2), Some(&version), Some(&fixed)).is_err());
+        inner.vault().unwrap().book.account_identity.remove(&id);
         inner.vault().unwrap().book.accounts[0].info.availability =
             model::Availability::Unavailable;
         assert!(check(&mut inner).unwrap_err().contains("停用"));

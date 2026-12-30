@@ -5,6 +5,7 @@ $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src-tauri/src/desktop_sw
 $tokens = $null
 $parseErrors = $null
 $text = [IO.File]::ReadAllText($source, [Text.Encoding]::UTF8)
+. ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path (Split-Path $source) 'desktop_otp.ps1'))))
 if ($text.Replace("`r`n","`n").Replace("`n","`r`n").Length -ge 32767) { throw 'Switch source exceeds the Windows environment variable limit' }
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors.Message -join "`n") }
@@ -193,6 +194,40 @@ $views = @(@{ Window = 'auth'; Key = '2fa'; Path = '/verify'; Root = @($code, (N
 Assert-Equal (Get-LoginAction).Step 'otp' 'Recognize the authenticator prompt outside the older MFA paths'
 $views[0].Path = '/email-verification'
 Assert-Equal (Get-LoginAction) $null 'Keep email verification separate from authenticator codes'
+$target.email_otp = $true
+Assert-Equal (Get-LoginAction) $null 'Reject a conflicting authenticator prompt'
+$views[0].Root = @($code, (New-Control $textType 'Code sent to other@example.test'))
+Assert-Equal (Get-LoginAction) $null 'Never fill a different mailbox'
+$views[0].Root = @($code, (New-Control $textType 'Code sent to target@example.test'), $continue)
+[void]$submitted.Remove('password')
+Assert-Equal (Get-LoginAction) $null 'Require the password step'
+[void]$submitted.Add('password')
+$code.Current | Add-Member NoteProperty Value ''
+$code | Add-Member ScriptMethod SetValue { param($value) $this.Current.Value = $value }
+$mailAction = Get-LoginAction
+Assert-Equal $mailAction.Step 'email-otp' 'Recognize an eligible email prompt'
+$views[0] = @{ Window='auth'; Key='mfa'; Path='/mfa-challenge'; Root=@($code, (New-Control $heading 'Check your inbox'), $continue) }
+Assert-Equal (Get-LoginAction).Step 'email-otp' 'Do not send an authenticator code to an explicit email prompt'
+$views[0] = @{ Window='auth'; Key='new'; Path='/email-verification'; Root=$views[0].Root }
+Assert-Equal (Submit-LoginCode $mailAction '123456') 'email-manual' 'Never follow a navigation while polling'
+$code.Current.Value = '4'
+Assert-Equal (Submit-LoginCode (Get-LoginAction) '123456') 'email-manual' 'Protect manual input'
+$code.Current.Value = ''
+$clicks = 0
+Assert-Equal (Submit-LoginCode (Get-LoginAction) '123456') 'sent' 'Submit the login email code'
+Assert-Equal $code.Current.Value '123456' 'Fill the single code field'
+Assert-Equal $clicks 1 'Submit once'
+$views[0].Root = @(foreach ($i in 1..6) {
+    $digit = New-Control $edit "Digit $i"
+    $digit.Current | Add-Member NoteProperty Value ''
+    $digit | Add-Member ScriptMethod SetValue { param($value) $this.Current.Value = $value }
+    $digit
+}) + @($continue)
+Assert-Equal (Submit-LoginCode (Get-LoginAction) '012345') 'sent' 'Fill split fields with a leading zero'
+Assert-Equal (($views[0].Root.Current.Value) -join '') '012345' 'Preserve digit order'
+[void]$submitted.Add('email-otp')
+Assert-Equal (Get-LoginAction) $null 'Do not request another code'
+Write-Output 'PASS: email verification eligibility, document identity, manual input and code submission'
 $views[0].Path = '/verify'
 $views[0].Root = @($code)
 Assert-Equal (Get-LoginAction) $null 'A generic code input alone does not identify an authenticator prompt'

@@ -1,3 +1,5 @@
+import {SyncLog} from './sync-log';
+import { backdropEnabled, backdropGesture, setBackdropEnabled } from './backdrop';
 import { TagEditor, isShortTag } from './account-labels';
 import { AccountHistory, TeamControls } from './account-history';
 import type {Sync} from './device-desk';
@@ -15,7 +17,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { createContext, FormEvent, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Account, AccountInput, availabilityLabels, Code, connectionState, detectedPlan, displayObservation, effectiveStatus, factorLabels, formatDate, FingerprintJob, FingerprintRecord, isManuallyUnavailable, localDateTime,
-  desktopAccessBlock, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
+  desktopAccessBlock, missingEgress, upstreamWait, manualStatusSummary, planGroup, planName, plans, rebindLabels, seconds, Settings, subscriptionExpiryDate, subscriptionLifetime, Unlocked,
 } from './domain';
 import { AccountAvatar } from './account-avatar';
 import { AccountDeck } from './access-pass';
@@ -228,6 +230,7 @@ export function Modal({title, caption, children, close, variant = '', onPresent}
   title: string; caption?:string; children: ReactNode; close: () => void; variant?: string; onPresent?: (dialog: HTMLDialogElement) => (() => void) | undefined;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const [{clicked, ...pointerEvents}] = useState(backdropGesture);
   const activeNotice = useContext(NoticeContext);
   const present = useRef(onPresent);
   useLayoutEffect(() => {
@@ -238,7 +241,8 @@ export function Modal({title, caption, children, close, variant = '', onPresent}
   }, []);
   return <dialog ref={dialog} className={`modal ${variant}`} aria-label={title}
     onCancel={event => { event.preventDefault(); close(); }}
-    onClick={event => { if (event.target === event.currentTarget) close(); }}>
+    {...pointerEvents}
+    onClick={event => { if (clicked() && event.target === event.currentTarget) close(); }}>
     <div className="modal-frame">
       <div className="modal-heading"><h2>{title}</h2>{caption&&<span className="editor-caption" data-hint={caption}>{caption}</span>}<Button kind="ghost" className="icon-button" aria-label="关闭" onClick={close}><X size={19}/></Button></div>
       {children}
@@ -525,7 +529,7 @@ export function Editor({account, book, sync, onTeamUpdate, suggested, onSave, on
           <AccountHistory account={account} book={book}/>
         </aside>}
       </div>
-      <div className="modal-footer">{teamDraft&&<small>请先确认或撤销团队修改</small>}{error&&!teamDraft&&<p className="form-error" role="alert">{error}</p>}<Button onClick={onClose}>取消</Button>
+      <div className="modal-footer">{teamDraft&&<small>请先确认或撤销团队修改</small>}{error&&!teamDraft&&<div className="form-error" role="alert">{error}{team&&<SyncLog/>}</div>}<Button onClick={onClose}>取消</Button>
         <Button type="submit" kind="primary" disabled={busy || saveBlocked}>{account ? <Check size={17}/> : <Plus size={17}/>} 保存账号</Button></div>
     </form>
   </Modal>;
@@ -547,12 +551,45 @@ function fingerprintRecordSummary(record: FingerprintRecord) {
   return `${label}${record.reason ? ` · ${record.reason}` : ''}`;
 }
 
-export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint}:
-  {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt' | 'teamArchived'> | null; acceptEmail:()=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
+export function EmailReview({account,disabled,resolveEmail,error}:{
+  account:Account;disabled:boolean;resolveEmail:(op:'acceptEmail'|'keepEmail')=>void;error:string;
+}){
+  const [choice,choose]=useState<'acceptEmail'|'keepEmail'|null>(null);
+  const keep=choice==='keepEmail';
+  return <section className="email-review" aria-label="换绑核对">
+    <strong>登录邮箱不一致</strong>
+    <dl>
+      <div><dt>本机</dt><dd>{account.email}</dd></div>
+      <div><dt>团队</dt><dd>{account.pendingEmail}</dd></div>
+    </dl>
+    {!choice ? <>
+      <p>仅此账号暂停同步。可稍后处理，其他账号照常同步。</p>
+      <div className="connection-actions">
+        {account.canKeepEmail&&<Button disabled={disabled} onClick={()=>choose('keepEmail')}>保留本机邮箱</Button>}
+        {!account.linkProfile&&<Button disabled={disabled} onClick={()=>choose('acceptEmail')}>采用团队资料</Button>}
+      </div>
+      {account.linkProfile&&<p>采用团队资料前，请先清理旧邮箱的历史关联。</p>}
+      {!account.canKeepEmail&&<p>如需保留本机邮箱，请核对管理权限、重复邮箱及本机关联。</p>}
+    </> : <>
+      <p>{keep?'将本机邮箱、换绑信息、密码和两步验证资料同步到团队。编号、备注、标签和归档等其他资料采用团队版本。'
+        :'团队资料将覆盖本机资料，保留历史用量。之后需要重新核验本机登录。'}</p>
+      <div className="connection-actions">
+        <Button kind="primary" disabled={disabled||(keep?!account.canKeepEmail:!!account.linkProfile)} onClick={()=>resolveEmail(choice)}>
+          {keep?'确认保留并同步':'确认换绑并采用团队资料'}
+        </Button>
+        <Button disabled={disabled} onClick={()=>choose(null)}>返回</Button>
+      </div>
+    </>}
+    {error&&<p role="alert">{error} <SyncLog/></p>}
+  </section>;
+}
+
+export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint, identityPanel}:
+  {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt' | 'teamArchived'> | null; resolveEmail:(op:'acceptEmail'|'keepEmail')=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
     archive: (publish?:boolean) => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; reveal: () => Promise<string>; code: () => Promise<Code>;
     disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; busy: string; refreshing: boolean; quotaNow: number;
     fingerprintJob: FingerprintJob | null; fingerprintError: string;
-    startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void;}) {
+    startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void; identityPanel: ReactNode;}) {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState<Code | null>(null);
   const [clock, setClock] = useState(seconds);
@@ -589,6 +626,8 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
 
   const desktopLogin = useContext(LocalAccount) === account.id || !!account.desktopCurrent;
   const savedDesktop=!!(account.desktopSaved || account.instanceReady);
+  const readIssue = upstreamWait(account,quotaNow) || (missingEgress(account) ? '请先在「设备身份」保存固定出口，再刷新额度或订阅。' : undefined);
+  const monitorIssue = readIssue || (account.monitorRefused ? '上游拒绝访问（HTTP 403），本机监控已暂停。请先在官方客户端核对账号权限，确认后手动刷新额度。' : undefined);
   const observation = account.observed;
   const unavailable = isManuallyUnavailable(account);
   const reported = detectedPlan(account);
@@ -627,12 +666,12 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           <Button aria-label="复制验证码" className="icon-button" onClick={() => copy('totp')}><Clipboard size={15}/></Button></div>}
         </div>
         {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
-        <div className="connection-actions">
+        <div className="connection-actions dossier-access">
           <Button kind="primary" disabled={busyAny || !!desktopAccessBlock(account)} onClick={()=>switchDesktop(desktopLogin||savedDesktop?'switch':'authorize')}
             title={desktopAccessBlock(account) ?? (desktopLogin?'打开当前客户端':savedDesktop?'查看切换确认':'在浏览器中授权一次')}>
             <Code2 size={15}/> {desktopLogin?'打开 Codex':savedDesktop?'一键切换':'授权 Codex'}
           </Button>
-          <Button disabled={busyAny} onClick={()=>switchDesktop(false)}>管理本机授权</Button>
+          <Button disabled={busyAny} onClick={()=>switchDesktop(false)}><ShieldCheck size={15}/>管理本机授权</Button>
           {(desktopLogin || account.desktopCurrent || savedDesktop || account.desktopRevokePending) &&
             <Button disabled={busyAny} onClick={()=>switchDesktop('revoke')}><Unlink size={15}/>解除本机授权</Button>}
         </div>
@@ -643,12 +682,8 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
       <article className="dossier-record">
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
         <div className="connection-panel">
-          {account.pendingEmail && <div className="connection-note" role="alert">
-            团队邮箱已变更为 {account.pendingEmail}。此账号暂停同步。确认后将使用团队资料覆盖本机资料，保留历史用量。
-            {account.linkProfile ? '请先清理旧邮箱的历史关联。' :
-              <Button disabled={busyAny || syncBusy} onClick={acceptEmail}>确认换绑并采用团队资料</Button>}
-            {syncError && <p>{syncError}</p>}
-          </div>}
+          {account.pendingEmail && <EmailReview key={JSON.stringify([account.email,account.pendingEmail,account.editVersion,account.canKeepEmail])}
+            account={account} disabled={busyAny||syncBusy} resolveEmail={resolveEmail} error={syncError}/>}
           {account.pendingDisconnect ? <>
             <ConnectionPill account={account}/>
             <p className="connection-note">{busy === 'disconnect' ? '正在断开，已暂停检查。' :
@@ -660,6 +695,7 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           {unavailable ? <p className="connection-note">{account.availability==='frozen'
             ? '冻结期间暂停额度检查和自动换号，清理本机桌面授权。解冻后需重新授权。'
             : '已暂停额度检查和自动换号，保留桌面 Codex 登录。'}</p>
+            : monitorIssue ? <p className="connection-note" role="status">{monitorIssue}</p>
             : !observation && <p>使用与本条记录相同的邮箱在浏览器登录 ChatGPT，授权后回到此页面。</p>}
           {observation && <dl>
             <div><dt>授权邮箱</dt><dd>{observation.email || '—'}</dd></div>
@@ -674,13 +710,14 @@ export function Detail({account, conflictPeer, acceptEmail, syncBusy, syncError,
           {(account.subscriptionUntil || account.subscriptionSource==='free') && <p data-hint={account.subscriptionCheckedAt?'订阅查询于 '+formatDate(account.subscriptionCheckedAt,true):'来自上次登录授权'}>
             {account.subscriptionSource==='free'?'当前无有效付费订阅':`订阅有效至 ${formatDate(account.subscriptionUntil,true)} · ${subscriptionLabel}`}</p>}
           {(savedDesktop || desktopLogin) && <div className="connection-actions">
-            <Button disabled={busyAny || unavailable || refreshing} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新额度'}</Button>
-            {(savedDesktop||account.desktopCurrent)&&<Button disabled={busyAny||unavailable||subscriptionQueryId===account.id} onClick={refreshSubscription}>{subscriptionQueryId===account.id?'查询订阅中…':'刷新订阅'}</Button>}
+            <Button disabled={busyAny || unavailable || !!readIssue || refreshing} title={readIssue} onClick={refresh}><RefreshCw size={15}/>{refreshing ? '检查中…' : '刷新额度'}</Button>
+            {(savedDesktop||account.desktopCurrent)&&<Button disabled={busyAny||unavailable||!!readIssue||subscriptionQueryId===account.id} title={readIssue} onClick={refreshSubscription}>{subscriptionQueryId===account.id?'查询订阅中…':'刷新订阅'}</Button>}
           </div>}
           {account.linkProfile && <Button disabled={busyAny} onClick={disconnect}><Unlink size={16}/>清理旧版关联</Button>}
           </>}
         </div>
       </div>
+      {identityPanel}
       <div className="detail-section fingerprint-section">
         <h4><Fingerprint size={16}/> 模型指纹测试</h4>
         <p className="connection-note">使用此账号的本机授权发送 3 组挑战，会消耗额度。Dubias 在本地评分，结果为模型推测。</p>
@@ -860,6 +897,7 @@ export function SettingsView({quickPreferences, book, onSave, trust, exportBacku
   {quickPreferences: ReactNode; book: Unlocked; onSave: (settings: Settings) => Promise<void>; trust: (value: boolean) => void; exportBackup: () => void; restore: () => void; busy: string; updateCard: ReactNode;
     theme: Theme; setTheme: (theme: Theme) => void;}) {
   const [settings, setSettings] = useState(book.settings);
+  const [dismissOutside, setDismissOutside] = useState(backdropEnabled);
   const proxy = book.proxyReport;
   const proxySource = {process: '启动环境', user: 'Windows 用户环境', system: 'Windows 系统代理', off: '已关闭传递'}[proxy.source];
   const variables = (names: string[] | null) => names === null ? '无法读取' : names.join('、') || '未设置';
@@ -891,30 +929,39 @@ export function SettingsView({quickPreferences, book, onSave, trust, exportBacku
           </select><ChevronDown size={14}/></span>
       </div>
       <WindowSetting busy={!!busy}/>
+      <label className="settings-row">
+        <span className="path-info"><strong>点击空白区域关闭弹窗</strong>
+          <small>仅在本机生效。长按或拖选文字时不会关闭弹窗。</small></span>
+        <input type="checkbox" aria-label="点击空白区域关闭弹窗" checked={dismissOutside}
+          onChange={event => {
+            setBackdropEnabled(event.target.checked);
+            setDismissOutside(event.target.checked);
+          }}/>
+      </label>
       <StartupSetting busy={!!busy}/>
     </section>
     {updateCard}
     <section id="pref-1" className="settings-card" aria-label="账号监控">
       <div className="settings-heading"><div className="section-icon"><RefreshCw size={18}/></div><h3>账号监控</h3></div>
       <label className="settings-row">
-        <span className="path-info"><strong>自动监控已授权账号</strong><small>解锁后每分钟查当前账号，约每 5 分钟查其他账号，每小时查订阅。</small></span>
+        <span className="path-info"><strong>自动监控主窗口账号</strong><small>仅自动检查主窗口当前登录账号的额度。已保存授权和独立实例需要手动刷新。</small></span>
         <input type="checkbox" checked={settings.desktopMonitor} onChange={e=>setSettings({...settings,desktopMonitor:e.target.checked})}/>
       </label>
       <label className="settings-row">
         <span className="path-info"><strong>团队协同监控</strong><small>{!book.devices?.enabled?'配对后由团队分配监控任务，个人账号仍由本机检查。'
           :!book.devices.monitorLeases?'当前服务端不支持协同监控，暂由各设备独立检查。'
-          :!settings.cooperativeMonitor?'本机独立检查已授权账号，可能与其他设备重复。'
-          :'优先由正在使用账号的设备检查。离线后其他设备自动接管，悬停额度可查看负责人。'}</small></span>
+          :!settings.cooperativeMonitor?'本机检查主窗口当前账号，可能与其他设备重复。'
+          :'同一账号在多台主窗口登录时，由其中一台检查。悬停额度可查看负责设备。'}</small></span>
         <input type="checkbox" checked={settings.cooperativeMonitor} disabled={!settings.desktopMonitor}
           onChange={e=>setSettings({...settings,cooperativeMonitor:e.target.checked})}/>
       </label>
       <label className="settings-row">
-        <span className="path-info"><strong>智能调整监控频率</strong><small>闲置超过一天改为每 15 分钟检查。额度用尽后等到重置前约 1 分钟再查。</small></span>
+        <span className="path-info"><strong>智能调整监控频率</strong><small>额度用尽后等到重置前约 1 分钟再查。</small></span>
         <input type="checkbox" checked={settings.smartMonitor} disabled={!settings.desktopMonitor}
           onChange={e=>setSettings({...settings,smartMonitor:e.target.checked})}/>
       </label>
       <label className="settings-row">
-        <span className="path-info"><strong>后台检查范围</strong><small>适用于已授权账号，手动刷新不限。</small></span>
+        <span className="path-info"><strong>后台检查范围</strong><small>选中账号在主窗口登录后才会自动检查。手动刷新团队账号仅同步该次读数。</small></span>
         <span className="select-wrap"><select aria-label="后台检查范围" disabled={!!busy}
           value={selection === null ? 'all' : 'selected'}
           onChange={event => setSettings({...settings, autoRefreshAccounts: event.target.value === 'all' ? null : book.settings.autoRefreshAccounts ?? []})}>

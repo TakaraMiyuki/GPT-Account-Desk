@@ -2312,7 +2312,21 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
     assert_eq!(request("1", pair).await.unwrap().status(), 200);
     let join = json!({"op":"join","name":"Notebook","ticket":"9".repeat(64)});
     assert_eq!(request("3", join).await.unwrap().status(), 200);
-    remove_row["version"] = result["version"].clone();
+    // Removing the old device no longer gives its accounts to the primary.
+    // Explicitly assign the idle account before testing a retained-manager link.
+    let result: Value = request(
+        "1",
+        json!({"op":"sync","version":result["version"],"registry":result["registry"],
+            "payload":"A".repeat(160),"resolve":{"group":group,"keep":id1,"manager":a["device"]}}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(result["claims"][&group]["steward"], a["device"]);
     // K7 can withdraw a different manager's account, exercised after linking below.
     // Link this device to the current record without transferring stewardship.
     let cipher = "D".repeat(96);
@@ -2651,6 +2665,135 @@ async fn device_claims_can_be_cleared_and_resolving_clears_other_applicants() {
     assert_eq!(resolved["claims"][&group]["approved"], json!([]));
     assert_eq!(resolved["claims"][&group]["steward"], joined[0]["device"]);
     assert_ne!(resolved["device"], a["device"]);
+}
+
+#[tokio::test]
+async fn departing_device_releases_only_its_current_accounts_once() {
+    for removal in ["leave", "remove", "expire", "downgrade"] {
+        let s = spawn().await;
+        let url = format!("http://{}/v1/device-books", s.addr);
+        let request = |key: &str, body: Value| {
+            let response = client()
+                .post(&url)
+                .bearer_auth(key.repeat(64))
+                .json(&body)
+                .send();
+            async move {
+                response
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let team = request(
+            "1",
+            json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+        )
+        .await;
+        let ticket = "b".repeat(64);
+        request(
+            "1",
+            json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96),
+            "primary": removal == "leave"}),
+        )
+        .await;
+        let peer = request("2", json!({"op":"join","name":"Peer","ticket":ticket})).await;
+        let groups = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+        let ids = groups.each_ref().map(|_| uuid::Uuid::new_v4().to_string());
+        let mut registry = json!({});
+        for (i, group) in groups.iter().enumerate() {
+            registry[&ids[i]] = json!([(i + 1).to_string().repeat(64), group]);
+        }
+        let initial = if removal == "leave" {
+            request(
+                "1",
+                json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":{}}),
+            )
+            .await;
+            1
+        } else {
+            0
+        };
+        let mut sync =
+            json!({"op":"sync","version":initial,"payload":"A".repeat(160),"registry":registry});
+        request("2", sync.clone()).await;
+        // The peer introduced all three but already handed off the last one.
+        sync["version"] = json!(initial + 1);
+        sync["resolve"] = json!({"group":groups[2],"keep":ids[2],"manager":team["device"]});
+        let before = request("1", sync).await;
+        for group in &groups[..2] {
+            assert_eq!(before["claims"][group]["steward"], peer["device"]);
+        }
+        let pull = json!({"op":"sync","version":initial + 2});
+        let after = match removal {
+            "leave" => {
+                for _ in 0..2 {
+                    assert_eq!(
+                        request("2", json!({"op":"leave"})).await,
+                        json!({"left":true})
+                    );
+                }
+                // Leave must persist the change before another device syncs.
+                let raw: String = sqlx::query_scalar("SELECT claims FROM device_books WHERE id=?")
+                    .bind(team["book"].as_str().unwrap())
+                    .fetch_one(&s.pool)
+                    .await
+                    .unwrap();
+                let stored: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(stored[&groups[0]]["steward"], "idle");
+                request("1", pull.clone()).await
+            }
+            "remove" => request("1", json!({"op":"remove","id":peer["device"]})).await,
+            "expire" => {
+                let end = account_desk_protocol::now_seconds() + 900;
+                request("1", json!({"op":"access","id":peer["device"],"end":end})).await;
+                let frozen = request(
+                    "1",
+                    json!({"op":"suspend","id":peer["device"],"suspended":true}),
+                )
+                .await;
+                assert_eq!(frozen["claims"], before["claims"]);
+                sqlx::query("UPDATE book_devices SET deadline=1 WHERE id=?")
+                    .bind(peer["device"].as_str().unwrap())
+                    .execute(&s.pool)
+                    .await
+                    .unwrap();
+                request("1", pull.clone()).await
+            }
+            "downgrade" => {
+                let end = account_desk_protocol::now_seconds() + 900;
+                request(
+                    "1",
+                    json!({"op":"access","id":peer["device"],"end":end,"external":true}),
+                )
+                .await
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(after["version"], before["version"]);
+        assert_eq!(after["registry"], registry);
+        assert_eq!(after["claims"][&groups[2]], before["claims"][&groups[2]]);
+        let expected = if removal == "downgrade" {
+            &team["device"]
+        } else {
+            &json!("idle")
+        };
+        for group in &groups[..2] {
+            let claim = &after["claims"][group];
+            assert_eq!(&claim["steward"], expected);
+            let history = claim["history"].as_array().unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0]["kind"], "publish");
+            assert_eq!(history[1]["kind"], "return");
+            assert_eq!(history[1]["actor"], peer["device"]);
+            assert_eq!(&history[1]["target"], expected);
+        }
+        assert_eq!(request("1", pull).await["claims"], after["claims"]);
+    }
 }
 
 #[tokio::test]

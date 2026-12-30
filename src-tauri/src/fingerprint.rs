@@ -2,7 +2,7 @@ use crate::{get_account, AppState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, time::Duration};
-use tauri::{State, WebviewWindow};
+use tauri::{Emitter, State, WebviewWindow};
 use uuid::Uuid;
 
 #[path = "fingerprint_runtime.rs"]
@@ -379,6 +379,7 @@ struct Credential {
 }
 
 struct Probe<'a> {
+    net: crate::upstream::AccountClient<'a>,
     client: reqwest::Client,
     access: Access,
     model: &'a str,
@@ -396,23 +397,24 @@ impl Probe<'_> {
         let endpoint = ENDPOINT;
         #[cfg(test)]
         let endpoint = self.endpoint;
-        let mut response = self
+        let request = self
             .client
             .post(endpoint)
             .bearer_auth(self.access.access_token.as_str())
             .header("ChatGPT-Account-Id", &self.access.account_id)
             .header("Accept", "text/event-stream")
             .header("Content-Type", "application/json")
-            .body(body.to_string())
-            .send()
-            .await
-            .map_err(|e| {
+            .body(body.to_string());
+        let mut response = self
+            .net
+            .send(request, |e| {
                 if e.is_timeout() {
                     "指纹请求超时。"
                 } else {
                     "无法连接指纹服务。"
                 }
-            })?;
+            })
+            .await?;
         match response.status().as_u16() {
             200 => {}
             401 => return Err("401 Unauthorized"),
@@ -430,16 +432,28 @@ impl Probe<'_> {
         }
         parse_stream(&bytes)
     }
-    async fn sample(&self, prompt: String) -> Value {
-        match self.response(&prompt).await {
-            Ok(text) => serde_json::json!({"text":text}),
-            Err(error) => serde_json::json!({"text":"","error":error}),
+    async fn samples(&self, prompts: [String; 3]) -> Vec<Value> {
+        let mut samples = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
+            match self.response(&prompt).await {
+                Ok(text) => samples.push(serde_json::json!({"text":text})),
+                Err(error) => {
+                    // The scorer expects three entries. Do not spend more quota after failure.
+                    samples.push(serde_json::json!({"text":"","error":error}));
+                    samples.resize(
+                        3,
+                        serde_json::json!({"text":"","error":"前一项失败，未发送此请求。"}),
+                    );
+                    break;
+                }
+            }
         }
+        samples
     }
 }
 async fn detect(
     runtime: &Runtime,
-    proxy: crate::codex_proxy::Mode,
+    net: crate::upstream::AccountClient<'_>,
     raw: &[u8],
     model: &str,
     effort: &str,
@@ -448,13 +462,15 @@ async fn detect(
     let access = serde_json::from_slice::<Credential>(raw)
         .map_err(|_| "无法读取测试授权。")?
         .tokens;
-    let client = proxy
-        .quota_client(reqwest::Client::builder())?
+    let client = net
+        .proxy
+        .client(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(240))
         .build()
         .map_err(|_| "无法创建指纹请求。")?;
     let probe = Probe {
+        net,
         client,
         access,
         model,
@@ -463,9 +479,8 @@ async fn detect(
         endpoint,
     };
     runtime
-        .score(model, effort, |[a, b, c]| async move {
-            let (a, b, c) = tokio::join!(probe.sample(a), probe.sample(b), probe.sample(c));
-            vec![a, b, c]
+        .score(model, effort, |prompts| async move {
+            probe.samples(prompts).await
         })
         .await
 }
@@ -484,10 +499,11 @@ fn evaluate_output(output: &std::process::Output, model: &str, effort: &str) -> 
 }
 
 fn save_record(
-    state: &State<'_, AppState>,
+    state: &AppState,
     id: Uuid,
     generation: u64,
     version: &str,
+    proxy: &crate::codex_proxy::ProxyPlan,
     email: &str,
     record: &FingerprintRecord,
 ) -> Result<Vec<FingerprintRecord>, String> {
@@ -497,6 +513,7 @@ fn save_record(
     }
     let vault = inner.vault()?;
     crate::device_book::guard_desktop(vault, &state.path, id)?;
+    proxy.check_current(&vault.book, id)?;
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, id)?;
     if vault.probe_version(row)? != version {
@@ -532,13 +549,7 @@ fn save_record(
     }
     row.fingerprint_history = history.clone();
     row.fingerprint = Some(record.clone());
-    book.log_change(
-        vault,
-        &state.path,
-        id,
-        &[crate::account_activity::Kind::Fingerprint],
-        record.detected_at,
-    );
+    book.log_fingerprint(vault, &state.path, id, &record);
     vault.commit(&state.path, book)?;
     vault.activity();
     Ok(history)
@@ -581,7 +592,7 @@ pub async fn run_fingerprint_test(
         account: id,
         id: job_id,
     };
-    let (email, proxy, version) = {
+    let (email, version) = {
         let mut inner = state.guard()?;
         inner.expire();
         if generation != inner.generation {
@@ -595,36 +606,41 @@ pub async fn run_fingerprint_test(
             return Err("账号已归档、冻结或停用，无法运行指纹测试。".into());
         }
         crate::device_book::guard_desktop(vault, &state.path, id)?;
-        (
-            row.info.email.clone(),
-            vault.book.settings.codex_proxy,
-            vault.probe_version(row)?,
-        )
+        (row.info.email.clone(), vault.probe_version(row)?)
     };
     let cancelled = async {
         let _ = cancel.wait_for(|value| *value).await;
     };
     tokio::pin!(cancelled);
     let auth = || crate::quick_switch::fingerprint_auth(&state, id, generation, &version);
-    let raw = auth()?;
+    let initial = auth()?;
+    let recheck = || -> Result<(), String> {
+        if auth()? != initial {
+            return Err("授权、出口或设备身份已更改，已停止本次指纹测试。".into());
+        }
+        Ok(())
+    };
+    let (raw, proxy) = &initial;
+    let net = state.upstream_limits.account(id, proxy);
+    net.check()?;
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
     let _slot = tokio::select! {
         biased;
         _=&mut cancelled=>return Ok(None),
         permit=SLOTS.acquire()=>permit.map_err(|_|"测试队列已关闭。")?,
     };
+    recheck()?;
+    net.check()?;
     let runtime = tokio::select! {
         biased;
         _ = &mut cancelled => return Ok(None),
         runtime = state.fingerprint_runtime.get_or_try_init(|| Runtime::install(proxy)) => runtime?,
     };
-    if auth()? != raw {
-        return Err("授权已更改，已停止测试。".into());
-    }
+    recheck()?;
     let detection = detect(
         runtime,
-        proxy,
-        &raw,
+        net,
+        raw,
         &model,
         &effort,
         #[cfg(test)]
@@ -639,10 +655,12 @@ pub async fn run_fingerprint_test(
             Ok(Ok(output)) => evaluate_output(&output,&model,&effort),
         }
     };
-    if auth()? != raw {
-        return Err("授权已更改，已丢弃测试结果。".into());
+    if net.check().is_err() {
+        let _ = window.emit("personal-changed", ());
     }
-    let fingerprint_history = save_record(&state, id, generation, &version, &email, &record)?;
+    recheck()?;
+    let fingerprint_history =
+        save_record(&state, id, generation, &version, proxy, &email, &record)?;
     Ok(Some(FingerprintSaveResult {
         fingerprint: record,
         fingerprint_history,
@@ -656,6 +674,45 @@ mod exec_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_refused_probe_stops_after_one_request_and_a_wait_blocks_further_dispatch() {
+        for status in [401, 403, 429] {
+            let (addr, requests) =
+                crate::test_http::mock_server(vec![("/test", status, "{}".into())]);
+            let limits = crate::upstream::Limits::default();
+            let proxy =
+                crate::codex_proxy::ProxyPlan::from_mode(crate::codex_proxy::Mode::Off).unwrap();
+            let net = limits.account(Uuid::new_v4(), &proxy);
+            let url = format!("http://{addr}/test");
+            let probe = Probe {
+                net,
+                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                access: Access {
+                    access_token: zeroize::Zeroizing::new("fake".to_owned()),
+                    account_id: "test".into(),
+                },
+                model: "test",
+                effort: "low",
+                endpoint: &url,
+            };
+            let samples = probe.samples(["a".into(), "b".into(), "c".into()]).await;
+            assert_eq!(samples.len(), 3);
+            assert!(samples[1..]
+                .iter()
+                .all(|s| s["error"] == "前一项失败，未发送此请求。"));
+            if status == 429 {
+                assert_eq!(samples[0]["error"], crate::upstream::WAIT);
+                assert_eq!(
+                    probe.response("again").await.unwrap_err(),
+                    crate::upstream::WAIT
+                );
+            } else {
+                assert!(net.check().is_ok());
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+    }
 
     #[test]
     fn revoked_session_has_one_actionable_message() {

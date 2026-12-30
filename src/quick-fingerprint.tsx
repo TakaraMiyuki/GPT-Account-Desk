@@ -1,6 +1,6 @@
 import { ChevronDown, Fingerprint, LoaderCircle } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { formatDate, isManuallyUnavailable, type Account } from './domain';
+import { formatDate, isManuallyUnavailable, upstreamWait, type Account } from './domain';
 
 export const fingerprintModels = [
   'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol',
@@ -46,14 +46,22 @@ export function QuickPreferences({value, change}: {value: QuickDefaults; change:
   </section>;
 }
 
-export function fingerprintBlock(account: Account) {
+function fingerprintPrerequisite(account: Account) {
   if (account.availability==='frozen') return '账号已冻结';
   if (isManuallyUnavailable(account)) return '账号已标记为不可用';
   if (account.pendingDisconnect) return '请先核对断开状态';
   if(account.archivedAt || account.pendingEmail)return '请先核对账号状态';
   if (!account.desktopSaved && !account.instanceReady && !account.desktopCurrent)
     return '请先授权 Codex 或核验本机登录';
-  return '';
+  return upstreamWait(account);
+}
+
+export function needsFingerprintEgress(account: Account) {
+  return !account.hasFixedEgress && !fingerprintPrerequisite(account);
+}
+
+export function fingerprintBlock(account: Account) {
+  return fingerprintPrerequisite(account) || (account.hasFixedEgress ? '' : '请先在「设备身份」保存固定出口');
 }
 
 type Hold = {timer:number; pointer?:number; x:number; y:number; cleanup:()=>void};

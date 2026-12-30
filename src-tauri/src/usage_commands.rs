@@ -11,6 +11,16 @@ use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 impl Cache {
+    pub(crate) fn team_day(
+        &self,
+        generation: u64,
+        eligible: &std::collections::BTreeMap<Uuid, (Uuid, u64)>,
+    ) -> Option<usage::team_day::Day> {
+        if self.generation != generation {
+            return None;
+        }
+        self.stored.index.team_day(eligible, chrono::Local::now())
+    }
     pub(crate) fn ledger(&self, g: u64) -> Option<Arc<usage::Ledger>> {
         if self.generation == g {
             self.ledger.clone()

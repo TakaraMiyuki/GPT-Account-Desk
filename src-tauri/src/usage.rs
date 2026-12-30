@@ -1,4 +1,5 @@
 mod ledger;
+pub(crate) mod team_day;
 pub(crate) use ledger::{BadgeUsage, Ledger};
 
 use chrono::{DateTime, Datelike, Local, Timelike};
@@ -89,6 +90,8 @@ struct Request {
     ledger_id: [u8; 16],
     time: i64,
     model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    effort: String,
     account_id: Option<Uuid>,
     input: u64,
     cached_input: u64,
@@ -127,11 +130,17 @@ fn estimate(model: &str, tokens: Tokens) -> Option<f64> {
 }
 
 impl Request {
+    fn with_effort(mut self, effort: &str) -> Self {
+        self.effort = effort.to_owned();
+        self
+    }
+
     fn new(time: i64, model: String, account_id: Option<Uuid>, tokens: Tokens) -> Self {
         Self {
             time,
             ledger_id: [0; 16],
             estimated_cost: estimate(&model, tokens),
+            effort: String::new(),
             model,
             account_id,
             input: tokens.input,
@@ -531,6 +540,7 @@ impl<'de> DeserializeSeed<'de> for RawUsageSeed {
 #[derive(Default)]
 struct RawSettings {
     model: Option<String>,
+    effort: Option<String>,
 }
 
 struct RawSettingsSeed;
@@ -548,6 +558,8 @@ impl<'de> DeserializeSeed<'de> for RawSettingsSeed {
                 while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                     if key.as_ref() == "model" {
                         out.model = map.next_value_seed(TolerantStrSeed)?;
+                    } else if matches!(key.as_ref(), "effort" | "reasoning_effort") {
+                        out.effort = map.next_value_seed(TolerantStrSeed)?;
                     } else {
                         let _ = map.next_value::<CheckedSkip>()?;
                     }
@@ -786,6 +798,7 @@ impl<'de> DeserializeSeed<'de> for RateLimitsFieldSeed {
 
 #[derive(Default)]
 struct RawPayload {
+    effort: Option<String>,
     kind: Option<String>,
     account_scoped: Option<bool>,
     creator_user_id: Option<String>,
@@ -825,6 +838,9 @@ impl<'de> DeserializeSeed<'de> for RawPayloadSeed {
                         }
                         "id" => out.id = map.next_value_seed(TolerantStrSeed)?,
                         "model" => out.model = map.next_value_seed(TolerantStrSeed)?,
+                        "effort" | "reasoning_effort" => {
+                            out.effort = map.next_value_seed(TolerantStrSeed)?
+                        }
                         "settings" => out.settings = map.next_value_seed(RawSettingsSeed)?,
                         "usage" => out.usage = map.next_value_seed(RawUsageSeed)?,
                         "response_id" => out.response_id = map.next_value_seed(TolerantStrSeed)?,
@@ -964,6 +980,8 @@ pub fn valid_id(value: &Value) -> Option<&str> {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RolloutState {
+    #[serde(default)]
+    effort: String,
     account: Option<Uuid>,
     model: String,
     thread: String,
@@ -1112,6 +1130,7 @@ fn read_rollout_stream(
         let kind = event.kind.as_deref();
         match kind {
             Some("session_meta") => {
+                state.effort.clear();
                 if data.account_scoped == Some(true) && !mixed_desktop {
                     state.account = identities
                         .scoped_owner(data)
@@ -1124,11 +1143,20 @@ fn read_rollout_stream(
                 }
             }
             Some("turn_context") => {
+                state.effort = team_day::effort(data.effort.as_deref()).to_owned();
                 if let Some(name) = model_name_str(data.model.as_deref()) {
                     state.model = name;
                 }
             }
             Some("event_msg") if data.kind.as_deref() == Some("thread_settings_applied") => {
+                let effort = data
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.effort.as_deref())
+                    .or(data.effort.as_deref());
+                if effort.is_some() {
+                    state.effort = team_day::effort(effort).to_owned();
+                }
                 if let Some(name) = model_name_str(
                     data.settings
                         .as_ref()
@@ -1168,8 +1196,16 @@ fn read_rollout_stream(
                 if !requests.contains_key(&key) {
                     state.counted_since_total = state.counted_since_total.sum(tokens);
                 }
-                state.pending =
-                    Some((key, Request::new(time, name, state.account, tokens), tokens));
+                state.pending = Some((
+                    key,
+                    Request::new(time, name, state.account, tokens).with_effort(
+                        data.effort
+                            .as_deref()
+                            .map(|value| team_day::effort(Some(value)))
+                            .unwrap_or(&state.effort),
+                    ),
+                    tokens,
+                ));
             }
             Some("event_msg") if data.kind.as_deref() == Some("token_count") => {
                 let Some(time) = timestamp_str(event.timestamp.as_deref()) else {
@@ -1243,7 +1279,8 @@ fn read_rollout_stream(
                 insert_request(
                     requests,
                     key,
-                    Request::new(time, state.model.clone(), owner, tokens),
+                    Request::new(time, state.model.clone(), owner, tokens)
+                        .with_effort(&state.effort),
                 );
             }
             _ => {}
@@ -1298,6 +1335,7 @@ fn scan_single_file(
         Some(prev) => (prev.state.clone(), (*prev.requests).clone()),
         None => (
             RolloutState {
+                effort: String::new(),
                 account: folder_account,
                 model: String::new(),
                 // Keep fallback event IDs stable across compression and archival.
@@ -2569,6 +2607,42 @@ mod tests {
         }
         assert_eq!(a.files, b.files);
         assert_eq!(a.inaccessible, b.inaccessible);
+    }
+
+    #[test]
+    fn reasoning_effort_follows_turn_settings_and_record_overrides() {
+        let events = br#"{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"high"}}
+{"timestamp":"2026-12-02T01:00:01Z","type":"token_usage_record","payload":{"response_id":"r1","usage":{"input_tokens":100,"output_tokens":10}}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","settings":{"reasoning_effort":"medium"}}}
+{"timestamp":"2026-12-02T01:00:02Z","type":"token_usage_record","payload":{"response_id":"r2","usage":{"input_tokens":100,"output_tokens":10}}}
+{"timestamp":"2026-12-02T01:00:03Z","type":"token_usage_record","payload":{"response_id":"r3","effort":"low","usage":{"input_tokens":100,"output_tokens":10}}}
+{"type":"turn_context","payload":{"effort":"sensitive"}}
+{"timestamp":"2026-12-02T01:00:04Z","type":"token_usage_record","payload":{"response_id":"r4","usage":{"input_tokens":100,"output_tokens":10}}}
+"#;
+        let mut state = RolloutState {
+            model: String::new(),
+            effort: String::new(),
+            account: None,
+            thread: String::new(),
+            prior: None,
+            counted_since_total: Tokens::default(),
+            pending: None,
+        };
+        let mut requests = HashMap::new();
+        read_rollout_stream(
+            &mut &events[..],
+            None,
+            false,
+            &Identities::default(),
+            &mut state,
+            &mut requests,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(requests["response:r1"].effort, "high");
+        assert_eq!(requests["response:r2"].effort, "medium");
+        assert_eq!(requests["response:r3"].effort, "low");
+        assert_eq!(state.pending.unwrap().1.effort, "");
     }
 
     fn build_realistic_rollout_dir() -> (tempfile::TempDir, Vec<Source>, Identities, PathBuf) {

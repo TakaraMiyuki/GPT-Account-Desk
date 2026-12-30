@@ -12,12 +12,12 @@ import {
 import { createRoot } from 'react-dom/client';
 import { Fragment, FormEvent, lazy, startTransition, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
-  Account, AccountFilters, AccountInput, compareAccountNumbers, Availability, Changed, Code, connectionState, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, fingerprintFilterKey, formatDate, ImportOptions, ImportResult, isManuallyUnavailable,
+  Account, AccountFilters, AccountInput, compareAccountNumbers, Availability, Changed, Code, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, formatDate, ImportOptions, ImportResult, isManuallyUnavailable,
   manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, reuseSnapshotAccounts, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { InboxButton, RebindEmail } from './rebind';
-import { defaultDetailedFilters, DetailedFilterPanel } from './detailed-filters';
+import { defaultDetailedFilters, DetailedFilterPanel, matchesAccountFilters } from './detailed-filters';
 import { AccountRow, useRowActions } from './account-row';
 import { isShortTag } from './account-labels';
 import type { EditorOptions } from "./domain";
@@ -36,7 +36,8 @@ import { CompactPass } from './compact-pass';
 import { PoolView } from './pool-view';
 import { PinnedCredential } from './pinned-credential';
 import { AppUpdateCard, UpdateInProgress, UpdateReminder, useAppUpdates } from './app-updates';
-import { legacyConflictPeer, monitorPlan } from './domain';
+import { legacyConflictPeer, missingEgress, monitorPlan, upstreamWait } from './domain';
+import {SyncLog} from './sync-log';
 import { DeviceDesk, TeamAnnouncement, useDeviceSync } from './device-desk';
 import { WindowFrame } from './window-frame';
 import { useTheme } from './theme';
@@ -48,6 +49,9 @@ import {
   type OwnerColorMap,
 } from './owner-colors';
 import { Brand, Button, Detail, Editor, FINGERPRINT_TOAST_MS, FingerprintToastStack, FreezeDialog, Gate, Modal, NoticeContext, SettingsView, type FingerprintToastItem } from './ui';
+import { FreshButton, FreshDialog, loadFreshPlan } from './global-fresh';
+import { IdentityPanel } from './identity-panel';
+import type { EgressExit, IdentityAuditRow } from './domain';
 import './style.css';
 import { HintLayer } from './hints';
 import './hints.css';
@@ -62,10 +66,12 @@ import './page-layout.css';
 import './owner-colors.css';
 import './account-editor.css';
 import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
-import { QuickPreferences, fingerprintBlock, readQuickDefaults } from './quick-fingerprint';
+import { QuickPreferences, fingerprintBlock, needsFingerprintEgress, readQuickDefaults } from './quick-fingerprint';
 import './account-actions.css';
 import './owner-groups.css';
 import './settings.css';
+import './identity-panel.css';
+import './global-fresh.css';
 import { ArchivePrompt, ArchivedAccounts } from './archived-accounts';
 
 const desktop = isTauri();
@@ -99,7 +105,7 @@ const HistoryView = lazy(() => import('./health-view'));
 
 const ClusterPage = lazy(()=>import('./cluster/ClusterPage'));
 type Page = 'accounts' | 'cluster' | 'archive' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
-type Notice = {text: string; error?: boolean};
+type Notice = {text: string; error?: boolean; sync?:boolean};
 type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
 const FINGERPRINT_WORKERS = 8;
 const strings: Record<Page, {title: string; subtitle: string}> = {
@@ -250,6 +256,8 @@ function App() {
   const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | {ids:Set<string>; checked:Set<string>; manual:Set<string>; total:number; cluster?:Map<string,string>} | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
+  const [freshPlan,setFreshPlan] = useState(loadFreshPlan);
+  const [freshOpen,setFreshOpen] = useState(false);
   const [backgroundAuth,setBackgroundAuth]=useState(false);
   const [refreshing,setRefreshing]=useState(false);
   const [quotaTasks]=useState(()=>new AccountTasks<boolean>(4));
@@ -265,7 +273,7 @@ function App() {
   const fingerprintJobsRef = useRef<Set<string>>(new Set());
   const [fingerprintBatch, setFingerprintBatch] = useState<FingerprintBatch | null>(null);
   const [quickDefaults,setQuickDefaults]=useState(readQuickDefaults);
-  const fingerprintBatchRef = useRef<{stop:boolean; active:Set<string>} | null>(null);
+  const fingerprintBatchRef = useRef<{stop:boolean; active:Set<string>; changedRoutes:Set<string>} | null>(null);
   const [fingerprintErrors, setFingerprintErrors] = useState<Record<string, string>>({});
   const [fingerprintToasts, setFingerprintToasts] = useState<FingerprintToastItem[]>([]);
   const fingerprintToastsRef = useRef<FingerprintToastItem[]>([]);
@@ -344,6 +352,8 @@ function App() {
   }
 
   function resetView() {
+    setFreshOpen(false);
+    setFreshPlan(loadFreshPlan());
     setBackgroundAuth(false);
     pendingAuthorizations.current=[];
     setShowReminders(false); setFreezeIds([]); setReport(null); setShowReport(false);
@@ -402,7 +412,7 @@ function App() {
         applySnapshot(snapshot);
         if(snapshot.phase==='unlocked'){
           setSavedFilters(restoredFilters(snapshot.accountFilters));
-          setNotice({text:event.payload});
+          setNotice({text:event.payload,sync:true});
         }
       });
     });
@@ -454,10 +464,10 @@ function App() {
     return () => window.removeEventListener('keydown', focusSearch);
   }, [activeId, receiptId, editing, confirmation, importOpen]);
 
-  const [publishLocal,setPublishLocal]=useState(false);
+  const [publishLocal,setPublishLocal]=useState<import('./local-publish').PublishStart>();
   function go(next: Page, preset?: typeof defaultQuickFilters) {
     window.scrollTo(0, 0);
-    setPublishLocal(false);setOrigin('all'); setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
+    setPublishLocal(undefined);setOrigin('all'); setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
     setLane('all'); setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
   }
 
@@ -496,7 +506,7 @@ function App() {
     } catch (reason) {
       if (startedAt !== epoch.current) return;
       recordStatus(key==='switch-desktop'?'桌面换号':'账号簿','待核对',reasonFor(errText(reason)));
-      if (!quiet) setNotice({text: errText(reason), error: true});
+      if (!quiet) setNotice({text: errText(reason), error: true, sync:/团队|设备同步|配对/.test(errText(reason))});
       if (String(reason).includes('已锁定')) {
         invoke<Snapshot>('snapshot').then(applySnapshot).catch(() => {});
       }
@@ -551,7 +561,7 @@ function App() {
   }
 
   const current = book?.phase === 'unlocked' ? book : null;
-  const localLogin = useLocalLogin(current, busy === 'switch-desktop');
+  const localLogin = useLocalLogin(current, busy === 'switch-desktop' || busy === 'fresh-cleanup');
   const usageKey = useMemo(() => usageScope(current), [current]);
   const usageCache = useMemo(createUsageCache, [usageKey, current?.vaultGeneration]);
   const ledger = useLedger(usageCache.receipts, !!current);
@@ -573,7 +583,7 @@ function App() {
   const [origin,setOrigin]=useState('all');
   const currentAccounts=useRef({accounts,space:current?.devices,now:quotaNow});
   currentAccounts.current={accounts,space:current?.devices,now:quotaNow};
-  const deviceSync = useDeviceSync(current,refreshSnapshot,text=>setNotice({text}),recordStatus);
+  const deviceSync = useDeviceSync(current,refreshSnapshot,(text,error)=>setNotice({text,error,sync:error}),recordStatus);
   const {deviceLabels, originOf, labelOf, numberColor, ownerColor} = useMemo(() => {
     const space = current?.devices;
     const deviceLabels = new Map(space?.devices?.map(d => [d.id, d.name]));
@@ -656,36 +666,34 @@ function App() {
   const localActiveId = localLogin.accountId ?? accounts.find(row=>row.desktopCurrent)?.id;
   const activeRow = localActiveId ? accountById.get(localActiveId) : undefined;
   const refreshDesktop = activeRow && !activeRow.pendingEmail && !activeRow.pendingDisconnect
-    && !isManuallyUnavailable(activeRow);
+    && !isManuallyUnavailable(activeRow) && !missingEgress(activeRow) && !upstreamWait(activeRow,quotaNow);
   const savedRows = useMemo(() => accounts.filter(row =>
-    (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row)
+    (row.desktopSaved || row.instanceReady) && !isManuallyUnavailable(row) && !missingEgress(row)
     && !row.pendingDisconnect && !row.pendingEmail && row.id !== localActiveId && !!row.editVersion
-  ), [accounts, localActiveId]);
-  const savedChecks=useRef(new Map<string,number>());
+    && !upstreamWait(row,quotaNow)
+  ), [accounts, localActiveId, quotaNow]);
   const [sampling,setSampling]=useState<Set<string>>(new Set());
   const manualRefreshing = refreshing || (!!refreshDesktop && localLogin.checking);
-  function sampleSaved(row:Account,manual=false){
+  function sampleSaved(row:Account){
     if(!current || !row.editVersion)return Promise.resolve(false);
     const start=epoch.current;
     return quotaTasks.run(row.id,async()=>{
       if(start!==epoch.current)return false;
       setSampling(ids=>new Set(ids).add(row.id));
       try{
-        const applied=await invoke<boolean>('refresh_saved_desktop',{automatic:!manual,id:row.id,editVersion:row.editVersion,vaultGeneration:current.vaultGeneration});
+        const applied=await invoke<boolean>('refresh_saved_desktop',{automatic:false,id:row.id,editVersion:row.editVersion,vaultGeneration:current.vaultGeneration});
         if(start!==epoch.current || !applied)return false;
         setDesktopIssues(prev=>prev[row.id]?{...prev,[row.id]:''}:prev);
-        savedChecks.current.set(row.id,seconds()+60);
         return true;
       }catch(e){
         if(start!==epoch.current)return false;
         const issue=errText(e);
         const deferred=/监控分配已变化|正在处理桌面授权|正在检查额度/.test(issue);
-        savedChecks.current.set(row.id,seconds()+(deferred?15:900));
         if(!deferred){
           recordStatus('额度检查','待核对',reasonFor(issue));
           setDesktopIssues(prev=>({...prev,[row.id]:issue}));
         }
-        if(manual)setNotice({text:issue,error:true});
+        setNotice({text:issue,error:true});
         return false;
       }finally{
         setSampling(ids=>{const next=new Set(ids);next.delete(row.id);return next;});
@@ -727,18 +735,13 @@ function App() {
   checkSaved.current=()=>{
     if(!current?.settings.desktopMonitor)return;
     const now=seconds();
-    const due=savedRows.filter(a=>{
-      const plan=monitorPlan(a,current,now);
-      return plan.canPoll && !a.desktopCurrent && (savedChecks.current.get(a.id)??0)<=now && plan.due<=now;
-    }).filter(a=>!quotaTasks.has(a.id)).slice(0,4);
-    if(due.length)void Promise.all(due.map(a=>sampleSaved(a))).then(()=>refreshSnapshot());
     const subscription=accounts.find(a=>(a.desktopCurrent||a.desktopSaved||a.instanceReady)
-      && monitorPlan(a,current,now).canPoll
+      && monitorPlan(a,current,now).canSubscribe
       && now-Math.max(subscriptionAttempts.current.get(a.id)??0,a.subscriptionCheckedAt??0)>=3600);
     if(subscription)void checkSubscription(subscription);
   };
   useEffect(()=>{
-    savedChecks.current.clear();subscriptionAttempts.current.clear();setDesktopIssues({});
+    subscriptionAttempts.current.clear();setDesktopIssues({});
     if(!current?.settings.desktopMonitor)return;
     const timer=setInterval(()=>checkSaved.current(),5000);
     return ()=>clearInterval(timer);
@@ -750,7 +753,7 @@ function App() {
     setRefreshing(true);setReport(null);
     try{
       const rows=activeRow && refreshDesktop ? [activeRow,...savedRows] : savedRows;
-      const results=await Promise.all(rows.map(row=>row.id===localActiveId?localLogin.refresh(row.id):sampleSaved(row,true)));
+      const results=await Promise.all(rows.map(row=>row.id===localActiveId?localLogin.refresh(row.id):sampleSaved(row)));
       const checked=new Set(rows.filter((_,i)=>results[i]).map(row=>row.id));
       const snapshot=await invoke<Snapshot>('snapshot');
       if(start!==epoch.current||snapshot.phase!=='unlocked'||snapshot.vaultGeneration!==current.vaultGeneration)return;
@@ -764,7 +767,7 @@ function App() {
   }
   function refreshOne(id:string){
     const row=savedRows.find(a=>a.id===id);
-    if(row)void sampleSaved(row,true).then(()=>refreshSnapshot());
+    if(row)void sampleSaved(row).then(()=>refreshSnapshot());
     else if(localActiveId===id && refreshDesktop)void localLogin.refresh(id);
     else setNotice({text:'请先授权此账号或核验本机登录。',error:true});
   }
@@ -774,17 +777,7 @@ function App() {
     const needle = query.trim().toLocaleLowerCase();
     const rows = (page === 'review' ? attention : accounts).filter(row => {
       if(page==='accounts'&&origin!=='all'&&(origin==='team'?originOf(row)==='personal':origin!==originOf(row)))return false;
-      const group = planGroup(row);
-      const status = effectiveStatus(row, quotaNow).kind;
-      if ((plan && plan !== group) || (detailed.planGroups && !detailed.planGroups.includes(group))) return false;
-      if ((availability && availability !== status) || (detailed.statuses && !detailed.statuses.includes(status))) return false;
-      if (detailed.rebinds && !detailed.rebinds.includes(row.rebind)) return false;
-      if (detailed.tags) {
-        const short=row.tags.filter(isShortTag);
-        if(!(short.length?short.some(tag=>detailed.tags?.includes(tag)):detailed.tags.includes('')))return false;
-      }
-      if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
-      if (detailed.fingerprints && !detailed.fingerprints.includes(fingerprintFilterKey(row.fingerprint))) return false;
+      if (!matchesAccountFilters(row,detailed,quotaNow,plan,availability)) return false;
       return !needle || [labelOf(row)+' '+row.number, row.email, row.previousEmail, row.notes, ...row.tags]
         .some(text => text.toLocaleLowerCase().includes(needle));
     });
@@ -963,7 +956,7 @@ function App() {
     const {editVersion, ...account} = input;
     const result = await perform('save', () => invoke<Saved>('save_account', {account, editVersion, editor}));
     if (!result) return;
-    applySnapshot(result.snapshot); setEditing(null); setActiveId(result.id); setNotice({text: '账号已保存。'});
+    applySnapshot(result.snapshot); setEditing(null); setActiveId(result.id); setNotice({text: current.devices?.accounts?.[result.id]?'账号已保存到本机，团队改动将在后台同步。':'账号已保存。'});
   }
 
   function mark(ids: string[], status: Availability, freezeUntil?:number|null) {
@@ -1095,7 +1088,7 @@ function App() {
     const session = {epoch: epoch.current, generation: current.vaultGeneration};
     if (!fingerprintSessionActive(session)) return;
     setConfirmation(null);
-    const batch = fingerprintBatchRef.current = {stop:false,active:new Set<string>()};
+    const batch = fingerprintBatchRef.current = {stop:false,active:new Set<string>(),changedRoutes:new Set<string>()};
     if(scope) for(const row of eligible)taskResult(row.id,'scan','pending','等待执行');
     const concurrency = Math.min(FINGERPRINT_WORKERS, eligible.length);
     let succeeded = 0;
@@ -1113,6 +1106,10 @@ function App() {
         while (fingerprintSessionActive(session) && !fingerprintBatchRef.current?.stop) {
           const account = eligible[next++];
           if (!account) return;
+          if(batch.changedRoutes.has(account.id)){
+            if(scope)taskResult(account.id,'scan','skipped','出口或身份已更改，请重新确认');
+            skipped++;done++;updateBatch();continue;
+          }
           if(scope){
             const latest=currentAccounts.current;
             const item=clusterModel({...latest,jobs:{}}).rows.find(r=>r.uid===account.id);
@@ -1253,8 +1250,70 @@ function App() {
     }
   }
 
+  function resetDeviceIdentity(account: Account, deep: boolean) {
+    const data = current;
+    if (!data) return;
+    void run<{installationTail:string; desktopStopped:boolean; relaunched:boolean; moved:string[]; warnings:string[]}>('reset-identity', () => invoke('reset_device_identity', {
+      id: account.id, vaultGeneration: data.vaultGeneration, editVersion: account.editVersion, options: {clearLocalState: deep},
+    }), result => {
+      const base = result.relaunched
+        ? `设备身份已重置（安装标识 …${result.installationTail}），已用新身份重新启动该账号的 Codex。`
+        : `设备身份已重置（安装标识 …${result.installationTail}），下次启动 Codex 生效。`;
+      setNotice({text: [base, ...result.warnings].join(' '), error: result.warnings.length > 0});
+    }).finally(refreshSnapshot);
+  }
+
+  // The Rust job registry cannot see work still waiting in the UI queue.
+  function invalidatePendingProbes(id:string) {
+    fingerprintBatchRef.current?.changedRoutes.add(id);
+    probeTasks.cancelQueued(id,null);
+  }
+
+  function saveAccountEgress(account: Account, url: string, saved: () => void) {
+    const data = current;
+    if (!data) return;
+    void run('account-egress', () => invoke('set_account_egress', {
+      id: account.id, vaultGeneration: data.vaultGeneration, url,
+    }), () => {
+      invalidatePendingProbes(account.id);
+      saved();
+      setNotice({text: url.trim() ? '固定出口已保存。可测试出口，查看实际 IP。' : account.requiresFixedEgress ? '已清除固定出口。新身份仍开启，授权、换号和查询已暂停。' : '已清除固定出口。普通操作跟随全局设置，指纹测试已暂停。'});
+    }).finally(refreshSnapshot);
+  }
+
+  function testAccountEgress(account: Account) {
+    const data = current;
+    if (!data) return;
+    void run<EgressExit>('egress-test', () => invoke('verify_account_egress', {
+      id: account.id, vaultGeneration: data.vaultGeneration,
+    }), result => {
+      setNotice(result.ok
+        ? {text: `出口正常：${result.ip} · ${result.country ?? '未知地区'} · ${result.asn ?? '未知网络'}`}
+        : {text: `出口测试失败：${result.error ?? '未知错误'}`, error: true});
+    }).finally(refreshSnapshot);
+  }
+
+  function auditIdentities(done: (rows: IdentityAuditRow[]) => void) {
+    const data = current;
+    if (!data) return;
+    void run<IdentityAuditRow[]>('identity-audit', () => invoke('identity_audit', {vaultGeneration: data.vaultGeneration}), done);
+  }
+
+  function changeMainIdentity(account: Account, enabled: boolean) {
+    const data = current;
+    if (!data) return;
+    void run('main-identity', () => invoke('set_main_identity', {
+      id: account.id, vaultGeneration: data.vaultGeneration, enabled,
+    }), () => {
+      invalidatePendingProbes(account.id);
+      setNotice({text: enabled
+        ? account.hasFixedEgress ? '已启用专属标识。已打开的主窗口需重启后生效。' : '已启用新身份。请先保存固定出口，再授权、切换或查询额度。'
+        : '主窗口新身份已关闭：切回该账号时会恢复原始默认安装标识。'});
+    }).finally(refreshSnapshot);
+  }
+
   const alert = notice && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}>
-    {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>} <span>{notice.text}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
+    {notice.error ? <CircleAlert size={18}/> : <Check size={18}/>} <span>{notice.text}</span>{notice.sync&&<SyncLog/>}<button type="button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16}/></button>
   </div>;
   const fingerprintToastNode = <FingerprintToastStack items={fingerprintToasts} open={jumpToFingerprintAccount} dismiss={dismissFingerprintToast}/>;
   const notices = <>{alert}{fingerprintToastNode}</>;
@@ -1269,8 +1328,9 @@ function App() {
 
   const updateAction = current && update.info?.available && page !== 'settings' &&
     <Button onClick={() => go('settings')}><ArrowDown size={14}/> 新版本 v{update.info.available.version}</Button>;
-  const clusterToggle = current && <button type="button" className="button" aria-pressed={page === 'cluster'}
-    onClick={toggleCluster}><Network size={15}/>{page === 'cluster' ? '退出集群' : '账号集群'}</button>;
+  const clusterToggle = current && <><button type="button" className="button" aria-pressed={page === 'cluster'}
+    onClick={toggleCluster}><Network size={15}/>{page === 'cluster' ? '退出集群' : '账号集群'}</button>
+    <FreshButton plan={freshPlan} open={()=>setFreshOpen(true)} disabled={!!busy || backgroundAuth || update.installing}/></>;
   const [countAvailable, countPaid] = useMemo(() => {
     if (page !== 'accounts') return [0, 0];
     let available = 0, paid = 0;
@@ -1316,6 +1376,7 @@ function App() {
   ];
   const fingerprintBlocked = busy==='restore'||update.installing?'正在恢复或安装更新':'';
   const batchDisabled = !!fingerprintBatch || !!fingerprintBlocked || !accounts.some(row=>canBatchTest(row,selected.has(row.id)));
+  const missingProbeRoute=accounts.filter(row=>needsFingerprintEgress(row) && (selected.has(row.id)||effectiveStatus(row,quotaNow).kind==='available')).length;
   const batchPreview=confirmation && typeof confirmation==='object' ? confirmation : null;
   const scopeKey=(r:ReturnType<typeof clusterModel>['rows'][number])=>JSON.stringify([r.uid,r.owner,r.email,r.id,r.plan,r.manage,r.scanBlock]);
   const queueRows = batchPreview?.cluster ? new Map(
@@ -1352,7 +1413,7 @@ function App() {
         if(!space||!target||deviceSync.busy||!source.hosts.some(h=>h.key===target&&h.target))return reject('目标设备不可用或同步正在进行，请稍后再试。');
         if(row.transferBlock)return reject(row.transferBlock);
         if(version!==space.version)return reject('团队数据已更新，请重新确认移交。');
-        return deviceSync.run({op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}},reject).then(Boolean);
+        return Promise.resolve(deviceSync.submit({op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}}));
       }
       case 'scan':
         if(fingerprintBlocked||row.scanBlock)return reject(fingerprintBlocked||row.scanBlock);
@@ -1391,6 +1452,7 @@ function App() {
           <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
           aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
           <Icon size={16}/><span>{strings[destination].title}</span>
+          {destination==='teamSettings'&&(deviceSync.error||deviceSync.waiting||Object.keys(deviceSync.failures).length>0)&&<small aria-hidden="true">!</small>}
           {destination === 'review' && attention.length > 0 && <small>{attention.length}</small>}
         </button>)}</div>)}
       </nav>
@@ -1414,10 +1476,14 @@ function App() {
             <Button onClick={() => setImportOpen(true)}><ClipboardPaste size={16}/> 快速导入</Button>
             <InboxButton/>
             <Button onClick={previewFingerprintBatch} disabled={batchDisabled}
-              title={fingerprintBlocked || (selected.size ? '确认后测试已选账号' : '确认后测试所有已授权且可用的账号')}>
+              title={fingerprintBlocked || (batchDisabled && missingProbeRoute ? '请先在账号的「设备身份」保存固定出口' : selected.size ? '确认后测试符合条件的已选账号' : '测试已授权、可用且已设置固定出口的账号')}>
               <Fingerprint size={16}/>{fingerprintBatch ? '测试中 '+fingerprintBatch.done+'/'+fingerprintBatch.total : selected.size ? '测试已选（'+selected.size+'）' : '一键测试'}
             </Button>
-            {current.devices?.enabled&&!current.devices.external&&<Button onClick={()=>{go('teamSettings');setPublishLocal(true)}}>同步本地账号</Button>}</div>
+            {current.devices?.enabled&&!current.devices.external&&<Button onClick={()=>{const ids=accounts.filter(a=>selected.has(a.id)&&!current.devices?.accounts[a.id]);
+              go('teamSettings');
+              setPublishLocal({selected:Object.fromEntries(ids.map(a=>[a.id,a.editVersion??''])),query,
+                filters:{...detailed,planGroups:plan?[plan as Plan]:detailed.planGroups,
+                  statuses:availability?[availability as keyof typeof statusFilterLabels]:detailed.statuses}})}}>同步本地账号</Button>}</div>
           <section aria-label="账号概览" className="stats-grid">
           {stats.map(({label, count, icon: Icon, tone, action}) => {
             const contents = <><div className={`stat-icon stat-${tone}`}><Icon size={18} strokeWidth={1.9}/></div>
@@ -1448,12 +1514,13 @@ function App() {
           removeSource={id => run<Snapshot>('remove-usage-source', () => invoke('remove_usage_source', {id}), applySnapshot)}/>
         : page === 'prices' ? <PriceView feed={priceFeed} openPool={() => go('pool')}/>
         : page === 'team' || page==='teamSettings' ? <DeviceDesk key={current.vaultGeneration+'-'+page} book={current} settings={page==='teamSettings'}
-          sync={deviceSync} open={next=>go(next)} publishLocal={publishLocal}/>
+          sync={deviceSync} open={next=>go(next)} publishLocal={publishLocal} openAccount={setActiveId}/>
         : page === 'settings' ? <SettingsView book={current} busy={busy}
           quickPreferences={<><QuickPreferences value={quickDefaults} change={setQuickDefaults}/>
             <section className="settings-card" aria-label="操作记录">
               <details className="settings-help"><summary>操作记录 · 本次解锁期间 {activity.length} 条</summary>
                 <p>显示最近 30 条异常与恢复记录，连续相同原因合并。锁定后清空。</p>
+                <p><SyncLog/>　仅含本次解锁期间最近 100 条团队请求的诊断信息，不含账号、凭据和服务地址。</p>
                 {activity.map((row,i)=><p key={i}><time>{new Date(row.at).toLocaleTimeString('zh-CN',{hour12:false})}</time>
                   {' · '}{row.source} · {row.stage}　{reasons[row.code]}{row.count>1?' × '+row.count:''}</p>)}
               </details>
@@ -1632,10 +1699,10 @@ function App() {
       <strong>{accountById.get(drag.from)?.number}</strong></div>}
     {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
       ledger={ledger} connected={!!usageKey}/>}
-    {active && editing === null && !confirmation && <Detail key={active.id} account={active} conflictPeer={legacyConflictPeer(active, current)} syncBusy={deviceSync.busy} syncError={deviceSync.error} acceptEmail={()=>{
+    {active && editing === null && !confirmation && <Detail key={active.id} account={active} conflictPeer={legacyConflictPeer(active, current)} syncBusy={deviceSync.busy} syncError={deviceSync.error} resolveEmail={op=>{
         if(active.pendingEmail && current.devices && active.editVersion)
-          void deviceSync.run({op:'acceptEmail',account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
-      }} autoRefresh={!active.archivedAt && !!current.settings.desktopMonitor && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
+          void deviceSync.run({op,account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
+      }} autoRefresh={active.id===localActiveId && !active.archivedAt && !!current.settings.desktopMonitor && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => setActiveId(null)} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
        archive={publish => active.archivedAt && !publish ? archiveAccount(active) : setConfirmation('archive')}
       remove={() => setConfirmation('remove')} rebind={() => setConfirmation('rebind')} copy={kind => void copy(active.id, kind)}
@@ -1648,6 +1715,12 @@ function App() {
       fingerprintError={fingerprintErrors[active.id] ?? ''}
       startFingerprint={(model, effort) => void startFingerprint(active, model, effort)}
       cancelFingerprint={() => void cancelFingerprint(active.id)}
+      identityPanel={<IdentityPanel key={active.id} account={active} accounts={current.accounts} busy={busy}
+        egress={current.accountEgress?.[active.id]} mainIdentity={current.accountIdentity?.[active.id]}
+        saveEgress={(url, saved) => saveAccountEgress(active, url, saved)}
+        testEgress={() => testAccountEgress(active)} auditIdentities={auditIdentities}
+        resetIdentity={deep => resetDeviceIdentity(active, deep)}
+        setMainIdentity={enabled => changeMainIdentity(active, enabled)}/>}
       />}
     {showReminders && <Modal title="冻结到期提醒" close={()=>setShowReminders(false)} variant="freeze-dialog">
       <div className="modal-body">
@@ -1686,7 +1759,8 @@ function App() {
           {Array.from(queueIssues,([id,reason])=><p key={id} role="alert">{accountById.get(id)?.number||'账号'} · {reason}</p>)}
           <p>仅测试此队列中勾选的 {chosenRows.length} 个账号，会消耗对应额度。未选项留在队列。{queueIssues.size>0?'范围已变化，请关闭后重新核对。':''}</p>
         </> : <p>仅测试上方勾选的账号，确认后会消耗对应额度。全选包含筛选外的账号{hasFreeCandidate?'和 Free 账号':''}。
-          {batchPreview.total>previewRows.length&&'已排除 '+(batchPreview.total-previewRows.length)+' 个不符合条件的账号。'}</p>}
+          {batchPreview.total>previewRows.length&&'已排除 '+(batchPreview.total-previewRows.length)+' 个不符合条件的账号。'}
+          {missingProbeRoute>0 && <span>其中 {missingProbeRoute} 个缺少固定出口，可在「设备身份」设置。</span>}</p>}
       </div>
       <div className="modal-footer"><Button onClick={()=>setConfirmation(null)}>取消</Button>
         <Button kind="primary" disabled={!chosenRows.length||!!fingerprintBlocked||!!queueIssues.size}
@@ -1715,8 +1789,25 @@ function App() {
       <div className="modal-footer"><Button onClick={() => setConfirmation(null)}>取消</Button>
         <Button kind="danger" onClick={() => confirmAction()}>{confirmation === 'remove' ? '删除账号' : active.pendingDisconnect ? '仅清理本地关联' : '断开连接'}</Button></div>
     </Modal>}
+    {freshOpen && <FreshDialog plan={freshPlan} busy={!!busy} close={()=>setFreshOpen(false)}
+      save={setFreshPlan}
+      reset={async (options,confirmedCleanup)=>{
+        try {
+          const summary = await perform(confirmedCleanup?'fresh-cleanup':'fresh-default',()=>invoke<string>('fresh_default',{
+            options,confirmedCleanup,vaultGeneration:current.vaultGeneration
+          }));
+          if (summary===undefined) throw new Error('操作已中断，请重新核对状态。');
+          return summary;
+        } finally {
+          if (confirmedCleanup) {
+            subscriptionAttempts.current.clear();setDesktopIssues({});
+            void refreshSnapshot();
+          }
+        }
+      }}/>}
     {(confirmation === 'switch-desktop' || backgroundAuth) && switchTarget && <SwitchPrompt
-      hidden={backgroundAuth} minimize={()=>{setQuickSwitchId(switchTarget.id);setBackgroundAuth(true);setConfirmation(null);setActiveId(null);}} key={switchTarget.id} direct={directDesktop} updated={()=>{savedChecks.current.delete(switchTarget.id);subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
+      freshPlan={freshPlan} usedFresh={()=>setFreshPlan(old=>old.mode==='once'?{...old,mode:'off'}:old)}
+      hidden={backgroundAuth} minimize={()=>{setQuickSwitchId(switchTarget.id);setBackgroundAuth(true);setConfirmation(null);setActiveId(null);}} key={switchTarget.id} direct={directDesktop} updated={()=>{subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
       failed={()=>{if(clusterAuth.current===switchTarget.id)taskResult(switchTarget.id,'auth','failed','授权未完成，请查看登录提示');}}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
       recordStatus={recordStatus} perform={(key,action)=>key==='authorize'?action():perform(key,action)} switched={(message,changed)=>{

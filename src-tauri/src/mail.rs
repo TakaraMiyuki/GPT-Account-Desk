@@ -423,6 +423,17 @@ impl GraphMailbox {
         }
     }
 
+    // Login cannot rely on the inbox preview's loose subject/sender heuristic.
+    pub(crate) async fn login_code_since(
+        &mut self,
+        since: DateTime<Utc>,
+    ) -> Result<Option<Zeroizing<String>>, MailError> {
+        let messages = self.fetch_recent_parsed(8).await?;
+        Ok(messages
+            .into_iter()
+            .find_map(|message| login_code(message, since)))
+    }
+
     pub(crate) async fn latest_verification_code(
         &mut self,
         top: usize,
@@ -442,6 +453,37 @@ impl GraphMailbox {
         }
         Ok(None)
     }
+}
+
+fn login_code(message: ParsedMessage, since: DateTime<Utc>) -> Option<Zeroizing<String>> {
+    let received = message.received_utc?;
+    if received < since || received > Utc::now() {
+        return None;
+    }
+    let (_, domain) = message.view.sender.split_once('@')?;
+    let domain = domain.to_ascii_lowercase();
+    if !["openai.com", "chatgpt.com"].iter().any(|base| {
+        domain == *base
+            || domain
+                .strip_suffix(base)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }) {
+        return None;
+    }
+    // Inbox previews can highlight a bare number. Automatic submission requires
+    // an explicit label and agreement between the subject and message body.
+    let text = otp_text(&message.view.subject, &message.view.body);
+    let mut candidate = None;
+    for pattern in otp_patterns() {
+        for captures in pattern.captures_iter(&text) {
+            let code = captures.get(1)?.as_str();
+            if candidate.is_some_and(|previous| previous != code) {
+                return None;
+            }
+            candidate = Some(code);
+        }
+    }
+    Some(Zeroizing::new(candidate?.to_owned()))
 }
 
 fn normalize_whitespace(value: &str) -> String {
@@ -493,12 +535,19 @@ fn otp_patterns() -> &'static [Regex; 2] {
     })
 }
 
-fn extract_otp(subject: &str, body: &str) -> Option<String> {
+fn otp_text(subject: &str, body: &str) -> String {
     static URLS: OnceLock<Regex> = OnceLock::new();
-    static SIX: OnceLock<Regex> = OnceLock::new();
     let combined = format!("{subject}\n{body}");
     let urls = URLS.get_or_init(|| Regex::new(r"(?i)https?://\S+").expect("valid url regex"));
-    let without_urls = urls.replace_all(&combined, " ");
+    match urls.replace_all(&combined, " ") {
+        std::borrow::Cow::Borrowed(_) => combined,
+        std::borrow::Cow::Owned(clean) => clean,
+    }
+}
+
+fn extract_otp(subject: &str, body: &str) -> Option<String> {
+    static SIX: OnceLock<Regex> = OnceLock::new();
+    let without_urls = otp_text(subject, body);
     for pattern in otp_patterns() {
         if let Some(captures) = pattern.captures(&without_urls) {
             if let Some(code) = captures.get(1) {
@@ -713,6 +762,75 @@ mod tests {
         client.graph_base = format!("http://{addr}");
         client.token_url = format!("http://{addr}/token");
         client
+    }
+
+    #[test]
+    fn login_requires_an_unambiguous_labeled_code_even_for_known_senders() {
+        let since = "2024-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let message = |subject: &str, body: &str| {
+            parse_message(
+                &serde_json::json!({
+                    "from":{"emailAddress":{"address":"test@openai.com"}},
+                    "receivedDateTime":"2024-01-01T00:00:01Z",
+                    "subject":subject,"body":{"content":body}
+                }),
+                "inbox",
+            )
+            .unwrap()
+        };
+        let invoice = message("Invoice 123456", "Payment received");
+        assert_eq!(invoice.view.verification_code.as_deref(), Some("123456"));
+        assert!(login_code(invoice, since).is_none());
+        let subject = "Your ChatGPT code is 012345";
+        assert!(login_code(message(subject, "验证码为 654321"), since).is_none());
+        assert!(login_code(message("登录码", "https://example.test/123456"), since).is_none());
+        assert_eq!(
+            login_code(message(subject, "验证码为 012345"), since)
+                .unwrap()
+                .as_str(),
+            "012345"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_uses_only_fresh_codes_from_the_expected_domain() {
+        let mut client = mock_mailbox(&[
+            TOKEN,
+            (PROFILE, 200, r#"{"mail":"user@hotmail.com"}"#),
+            (
+                INBOX,
+                200,
+                r#"{"value":[
+                {"from":{"emailAddress":{"address":"x@notopenai.com"}},
+                 "subject":"Your ChatGPT code is 999999","receivedDateTime":"2024-01-01T00:00:03Z"},
+                {"from":{"emailAddress":{"address":"x@openai.com.example.org"}},
+                 "subject":"Your ChatGPT code is 888888","receivedDateTime":"2024-01-01T00:00:02Z"},
+                {"from":{"emailAddress":{"address":"x@openai.com"}},
+                 "subject":"Your ChatGPT code is 777777","receivedDateTime":"2024-01-01T00:00:00Z"}
+            ]}"#,
+            ),
+            (
+                JUNK,
+                200,
+                r#"{"value":[
+                {"from":{"emailAddress":{"address":"noreply@tm.openai.com"}},
+                 "subject":"Your ChatGPT code is 012345","receivedDateTime":"2024-01-01T00:00:01Z"}
+            ]}"#,
+            ),
+            (
+                INBOX,
+                200,
+                r#"{"value":[
+                {"from":{"emailAddress":{"address":"x@openai.com"}},
+                 "subject":"Your ChatGPT code is 777777","receivedDateTime":"2024-01-01T00:00:00Z"}
+            ]}"#,
+            ),
+            (JUNK, 200, EMPTY),
+        ]);
+        let since = "2024-01-01T00:00:01Z".parse::<DateTime<Utc>>().unwrap();
+        let code = client.login_code_since(since).await.unwrap().unwrap();
+        assert_eq!(code.as_str(), "012345");
+        assert!(client.login_code_since(since).await.unwrap().is_none());
     }
 
     #[tokio::test]

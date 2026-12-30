@@ -1,6 +1,7 @@
 import { ChevronDown, ListFilter } from 'lucide-react';
 import { useEffect, useRef } from 'react';
-import { connectionLabels, plans, rebindLabels, statusFilterLabels, type DetailedFilters } from './domain';
+import { isShortTag } from './account-labels';
+import { type Account, connectionState, effectiveStatus, fingerprintFilterKey, planGroup, connectionLabels, plans, rebindLabels, statusFilterLabels, type DetailedFilters } from './domain';
 import { Button } from './ui';
 
 const connectionOptions = {...connectionLabels, unlinked: '未连接'};
@@ -11,6 +12,21 @@ const fingerprintOptions = {
 export const defaultDetailedFilters: DetailedFilters = {
   planGroups: null, statuses: null, rebinds: null, tags: null, connections: null, fingerprints: null,
 };
+
+export function matchesAccountFilters(row:Account, detailed:DetailedFilters, quotaNow:number, plan='', availability=''){
+  const group = planGroup(row);
+  const status = effectiveStatus(row, quotaNow).kind;
+  if ((plan && plan !== group) || (detailed.planGroups && !detailed.planGroups.includes(group))) return false;
+  if ((availability && availability !== status) || (detailed.statuses && !detailed.statuses.includes(status))) return false;
+  if (detailed.rebinds && !detailed.rebinds.includes(row.rebind)) return false;
+  if (detailed.tags) {
+    const short=row.tags.filter(isShortTag);
+    if(!(short.length?short.some(tag=>detailed.tags?.includes(tag)):detailed.tags.includes('')))return false;
+  }
+  if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
+  if (detailed.fingerprints && !detailed.fingerprints.includes(fingerprintFilterKey(row.fingerprint))) return false;
+  return true;
+}
 
 export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
   filters: DetailedFilters; tags: string[]; active: boolean; onOpen: () => void;

@@ -1,0 +1,254 @@
+import {LockKeyhole} from 'lucide-react';
+import {useEffect, useId, useRef, useState, type CSSProperties} from 'react';
+
+type Point = [number,number];
+
+// Build the visible walls from a clockwise silhouette. Each face has one
+// colour, so the small bevels stay legible without gradients or textures.
+function camera(zoom:number) {
+  // Orbit at a fixed elevation, keeping the spindle at the same screen position.
+  const yaw = Math.PI/4*(1-zoom);
+  const cos = Math.cos(yaw), sin = Math.sin(yaw), elevation = .6;
+  function project(x:number,y:number,z=0):Point {
+    return [cos*x-sin*y,(sin*x+cos*y)*elevation-z*.8];
+  }
+  function slab(half:number,cut:number):Point[] {
+    const a = half-cut;
+    return [[-a,-half],[a,-half],[half,-a],[half,a],[a,half],[-a,half],[-half,a],[-half,-a]]
+      .map(([x,y])=>project(x,y));
+  }
+
+  function disc(radius:number):Point[] {
+    return Array.from({length:24},(_,i)=>{
+      const angle = i*Math.PI/12;
+      return [radius*Math.cos(angle),radius*elevation*Math.sin(angle)];
+    });
+  }
+
+  return {slab,disc,project};
+}
+type Camera = ReturnType<typeof camera>;
+
+function Solid({shape,y,depth,top,sides}: {
+  shape:Point[]; y:number; depth:number; top:string; sides:string[];
+}) {
+  return <g transform={`translate(0 ${y})`}>
+    {shape.map(([x1,y1],index)=>{
+      const [x2,y2] = shape[(index+1)%shape.length];
+      if (x1<=x2) return null;
+      const slope = Math.atan2(y2-y1,x1-x2);
+      const shade = Math.min(sides.length-1,Math.floor((slope/Math.PI+.5)*sides.length));
+      const color = sides[shade];
+      return <path key={index} d={`M${x1} ${y1}L${x2} ${y2}v${depth}L${x1} ${y1+depth}Z`}
+        fill={color} stroke={color} strokeWidth=".55"/>;
+    })}
+    <polygon points={shape.join(' ')} fill={top}/>
+  </g>;
+}
+
+const porcelain = ['var(--ceramic-light)','var(--ceramic-side)','var(--ceramic-mid)','var(--ceramic-shade)'];
+function Mount({view}:{view:Camera}) {
+  const {slab,disc,project} = view;
+  const hinge = [[-16,-5],[16,-5],[16,5],[-16,5]].map(([x,y])=>project(x,y));
+  return <>
+    <polygon points={slab(131,16).join(' ')} transform="translate(14 24)" fill="var(--cast)"/>
+    <Solid shape={slab(120,12)} y={13} depth={9} top="var(--joint)" sides={['var(--ceramic-shade)','var(--joint)']}/>
+    <Solid shape={slab(127,13)} y={1} depth={16} top="var(--ceramic-light)" sides={porcelain}/>
+    <Solid shape={slab(123,11)} y={-3} depth={4} top="var(--ceramic)" sides={porcelain}/>
+    <polygon points={slab(106,4).join(' ')} fill="var(--well)" transform="translate(0 -3)"/>
+    <polygon points={slab(101,4).join(' ')} fill="var(--ceramic-light)" transform="translate(0 -1)"/>
+    {[-1,1].map(k=><g key={k} transform={`translate(${project(k*62,-104,6)})`}>
+      <Solid shape={hinge} y={-3} depth={9} top="var(--ceramic-light)" sides={porcelain}/>
+    </g>)}
+    <g transform="translate(5 3)"><polygon points={disc(96).join(' ')} fill="var(--cast)"/></g>
+    <Solid shape={disc(94)} y={-10} depth={10} top="var(--ceramic)" sides={porcelain}/>
+    <polygon points={disc(84).join(' ')} transform="translate(0 -10)" fill="var(--joint)"/>
+    <polygon points={disc(80).join(' ')} transform="translate(0 -6)" fill="var(--well)"/>
+  </>;
+}
+
+function RedButton({view}:{view:Camera}) {
+  const {disc}=view;
+  const well = useId();
+  // The key slides into a fixed socket. Clip the side walls at the lip.
+  return <g>
+    <clipPath id={well}>
+      <polygon points={disc(77).map(([x,y])=>[x,y-10]).join(' ')}/>
+      <rect x="-78" y="-102" width="156" height="92"/>
+    </clipPath>
+    <g clipPath={`url(#${well})`}>
+      <g className="launcher-key">
+        <Solid shape={disc(77)} y={-45} depth={35} top="#fc625d"
+          sides={['#ff8172','#fc675e','#f75351','#ee4848','#e13d46','#d83442','#c83243','#b32e43']}/>
+        <Solid shape={disc(73)} y={-49} depth={5} top="#ff6860" sides={['#ff9b83','#ff8876','#ff7667','#f95750']}/>
+      </g>
+    </g>
+  </g>;
+}
+
+// Five transparent panes rotate together around the back edge of the base.
+// Map each unit square to its projected face so reflections follow the glass.
+function Guard({progress,back,view}: {progress:number;back:boolean;view:Camera}) {
+  const angle = progress * Math.PI * .59;
+  function project([x,y,z]:number[]) {
+    const depth = (y+104)*Math.cos(angle)-z*Math.sin(angle)-104;
+    const height = (y+104)*Math.sin(angle)+z*Math.cos(angle);
+    return view.project(x,depth,height);
+  }
+  function pane(origin:number[],right:number[],down:number[],lid=false,front=false) {
+    const [x,y] = project(origin), [u,v] = project(right), [s,t] = project(down);
+    const transform = `matrix(${(u-x)/208} ${(v-y)/208} ${(s-x)/208} ${(t-y)/208} ${x} ${y})`;
+    return <g transform={transform} opacity={1-.4*progress} className={lid ? 'launcher-lid' : undefined}>
+      <rect width="208" height="208" rx="3" fill="var(--glass)" fillOpacity={lid ? .12 : back ? .18 : .24}
+        stroke="var(--glass-edge)" strokeWidth="2" vectorEffect="non-scaling-stroke"/>
+      <rect x="2" y="2" width="204" height="204" rx="2" fill="none" stroke="#fff" strokeOpacity=".86"
+        strokeWidth="1.35" vectorEffect="non-scaling-stroke"/>
+      {lid && <>
+        <path d="M3 3H38L3 153ZM47 3H55L7 205H3V184Z" fill="#fff" opacity=".62"/>
+        <path d="M205 82V159L193 205H174Z" fill="#fff" opacity=".34"/>
+      </>}
+      {front && <>
+        <path d="M3 3H30L14 205H3Z" fill="#fff" opacity=".28"/>
+        <rect x="86" y="176" width="36" height="40" rx="5" fill="var(--ceramic-side)"/>
+        <rect x="86" y="170" width="36" height="36" rx="4" fill="var(--ceramic)"/>
+        <path d="M96 194L104 183L112 194" stroke="var(--joint)" strokeWidth="4" fill="none"/>
+      </>}
+    </g>;
+  }
+  return back ? <>
+    {pane([-104,-104,84],[104,-104,84],[-104,-104,0])}
+    {pane([-104,-104,84],[-104,104,84],[-104,-104,0])}
+  </> : <>
+    {pane([104,-104,84],[104,104,84],[104,-104,0])}
+    {pane([-104,104,84],[104,104,84],[-104,104,0],false,true)}
+    {pane([-104,-104,84],[104,-104,84],[-104,104,84],true)}
+  </>;
+}
+
+const holdMs = 2000;
+type Props = {
+  armed:boolean; arm:(value:boolean)=>void; disabled:boolean; label:string;
+  running:boolean; launch:()=>void; holding:(value:boolean)=>void;
+};
+
+export function LaunchSwitch({armed,arm,disabled,label,running,launch,holding}:Props) {
+  const [progress,setProgress] = useState(armed ? 1 : 0);
+  const position = useRef(progress);
+  const [pressed,setPressed] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  const pointer = useRef<number | null>(null);
+  const swallowClick = useRef(false);
+  const open = progress===1 && armed;
+  const moving = progress!==Number(armed);
+  const canHold = open && !disabled && !running;
+  function cancel() {
+    window.clearTimeout(timer.current);
+    timer.current=undefined;
+    pointer.current=null;
+    setPressed(false);
+    holding(false);
+  }
+  function start() {
+    if (!canHold || timer.current!==undefined) return;
+    setPressed(true);
+    holding(true);
+    timer.current=window.setTimeout(()=>{
+      cancel();
+      if (document.visibilityState==='visible' && document.hasFocus()) launch();
+    },holdMs);
+  }
+  useEffect(()=>{
+    if (!canHold) cancel();
+    const interrupt=()=>cancel();
+    window.addEventListener('blur',interrupt);
+    document.addEventListener('visibilitychange',interrupt);
+    return ()=>{
+      window.clearTimeout(timer.current);
+      window.removeEventListener('blur',interrupt);
+      document.removeEventListener('visibilitychange',interrupt);
+    };
+  },[canHold]);
+
+  useEffect(()=>{
+    const from=position.current, target=Number(armed);
+    if (from===target) return;
+    const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const duration=(armed ? 720 : 540)*Math.abs(target-from);
+    const start=performance.now();
+    let frame:number;
+    function animate(now:number) {
+      const t=reduced ? 1 : Math.min(1,Math.max(0,now-start)/duration);
+      // The hinge, orbit and push-in share the same eased travel in either direction.
+      const eased=(1-Math.cos(Math.PI*t))/2;
+      position.current=t===1 ? target : from+(target-from)*eased;
+      setProgress(position.current);
+      if (t<1) frame=requestAnimationFrame(animate);
+    }
+    frame=requestAnimationFrame(animate);
+    return ()=>cancelAnimationFrame(frame);
+  },[armed]);
+
+  const view=camera(progress);
+  // Fade the cue through the midpoint, even when the lid reverses mid-flight.
+  const showKey=progress>=.5;
+  const cueOpacity=Math.abs(1-2*progress)**2;
+  const guard=(back:boolean)=><Guard progress={progress} back={back} view={view}/>;
+  return <div className="launcher" style={{'--hold-time':holdMs+'ms','--view':progress} as CSSProperties}
+    data-armed={armed} data-held={pressed} data-running={running || disabled}>
+    <button type="button" className="launcher-control" disabled={disabled}
+      aria-label={open ? label : '打开保护罩'} aria-describedby="fresh-timing fresh-readout"
+      aria-disabled={moving || disabled}
+      onPointerDown={event=>{
+        if (!event.isPrimary || event.button!==0) return;
+        swallowClick.current=canHold;
+        if (!canHold) return;
+        pointer.current=event.pointerId;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        start();
+      }}
+      onPointerMove={event=>{
+        if (event.pointerId!==pointer.current) return;
+        const bounds=event.currentTarget.querySelector('.launcher-hit')!.getBoundingClientRect();
+        const dx=(event.clientX-bounds.left)/bounds.width-.5;
+        const dy=(event.clientY-bounds.top)/bounds.height-.5;
+        if (dx*dx+dy*dy>.28) cancel();
+      }}
+      onPointerCancel={cancel}
+      onLostPointerCapture={cancel}
+      onPointerUp={event=>{if (event.pointerId===pointer.current) cancel();}}
+      onKeyDown={event=>{
+        if (event.key!==' ' && event.key!=='Enter') return;
+        if (event.repeat || canHold) event.preventDefault();
+        if (!event.repeat && canHold) start();
+      }}
+      onKeyUp={event=>{if (event.key===' ' || event.key==='Enter') cancel();}}
+      onBlur={cancel}
+      onContextMenu={event=>event.preventDefault()}
+      onClick={event=>{
+        if (moving || disabled || event.detail>1 || (event.detail && swallowClick.current)) return;
+        if (!armed) arm(true);
+        else if (running) launch();
+      }}>
+      <svg viewBox="0 0 384 310" aria-hidden="true">
+        <g transform={`translate(192 166) scale(${.92+.27*progress})`}>
+          <Mount view={view}/>
+          {guard(true)}
+          {progress>.45 && guard(false)}
+          <RedButton view={view}/>
+          {progress<=.45 && guard(false)}
+          {open && <>
+            <ellipse className="launcher-impact" rx="93" ry="56" cy="-7" fill="none"/>
+            <ellipse className="launcher-hit" fill="transparent" rx="78" ry="63" cy="-31"/>
+          </>}
+        </g>
+      </svg>
+      <span className="launcher-prompt" data-key={showKey} style={{opacity:cueOpacity}}>
+        {!showKey && <LockKeyhole size={15}/>}
+        {!showKey ? '打开保护罩' :
+          disabled ? '正在执行…' : running ? label : pressed ? '继续按住…' : '长按红钮 2 秒启动'}
+      </span>
+    </button>
+    {open && !running && !disabled && <button type="button" className="launcher-close" disabled={pressed}
+      onClick={()=>arm(false)}>合上保护罩</button>}
+  </div>;
+}

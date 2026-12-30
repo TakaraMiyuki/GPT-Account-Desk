@@ -82,6 +82,13 @@ impl Ledger {
         )
     }
 
+    pub(crate) fn assigned_accounts(&self) -> std::collections::HashSet<Uuid> {
+        self.charges
+            .values()
+            .filter_map(|charge| charge.0)
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.charges.is_empty()
     }
@@ -165,6 +172,7 @@ impl Ledger {
         let row = |charge: &Charge, detail: Option<&Detail>| {
             let Charge(owner, time, input, cached, output, cost) = *charge;
             Request {
+                effort: String::new(),
                 ledger_id: [0; 16],
                 time,
                 account_id: owner,
@@ -282,6 +290,7 @@ mod tests {
 
     fn entry(time: i64, cost: Option<f64>) -> Request {
         Request {
+            effort: String::new(),
             ledger_id: (time as i128).to_le_bytes(),
             time,
             model: "fixture".into(),

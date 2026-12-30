@@ -1,8 +1,11 @@
+import {DeviceTimelinePanel} from './device-timeline';
+import {eventTime,fillVerdicts,quotaDetail,quotaLabel,verdictText} from './account-event-labels';
 import {cleanTokenInput,normalizeServerInput,sanitizeDeviceName} from './server-input';
 import {reasonFor,retryLabel,type RecordStatus,type RetryReply} from './operation-status';
 import {invoke} from '@tauri-apps/api/core';
 import {useEffect,useEffectEvent,useMemo,useRef,useState} from 'react';
-import {DeviceSyncSchedule} from './device-sync-schedule';
+import {SyncLog} from './sync-log';
+import {DeviceSyncSchedule,quotaSignature} from './device-sync-schedule';
 import {ArrowRight,Check,Cloud,KeyRound,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox,Megaphone} from 'lucide-react';
 import {plans,formatDate,type SpaceEvent,type Account,type Machine,type DeviceState,type Unlocked} from './domain';
 import {Button,Modal} from './ui';
@@ -11,20 +14,35 @@ import {badgeNo} from './grades';
 import {teamNumberStyle,OWNER_COLOR_PALETTE,IDLE_OWNER,defaultOwnerColor,hexToRgb,normalizeOwnerColor,rgbToHex,readOwnerColors} from './owner-colors';
 import './team-desk.css';
 import './device-desk.css';
+import type {PublishEvent,Decision} from './publish-results';
+import {LocalPublish,type PublishStart} from './local-publish';
+import {type DuplicateRow} from './duplicate-review';
 
-type Change={op:'distribute';id:string;version:number;expected:string[];accounts:string[]}|{op:'acceptEmail';account:string;email:string;version:number;edit:string}|{op:'publish';versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync';background?:boolean}|{op:'cancel'|'detach'}|{op:'pair';external?:boolean;primary?:boolean;end:number|null}|{op:'access';external?:boolean;primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
+type Change={op:'scanDuplicates'}|{op:'mergeDuplicates';selection:Record<string,string>;useTeam:boolean}|{op:'distribute';id:string;version:number;expected:string[];accounts:string[]}|{op:'acceptEmail'|'keepEmail';account:string;email:string;version:number;edit:string}|{op:'publish';partial:true;independent?:Record<string,string>;versions:Record<string,string>}|{op:'withdraw';account:string}|{op:'sync';background?:boolean}|{op:'cancel'|'detach'}|{op:'pair';external?:boolean;primary?:boolean;end:number|null}|{op:'access';external?:boolean;primary?:boolean;id:string;end:number|null}|{op:'suspend';id:string;suspended:boolean}|
   {op:'claim';account:string;local:string;version:string}|{op:'submitApproval';account:string;local:string}|{op:'retract';account:string}|
-  {op:'resolve';decision:{account:string;candidate?:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'localNumber';account:string;number:string}|{op:'adoptTeam';account:string;team:string;version:string}|{op:'clearClaims';account?:string|null}|{op:'remove';id:string}|{op:'rename';name:string}|{op:'color';color:string|null}|
+  {op:'resolve';decision:{account:string;candidate?:string;source:string;manager:string;version:number}}|{op:'review';account:string;id:string;approve:boolean}|{op:'renumber';account:string;number:string}|{op:'localNumber';account:string;number:string}|{op:'adoptTeam';reviewed?:boolean;selection:Record<string,{team:string;version:string;teamVersion:string}>}|{op:'clearClaims';account?:string|null}|{op:'remove';id:string}|{op:'rename';name:string}|{op:'color';color:string|null}|
   {op:'create'|'join';name:string;server:string;code:string}|{op:'changeServer';server:string};
-type Reply=(DeviceState & {code?:string;recovery?:{rebases:number;reconnects:number}})|null;
+type Reply=(DeviceState & {duplicates?:DuplicateRow[];merged?:number;decisions?:Record<string,Decision>;parked?:string[];skipped?:Record<string,string>;assigned?:Record<string,string>;code?:string;recovery?:{rebases:number;reconnects:number}})|null;
 
 const completed:Partial<Record<Change['op'],string>>={
   distribute:'已保存分发清单，K2 下次同步时生效',
-  acceptEmail:'已确认团队换绑，请重新核验本机登录',suspend:'团队库访问权限已更新',publish:'已同步所选账号',withdraw:'已从团队移除，各设备同步后保留原有本地账号',cancel:'已取消配对码',rename:'设备名称已更新',access:'权限与合同已更新',remove:'设备已移除',
+  keepEmail:'已保留本机邮箱并同步到团队',acceptEmail:'已确认团队换绑，请重新核验本机登录',suspend:'团队库访问权限已更新',publish:'已同步所选账号',withdraw:'已从团队移除，各设备同步后保留原有本地账号',cancel:'已取消配对码',rename:'设备名称已更新',access:'权限与合同已更新',remove:'设备已移除',
   resolve:'团队账号已统一，归属已更新',retract:'已撤回，保留本地记录',claim:'认领待办已保存在本机',submitApproval:'已提交审批，未上传本地资料',review:'认领状态已更新',renumber:'团队编号已保存',localNumber:'个人编号已保存',adoptTeam:'已按团队版本处理本地副本',clearClaims:'已清空认领申请',color:'团队颜色已同步',
   changeServer:'同步地址已更换，配对已保留',
 };
-export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,notify:(message:string)=>void,recordStatus:RecordStatus){
+type Submitted = Extract<Change,{op:'distribute'|'access'|'suspend'|'remove'|'renumber'|'resolve'|'withdraw'|'review'|'clearClaims'|'submitApproval'|'retract'|'rename'|'color'}>;
+const pendingLabels:Record<Submitted['op'],string>={
+  distribute:'账号分发',access:'设备权限',suspend:'访问状态',remove:'移除设备',renumber:'团队改号',
+  resolve:'账号归属',withdraw:'撤回账号',review:'认领审批',clearClaims:'清空认领',submitApproval:'提交审批',
+  retract:'撤回申请',rename:'设备名称',color:'设备颜色',
+};
+function targetKey(action:Submitted) {
+  if('id' in action && action.op!=='review')return action.id;
+  if(action.op==='resolve')return action.decision.account;
+  if('account' in action)return action.account??'claims';
+  return action.op;
+}
+export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,notify:(message:string,error?:boolean)=>void,recordStatus:RecordStatus){
   const generation=book?.vaultGeneration,enabled=book?.devices?.enabled;
   const [error,setError]=useState('');
   const [syncError,setSyncError]=useState('');
@@ -36,8 +54,17 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const [announcementId,setAnnouncementId]=useState<string>();
   const dismissed=useRef<string|undefined>(undefined);
   const space=book?.devices;
+  const publishSession=useMemo<{entries:PublishEvent[]}>(()=>({entries:[]}),[generation,space?.device,enabled,space?.suspended]);
   const schedule=useMemo(()=>new DeviceSyncSchedule(),[generation,enabled,space?.device,space?.server]);
   const active=useRef<Change|null>(null);
+  const scheduled=useRef<Change|null>(null);
+  const submitted=useMemo(()=>new Map<string,Submitted>(),[schedule]);
+  const [pending,setPending]=useState<Record<string,string>>({});
+  const [failures,setFailures]=useState<Record<string,string>>({});
+  const [edited,setEdited]=useState(false);
+  const currentSchedule=useRef(schedule);
+  currentSchedule.current=schedule;
+  const lastContact=useRef(0);
   const epoch=useRef(generation);
   epoch.current=generation;
   function offerAnnouncement(current?:DeviceState|null){
@@ -46,27 +73,61 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
     try { if(localStorage.getItem(announcementKey(current.device))===id)return; } catch {}
     setAnnouncementId(id);
   }
-  async function run(action:Change,onError?:(message:string)=>void){
-    const replacing=action.op==='changeServer'&&active.current?.op==='sync'&&active.current.background;
-    if((active.current&&!replacing)||generation===undefined)return;
-    if(replacing)schedule.finish(Date.now(),true);
-    if(action.op!=='sync')setError('');
-    active.current=action;
-    setBackground(action.op==='sync'&&!!action.background);
-    setBusy(true);
+  // Send immediately to the Rust device mutex. Only the same target is
+  // blocked until its acknowledgement. Never replay an ambiguous admin write.
+  function submit(action:Submitted) {
+    if(generation===undefined||!space?.enabled||active.current)return false;
+    const key=targetKey(action);
+    if(submitted.has(key)){notify('该操作仍在等待服务器确认，请勿重复提交。');return false;}
+    const target=space.devices.find(d=>d.id===key)?.name??book?.accounts.find(a=>a.id===key)?.number;
+    const label=pendingLabels[action.op]+(target?' · '+target:'');
+    submitted.set(key,action);
+    setPending(rows=>({...rows,[key]:label}));
+    dismiss(key);
+    notify(label+'已提交，等待服务器确认。');
+    void run(action,undefined,key,label);
+    return true;
+  }
+  function dismiss(key:string){
+    setFailures(rows=>{const next={...rows};delete next[key];return next;});
+  }
+  async function run(action:Change,onError?:(message:string)=>void,key?:string,label?:string){
+    const automatic=action.op==='sync'&&action.background===true;
     const syncing=action.op==='sync';
-    if(syncing)schedule.start();
+    const foreground=!syncing&&!key;
+    if(generation===undefined||epoch.current!==generation||currentSchedule.current!==schedule||foreground&&active.current)return;
+    if(syncing&&(scheduled.current||active.current)){
+      onError?.('已有团队操作正在进行，请完成后重新检查。');return;
+    }
+    if(foreground && submitted.size && (action.op==='changeServer'||action.op==='detach')){
+      setError('还有团队操作等待确认，完成后可更换地址或断开。');return;
+    }
+    if(action.op==='changeServer'&&scheduled.current){
+      scheduled.current=null;setBackground(false);schedule.finish(Date.now(),true);
+    }
+    if(foreground){
+      setError('');
+      active.current=action;setBusy(true);
+    }
+    if(syncing){scheduled.current=action;setBackground(true);}
+    const valid=()=>epoch.current===generation && (key?currentSchedule.current===schedule&&submitted.get(key)===action:
+      syncing?scheduled.current===action:active.current===action);
+    if(syncing){schedule.start();setEdited(false);}
     try{
       const reply=await invoke<Reply|RetryReply>('device_action',{generation,action,scheduledRetry:syncing});
-      if(epoch.current!==generation||active.current!==action)return;
+      if(!valid())return;
       if(reply && 'retry' in reply){
-        schedule.finish(Date.now(),true);
+        const persistent=schedule.finish(Date.now(),true);
+        if(onError)onError(retryLabel(reply.kind));
+        else if(persistent||!automatic)notify(retryLabel(reply.kind),true);
         awaitingSync.current=true;
         setWaiting(retryLabel(reply.kind));
         recordStatus('设备同步','等待重试',reply.kind);
+        void refresh();
         return;
       }
       if(syncing){
+        lastContact.current=Date.now();
         schedule.finish(Date.now(),false);
         if(reply?.recovery?.rebases)recordStatus('设备同步','已恢复','merged');
         if(reply?.recovery?.reconnects)recordStatus('设备同步','已恢复','recovered');
@@ -77,18 +138,20 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       if(syncing||action.op==='changeServer') {
         setSyncError('');setHeartbeatError('');
         if(action.op==='changeServer'){setWaiting('');awaitingSync.current=false;}
-      } else setError('');
+      } else if(!key)setError('');
+      if(action.op==='scanDuplicates')return reply;
       await refresh();
-      if(epoch.current!==generation||active.current!==action)return;
+      if(action.op==='mergeDuplicates'||action.op==='adoptTeam')return reply;
+      if(!valid())return;
       offerAnnouncement(reply);
       const previous=book?.devices;
       const linked=action.op==='resolve' && previous?.accounts[action.decision.account]?.candidate &&
         action.decision.manager!==previous.device;
       const message=linked?'已合并同步，保留原管理设备':completed[action.op];
-      if(message&&action.op!=='color')notify(message);
+      if(message&&(key||action.op!=='color')&&!onError)notify(message);
       return reply;
     }catch(e){
-      if(epoch.current===generation&&active.current===action){
+      if(valid()){
         if(syncing){
           schedule.finish(Date.now(),true);
           setWaiting('');
@@ -97,38 +160,57 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
         const code=reasonFor(String(e));
         recordStatus(syncing?'设备同步':'团队操作','待核对',code);
         const uncertain=!syncing&&action.op!=='changeServer'&&
-          (code==='receipt'||(code==='network'&&!/连接建立失败|无法连接/.test(String(e))));
+          (code==='receipt'||(code==='network'&&!/连接建立失败/.test(String(e))));
         const message=uncertain?'操作结果待确认，请先同步核对，避免重复提交。'+String(e):String(e);
-        if(onError)onError(message);
-        else {if(syncing)setSyncError(message);else setError(message);void refresh();}
+        if(key){
+          const issue=label+' · '+message;
+          setFailures(rows=>({...rows,[key]:issue}));
+          notify(issue,true);
+          if(uncertain)schedule.reconnect(Date.now());
+          void refresh();
+        }else if(onError){onError(message);if(action.op==='publish'||action.op==='resolve'||action.op==='adoptTeam')await refresh();}
+        else {
+          if(syncing)setSyncError(message);else setError(message);
+          if(!automatic)notify(message,true);
+          void refresh();
+        }
       }
     }finally{
-      if(active.current===action){
-        active.current=null;
-        setBusy(false);setBackground(false);
+      if(key && submitted.get(key)===action){
+        submitted.delete(key);
+        if(currentSchedule.current===schedule)setPending(rows=>{const next={...rows};delete next[key];return next;});
       }
+      if(active.current===action){active.current=null;setBusy(false);}
+      if(scheduled.current===action){scheduled.current=null;setBackground(false);}
     }
   }
   // Observe only shared rows. Changing a private account never publishes it.
-  const signature=useMemo(()=>space?.enabled&&!space.suspended
+  const signature=useMemo(()=>space?.enabled&&!space.suspended&&!space.external
     ? book?.accounts.filter(a=>Object.hasOwn(space.accounts,a.id))
-        .map(a=>[a.id,a.editVersion,a.archivedAt].join('/')).sort().join('|') : undefined,
+        .map(a=>[a.id,a.editVersion,a.archivedAt,a.fingerprint?.detectedAt].join('/')).sort().join('|') : undefined,
     [book?.accounts,space]);
-  const previous=useRef({schedule,signature});
+  const quota=useMemo(()=>space?.enabled&&book?quotaSignature(book.accounts,space):'',[book,space]);
+  const revision=space?.version;
+  const previous=useRef({schedule,signature,quota,revision});
   useEffect(()=>{
     const old=previous.current;
-    if(schedule===old.schedule && old.signature!==undefined && signature!==undefined && signature!==old.signature){
-      schedule.changed(Date.now());
+    if(schedule===old.schedule && old.signature!==undefined && signature!==undefined){
+      // A just-applied server revision must not echo back as another edit.
+      if(signature!==old.signature && revision===old.revision){
+        schedule.changed(Date.now());setEdited(true);
+      }
+      if(quota && quota!==old.quota)schedule.quotaChanged(Date.now());
     }
-    previous.current={schedule,signature};
-  },[schedule,signature]);
+    previous.current={schedule,signature,quota,revision};
+  },[schedule,signature,quota,revision]);
   const tick=useEffectEvent(()=>{
-    if(!active.current && navigator.onLine && schedule.due(Date.now()))void run({op:'sync',background:true});
+    if(!active.current && !scheduled.current && !submitted.size && navigator.onLine && schedule.due(Date.now()))void run({op:'sync',background:true});
   });
   const deadline=useEffectEvent(()=>space?.end);
   const announce=useEffectEvent(()=>offerAnnouncement(space));
   useEffect(()=>{
     setError('');setSyncError('');setHeartbeatError('');setWaiting('');awaitingSync.current=false;setAnnouncementId(undefined);
+    setPending({});setFailures({});setEdited(false);lastContact.current=0;
     if(!enabled)return;
     let disposed=false,checking=false,checkedEnd=0,missed=false;
     let nextCheck=Date.now()+30_000;
@@ -137,11 +219,12 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       checking=true;
       nextCheck=Date.now()+28_000+Math.random()*4_000;
       try{
-        const reply=await invoke<{cursor?:[number,number];resume?:boolean}|RetryReply|null>(
+        const reply=await invoke<{cursor?:[number,number];resume?:boolean;changed?:boolean}|RetryReply|null>(
           'device_action',{generation,action:{op:'heartbeat',cursor}});
         if(disposed||!reply)return;
         if('retry' in reply){
-          if(!missed)recordStatus('后台联机检查','等待重试',reply.kind);
+          if(!missed){recordStatus('后台联机检查','等待重试',reply.kind);void refresh();}
+          setHeartbeatError('设备联机检查未完成。'+retryLabel(reply.kind));
           missed=true;
           return;
         }
@@ -149,6 +232,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
         if(missed)recordStatus('后台联机检查','已恢复','recovered');
         missed=false;
         cursor=reply.cursor;
+        if(reply.changed)schedule.remoteChanged(Date.now());
         if(reply.resume){schedule.reconnect(Date.now());return;}
         await refresh();
         if(!disposed)announce();
@@ -162,7 +246,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
       const now=Date.now();
       const end=deadline();
       const expired=end && end!==checkedEnd && now>=end*1000;
-      if(!checking && (expired || (navigator.onLine && now>=nextCheck))){
+      if(!checking && (expired || (navigator.onLine && now>=nextCheck && now-lastContact.current>=28_000))){
         if(expired)checkedEnd=end;
         void heartbeat();
       }
@@ -179,7 +263,10 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
     }
     setAnnouncementId(undefined);
   }
-  return {busy,background,error:error||syncError||heartbeatError,syncError:syncError||heartbeatError,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id),closeAnnouncement,
+  function batchFinished(message:string,failed:boolean){
+    if(currentSchedule.current===schedule)notify(message,failed);
+  }
+  return {publishSession,batchFinished,busy,background,submit,pending,edited,failures,dismiss,error:error||syncError||heartbeatError,syncError:syncError||heartbeatError,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id),closeAnnouncement,
     announcement:announcement?.id===announcementId ? announcement : null};
 }
 
@@ -215,7 +302,7 @@ export function TeamAnnouncement({sync,space}:{sync:Sync;space:DeviceState}){
 function Scope(){
   return <aside className="device-box device-scope">
     <h2><ShieldCheck size={20}/>同步范围</h2>
-    <div><LockKeyhole/><section><h3>端到端加密</h3><p>同步团队账号资料、手动保存的密码、二次验证密钥和每台设备最近一次已归属请求的时间。工牌同步设备累计绩效和近七天用量汇总。本机 Codex 核验后，团队账号的套餐、订阅到期日、额度和状态仅同步到有权接收该账号的设备。</p></section></div>
+    <div><LockKeyhole/><section><h3>端到端加密</h3><p>同步团队账号资料、手动保存的密码、二次验证密钥和每台设备最近一次已归属请求的时间。工牌同步累计绩效和近七天用量汇总。完整成员还可查看团队账号当日用量汇总（含模型与推理强度）、近期换号、设备管理及同步异常。本机 Codex 核验后，团队账号的套餐、订阅到期日、额度和状态仅同步到有权接收该账号的设备。</p></section></div>
     <div><Laptop/><section><h3>仅保留在本机</h3><p>Codex 会话、登录缓存、消费账本与日志。换号时只在当前设备授权。</p></section></div>
     <div><Cloud/><section><h3>服务端可见</h3><p>设备名称、身份和合同、最近连接时间、同步版本、密文大小，以及账号标识、编号和邮箱的比对值、认领关系及变更时间。</p></section></div>
   </aside>
@@ -233,7 +320,7 @@ function Duration({value,onChange}:{value:string;onChange:(v:string)=>void}){
   return <label>合同到期时间<input type="datetime-local" aria-label="合同到期时间" value={value} required
     onChange={e=>onChange(e.target.value)}/></label>
 }
-type DeskActions={publishLocal?:boolean};
+type DeskActions={publishLocal?:PublishStart;openAccount?:(id:string)=>void};
 type Ticket={code:string;expires:number};
 function Access({d,sync,close,issue,replace,advanced,rolesV2,distribution,externalDevices}:{externalDevices?:boolean;distribution?:boolean;rolesV2?:boolean;advanced?:boolean;d?:Machine;sync:Sync;close:()=>void;issue?:(ticket:Ticket)=>void;replace?:boolean}){
   const [role,setRole]=useState(d?grade(d):7);
@@ -248,7 +335,7 @@ function Access({d,sync,close,issue,replace,advanced,rolesV2,distribution,extern
   const changed=!d||grade(d)!==role||temporary&&(expiredPrior||!d.end||end!==localDate(d.end));
   if(remove&&d)return <div className="wb-form"><p>「{d.name}」下次连接时将返回个人空间，仅保留其本机账号。重新加入需要新的配对码。</p>
     <div className="wb-actions"><Button onClick={()=>ask(false)}>取消</Button>
-      <Button disabled={sync.busy} kind="danger" onClick={async()=>{if(await sync.run({op:'remove',id:d.id}))close()}}>确认移除</Button></div></div>;
+      <Button disabled={sync.busy} kind="danger" onClick={()=>{if(sync.submit({op:'remove',id:d.id}))close()}}>确认移除</Button></div></div>;
   return <form className="wb-form" noValidate onSubmit={async e=>{
     e.preventDefault();
     if(!changed||sync.busy||unavailable)return;
@@ -259,7 +346,8 @@ function Access({d,sync,close,issue,replace,advanced,rolesV2,distribution,extern
     setEndError('');
     const deadline=temporary?Math.floor(parsedEnd/1000):null;
     const permission={end:deadline,...(role===2?{external:true}:{}),...(role===8?{primary:true}:{})};
-    const r=await sync.run(d?{op:'access',id:d.id,...permission}:{op:'pair',...permission});
+    if(d){if(sync.submit({op:'access',id:d.id,...permission}))close();return;}
+    const r=await sync.run({op:'pair',...permission});
     if(r?.code&&r.expires)issue?.({code:r.code,expires:r.expires});
     else if(r)close();
   }}>
@@ -289,7 +377,7 @@ function NumberEditor({row,sync,book}:{row:Account;sync:Sync;book:Unlocked}){
   const taken=book.accounts.some(a=>book.devices?.accounts[a.id]&&a.id!==row.id&&a.number.trim().toLowerCase()===number.toLowerCase());
   return <form className="wb-actions" onSubmit={async e=>{
     e.preventDefault();
-    if(number&&!taken&&number!==row.number&&await sync.run({op:'renumber',account:row.id,number}))edit(false);
+    if(number&&!taken&&number!==row.number&&sync.submit({op:'renumber',account:row.id,number}))edit(false);
   }}>
     <input aria-label="团队编号" autoFocus maxLength={32} required value={value} onChange={e=>update(e.target.value)}/>
     {taken&&<small role="alert">编号已占用</small>}
@@ -342,7 +430,7 @@ function Distribution({device,book,space,sync,close}:{device:Machine;book:Unlock
       <Button disabled={sync.busy} onClick={()=>review?confirm(false):close()}>{review?'返回修改':'取消'}</Button>
       <Button kind="primary" disabled={blocked} onClick={async()=>{
         if(!review){confirm(true);return;}
-        if(await sync.run({op:'distribute',id:device.id,version,expected:[...initial],accounts:[...selected]}))close();
+        if(sync.submit({op:'distribute',id:device.id,version,expected:[...initial],accounts:[...selected]}))close();
       }}>{review?'确认保存':'核对分发'}</Button>
     </div>
   </div>;
@@ -351,12 +439,14 @@ type Group={email:string;rows:Account[]};
 type Relation='all'|'origin'|'manager'|'used';
 const teamOrder=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
 const keyOf=(a:Account)=>a.email.trim().toLowerCase();
-export const labels:Record<string,string>={publish:'首次带入',request:'发起认领',approve:'通过申请',reject:'驳回申请',cancel:'撤回申请',claim:'完成认领',link:'合并同步，保留原管理设备',merge:'合并旧版重复账号',transfer:'移交管理',return:'离开团队，管理权交回',email:'更新了登录邮箱',number:'修改了团队编号',use:'最近一次已归属请求',quota:'核验了本机额度',join:'加入团队'};
+export const labels:Record<string,string>={publish:'首次带入',request:'发起认领',approve:'通过申请',reject:'驳回申请',cancel:'撤回申请',claim:'完成认领',link:'合并同步，保留原管理设备',merge:'合并旧版重复账号',transfer:'移交管理',return:'离开团队，管理权交回',email:'更新了登录邮箱',number:'修改了团队编号',use:'最近一次已归属请求',quota:'额度快照',fingerprint:'模型指纹测试',join:'加入团队'};
 export function spaceEvents(space:DeviceState,a:Account){
   const r=space.accounts[a.id];
   const items:SpaceEvent[]=[...r.claim?.history??[]];
   for(const [actor,at] of Object.entries(r.activity??{}))items.push({actor,at,kind:'use'});
-  if(r.reading)items.push({actor:r.reading.device,at:r.reading.at,kind:'quota'});
+  if(r.reading)items.push({actor:r.reading.device,at:r.reading.at,kind:'quota',reading:r.reading});
+  const tests=(r.edits??[]).filter(e=>e.kind==='fingerprint').map(e=>({...e}));
+  if(tests.length){fillVerdicts(tests,a);items.push(...tests);}
   return items;
 }
 function shortDate(at:number){
@@ -376,10 +466,12 @@ function Timeline({events,name}:{events:(SpaceEvent&{email?:string})[];name:(id:
       const Icon=claimKinds.has(e.kind)?(e.kind==='transfer'?ArrowRightLeft:GitMerge):e.kind==='publish'?CloudUpload:e.kind==='join'?Monitor:Activity;
       return <li key={i}>
         <span className="wb-event-icon" data-claim={claimKinds.has(e.kind)}><Icon size={15}/></span>
-        <span className="wb-event-copy"><b>{labels[e.kind]??e.kind}</b>
+        <span className="wb-event-copy"><b>{e.reading?quotaLabel(e.reading):labels[e.kind]??e.kind}</b>
+          {e.kind==='fingerprint'&&<span>{verdictText(e.verdict)}</span>}
+          {e.reading&&<span>{quotaDetail(e.reading)}</span>}
           <span>{name(e.actor)}{e.target&&e.target!==e.actor?' → '+name(e.target):''}</span>
           {e.email&&<small>{e.email}</small>}</span>
-        <time data-hint={formatDate(e.at,true)}>{shortDate(e.at)}</time>
+        <time>{eventTime(e.at)}</time>
       </li>
     })}</ol>
     {ordered.length>limit&&<Button kind="ghost" onClick={()=>setLimit(limit+12)}>查看更多活动</Button>}
@@ -410,17 +502,17 @@ function ClaimTask({group,space,book,sync,name,finished,expanded}:{expanded:bool
     <div className="wb-claims">
       {space.clearClaims&&!space.end&&(other.length>0||applied||(claim?.approved?.length??0)>0)&&<div className="wb-actions">
         <b>认领申请</b>
-        <Button disabled={sync.busy||entry.stale} onClick={()=>void sync.run({op:'clearClaims',account:keep})}>清空本组申请</Button>
+        <Button disabled={sync.busy||entry.stale} onClick={()=>sync.submit({op:'clearClaims',account:keep})}>清空本组申请</Button>
       </div>}
       {!space.end&&other.map(id=><div key={id} className="wb-actions"><b>{name(id)} 申请认领</b>
-        <Button disabled={sync.busy} onClick={()=>void sync.run({op:'review',account:keep,id,approve:false})}>驳回</Button>
-        {!claim?.approved?.includes(id)?<Button disabled={sync.busy} onClick={()=>void sync.run({op:'review',account:keep,id,approve:true})}>同意</Button>:<small>已同意，等待对方确认</small>}</div>)}
+        <Button disabled={sync.busy} onClick={()=>sync.submit({op:'review',account:keep,id,approve:false})}>驳回</Button>
+        {!claim?.approved?.includes(id)?<Button disabled={sync.busy} onClick={()=>sync.submit({op:'review',account:keep,id,approve:true})}>同意</Button>:<small>已同意，等待对方确认</small>}</div>)}
       {(entry.localClaim||applied)&&<div className="wb-actions"><b>{entry.stale||!local?'本地记录已变化，请取消后重新选择':entry.localClaim?
           (space.end?'仅本机可见 · 提交后由 K7 或 K8 审批':'仅本机可见 · 确认合并后同步'):
           space.end&&!approved?'等待管理设备审批':'本机申请 · 尚未上传资料'}</b>
         {entry.localClaim&&!!space.end&&local&&<Button kind="primary" disabled={sync.busy||entry.stale||legacy}
-          onClick={()=>void sync.run({op:'submitApproval',account:keep,local:local.id})}>提交审批</Button>}
-        <Button disabled={sync.busy} onClick={()=>void sync.run({op:'retract',account:keep})}>{entry.localClaim?'取消本机认领':'撤回申请'}</Button></div>}
+          onClick={()=>sync.submit({op:'submitApproval',account:keep,local:local.id})}>提交审批</Button>}
+        <Button disabled={sync.busy} onClick={()=>sync.submit({op:'retract',account:keep})}>{entry.localClaim?'取消本机认领':'撤回申请'}</Button></div>}
       {legacy&&<small>合并后只保留一个团队编号。各设备的个人记录留在本机。</small>}
       {canResolve&&legacy&&<label>沿用团队编号　<select value={keep} onChange={e=>setKeep(e.target.value)}>{rows.map(a=><option key={a.id} value={a.id}>{a.number} · {name(space.accounts[a.id].origin)}</option>)}</select></label>}
       {canResolve&&<h3>选择要保留的账号资料</h3>}
@@ -458,7 +550,7 @@ function ClaimTask({group,space,book,sync,name,finished,expanded}:{expanded:bool
   </details>
 }
 
-function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&{
+function Workbench({book,space,sync,deviceAction,publishLocal,openAccount,pair}:DeskActions&{
   pair:React.ReactNode;book:Unlocked;space:DeviceState;sync:Sync;deviceAction:(d:Machine)=>React.ReactNode;
 }){
   const [pane,setPane]=useState<'accounts'|'sync'>(publishLocal&&!space.external?'sync':'accounts');
@@ -467,9 +559,8 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const [review,setReview]=useState('');
   const [deviceQuery,findDevice]=useState('');
   const [relation,setRelation]=useState<Relation>('all');
-  const [selection,select]=useState<Record<string,string>>({});
-  const [confirm,ask]=useState<'publish'|'withdraw'|'transfer'>();
-  const [numberDrafts,setNumberDrafts]=useState<Record<string,string>>({});
+  const [confirm,ask]=useState<'withdraw'|'transfer'>();
+  const [start,setStart]=useState(publishLocal);
   const [query,setQuery]=useState('');
   const [deviceId,setDeviceId]=useState('');
   const [target,assign]=useState('');
@@ -490,24 +581,21 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     const name=(id:string)=>id===IDLE_OWNER?'空闲':deviceById.get(id)?.name??'—';
     return {devices,deviceById,name};
   },[book,space]);
-  // Preserve duplicate team records and their sort order for claim and number-conflict checks.
-  const {team,local,groups,tasks,pendingClaimCount,idleGroups,byNumber}=useMemo(()=>{
+  // Preserve duplicate team records and their sort order for claim review.
+  const {team,local,groups,tasks,pendingClaimCount,idleGroups}=useMemo(()=>{
     const team=book.accounts.filter(a=>space.accounts[a.id]).sort((a,b)=>teamOrder.compare(a.number,b.number)||a.number.localeCompare(b.number));
     const local=book.accounts.filter(a=>!space.accounts[a.id]);
     const groups=new Map<string,Group>();
-    const byNumber=new Map<string,Account[]>();
     const idle=new Set<string>();
     for(const a of team){
-      const email=keyOf(a),number=a.number.trim().toLowerCase();
+      const email=keyOf(a);
       if(!groups.has(email))groups.set(email,{email,rows:[]});
       groups.get(email)!.rows.push(a);
-      if(!byNumber.has(number))byNumber.set(number,[]);
-      byNumber.get(number)!.push(a);
       if(space.accounts[a.id].manager===IDLE_OWNER)idle.add(email);
     }
     const tasks=[...groups.values()].filter(g=>g.rows.length>1||space.accounts[g.rows[0].id].candidate||space.accounts[g.rows[0].id].claim?.pending.length);
     const pendingClaimCount=tasks.reduce((count,g)=>count+(space.accounts[g.rows[0].id].claim?.pending?.length??0),0);
-    return {team,local,groups,tasks,pendingClaimCount,idleGroups:idle.size,byNumber};
+    return {team,local,groups,tasks,pendingClaimCount,idleGroups:idle.size};
   },[book,space]);
   const device=deviceById.get(deviceId);
   const idleView=deviceId===IDLE_OWNER;
@@ -527,7 +615,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     }
     return rows;
   },[team,space.accounts,space.grants,device,idleView]);
-  const source=pane==='sync'?local:relations[device?relation:'all'];
+  const source=relations[device?relation:'all'];
   const q=query.trim().toLowerCase();
   const accounts=useMemo(()=>!q?source:source.filter(a=>[
     a.email,a.number,...a.tags,a.notes,name(space.accounts[a.id]?.manager??me),name(space.accounts[a.id]?.origin??me),
@@ -540,47 +628,6 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     if(taskCount&&taskList.current&&taskList.current.getBoundingClientRect().top<44)taskList.current.scrollIntoView({block:'start'});
   },[review,taskCount]);
   useEffect(()=>{if(!taskCount)setReview('')},[taskCount]);
-  const selected=local.filter(a=>selection[a.id]);
-  const selectedConflicts=selected.filter(a=>!!numberConflict(a));
-  const ready=selected.filter(a=>!groups.has(keyOf(a)));
-  const pending=selected.filter(a=>groups.has(keyOf(a)));
-  const stale=selected.length!==Object.keys(selection).length||selected.some(a=>selection[a.id]!==a.editVersion);
-  function numberConflict(a:Account){
-    const number=a.number.trim().toLowerCase();
-    return byNumber.get(number)?.find(t=>keyOf(t)!==keyOf(a));
-  }
-  const freeNumber=useMemo(()=>{
-    if(pane!=='sync')return '';
-    const used=new Set(book.accounts.map(a=>a.number.trim().toLowerCase()));
-    for(const entry of Object.values(space.accounts)){
-      if(entry.personalNumber)used.add(entry.personalNumber.trim().toLowerCase());
-    }
-    for(let n=1;n<=used.size+1;n++){
-      const candidate=`GPT-${String(n).padStart(3,'0')}`;
-      if(!used.has(candidate.toLowerCase()))return candidate;
-    }
-    return '';
-  },[pane,book,space.accounts]);
-  function sameTeamData(a:Account,b:Account,entry:DeviceState['accounts'][string]){
-    if(entry.candidate===a.id&&(entry.passwordDiff||entry.totpDiff))return false;
-    return a.plan===b.plan&&a.notes===b.notes&&a.hasPassword===b.hasPassword&&a.hasTotp===b.hasTotp&&a.tags.join('\u0000')===b.tags.join('\u0000');
-  }
-  async function adoptTeam(account:Account,group:Group){
-    if(group.rows.length!==1||!account.editVersion)return;
-    const teamRow=group.rows[0];
-    const reply=await sync.run({op:'adoptTeam',account:account.id,team:teamRow.id,version:account.editVersion});
-    if(reply){
-      const next={...selection};delete next[account.id];select(next);
-    }
-  }
-  async function saveLocalNumber(a:Account){
-    const number=(numberDrafts[a.id]??freeNumber).trim();
-    if(!number||number===a.number)return;
-    const reply=await sync.run({op:'localNumber',account:a.id,number});
-    if(reply){
-      const next={...numberDrafts};delete next[a.id];setNumberDrafts(next);
-    }
-  }
   const total=accounts.length;
   const size=12,pages=Math.max(1,Math.ceil(total/size)),index=Math.min(page,pages-1);
   const visible=<T,>(rows:T[])=>rows.slice(index*size,(index+1)*size);
@@ -589,7 +636,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
   const focus=(id:string)=>{expand(id);assign('');ask(undefined)};
   const search=(text:string)=>{setQuery(text);setPage(0);focus('')};
   const inspect=(id:string)=>{setDeviceId(id);setRelation('all');search('');setReview('')};
-  const choose=(next:typeof pane)=>{setPane(next);inspect('');select({});findDevice('')};
+  const choose=(next:typeof pane)=>{setPane(next);inspect('');setStart(undefined);findDevice('')};
   function reviewAccount(email:string){
     choose('accounts');
     setReview(email);
@@ -626,28 +673,13 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     </span>;
   }
   const presence=(d:Machine)=><span className="wb-presence" data-online={online(d)}>{d.suspended?'访问已冻结':online(d)?'近期在线':d.seen?'最近联系 '+shortDate(d.seen):'尚未联系'}</span>;
-  const {history,latest}=useMemo(()=>{
-    const history:(SpaceEvent&{email?:string})[]=device?team.flatMap(a=>spaceEvents(space,a).filter(e=>e.actor===device.id||e.target===device.id).map(e=>({...e,email:a.email}))):[];
-    if(device?.joined)history.push({kind:'join',at:device.joined,actor:device.id});
-    const latest=history.reduce<typeof history[number]|undefined>((last,e)=>!last||e.at>=last.at?e:last,undefined);
-    return {history,latest};
+  const history=useMemo(()=>{
+    if(!device)return [];
+    const rows:(SpaceEvent&{accountId?:string})[]=team.flatMap(a=>spaceEvents(space,a)
+      .filter(e=>e.actor===device.id||e.target===device.id).map(e=>({...e,accountId:a.id})));
+    if(device.joined)rows.push({kind:'join',at:device.joined,actor:device.id});
+    return rows;
   },[device,team,space]);
-  async function submit(){
-    if(stale||selectedConflicts.length)return;
-    if(ready.length&&!await sync.run({op:'publish',versions:Object.fromEntries(ready.map(a=>[a.id,selection[a.id]]))}))return;
-    const remaining={...selection};
-    for(const a of ready)delete remaining[a.id];
-    for(const a of pending){
-      const group=groups.get(keyOf(a))!;
-      if(!await sync.run({op:'claim',account:group.rows[0].id,local:a.id,version:selection[a.id]})){
-        select(remaining);ask(undefined);return;
-      }
-      delete remaining[a.id];
-    }
-    if(pending.length)reviewAccount(pending.length>1?'*':keyOf(pending[0]));else{
-      setPane('accounts');select({});ask(undefined);
-    }
-  }
   const needsReview=account&&tasks.some(g=>g.email===keyOf(account));
   const accountDetails=account&&entry&&<div className="wb-profile">
         <div className="wb-facts">{[['首次带入',entry.origin],['当前管理',entry.manager]].map(([label,id])=><div key={label}><small>{label}</small>
@@ -673,12 +705,16 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
     </div>;
   const reviewing=tasks.find(g=>g.email===review);
   const shownTasks=reviewing?[reviewing]:tasks;
+  if(pane==='sync'&&!space.external)return <div className="wb"><section className="wb-panel" ref={panel}>
+    <LocalPublish local={local} team={team} space={space} sync={sync} start={start} openAccount={openAccount}
+      back={()=>choose('accounts')} review={reviewAccount}/>
+  </section></div>;
   return <div className="wb">
     {(space.protocol??0)<2&&<div className="device-alert">设备同步服务需要升级，暂时无法提交新账号或认领。</div>}
     {!!space.external&&<p className="wb-empty">{team.length?'本机仅可使用已分发的团队账号。':'暂无分发账号，请联系 K7 或 K8 在设备工作台分发。'}</p>}
     {pane==='accounts'&&!space.external&&taskCount>0&&<div className="wb-inbox" ref={taskList}>
       <div className="wb-actions"><GitMerge size={16}/><b>{taskCount} 个同名账号待处理</b>
-        {space.clearClaims&&!space.end&&pendingClaimCount>0&&<Button kind="ghost" disabled={sync.busy} onClick={()=>void sync.run({op:'clearClaims',account:null})}>清空全部申请 ({pendingClaimCount})</Button>}
+        {space.clearClaims&&!space.end&&pendingClaimCount>0&&<Button kind="ghost" disabled={sync.busy} onClick={()=>sync.submit({op:'clearClaims',account:null})}>清空全部申请 ({pendingClaimCount})</Button>}
         {reviewing&&taskCount>1&&<Button kind="ghost" onClick={()=>setReview('*')}>查看全部</Button>}
         <Button kind="ghost" aria-expanded={!!review} onClick={()=>setReview(review?'':'*')}>{review?'收起处理清单':'处理同名账号'}</Button>
       </div>
@@ -686,7 +722,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         expanded={shownTasks.length===1} group={g} space={space} book={book} sync={sync} name={name}
         finished={()=>setReview(taskCount>1?'*':'')}/>)}
     </div>}
-    <div className="wb-layout" data-sync={pane==='sync'}>
+    <div className="wb-layout">
       {pane==='accounts'&&<aside className="wb-fleet" aria-label="团队设备">
         <div className="wb-directory"><h3>团队设备 <small>{devices.length}</small></h3>{pair}</div>
         {devices.length>5&&<input type="search" placeholder="查找设备或工牌" aria-label="查找设备" value={deviceQuery} onChange={e=>findDevice(e.target.value)}/>}
@@ -711,11 +747,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         <div className="wb-title"><div className="wb-copy"><h2>{device.name}</h2><small>{rank(device)} · № {badgeNo(device.badge)}</small></div>{deviceAction(device)}</div>
         <div className="wb-meta">{presence(device)}<span>{device.joined?'加入于 '+formatDate(device.joined):'加入时间未记录'}</span>
           <span>{device.end?'到期于 '+formatDate(device.end,true):'长期有效'}</span></div>
-        <details className="wb-recent">
-          <summary><History size={15}/><span>{latest?(labels[latest.kind]??latest.kind)+(latest.email?' · '+latest.email:''):'暂无设备活动'}</span>
-            {latest&&<time>{shortDate(latest.at)}</time>}<b>活动记录</b><ChevronRight size={14}/></summary>
-          <Timeline events={history} name={name}/>
-        </details>
+        <DeviceTimelinePanel device={device} team={team} space={space} history={history} labels={labels} name={name} openAccount={openAccount}/>
         <div className="wb-relations" role="group" aria-label="账号与设备的关系">
           {([['all','全部关联'],['origin','首次带入'],['manager','当前管理'],['used','使用过']] as const).map(([kind,label])=>
             <button key={kind} type="button" aria-pressed={kind===relation} onClick={()=>{setRelation(kind);search('')}}>{label} <b>{relations[kind].length}</b></button>)}
@@ -726,51 +758,14 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         <p>空闲账号保留原团队编号和首次带入记录，不归属任何设备；由{space.deviceRolesV2?' K8 和 K7 ':'主设备'}统一管理，当前管理设备也可将账号释放为空闲。</p>
       </section>}
 
-      {pane==='sync'&&<div className="wb-actions wb-lead"><b>同步本地账号</b><Button kind="ghost" onClick={()=>choose('accounts')}>返回团队账号</Button></div>}
       <div className="wb-tools">
         {pane==='accounts'&&!device&&<h3>{idleView?'空闲账号':'团队账号'}</h3>}
-        <label><Search size={16}/><input type="search" aria-label="工作台搜索" placeholder={pane==='sync'?'搜索本地邮箱或编号':'搜索邮箱、编号或设备'} value={query} onChange={e=>search(e.target.value)}/></label>
+        <label><Search size={16}/><input type="search" aria-label="工作台搜索" placeholder="搜索邮箱、编号或设备" value={query} onChange={e=>search(e.target.value)}/></label>
         {pane==='accounts'&&!space.external&&((!device&&!idleView)||device?.id===me)&&<Button kind="primary" onClick={()=>choose('sync')}><CloudUpload size={16}/>同步本地账号</Button>}
       </div>
       {pane==='accounts'&&total>0&&<><div className="wb-columns wb-head" aria-hidden="true"><span>账号 / 编号</span><span>首次带入</span><span>当前管理</span><span>最近动态</span></div>{visible(accounts).map(a=>row(a))}</>}
-      {pane==='sync'&&<>
-        <div className="wb-publish"><span>{selected.length?<>已选 {selected.length} 个　可直接同步 {ready.length} 个 · 同名暂缓 {pending.length} 个{selectedConflicts.length?<> · <b>编号冲突 {selectedConflicts.length} 个</b></>:''}</>:<>勾选要同步的本地账号，同名账号仅在本机生成认领待办。编号冲突可现场修改。</>}</span>
-          <Button disabled={sync.busy||!selected.length||stale||selectedConflicts.length>0} onClick={()=>ask('publish')}>核对清单</Button></div>
-        {stale&&<Button onClick={()=>select({})}>记录已变化，清空选择</Button>}
-        {visible(accounts).map(a=>{
-          const match=groups.get(keyOf(a));
-          const matchEntry=match&&space.accounts[match.rows[0].id];
-          const candidate=matchEntry?.candidate;
-          const conflict=!match?numberConflict(a):undefined;
-          const draft=numberDrafts[a.id]??freeNumber;
-          const sameData=!!(match&&match.rows.length===1&&matchEntry&&sameTeamData(a,match.rows[0],matchEntry));
-          const comparison=a.tags.includes('同步冲突')?'疑似旧冲突副本，请核对':sameData?'资料一致':'资料有差异';
-          const canQuick=!!(!space.end&&match&&match.rows.length===1&&a.editVersion&&(!candidate||candidate===a.id));
-          return <div className="wb-item wb-select wb-sync-row" key={a.id}>
-            <input className="wb-check" type="checkbox" aria-label={'选择同步 '+a.email+' '+a.number}
-              disabled={!!candidate||sync.busy||!a.editVersion||!!conflict} checked={!!selection[a.id]} onChange={e=>{
-                const next={...selection};if(e.target.checked)next[a.id]=a.editVersion!;else delete next[a.id];select(next);
-              }}/>
-            <span className="wb-copy"><b>{a.email}</b><small>个人编号 {a.number}</small></span>
-            <div className="wb-sync-actions">
-              {conflict?<>
-                <span className="wb-status attention">编号 {a.number} 已被团队 {conflict.email} 占用</span>
-                <input className="wb-number-input" aria-label={'新编号 '+a.email} value={draft}
-                  onChange={e=>setNumberDrafts(prev=>({...prev,[a.id]:e.target.value}))}/>
-                <Button disabled={sync.busy||!draft.trim()||draft.trim()===a.number} onClick={()=>void saveLocalNumber(a)}>保存编号</Button>
-              </>:candidate?<>
-                {candidate===a.id&&canQuick&&<Button kind="primary" disabled={sync.busy||!a.editVersion} onClick={()=>match&&void adoptTeam(a,match)}>一键按团队</Button>}
-                <Button onClick={()=>reviewAccount(keyOf(a))}>继续认领</Button>
-              </>:match?<>
-                <span className="wb-status attention">{match.rows.length>1?`旧版重复 ${match.rows.length} 条`:`团队已有 ${match.rows[0].number} · ${comparison}`}</span>
-                {canQuick&&<Button kind="primary" disabled={sync.busy||!a.editVersion} onClick={()=>void adoptTeam(a,match)}>一键按团队</Button>}
-              </>:<span className="wb-status">可直接同步</span>}
-            </div>
-          </div>;
-        })}
-      </>}
       {!total&&<div className="wb-empty">{q?<Search/>:<Database/>}
-        <b>{q?'没有匹配的记录':pane==='sync'?'没有待同步的本地账号':idleView?'空闲池暂无账号':device?'该设备暂无符合条件的账号':'暂无团队账号'}</b>
+        <b>{q?'没有匹配的记录':idleView?'空闲池暂无账号':device?'该设备暂无符合条件的账号':'暂无团队账号'}</b>
         {q&&<Button kind="ghost" onClick={()=>search('')}>清除搜索</Button>}
       </div>}
       {pages>1&&<div className="wb-pager"><small>{index*size+1} – {Math.min(total,(index+1)*size)} / {total}</small>
@@ -778,16 +773,11 @@ function Workbench({book,space,sync,deviceAction,publishLocal,pair}:DeskActions&
         <Button aria-label="下一页" disabled={index+1>=pages} onClick={()=>{focus('');setPage(index+1)}}><ChevronRight size={16}/></Button></div>}
     </section>
     </div>
-    {confirm&&<Modal title={confirm==='publish'?'核对同步清单':confirm==='withdraw'?'从团队移除账号':target===IDLE_OWNER?'设为空闲归属':'移交管理'} close={()=>ask(undefined)} variant="wb-dialog"><div className="modal-body wb-form">
-      {sync.error&&<div role="alert" className="device-alert">{sync.error}</div>}
-      {confirm==='publish'?<>
-        {!!ready.length&&<><p>以下账号资料、密码和二次验证密钥将加密同步到团队设备。</p><div className="wb-review">{ready.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
-        {!!pending.length&&<><p>以下同名账号仅在本机生成待办，不生成新编号。{space.end?'另点「提交审批」后，管理设备才能看到申请。':'确认合并后才会同步。'}{space.retainManager?'确认合并时可保留原管理设备。':''}</p><div className="wb-review">{pending.map(a=><span key={a.id}>{a.number}　{a.email}</span>)}</div></>}
-        {stale&&<p role="alert">选择后账号已变化，请重新选择。</p>}
-        <Button kind="primary" disabled={sync.busy||stale||!selected.length||selectedConflicts.length>0} onClick={()=>void submit()}>{pending.length?ready.length?'同步并发起认领':'发起认领':'确认同步'}</Button>
-      </>:account&&<><p>{account.email}　{confirm==='withdraw'?'将从所有设备的团队库中移除该账号。同步后，各设备恢复原有的本地账号和编号。已保存的副本和登录不会被撤销。':target===IDLE_OWNER?'将取消当前管理设备，设为「空闲」归属，沿用原团队编号和资料。空闲账号由'+(space.deviceRolesV2?' K8 和 K7 ':'主设备')+'统一管理。':'将交由 '+name(target)+' 管理，沿用原团队编号和资料。'}</p>
+    {confirm&&<Modal title={confirm==='withdraw'?'从团队移除账号':target===IDLE_OWNER?'设为空闲归属':'移交管理'} close={()=>ask(undefined)} variant="wb-dialog"><div className="modal-body wb-form">
+      {sync.error&&<div role="alert" className="device-alert">{sync.error} <SyncLog/></div>}
+      {account&&<><p>{account.email}　{confirm==='withdraw'?'将从所有设备的团队库中移除该账号。同步后，各设备恢复原有的本地账号和编号。已保存的副本和登录不会被撤销。':target===IDLE_OWNER?'将取消当前管理设备，设为「空闲」归属，沿用原团队编号和资料。空闲账号由'+(space.deviceRolesV2?' K8 和 K7 ':'主设备')+'统一管理。':'将交由 '+name(target)+' 管理，沿用原团队编号和资料。'}</p>
         <Button kind="danger" disabled={sync.busy} onClick={async()=>{
-          if(await sync.run(confirm==='withdraw'?{op:'withdraw',account:account.id}:{op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}})){setPane('accounts');select({});ask(undefined);}
+          if(sync.submit(confirm==='withdraw'?{op:'withdraw',account:account.id}:{op:'resolve',decision:{account:account.id,source:account.id,manager:target,version:space.version}})){setPane('accounts');ask(undefined);}
         }}>{confirm==='withdraw'?'确认从团队移除':target===IDLE_OWNER?'确认设为空闲':'确认移交'}</Button></>}
     </div></Modal>}
   </div>
@@ -853,7 +843,7 @@ function DeviceColorField({name,color,overridden,disabled,onChange,onReset}:{nam
   </fieldset>;
 }
 
-export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{book:Unlocked;settings:boolean;sync:Sync;open:(p:'teamSettings'|'team'|'accounts')=>void}){
+export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:DeskActions&{book:Unlocked;settings:boolean;sync:Sync;open:(p:'teamSettings'|'team'|'accounts')=>void}){
   const space=book.devices, ready=space?.enabled;
   const local=space?.devices?.find(d=>d.id===space.device);
   const ownerIds=space?.devices?.map(item=>item.id)??[];
@@ -920,13 +910,13 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
   const count=d&&space?Object.values(space.accounts).filter(a=>a.origin===d.id).length:0;
   const member=d?{...d,number:d.badge,grade:grade(d),joined:d.joined,cap:null,reported:d.seen,micros:d.performance?.micros??null,held:count,lifetime:Object.keys(space!.accounts).length}:undefined;
   const deviceAction=(item:Machine)=>item.id===local?.id?
-    <Button onClick={()=>show('profile',item)}><Settings2 size={15}/>本机资料</Button>:
-    <div className="wb-actions">
+    <Button disabled={!!sync.pending.rename||!!sync.pending.color} onClick={()=>show('profile',item)}><Settings2 size={15}/>本机资料</Button>:
+    sync.pending[item.id]?<span role="status">等待服务器确认</span>:<div className="wb-actions">
       {local&&!local.end&&!!item.external&&<Button kind="primary" disabled={busy||!space?.externalDevices}
         title={space?.externalDevices?'管理此设备的账号访问范围':'请升级同步服务后再分发'} onClick={()=>show('distribute',item)}>
         分发账号{space?.externalDevices?' · '+(space.grants?.[item.id]?.length??0):' · 需升级服务'}</Button>}
       {space?.deviceAccess && local && !local.end && !!item.end &&
-        <Button disabled={busy} title="保留配对，合同按原期限到期" onClick={()=>void run({op:'suspend',id:item.id,suspended:!item.suspended})}>
+        <Button disabled={busy} title="保留配对，合同按原期限到期" onClick={()=>sync.submit({op:'suspend',id:item.id,suspended:!item.suspended})}>
           {item.suspended?'恢复团队库访问':'冻结团队库访问'}</Button>}
       {space?.primary&&(!item.primary||space.deviceRolesV2)&&<Button onClick={()=>show('access',item)}><ShieldCheck size={15}/>{item.end?'权限与续约':'管理权限'}</Button>}
     </div>;
@@ -960,25 +950,31 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
   return <div className="k-desk device-workspace">
     <header className="page-header k-heading"><h1>{settings?'同步管理':'成员工牌'}</h1>
       {settings&&ready&&local&&<div className="wb-identity">
-        <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!sync.syncError&&!sync.waiting&&!!space.last} data-hint={formatDate(space.last,true)}>{space.suspended?'访问已暂停':sync.syncError?'同步异常':busy?'同步中…':sync.waiting?'等待自动同步':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
+        <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!sync.syncError&&!sync.waiting&&!!space.last} data-hint={formatDate(space.last,true)}>{space.suspended?'访问已暂停':sync.syncError?'同步异常':busy?'同步中…':sync.edited?'本机已保存，等待同步':sync.background?'后台同步中':sync.waiting?'等待自动同步':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
         {!space.suspended && <Button className="announcement-link" disabled={!space.announcement}
           title={space.announcement?'查看最新团队公告':space.announcements?'暂无团队公告':'当前服务端暂不支持公告'}
           onClick={sync.showAnnouncement}><Megaphone size={16}/>查看公告</Button>}
-        <Button aria-label="立即同步" title="立即同步" disabled={busy} onClick={()=>void run({op:'sync'})}><RefreshCw size={16} className={busy?'spin':''}/></Button>
+        <Button aria-label="立即同步" title="立即同步" disabled={busy||sync.background} onClick={()=>void run({op:'sync'})}><RefreshCw size={16} className={busy||sync.background?'spin':''}/></Button>
       </div>}
     </header>
     {settings&&ready&&<div className="wb-modes" role="group" aria-label="同步管理">
       <button type="button" aria-pressed={!connection} onClick={()=>{setConnection(false);ask(false)}}><Monitor/>设备工作台</button>
       <button type="button" aria-pressed={connection} onClick={()=>setConnection(true)}><Cloud/>服务器连接</button>
     </div>}
-    {settings&&sync.waiting&&!busy&&!error&&!space?.error&&!space?.suspended&&<small className="wb-presence" role="status">{sync.waiting}</small>}
-    {(error||space?.error)&&!modal&&<div className="device-alert" role="alert">{error||space?.error}</div>}
+    {Object.keys(sync.pending).length>0&&<div className="sync-pending" role="status">
+      {Object.values(sync.pending).join('、')} · 等待服务器确认，可以离开此页
+    </div>}
+    {Object.entries(sync.failures).map(([key,message])=><div className="device-alert" role="alert" key={key}>
+      {message} <SyncLog/> <Button kind="ghost" onClick={()=>sync.dismiss(key)}>知道了</Button>
+    </div>)}
+    {settings&&sync.waiting&&!busy&&!error&&!space?.error&&!space?.suspended&&<small className="wb-presence" role="status">{sync.waiting} <SyncLog/></small>}
+    {(error||space?.error)&&!modal&&<div className="device-alert" role="alert">{error||space?.error} <SyncLog/></div>}
     {ready&&modal&&<Modal title={titles[modal]+(target&&(modal==='access'||modal==='distribute')?' · '+target.name:'')} close={close} variant="wb-dialog">
       <div className="modal-body">
-        {modal!=='server'&&error&&<div className="device-alert" role="alert">{error}</div>}
+        {modal!=='server'&&error&&<div className="device-alert" role="alert">{error} <SyncLog/></div>}
         {modal==='server'&&<form className="wb-form" autoComplete="off" onSubmit={async e=>{
           e.preventDefault();
-          if((busy&&!sync.background)||checkingAddress||!newServer.trim())return;
+          if((busy||Object.keys(sync.pending).length>0)||checkingAddress||!newServer.trim())return;
           setAddressError('');
           setCheckingAddress(true);
           try {
@@ -991,10 +987,10 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           <label>新同步地址<input type="text" inputMode="url" required autoFocus placeholder="https://sync.example.com"
             disabled={checkingAddress} value={newServer} onChange={e=>{setNewServer(e.target.value);setAddressError('');}}/></label>
           <p>仅输入维护者提供的可信 HTTPS 地址。客户端会用本机配对凭据验证原团队空间，通过后才保存地址。此操作只更改本机连接。</p>
-          {addressError&&<div className="device-alert" role="alert">{addressError}</div>}
+          {addressError&&<div className="device-alert" role="alert">{addressError} <SyncLog/></div>}
           <div className="wb-actions">
             <Button type="button" disabled={checkingAddress} onClick={close}>取消</Button>
-            <Button type="submit" kind="primary" disabled={(busy&&!sync.background)||checkingAddress||!newServer.trim()}>{checkingAddress?'正在验证…':'验证并更换'}</Button>
+            <Button type="submit" kind="primary" disabled={(busy||Object.keys(sync.pending).length>0)||checkingAddress||!newServer.trim()}>{checkingAddress?'正在验证…':'验证并更换'}</Button>
           </div>
         </form>}
         {modal==='distribute'&&target?.external&&local&&!local.end&&space.externalDevices&&<Distribution device={target} book={book} space={space} key={target.id} sync={sync} close={close}/>}
@@ -1016,10 +1012,9 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           const draftColor=normalizeOwnerColor(profileColor);
           const colorChanged=!!space.deviceColor&&draftColor!==savedColor;
           if(busy||invalidName||(!nameChanged&&!colorChanged))return;
-          let ok=true;
-          if(nameChanged&&!await run({op:'rename',name:nextName}))ok=false;
-          if(ok&&colorChanged&&!await run({op:'color',color:draftColor}))ok=false;
-          if(ok)close();
+          if(nameChanged&&!sync.submit({op:'rename',name:nextName}))return;
+          if(colorChanged&&!sync.submit({op:'color',color:draftColor}))return;
+          close();
         }}>
           <div className="k-line"><b>{rank(local)}</b><span>№ {badgeNo(local.badge)}</span></div>
           {nameField}
@@ -1050,14 +1045,15 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           <label>服务地址<input type="text" inputMode="url" spellCheck={false} autoCapitalize="off" placeholder="https://sync.example.com" required value={server} onChange={e=>setServer(e.target.value)} onBlur={()=>setServer(v=>normalizeServerInput(v,{allowLoopbackHttp:true}))}/></label>
           {nameField}
           <label>{join?'一次性配对码':'服务端开通码'}<input type="password" autoComplete="new-password" required value={code} onChange={e=>setCode(e.target.value)}/></label>
-          <label className="device-accept"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我确认这些设备都归本人使用，同意同步团队账号的加密资料和工牌用量汇总。</label>
+          {join&&<p>重新配对时，原始标识和资料一致的账号会沿用本机记录。存在差异时可在「同步本地账号」核对。</p>}
+          <label className="device-accept"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我确认这些设备都归本人使用，同意加密同步团队账号资料、用量汇总和近期设备活动。</label>
           <Button type="submit" kind="primary" disabled={busy||!cleanTokenInput(code)||invalidName||!server.trim()||!consent||!!space?.error}>{join?'连接设备':'创建团队空间'}<ArrowRight size={15}/></Button>
         </form>
     </section><Scope/></div>:<>
       <div hidden={connection}>
         {space.suspended?<section className="k-panel wb-form"><h3>团队库访问已冻结</h3>
           <p>本机仍已配对，个人账号可继续使用。主设备或辅助设备恢复权限后自动同步，合同到期仍将断开。</p>
-        </section>:<Workbench key={space.external?"limited":"full"} book={book} space={space} sync={sync} publishLocal={publishLocal} deviceAction={deviceAction}
+        </section>:<Workbench key={space.external?"limited":"full"} book={book} space={space} sync={sync} publishLocal={publishLocal} openAccount={openAccount} deviceAction={deviceAction}
           pair={space.primary&&<Button kind="ghost" disabled={busy} onClick={()=>setModal(active?'ticket':'pair')}>
             <KeyRound size={14}/>{active?'查看配对码':'配对新设备'}
           </Button>}/>}
@@ -1067,16 +1063,18 @@ export function DeviceDesk({book,settings,sync,open,publishLocal}:DeskActions&{b
           <div className="k-line"><span>本机</span><b>{local?.name} · K{local&&grade(local)}</b></div>
           <div className="k-line"><span>服务地址</span><b>{space.server}</b></div>
           <div className="wb-actions wb-server-actions">
-            <Button disabled={busy&&!sync.background} onClick={()=>{setNewServer('');setAddressError('');ask(false);setModal('server');}}>
+            <Button disabled={busy||Object.keys(sync.pending).length>0} onClick={()=>{setNewServer('');setAddressError('');ask(false);setModal('server');}}>
               <ArrowRightLeft size={15}/>更换同步服务地址
             </Button>
           </div>
           <div className="k-line"><span>最近同步</span><b>{formatDate(space.last,true)} · v{space.version}</b></div>
-          <p>解锁后每 3～5 分钟同步，编辑共享账号后约 30 秒同步。网络异常会自动重试，可在团队账号详情查看最近一次同步冲突的另一版资料。</p>
+          <p>共享资料保存后会在后台同步，额度有变化时合并上报。空闲时每 8～12 分钟对账，约每 30 秒检查访问权限、公告和监控任务。</p>
+          <p>如果提交后连接中断，请先点「立即同步」核对结果，再决定是否重试。</p>
+          {!error&&!sync.waiting&&Object.keys(sync.failures).length===0&&<div><SyncLog/></div>}
           {(!space.primary||space.devices.filter(item=>item.primary).length>1)&&<>{confirm?<><p>断开后返回个人空间，仅保留本机账号。团队设备库仍保留原记录。{space.primary?'主设备需要联网确认。':'离线断开后，主设备仍需移除旧设备。'}</p>
             <div className="wb-actions"><Button onClick={()=>ask(false)}>取消</Button>
               <Button kind="danger" disabled={busy} onClick={()=>void run({op:'detach'})}>确认断开</Button></div></>:
-            <Button disabled={busy} onClick={()=>ask(true)}><Unplug size={15}/>断开连接</Button>}</>}
+            <Button disabled={busy||Object.keys(sync.pending).length>0} onClick={()=>ask(true)}><Unplug size={15}/>断开连接</Button>}</>}
         </section><Scope/></div>}
     </>}
   </div>

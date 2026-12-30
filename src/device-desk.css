@@ -81,9 +81,8 @@
 }
 .wb-modes{margin-bottom:20px}
 .wb-layout{display:grid;grid-template-columns:clamp(228px,23%,285px) minmax(0,1fr);align-items:start;gap:18px}
-.wb-layout[data-sync=true]{grid-template-columns:minmax(0,1fr)}
 .wb-fleet{display:grid;gap:10px;min-width:0;border-radius:16px;border:1px solid var(--line);background:var(--paper);padding:10px}
-.wb-directory,.wb-machine,.wb-meta,.wb-recent summary,.wb-relations{display:flex;align-items:center;gap:10px;min-width:0}
+.wb-directory,.wb-machine,.wb-meta,.wb-relations{display:flex;align-items:center;gap:10px;min-width:0}
 .wb-directory{justify-content:space-between;padding:4px 5px;min-height:42px;flex-wrap:wrap}
 .wb-directory .button{font-size:12px;padding:5px 0;min-height:28px;gap:5px;color:var(--accent)}
 .wb-fleet>input{width:100%;min-width:0}
@@ -102,12 +101,7 @@
 .wb-machine[aria-pressed=true] .wb-connection{border-color:var(--accent-soft)}
 .wb-context{padding-top:var(--pad);display:grid;gap:14px;min-width:0;overflow-wrap:anywhere}
 .wb-meta{flex-wrap:wrap;gap:6px 20px;font-size:12px;color:var(--muted)}
-.wb-recent{border-radius:10px;background:var(--panel);min-width:0;padding:0 12px}
-.wb-recent summary{list-style:none;cursor:pointer;min-height:42px;font-size:13px}
-.wb-recent summary span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-.wb-recent summary b{font-size:12px;font-weight:550;color:var(--accent)}
-.wb-recent[open] summary>svg:last-child,.wb-target[aria-expanded=true]>svg{transform:rotate(90deg)}
-.wb-recent .wb-history{padding:10px 0 12px;max-height:300px;overflow:auto}
+.wb-target[aria-expanded=true]>svg{transform:rotate(90deg)}
 .wb-relations{flex-wrap:wrap;gap:6px}
 .wb-relations button{color:var(--muted);background:none;border:0;border-radius:8px;padding:7px 10px;font-size:13px}
 .wb-relations b{margin-left:4px;font-weight:600}
@@ -143,7 +137,7 @@
 .wb small,.wb-dialog small,.wb-form p,.wb-empty,.wb time{font-size:12px;line-height:1.6;color:var(--muted);font-weight:450}
 .wb h3{font-size:15px;line-height:1.5;margin:0;font-weight:620}
 .wb h3 svg{color:var(--muted)}
-.wb button:not(:disabled),.wb-group summary,.wb-choice:has(input),.wb-select{cursor:pointer}
+.wb button:not(:disabled),.wb-group summary,.wb-choice:has(input){cursor:pointer}
 .wb :is(button,select,input):focus-visible{outline:2px solid var(--ring);outline-offset:2px}
 .wb .button,.wb-dialog .button{font-size:13px}
 .wb-tools{padding:16px 0;flex-wrap:wrap}
@@ -222,11 +216,7 @@
 .wb-symbol{width:40px;height:40px}
 /* Publishing and choosing a complete record */
 .wb-lead{padding-top:16px}
-.wb-publish,.wb-choice,.wb-claims,.wb-review{border-radius:11px}
-.wb-publish{display:flex;align-items:center;gap:10px;padding:11px 14px;margin-bottom:15px;background:var(--accent-soft);flex-wrap:wrap;font-size:13px;line-height:1.6}
-.wb-publish span{margin-right:auto}
-.wb-select{padding-block:13px;gap:14px;flex-wrap:wrap}
-.wb-select:has(:checked){background:color-mix(in srgb,var(--accent-soft) 60%,var(--paper))}
+.wb-choice,.wb-claims{border-radius:11px}
 .wb .wb-check{min-height:0;margin:0;padding:0;width:16px;height:16px;flex:none;accent-color:var(--accent);cursor:pointer}
 .wb-group summary{cursor:pointer;padding:17px 4px;list-style:none}
 .wb-group summary .wb-status{margin-left:auto;flex:none}
@@ -248,7 +238,6 @@
 .wb-outcome label{display:flex;align-items:center;gap:14px;flex:1 1 300px;min-width:0;flex-wrap:wrap}
 .wb-outcome select{flex:1 1 200px;min-width:0}
 .wb-outcome .button{min-width:106px}
-.wb-review{max-height:34vh;overflow:auto;font-size:13px;padding:12px;background:var(--canvas);display:grid;gap:5px;overflow-wrap:anywhere}
 .wb-dialog .modal-heading h2{overflow-wrap:anywhere}
 .wb-dialog .modal-body{padding:20px}
 .wb-dialog .device-alert{margin-bottom:15px}
@@ -293,10 +282,6 @@
  .wb-events li{grid-template-columns:30px minmax(0,1fr)}
  .wb-events time{grid-column:2;padding:0}
 }
-.wb-sync-row{flex-wrap:wrap}
-.wb-sync-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:7px;min-width:0}
-.wb-sync-actions .wb-status{white-space:normal;overflow-wrap:anywhere}
-.wb .wb-number-input{width:118px;min-height:32px;padding:4px 8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--ink);font-size:12px;font-variant-numeric:tabular-nums}
 .wb-color-field:disabled{opacity:.68}
 .wb-color-field button:disabled,.wb-color-field input:disabled{cursor:not-allowed}
 
@@ -312,3 +297,9 @@
 .wb-distribution-list small,.wb-distribution-list b,.wb-distribution-list .wb-id{flex-shrink:0}
 .wb-distribution-list b{color:var(--bad,#b03f3f)}
 .wb-distribution-list [data-selected=true] b{color:var(--accent)}
+
+.sync-pending {color:var(--muted);font-size:13px;padding:8px 12px;line-height:1.5;overflow-wrap:anywhere}
+.sync-log {display:inline-flex;gap:6px;align-items:center;vertical-align:middle;flex-wrap:wrap}
+.sync-log button,.toast .sync-log button {display:inline-flex;align-items:center;gap:5px;white-space:nowrap;color:inherit;font:inherit;font-weight:600;border:none;background:transparent;padding:4px 6px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+.sync-log button:hover {background:color-mix(in srgb,currentColor 8%,transparent);border-radius:5px}
+.toast .sync-log {flex:none}

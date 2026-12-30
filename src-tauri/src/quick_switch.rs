@@ -3,10 +3,14 @@
 use crate::{
     browser,
     codex::{self, Identity},
-    codex_proxy::Mode,
+    codex_proxy::ProxyPlan,
     desktop_monitor::{file_identity, preflight},
     desktop_switch::{self, DesktopProfile, LoginSource, LoginTarget},
-    device, device_book, get_account, login, ownership, vault, AppState,
+    device, device_book, get_account,
+    identity::{FreshOptions, MainChange},
+    login, ownership,
+    upstream::AccountClient,
+    vault, AppState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -112,13 +116,15 @@ pub(crate) struct Request {
     attempt: Uuid,
     action: Action,
 
+    #[serde(default)]
+    fresh: Option<FreshOptions>,
     wait_for_idle: bool,
     automatic: bool,
 }
 struct Target {
     email: String,
     browser: String,
-    proxy: Mode,
+    proxy: ProxyPlan,
     password: bool,
     prefer_team: bool,
 }
@@ -133,6 +139,30 @@ impl Request {
         path: &Path,
         identity: Option<&Identity>,
     ) -> Result<Target, String> {
+        let (vault, row) = self.validate_locked(inner, path, identity)?;
+        let proxy = match self.action {
+            Action::Authorize | Action::Switch | Action::Instance => {
+                ProxyPlan::resolve(&vault.book, self.id)?
+            }
+            Action::Forget | Action::ForgetInstance | Action::Revoke | Action::RevokeFrozen => {
+                ProxyPlan::from_mode(crate::codex_proxy::Mode::Off)?
+            }
+        };
+        Ok(Target {
+            email: row.info.email.clone(),
+            browser: vault.book.settings.browser.clone(),
+            proxy,
+            password: !row.password.is_empty(),
+            prefer_team: row.prefers_team(),
+        })
+    }
+
+    fn validate_locked<'a>(
+        &self,
+        inner: &'a mut crate::Inner,
+        path: &Path,
+        identity: Option<&Identity>,
+    ) -> Result<(&'a crate::Vault, &'a crate::model::Account), String> {
         inner.expire();
         if inner.generation != self.vault_generation {
             return Err(crate::LOCKED.into());
@@ -175,24 +205,108 @@ impl Request {
                 id.workspace_id.as_deref(),
             )?;
         }
-        Ok(Target {
-            email: row.info.email.clone(),
-            browser: vault.book.settings.browser.clone(),
-            proxy: vault.book.settings.codex_proxy,
-            password: !row.password.is_empty(),
-            prefer_team: row.prefers_team(),
-        })
+        Ok((vault, row))
     }
 }
 
 pub(crate) fn discard_cache(state: &AppState, id: Uuid) -> Result<(), String> {
     remove(&cache(state, id))
 }
+pub(crate) fn has_local_files(state: &AppState, id: Uuid) -> bool {
+    cache(state, id).try_exists().unwrap_or(true)
+        || instance(state, id).try_exists().unwrap_or(true)
+}
+
 pub(crate) fn has_saved(state: &AppState, id: Uuid) -> bool {
     cache(state, id).is_file()
 }
 pub(crate) fn has_instance(state: &AppState, id: Uuid) -> bool {
     Runtime::isolated(state, id).auth().is_file()
+}
+
+/// Directory holding one account's isolated Codex home, Electron window and
+/// (when enabled) authorization browser profile.
+pub(crate) fn instance_path(state: &AppState, id: Uuid) -> PathBuf {
+    instance(state, id)
+}
+
+/// A reset may delete history and relaunch the desktop. Use the same account,
+/// workspace, availability and team access checks as an isolated launch.
+pub(crate) fn reset_target(
+    state: &AppState,
+    id: Uuid,
+    vault_generation: u64,
+    edit_version: &str,
+) -> Result<(String, ProxyPlan), String> {
+    let request = Request {
+        id,
+        vault_generation,
+        edit_version: edit_version.to_owned(),
+        action: Action::Instance,
+        fresh: None,
+        attempt: Uuid::new_v4(),
+        wait_for_idle: false,
+        automatic: false,
+    };
+    let auth = Runtime::isolated(state, id).auth();
+    if !auth.is_file() {
+        return Err("该账号还没有独立的 Codex 实例，无法重置设备身份。".into());
+    }
+    let identity = identify(&read(&auth)?)?;
+    let target = request.check(state, Some(&identity))?;
+    Ok((target.email, target.proxy))
+}
+
+/// Gracefully close the Codex window owned by this account's isolated profile.
+/// Returns `Ok(false)` when nothing was running. Never kills a window with a
+/// visible task and never touches the default/native Codex profile.
+pub(crate) async fn stop_isolated_desktop(state: &AppState, id: Uuid) -> Result<bool, String> {
+    let runtime = Runtime::isolated(state, id);
+    if !runtime.auth().is_file() {
+        return Err("该账号还没有独立的 Codex 实例，无法重置设备身份。".into());
+    }
+    match runtime.call("inspect", None, "", None).await?.as_str() {
+        "closed" => Ok(false),
+        "active-task" => Err("该账号的 Codex 还有任务在运行，请先结束任务再重置。".into()),
+        status if status.starts_with("open:") => {
+            let pid = status
+                .strip_prefix("open:")
+                .and_then(|value| value.parse::<u32>().ok())
+                .ok_or("无法确认该账号的 Codex 窗口。")?;
+            if runtime.call("stop", Some(pid), "", None).await? == "closed" {
+                Ok(true)
+            } else {
+                Err("Codex 仍在运行，请先结束任务并退出该窗口。".into())
+            }
+        }
+        _ => Err("无法确认该账号的 Codex 窗口状态。".into()),
+    }
+}
+
+/// Launch the isolated Codex window again with a freshly reset identity.
+pub(crate) async fn launch_isolated_desktop(
+    state: &AppState,
+    id: Uuid,
+    email: &str,
+    proxy: Option<&ProxyPlan>,
+) -> Result<String, String> {
+    let runtime = Runtime::isolated(state, id);
+    if !runtime.auth().is_file() {
+        return Err("该账号还没有独立的 Codex 实例。".into());
+    }
+    runtime.call("launch", None, email, proxy).await
+}
+
+fn default_installation_for(book: &crate::model::Book, account: Uuid) -> Option<String> {
+    book.account_identity
+        .get(&account)
+        .filter(|entry| entry.enabled)
+        .and_then(|entry| entry.installation_id.clone())
+        .or_else(|| book.default_installation_id.clone())
+}
+
+pub(crate) fn lock_default_home(home: &Path) -> Result<fs::File, String> {
+    exclusive(&home.join(".account-desk-switch.lock"))
 }
 
 // A view only needs two flags per account. Skip probes for missing entries
@@ -496,7 +610,13 @@ impl Runtime {
     fn auth(&self) -> PathBuf {
         self.home.join("auth.json")
     }
-    async fn call(&self, operation: &str, pid: Option<u32>, email: &str) -> Result<String, String> {
+    async fn call(
+        &self,
+        operation: &str,
+        pid: Option<u32>,
+        email: &str,
+        proxy: Option<&ProxyPlan>,
+    ) -> Result<String, String> {
         let response = self.inspect(operation, pid, email).await?;
         if operation != "launch" || !response.starts_with("start:") {
             return Ok(response);
@@ -509,7 +629,7 @@ impl Runtime {
             return Err("找不到官方客户端。".into());
         }
         let alias = desktop_alias()?;
-        let mut command = self.launch_command(&alias, &executable)?;
+        let mut command = self.launch_command(&alias, &executable, proxy)?;
         let mut launched = command
             .spawn()
             .map_err(|e| format!("通过 Windows 程序包启动 Codex 失败。{e}"))?;
@@ -518,7 +638,12 @@ impl Runtime {
         });
         self.inspect("ready", None, email).await
     }
-    fn launch_command(&self, alias: &Path, executable: &Path) -> Result<Command, String> {
+    fn launch_command(
+        &self,
+        alias: &Path,
+        executable: &Path,
+        proxy: Option<&ProxyPlan>,
+    ) -> Result<Command, String> {
         // Keep the working directory on the installed image, never the alias directory.
         let mut command = Command::new(alias);
         let dir = self.profile.directory();
@@ -545,6 +670,12 @@ impl Runtime {
             "NODE_OPTIONS",
         ] {
             command.env_remove(name);
+        }
+        if let Some(proxy) = proxy {
+            proxy.apply_isolated(&mut command)?;
+            for arg in proxy.chromium_args() {
+                command.arg(arg);
+            }
         }
         Ok(command)
     }
@@ -605,7 +736,7 @@ trait Desktop {
     fn default_runtime(&self, launch: bool) -> Result<Runtime, String>;
     async fn verify(
         &self,
-        proxy: Mode,
+        net: AccountClient<'_>,
         data: &[u8],
     ) -> Result<(Identity, crate::model::Observation), String>;
     async fn window(
@@ -614,6 +745,7 @@ trait Desktop {
         op: &str,
         pid: Option<u32>,
         email: &str,
+        proxy: Option<&ProxyPlan>,
     ) -> Result<String, String>;
 }
 impl Desktop for WebviewWindow {
@@ -629,10 +761,10 @@ impl Desktop for WebviewWindow {
     }
     async fn verify(
         &self,
-        proxy: Mode,
+        net: AccountClient<'_>,
         data: &[u8],
     ) -> Result<(Identity, crate::model::Observation), String> {
-        preflight(proxy, data).await
+        preflight(net, data).await
     }
     async fn window(
         &self,
@@ -640,8 +772,9 @@ impl Desktop for WebviewWindow {
         op: &str,
         pid: Option<u32>,
         email: &str,
+        proxy: Option<&ProxyPlan>,
     ) -> Result<String, String> {
-        runtime.call(op, pid, email).await
+        runtime.call(op, pid, email, proxy).await
     }
 }
 
@@ -677,8 +810,14 @@ struct Job<'a, D> {
     attempt: Arc<login::Attempt>,
 }
 impl<D: Desktop> Job<'_, D> {
+    fn upstream(&self) -> AccountClient<'_> {
+        self.state
+            .upstream_limits
+            .account(self.req.id, &self.target.proxy)
+    }
+
     async fn verify(&self, raw: &[u8]) -> Result<Identity, String> {
-        let initial = self.window.verify(self.target.proxy, raw).await;
+        let initial = self.window.verify(self.upstream(), raw).await;
         let (id, obs) = match initial {
             // Never repeat a login, token rotation, rate-limited read or denial.
             Err(e)
@@ -694,7 +833,7 @@ impl<D: Desktop> Job<'_, D> {
                     _ = tokio::time::sleep(Duration::from_millis(450)) => {}
                 }
                 self.guard(Some(&identify(raw)?))?;
-                self.window.verify(self.target.proxy, raw).await?
+                self.window.verify(self.upstream(), raw).await?
             }
             other => other?,
         };
@@ -769,29 +908,50 @@ impl<D: Desktop> Job<'_, D> {
             "等待浏览器授权"
         });
         let browser = &self.target.browser;
+        if existing.is_none() {
+            browser::check_account_browser(browser, &self.target.proxy)?;
+        }
         let result = codex::stage_desktop(
-            self.target.proxy,
+            self.upstream(),
             &self.attempt,
             existing,
-            |url| browser::open_authorization(browser, url, true),
+            |url| browser::open_account_authorization(browser, url, false, &self.target.proxy),
             (self.req.automatic && self.target.password).then_some(
                 |url: Zeroizing<String>| async move {
+                    let mut opened = false;
                     let filled = desktop_switch::fill_browser_login(
                         self.state,
                         LoginSource::Local(self.req.id),
                         &self.target.email,
                         self.req.vault_generation,
                         browser,
-                        LoginTarget::Staging(&url, &self.req.edit_version),
+                        LoginTarget::Staging {
+                            url: &url,
+                            version: &self.req.edit_version,
+                            proxy: &self.target.proxy,
+                            opened: &mut opened,
+                        },
                     )
                     .await;
+                    if self.target.proxy.is_explicit() && !opened {
+                        return Err(filled
+                            .err()
+                            .unwrap_or_else(|| browser::FIXED_OPEN_FAILED.into()));
+                    }
                     if let Err(reason) = filled {
-                        use desktop_switch::{PASSWORD_FIELD, PASSWORD_NEXT, PASSWORD_SUBMIT};
+                        use desktop_switch::{
+                            EMAIL_CODE_MANUAL, PASSWORD_FIELD, PASSWORD_NEXT, PASSWORD_SUBMIT,
+                        };
                         self.step(match reason.as_str() {
-                            PASSWORD_FIELD | PASSWORD_SUBMIT | PASSWORD_NEXT => &reason,
+                            PASSWORD_FIELD | PASSWORD_SUBMIT | PASSWORD_NEXT
+                            | EMAIL_CODE_MANUAL => &reason,
+                            _ if self.target.proxy.is_explicit() => {
+                                "请在已打开的固定出口浏览器窗口中手动完成授权"
+                            }
                             _ => "请在浏览器手动完成授权，未打开可复制授权链接",
                         });
                     }
+                    Ok(())
                 },
             ),
         )
@@ -856,7 +1016,10 @@ impl<D: Desktop> Job<'_, D> {
         self.step("核对已有独立实例的授权");
         let id = self.verify(&raw).await?;
         self.pin_verified(&id)?;
-        let status = self.window.window(&runtime, "inspect", None, "").await?;
+        let status = self
+            .window
+            .window(&runtime, "inspect", None, "", None)
+            .await?;
         if status == "active-task" {
             return Err(BUSY.into());
         }
@@ -867,7 +1030,10 @@ impl<D: Desktop> Job<'_, D> {
                 .ok_or(CHANGED)?;
             self.commit(&id)?;
             self.step("退出原独立实例并回收授权");
-            let closed = self.window.window(&runtime, "stop", Some(pid), "").await?;
+            let closed = self
+                .window
+                .window(&runtime, "stop", Some(pid), "", None)
+                .await?;
             if closed != "closed" {
                 return Err("独立实例仍在运行，请退出后重试。".into());
             }
@@ -998,7 +1164,7 @@ impl<D: Desktop> Job<'_, D> {
         let mut retries = [350, 900].into_iter();
         loop {
             self.guard(Some(id))?;
-            let status = match self.window.window(runtime, "probe", None, "").await {
+            let status = match self.window.window(runtime, "probe", None, "", None).await {
                 Err(e) if e == WINDOW_HIDDEN => {
                     let Some(delay) = retries.next() else {
                         return Err(e);
@@ -1036,9 +1202,45 @@ impl<D: Desktop> Job<'_, D> {
         }
     }
 
+    // Restore local credentials independently of permission to reopen a window.
+    // Re-read the outgoing account after rollback, never default to a shared proxy.
+    async fn reopen_previous(
+        &self,
+        runtime: &Runtime,
+        old: &Identity,
+        previous: Option<SwitchSource>,
+    ) -> Result<(), String> {
+        let proxy = {
+            let mut inner = self.state.guard()?;
+            if inner.generation != self.req.vault_generation {
+                return Err(crate::LOCKED.into());
+            }
+            let vault = inner.vault()?;
+            let source = switch_source(vault, &self.state.path, old)?;
+            if Some(source) != previous {
+                return Err(CHANGED.into());
+            }
+            let SwitchSource::Known(account) = source else {
+                return Err("原账号已被收回。".into());
+            };
+            let row = get_account(&vault.book.accounts, account.id)?;
+            if row.archived_at.is_some() || row.is_manually_unavailable() {
+                return Err("原账号已归档、冻结或停用。".into());
+            }
+            ProxyPlan::resolve(&vault.book, account.id)?
+        };
+        self.window
+            .window(runtime, "launch", None, &old.email, Some(&proxy))
+            .await?;
+        Ok(())
+    }
+
     async fn launch(&self, runtime: &Runtime, id: &Identity) -> Result<(), String> {
         self.step("启动并核对客户端");
-        let first = self.window.window(runtime, "launch", None, &id.email).await;
+        let first = self
+            .window
+            .window(runtime, "launch", None, &id.email, Some(&self.target.proxy))
+            .await;
         let status = match first {
             Err(e) if matches!(e.as_str(), WINDOW_LATE | WINDOW_HIDDEN | WINDOW_TIMEOUT) => {
                 // Recheck only. Never launch a second instance or replace a rotated session.
@@ -1048,7 +1250,7 @@ impl<D: Desktop> Job<'_, D> {
                 }
                 self.step("等待窗口就绪，正在复核");
                 self.window
-                    .window(runtime, "ready", None, &id.email)
+                    .window(runtime, "ready", None, &id.email, None)
                     .await?
             }
             other => other?,
@@ -1064,7 +1266,7 @@ impl<D: Desktop> Job<'_, D> {
         let path = runtime.auth();
         let running = match self
             .window
-            .window(&runtime, "probe", None, "")
+            .window(&runtime, "probe", None, "", None)
             .await?
             .as_str()
         {
@@ -1105,7 +1307,12 @@ impl<D: Desktop> Job<'_, D> {
         self.pin_verified(&id)?;
         self.commit(&id)?;
         if !running && prior.as_ref() != Some(&raw) {
-            if self.window.window(&runtime, "probe", None, "").await? != "closed" {
+            if self
+                .window
+                .window(&runtime, "probe", None, "", None)
+                .await?
+                != "closed"
+            {
                 return Err(CHANGED.into());
             }
             persist_if_unchanged(&path, prior.as_ref().map(|b| b.as_slice()), &raw)?;
@@ -1136,7 +1343,7 @@ impl<D: Desktop> Job<'_, D> {
         // A synced freeze or startup sweep must never focus or quit a running client.
         let passive = self.req.action == Action::RevokeFrozen && self.req.automatic;
         let op = if passive { "status" } else { "inspect" };
-        let status = self.window.window(&runtime, op, None, "").await?;
+        let status = self.window.window(&runtime, op, None, "", None).await?;
         if status == "active-task" {
             return Err("Codex 有任务正在运行。请等任务结束后再解除授权。".into());
         }
@@ -1157,7 +1364,12 @@ impl<D: Desktop> Job<'_, D> {
             } else {
                 "正在退出独立 Codex 窗口"
             });
-            if self.window.window(&runtime, "stop", Some(pid), "").await? != "closed" {
+            if self
+                .window
+                .window(&runtime, "stop", Some(pid), "", None)
+                .await?
+                != "closed"
+            {
                 return Err("Codex 仍在运行，请先结束任务并退出该窗口。".into());
             }
         }
@@ -1220,6 +1432,12 @@ impl<D: Desktop> Job<'_, D> {
     }
 
     async fn run_tracked(&self, phase: &mut SwitchPhase) -> Result<String, String> {
+        if matches!(
+            self.req.action,
+            Action::Authorize | Action::Instance | Action::Switch
+        ) {
+            self.upstream().check()?;
+        }
         let path = cache(self.state, self.req.id);
         if self.req.action == Action::Forget {
             remove(&path)?;
@@ -1235,19 +1453,22 @@ impl<D: Desktop> Job<'_, D> {
             let raw = self.stage(None).await?;
             self.step("在线核对账号、工作区和套餐");
             let (id, obs) = if self.target.prefer_team {
-                crate::desktop_monitor::verify_desktop(self.target.proxy, &raw, true).await?
+                crate::desktop_monitor::verify_desktop(self.upstream(), &raw, true).await?
             } else {
-                self.window.verify(self.target.proxy, &raw).await?
+                self.window.verify(self.upstream(), &raw).await?
             };
             if !same(&id, &identify(&raw)?) {
                 return Err(CHANGED.into());
             }
             return self.finish_authorization(&path, &raw, obs);
         }
+        if let Some(options) = self.req.fresh {
+            options.validate()?;
+        }
         let runtime = self.window.default_runtime(true)?;
         // A second Account Desk data directory may be using the same desktop.
         fs::create_dir_all(&runtime.home).map_err(|_| STORE)?;
-        let _writer = exclusive(&runtime.home.join(".account-desk-switch.lock"))?;
+        let _writer = lock_default_home(&runtime.home)?;
         let auth = runtime.auth();
         let before = optional_read(&auth)?;
         let previous = before.as_deref().map(|d| self.outgoing(d)).transpose()?;
@@ -1262,12 +1483,27 @@ impl<D: Desktop> Job<'_, D> {
             _ => None,
         };
         let already_active = matches!(previous,Some(SwitchSource::Known(m)) if m.id == self.req.id && !m.stale_email);
+        if already_active && self.req.fresh.is_some() {
+            return Err("目标账号已在主窗口登录，本次没有换新。请重新核对当前账号。".into());
+        }
         if already_active {
             let current = before.as_deref().ok_or(CHANGED)?;
             match self.verify(current).await {
                 Ok(id) => {
                     self.pin_verified(&id)?;
                     self.commit(&id)?;
+                    // Opening an already active account is not a switch. Keep
+                    // the current installation, including a global reset.
+                    if crate::identity::read_installation_id(&runtime.home)?.is_none() {
+                        let target = default_installation_for(
+                            &self.state.guard()?.vault()?.book,
+                            self.req.id,
+                        );
+                        crate::identity::InstallationChange::apply(
+                            &runtime.home,
+                            target.as_deref(),
+                        )?;
+                    }
                     self.launch(&runtime, &id).await?;
                     return Ok("目标账号已在默认桌面登录，已核对工作区。".into());
                 }
@@ -1304,7 +1540,10 @@ impl<D: Desktop> Job<'_, D> {
         self.commit(&id)?;
         if let Some(pid) = pid {
             self.step("正在正常退出旧窗口");
-            let status = self.window.window(&runtime, "stop", Some(pid), "").await?;
+            let status = self
+                .window
+                .window(&runtime, "stop", Some(pid), "", None)
+                .await?;
             if status == "active-task" {
                 return Err(BUSY.into());
             }
@@ -1330,6 +1569,10 @@ impl<D: Desktop> Job<'_, D> {
             latest
         };
         self.step("保存原账号并切换授权");
+        if self.req.fresh.is_some() {
+            self.step("准备主窗口新设备环境");
+        }
+        let mut main_change = None;
         let result = (|| -> Result<(), String> {
             file_store(&runtime.home)?;
             // A delivery must not revoke the target or purge the outgoing cache
@@ -1351,18 +1594,40 @@ impl<D: Desktop> Job<'_, D> {
                     }
                 }
             }
+            let vault = inner.vault()?;
+            // A one-off reset must not become the shared identity of all
+            // later accounts that use the default settings.
+            if self.req.fresh.is_some_and(|options| options.installation)
+                && vault.book.default_installation_id.is_none()
+            {
+                let mut book = vault.book.clone();
+                book.default_installation_id = Some(
+                    crate::identity::read_installation_id(&runtime.home)?
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                );
+                vault.commit(&self.state.path, book)?;
+            }
+            let target = default_installation_for(&vault.book, self.req.id);
+            main_change = Some(MainChange::apply(
+                &runtime.home,
+                runtime.profile.directory(),
+                target.as_deref(),
+                self.req.fresh,
+            )?);
             persist_if_unchanged(&auth, before.as_deref().map(Vec::as_slice), &raw)
         })();
         if let Err(e) = result {
+            if let Some(change) = main_change {
+                change.restore(&runtime.home)?;
+            }
             if let Some(data) = before
                 .as_ref()
                 .filter(|_| pid.is_some() && optional_read(&auth).ok().as_ref() == Some(&before))
             {
                 let old = identify(data)?;
-                let _ = self
-                    .window
-                    .window(&runtime, "launch", None, &old.email)
-                    .await;
+                if let Err(reason) = self.reopen_previous(&runtime, &old, previous).await {
+                    return Err(format!("未替换桌面授权。{e} 原窗口未自动重开。{reason}"));
+                }
             }
             return Err(format!("未替换桌面授权。{e}"));
         }
@@ -1372,7 +1637,7 @@ impl<D: Desktop> Job<'_, D> {
             // Never silently change auth under a live process, even for rollback.
             if self
                 .window
-                .window(&runtime, "probe", None, "")
+                .window(&runtime, "probe", None, "", None)
                 .await
                 .as_deref()
                 == Ok("closed")
@@ -1383,17 +1648,33 @@ impl<D: Desktop> Job<'_, D> {
                     let prior = identify(old)?;
                     persist_if_unchanged(&auth, Some(&raw), old)?;
                     *phase = SwitchPhase::Restored;
-                    let _ = self
-                        .window
-                        .window(&runtime, "launch", None, &prior.email)
-                        .await;
+                    if let Some(change) = main_change {
+                        change.restore(&runtime.home)?;
+                    }
+                    if let Err(reason) = self.reopen_previous(&runtime, &prior, previous).await {
+                        return Err(format!(
+                            "启动未完成，已恢复原授权。{e} 原窗口未自动重开。{reason}"
+                        ));
+                    }
                     return Err(format!("启动未完成，已恢复原授权。{e}"));
                 }
+            }
+            if self.req.fresh.is_some() {
+                return Err(format!(
+                    "{e} 换新已提交，未确认窗口状态，已保留可能存在的 .reset- 备份。"
+                ));
             }
             return Err(e);
         }
         *phase = SwitchPhase::Verified;
+        let summary = main_change.map(MainChange::finish).transpose()?;
         cleanup.map_err(|_| "已成功切换。重复缓存未清除，请在本机授权中核对。")?;
+        if self.req.fresh.is_some() {
+            return Ok(format!(
+                "已切换账号并完成换新。{}。",
+                summary.unwrap_or_default()
+            ));
+        }
         Ok("已启动目标窗口，已核对本机授权和工作区。".into())
     }
 }
@@ -1426,7 +1707,17 @@ fn persist_if_unchanged(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Res
 fn store_sample(
     state: &AppState,
     request: &Request,
+    proxy: &ProxyPlan,
     obs: crate::model::Observation,
+) -> Result<(), String> {
+    commit_sample(state, request, proxy, obs, false)
+}
+fn commit_sample(
+    state: &AppState,
+    request: &Request,
+    proxy: &ProxyPlan,
+    obs: crate::model::Observation,
+    manual: bool,
 ) -> Result<(), String> {
     let mut inner = state.guard()?;
     inner.expire();
@@ -1434,6 +1725,7 @@ fn store_sample(
         return Err(crate::LOCKED.into());
     }
     let vault = inner.vault()?;
+    proxy.check_current(&vault.book, request.id)?;
     let row = get_account(&vault.book.accounts, request.id)?;
     vault.check_edit_version(row, Some(&request.edit_version))?;
     row.require_stable_link()?;
@@ -1466,6 +1758,9 @@ fn store_sample(
     row.record_desktop(obs);
     vault.commit(&state.path, book)?;
     inner.monitor.resume(request.id);
+    if manual {
+        device_book::monitor::manual(&mut inner, &state.path, request.id);
+    }
     Ok(())
 }
 
@@ -1494,6 +1789,7 @@ fn desktop_request(id: Uuid, vault_generation: u64, edit_version: String) -> Req
         vault_generation,
         attempt: Uuid::new_v4(),
         action: Action::Switch,
+        fresh: None,
         wait_for_idle: false,
         automatic: false,
     }
@@ -1519,7 +1815,9 @@ pub async fn refresh_subscription(
     let target = req.check(&state, None)?;
     let raw = desktop_snapshot(&state, id, vault_generation)?;
     let identity = identify(&raw)?;
-    req.check(&state, Some(&identity))?;
+    if req.check(&state, Some(&identity))?.proxy != target.proxy {
+        return Ok(false);
+    }
     let matches = |obs: &crate::model::Observation| {
         obs.online_verified_at.is_some()
             && !obs.identity_unverified
@@ -1542,7 +1840,7 @@ pub async fn refresh_subscription(
     }
     let Some(check) = job
         .read(crate::desktop_monitor::query_subscription(
-            target.proxy,
+            state.upstream_limits.account(id, &target.proxy),
             &raw,
         ))
         .await
@@ -1555,14 +1853,19 @@ pub async fn refresh_subscription(
     if desktop_snapshot(&state, id, vault_generation)? != raw {
         return Err(CHANGED.into());
     }
-    req.check(&state, Some(&identity))?;
-    let check =
-        check.inspect_err(|e| device_book::monitor::on_error(&state, vault_generation, id, e))?;
+    if req.check(&state, Some(&identity))?.proxy != target.proxy {
+        return Ok(false);
+    }
+    let check = check.inspect_err(|e| {
+        device_book::monitor::on_error(&state, vault_generation, id, e);
+        let _ = window.emit("personal-changed", ());
+    })?;
     let mut inner = state.guard()?;
     if inner.generation != vault_generation {
         return Err(crate::LOCKED.into());
     }
     let vault = inner.vault()?;
+    target.proxy.check_current(&vault.book, id)?;
     let mut book = vault.book.clone();
     let row = crate::get_account_mut(&mut book.accounts, id)?;
     vault.check_edit_version(row, Some(&req.edit_version))?;
@@ -1580,8 +1883,8 @@ pub(crate) fn fingerprint_auth(
     id: Uuid,
     generation: u64,
     version: &str,
-) -> Result<Bytes, String> {
-    let check = |identity: Option<&Identity>| -> Result<(), String> {
+) -> Result<(Bytes, ProxyPlan), String> {
+    let check = |identity: Option<&Identity>| -> Result<Option<ProxyPlan>, String> {
         let mut inner = state.guard()?;
         if generation != inner.generation {
             return Err(crate::LOCKED.into());
@@ -1592,13 +1895,21 @@ pub(crate) fn fingerprint_auth(
             return Err(CHANGED.into());
         }
         let req = desktop_request(id, generation, vault.edit_version(row)?);
-        req.check_locked(&mut inner, &state.path, identity)?;
-        Ok(())
+        let (vault, _) = req.validate_locked(&mut inner, &state.path, identity)?;
+        // Check permission before reading credentials, then their owner before egress.
+        if identity.is_none() {
+            return Ok(None);
+        }
+        let plan = ProxyPlan::resolve(&vault.book, id)?;
+        if !plan.is_explicit() {
+            return Err("请先在该账号的「设备身份」保存固定出口，再运行模型指纹测试。".into());
+        }
+        Ok(Some(plan))
     };
     check(None)?;
     let data = desktop_snapshot(state, id, generation)?;
-    check(Some(&identify(&data)?))?;
-    Ok(data)
+    let proxy = check(Some(&identify(&data)?))?.ok_or(CHANGED)?;
+    Ok((data, proxy))
 }
 
 // Read-only network sampling must never start login, renew a token, or block a switch.
@@ -1614,8 +1925,9 @@ pub async fn refresh_saved_desktop(
     if window.label() != "main" {
         return Err(crate::LOCKED.into());
     }
-    if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
-        return Err("监控分配已变化，等待下一轮同步。".into());
+    // Background reads use monitor_desktop, which verifies the main window.
+    if automatic != Some(false) {
+        return Err("监控分配已变化，仅自动检查主窗口当前登录账号。".into());
     }
     let req = desktop_request(id, vault_generation, edit_version);
     req.check(&state, None)?;
@@ -1623,15 +1935,15 @@ pub async fn refresh_saved_desktop(
     let data = desktop_snapshot(&state, id, vault_generation)?;
     let target = req.check(&state, Some(&identify(&data)?))?;
     let Some(result) = job
-        .read(crate::desktop_monitor::sample_saved(target.proxy, &data))
+        .read(crate::desktop_monitor::sample_saved(
+            state.upstream_limits.account(id, &target.proxy),
+            &data,
+        ))
         .await
     else {
         return Ok(false);
     };
-    if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
-        return Ok(false);
-    }
-    finish_saved_sample(&state, &req, &data, result)
+    finish_saved_sample(&state, &req, &target.proxy, &data, result)
 }
 
 // A late 401 belongs to the sampled credential, not to a replacement login.
@@ -1639,24 +1951,200 @@ pub async fn refresh_saved_desktop(
 fn finish_saved_sample(
     state: &AppState,
     req: &Request,
+    proxy: &ProxyPlan,
     data: &[u8],
     result: Result<(Identity, crate::model::Observation), String>,
 ) -> Result<bool, String> {
     if desktop_snapshot(state, req.id, req.vault_generation)?.as_slice() != data {
         return Ok(false);
     }
-    req.check(state, Some(&identify(data)?))?;
+    if &req.check(state, Some(&identify(data)?))?.proxy != proxy {
+        return Ok(false);
+    }
     let (verified, obs) = result.map_err(|error| {
+        device_book::monitor::on_error(state, req.vault_generation, req.id, &error);
         if error == crate::desktop_monitor::REAUTH {
-            device_book::monitor::on_error(state, req.vault_generation, req.id, &error);
             "额度查询被拒绝（HTTP 401），已暂停自动监控。请先手动刷新额度，若仍被拒绝，再核对本机授权。".to_owned()
         } else {
             error
         }
     })?;
     req.check(state, Some(&verified))?;
-    store_sample(state, req, obs)?;
+    commit_sample(state, req, proxy, obs, true)?;
     Ok(true)
+}
+
+// This confirmation is deliberately not part of FreshOptions. A switch request
+// (including a saved repeating plan) cannot specify either destructive level.
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ConfirmedCleanup {
+    Disconnect,
+    EraseHistory,
+}
+
+fn managed_ids(dir: &Path, suffix: &str) -> Result<Vec<Uuid>, String> {
+    crate::identity::check_profile_path(dir)?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("无法检查本机授权目录。".into()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| "无法检查本机授权条目。")?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let Some(id) = name
+            .strip_suffix(suffix)
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        if name != format!("{id}{suffix}") {
+            continue;
+        }
+        crate::identity::check_profile_path(&entry.path())?;
+        let ty = entry.file_type().map_err(|_| "无法确认本机授权类型。")?;
+        if (suffix.is_empty() && !ty.is_dir()) || (!suffix.is_empty() && !ty.is_file()) {
+            return Err("本机授权目录结构异常，未清理。".into());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn local_targets(
+    runtime: &Runtime,
+    cleanup: ConfirmedCleanup,
+    paths: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let home = &runtime.home;
+    crate::identity::check_profile_path(home)?;
+    file_store(home)?;
+    let auth = runtime.auth();
+    crate::identity::check_profile_path(&auth)?;
+    if auth.is_dir() {
+        return Err("本机授权文件类型异常。".into());
+    }
+    paths.push(auth);
+    if cleanup == ConfirmedCleanup::EraseHistory {
+        paths.extend(crate::identity::deep_state_targets(home)?);
+        paths.push(home.join("session_index.jsonl"));
+        paths.extend(
+            ["logs", "debug.log", "chrome_debug.log"]
+                .map(|name| runtime.profile.directory().join(name)),
+        );
+    }
+    Ok(())
+}
+
+// Manual reset never stops live clients. Check every affected runtime before
+// moving any data, then stage all selected paths in one rollback transaction.
+async fn fresh_closed_window(
+    state: &AppState,
+    desktop: &impl Desktop,
+    generation: u64,
+    options: FreshOptions,
+    confirmed: Option<ConfirmedCleanup>,
+) -> Result<String, String> {
+    options.validate()?;
+    let check = || -> Result<(), String> {
+        let mut inner = state.guard()?;
+        if inner.generation != generation {
+            return Err(crate::LOCKED.into());
+        }
+        inner.vault()?.activity();
+        Ok(())
+    };
+    check()?;
+    let _job = confirmed
+        .map(|_| state.codex_jobs.start(crate::CodexJob::FreshCleanup))
+        .transpose()?;
+    let _desktop = state.reserve_desktop()?;
+    let runtime = desktop.default_runtime(false)?;
+    crate::identity::check_profile_path(&runtime.home)?;
+    fs::create_dir_all(&runtime.home).map_err(|_| STORE)?;
+    let _writer = lock_default_home(&runtime.home)?;
+    if let Some(cleanup) = confirmed {
+        if !(options.installation && options.cache && options.cookies && options.storage) {
+            return Err("高档清理仅允许确认后立即执行全部所选项目。".into());
+        }
+        let mut paths = Vec::new();
+        for id in managed_ids(&root(state).join("instances"), "")? {
+            let instance = Runtime::isolated(state, id);
+            if desktop.window(&instance, "status", None, "", None).await? != "closed" {
+                return Err("仍有独立实例在运行，请先保存工作并正常退出，未清理。".into());
+            }
+            local_targets(&instance, cleanup, &mut paths)?;
+        }
+        if desktop.window(&runtime, "status", None, "", None).await? != "closed" {
+            return Err("请先正常退出 Codex 主窗口和所有独立实例，未清理。".into());
+        }
+        local_targets(&runtime, cleanup, &mut paths)?;
+        paths.extend(
+            managed_ids(&root(state), ".dpapi")?
+                .into_iter()
+                .map(|id| cache(state, id)),
+        );
+        let _usage = state
+            .usage_scan
+            .try_lock()
+            .map_err(|_| "正在读取用量，请稍后重试。")?;
+        let mut health = state
+            .health_scan
+            .try_lock()
+            .map_err(|_| "正在读取健康记录，请稍后重试。")?;
+        let mut inner = state.guard()?;
+        if inner.generation != generation {
+            return Err(crate::LOCKED.into());
+        }
+        inner.vault()?.activity();
+        let change = MainChange::apply_local(
+            &runtime.home,
+            runtime.profile.directory(),
+            None,
+            Some(options),
+            paths,
+        )?;
+        drop(inner);
+        if cleanup == ConfirmedCleanup::EraseHistory {
+            state.clear_usage_cache();
+            *health = Default::default();
+        }
+        return change.finish();
+    }
+    if desktop.window(&runtime, "status", None, "", None).await? != "closed" {
+        return Err("主窗口仍在运行。请先正常退出 Codex，或改用“下次换号”。".into());
+    }
+    check()?;
+    let change = MainChange::apply(
+        &runtime.home,
+        runtime.profile.directory(),
+        None,
+        Some(options),
+    )?;
+    change.finish()
+}
+
+#[tauri::command]
+pub(crate) async fn fresh_default(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    vault_generation: u64,
+    options: FreshOptions,
+    confirmed_cleanup: Option<ConfirmedCleanup>,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err(crate::LOCKED.into());
+    }
+    fresh_closed_window(
+        state.inner(),
+        &window,
+        vault_generation,
+        options,
+        confirmed_cleanup,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1694,6 +2182,7 @@ pub async fn quick_desktop(
         })
         .await?;
     if request.action == Action::Switch {
+        state.upstream_limits.check(request.id)?;
         state.guard()?.verified_desktop = None;
     }
     if request.action != Action::RevokeFrozen {
@@ -1724,12 +2213,36 @@ pub async fn quick_desktop(
         .flatten();
     let mut phase = SwitchPhase::default();
     let result = job.run_tracked(&mut phase).await;
+    if let Err(reason) = &result {
+        if reason == crate::desktop_monitor::FORBIDDEN {
+            device_book::monitor::on_error(&state, request.vault_generation, request.id, reason);
+        }
+        if reason == crate::desktop_monitor::FORBIDDEN || job.upstream().check().is_err() {
+            let _ = window.emit("personal-changed", ());
+        }
+    }
     let outcome = phase.outcome(&result);
+    use device_book::timeline::Kind as Activity;
+    let signal = match request.action {
+        Action::Switch => Some(match outcome {
+            "success" => Activity::Switch,
+            "cleanup" => Activity::Cleanup,
+            "restored" => Activity::Reverted,
+            "submitted" => Activity::Unconfirmed,
+            _ => Activity::Failed,
+        }),
+        Action::Revoke if result.is_ok() => Some(Activity::Revoked),
+        Action::Authorize if result.is_ok() => Some(Activity::Authorized),
+        _ => None,
+    };
+    if let Some(kind) = signal {
+        device_book::timeline::desktop(&state, request.vault_generation, request.id, kind);
+    }
     if request.action == Action::Revoke || (result.is_ok() && request.action == Action::Authorize) {
         let _ = window.emit("personal-changed", ());
     } else if result.is_ok() || phase == SwitchPhase::Verified {
         if let Some(obs) = job.sample.lock().ok().and_then(|mut s| s.take()) {
-            if store_sample(&state, &request, obs).is_ok() {
+            if store_sample(&state, &request, &job.target.proxy, obs).is_ok() {
                 let _ = window.emit("personal-changed", ());
             }
         }
