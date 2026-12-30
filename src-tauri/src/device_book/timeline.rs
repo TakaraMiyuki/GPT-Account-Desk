@@ -196,6 +196,7 @@ pub(super) fn action(action: &Action) -> Option<Signal> {
         ),
         Action::Remove { id } => (Kind::Remove, Some(*id)),
         Action::Rename { .. } => (Kind::Rename, None),
+        Action::RenameDevice { id, .. } => (Kind::Rename, Some(*id)),
         _ => return None,
     };
     let mut row = Signal::new(kind);

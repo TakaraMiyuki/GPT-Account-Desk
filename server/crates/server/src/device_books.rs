@@ -142,6 +142,11 @@ pub enum Request {
     Remove {
         id: String,
     },
+    RenameDevice {
+        id: String,
+        expected: String,
+        name: String,
+    },
     Rename {
         name: String,
     },
@@ -200,6 +205,29 @@ fn label(name: &str) -> Result<&str, ApiError> {
     }
     Ok(name)
 }
+async fn rename_device(
+    db: &mut sqlx::SqliteConnection,
+    book: &str,
+    id: &str,
+    name: &str,
+    now: i64,
+) -> Result<(), ApiError> {
+    let next = label(name)?;
+    // Reclaim an expired label in the same transaction as the rename.
+    sqlx::query("UPDATE book_devices SET label='expired-device-'||id WHERE book=? AND deadline<=? AND label=?")
+        .bind(book).bind(now).bind(next).execute(&mut *db).await?;
+    let changed = sqlx::query("UPDATE OR IGNORE book_devices SET label=? WHERE book=? AND id=?")
+        .bind(next)
+        .bind(book)
+        .bind(id)
+        .execute(db)
+        .await?;
+    if changed.rows_affected() != 1 {
+        return Err(ApiError::conflict("设备名称已存在。"));
+    }
+    Ok(())
+}
+
 fn envelope(text: &str, limit: usize) -> Result<(), ApiError> {
     if text.len() > limit || !B64.decode(text).is_ok_and(|data| data.len() >= 29) {
         return Err(ApiError::bad_request("加密包损坏或过大。"));
@@ -662,24 +690,21 @@ pub async fn handle(
             }
         }
         Request::Rename { name } => {
-            let next = label(&name)?;
-            // Release names held by already-expired devices just like Join does.
-            sqlx::query("UPDATE book_devices SET label='expired-device-'||id WHERE book=? AND deadline<=? AND label=?")
-                .bind(&book)
-                .bind(now)
-                .bind(next)
-                .execute(&mut *tx)
-                .await?;
-            if sqlx::query("UPDATE OR IGNORE book_devices SET label=? WHERE id=?")
-                .bind(next)
-                .bind(&device)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
-                != 1
-            {
-                return Err(ApiError::conflict("设备名称已存在。"));
+            rename_device(&mut tx, &book, &device, &name, now).await?;
+        }
+        Request::RenameDevice { id, expected, name }
+            if principal && deadline.is_none() && id != device =>
+        {
+            // Caller and target roles are read inside the same immediate transaction.
+            let current: String = sqlx::query_scalar(
+                "SELECT label FROM book_devices WHERE book=? AND id=? AND principal=0 AND (deadline IS NULL OR deadline>?)",
+            )
+            .bind(&book).bind(&id).bind(now).fetch_optional(&mut *tx).await?
+            .ok_or_else(ApiError::forbidden)?;
+            if current != expected {
+                return Err(ApiError::conflict("设备名称已变化。"));
             }
+            rename_device(&mut tx, &book, &id, &name, now).await?;
         }
         Request::Color { color } => {
             let color = device_color(color)?;
@@ -1186,7 +1211,7 @@ pub async fn handle(
     tx.commit().await?;
     Ok(Json(
         json!({"externalDevices":true,"distribution":true,"deliveryCursor":delivery_cursor,"grants":grants,"copyTags":tags,"deliveries":deliveries,
-        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"canRenameDevices":principal && deadline.is_none() && !restricted,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "writeTurns":capable && !restricted,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }

@@ -329,6 +329,8 @@ struct Local {
     device_access: bool,
     #[serde(default, rename = "deviceColor")]
     device_color: bool,
+    #[serde(default, rename = "canRenameDevices")]
+    can_rename_devices: bool,
     #[serde(default, rename = "monitorLeases")]
     monitor_leases: bool,
     #[serde(default)]
@@ -665,6 +667,31 @@ impl Local {
                 .as_array()
                 .is_none_or(Vec::is_empty)
     }
+    // A transfer chooses an account and its manager, not the whole book.
+    // Exclude volatile quota, activity, and other accounts' revisions.
+    fn transfer_stamp(&self, row: &Portable) -> Option<String> {
+        let id = row.info.id;
+        let group = self.group(row);
+        if self.held.contains(&id) || self.intents.contains_key(&group) || self.external() {
+            return None;
+        }
+        let stamp = digest(&(
+            self.book,
+            self.device,
+            self.primary,
+            self.end(),
+            id,
+            self.wire.get(&id).unwrap_or(&id),
+            row.origin,
+            &group,
+            &row.info.number,
+            self.manager(row),
+            &self.claims[&group],
+        ))
+        .ok()?;
+        Some(HEXLOWER.encode(&stamp))
+    }
+
     fn can_manage(&self, id: Uuid) -> bool {
         self.shared(&id)
             && !self.held.contains(&id)
@@ -793,7 +820,7 @@ impl Local {
             .base
             .iter()
             .filter(|(id,_)| self.shared(id))
-            .map(|(id, r)| (id, json!({"origin":r.origin,"manager":self.manager(r),"canManage":self.index_allowed(r, counts[&r.info.email.trim().to_lowercase()]==1),
+            .map(|(id, r)| (id, json!({"origin":r.origin,"manager":self.manager(r),"transferStamp":self.transfer_stamp(r),"canManage":self.index_allowed(r, counts[&r.info.email.trim().to_lowercase()]==1),
                 "alternative": self.alternatives.get(id).filter(|_| !external && !self.held.contains(id)).map(|alt| json!({
                     "updatedAt":alt.info.updated_at,"email":alt.info.email,"number":alt.info.number,
                     "notes":alt.info.notes,"tags":alt.info.tags,
@@ -805,7 +832,7 @@ impl Local {
                 "activity":r.activity,"reading":r.reading.as_ref().map(|x|json!({"at":x.at,"device":x.device,"quota":x.quota,"source":x.extensions.get("source")})),"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
-        json!({"external":self.external(),"externalDevices":self.external_devices,"distribution":self.distribution,"grants":distribution::view(self),"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
+        json!({"external":self.external(),"externalDevices":self.external_devices,"distribution":self.distribution,"grants":distribution::view(self),"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"canRenameDevices":self.can_rename_devices && self.primary,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
         "clusterLayouts":self.cluster_layouts, "layouts":layout::views(self),
         "announcements": self.announcements, "announcement":self.announcement.as_ref().and_then(|a| a.view(self)),
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
@@ -863,6 +890,7 @@ impl Local {
         self.device_roles_v2 = res.device_roles_v2;
         self.device_access = res.device_access;
         self.device_color = res.device_color;
+        self.can_rename_devices = res.can_rename_devices;
         self.monitor_leases = res.monitor_leases;
         self.announcements = res.announcements;
         self.announcement = res.announcement.clone();
@@ -1053,6 +1081,8 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
             .map_or(json!("—"), |d| d["name"].clone())
     };
     if !entry.is_null() {
+        // A pending email review suspends edits, not team membership.
+        out["deviceName"] = label(&entry["manager"]);
         out["archiveScope"] = json!(
             if entry["canManage"] == true && entry["pendingEmail"].is_null() {
                 "team"
@@ -1075,9 +1105,6 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
         out["numberLocked"] = json!(true);
         out["deleteLocked"] = json!(true);
         return;
-    }
-    if !entry.is_null() {
-        out["deviceName"] = label(&entry["manager"]);
     }
     if !entry.is_null() && (devices["external"] == true || entry["manager"] != devices["device"]) {
         out["deleteLocked"] = json!(true);
@@ -1293,6 +1320,8 @@ struct Response {
     device_access: bool,
     #[serde(default, rename = "deviceColor")]
     device_color: bool,
+    #[serde(default, rename = "canRenameDevices")]
+    can_rename_devices: bool,
     #[serde(default, rename = "monitorLeases")]
     monitor_leases: bool,
     #[serde(default)]
@@ -1342,6 +1371,7 @@ fn conflict_message(reply: Option<&Value>) -> &'static str {
             "团队中已有同名账号，请在同步管理中先处理认领，再重新同步。"
         }
         Some("认领数据已变化。") => "认领状态已变化，请刷新同步管理后重新操作。",
+        Some("设备名称已变化。") => "设备已被改名，请同步后核对新名称。",
         Some("设备名称已存在。") => "团队中已有同名设备，请更换设备名称。",
         Some("该开通码已使用。") => "该开通码已使用，请使用新的开通码或配对码。",
         Some("记录已存在。") => "团队记录已存在，请刷新同步管理后重试。",
@@ -1405,6 +1435,7 @@ fn forbidden_message(headers: &reqwest::header::HeaderMap, op: Option<&str>) -> 
         "同步入口本月流量已用尽。请在「同步管理 → 服务器连接」更换可用地址，无需重新配对。"
     } else {
         match op {
+            Some("renameDevice") => "仅 K8 可修改同一团队内下级设备的名称，请同步后核对设备权限。",
             Some("create") => "创建团队被拒绝，请核对开通码和服务地址。",
             Some("join") => "加入团队被拒绝，请核对配对码是否有效及服务地址。",
             _ => "服务拒绝此操作，请核对设备权限和服务入口（HTTP 403）。",
@@ -1602,14 +1633,14 @@ fn digest<T: Serialize>(rows: &T) -> Result<[u8; 32]> {
 // apply() starts from the live vault. Refreshed quota, usage and timestamps
 // survive the commit and can be published on the next pass. Check the fields
 // the proposal can overwrite, membership and login associations. Explicit
-// operations and pending claims still require the exact reviewed state.
+// profile choices and pending claims still require the exact reviewed state.
 fn sync_guard(
     s: &Local,
     accounts: &[Account],
-    ordinary: bool,
+    allow_refresh: bool,
     reviewed: &HashSet<Uuid>,
 ) -> Result<[u8; 32]> {
-    if !ordinary {
+    if !allow_refresh {
         return digest(&accounts);
     }
     fn identity(o: &crate::model::Observation) -> (Option<&str>, Option<&str>, Option<&str>, bool) {
@@ -2120,6 +2151,63 @@ pub struct Resolve {
     source: Uuid,
     manager: String,
     version: i64,
+    #[serde(default)]
+    expected: Option<String>,
+}
+impl Resolve {
+    // Only a single, unchanged account may follow an earlier queued write.
+    // Claims, duplicate consolidation and legacy requests keep the exact revision.
+    fn validate_revision(&self, s: &Local, remote: &Rows, version: i64) -> Result<()> {
+        let Some(expected) = self.expected.as_deref() else {
+            return if self.version == s.version && version == s.version {
+                Ok(())
+            } else {
+                Err(CHANGED.into())
+            };
+        };
+        if self.version > s.version
+            || version < s.version
+            || !self.transfer_only(&s.base)
+            || !self.transfer_only(remote)
+            || !s.can_manage(self.account)
+            || s.transfer_stamp(&s.base[&self.account]).as_deref() != Some(expected)
+            || s.transfer_stamp(&remote[&self.account]).as_deref() != Some(expected)
+        {
+            return Err(CHANGED.into());
+        }
+        let eligible = if self.manager == IDLE_MANAGER {
+            s.idle_manager
+        } else {
+            s.devices.iter().any(|d| {
+                d.id.to_string() == self.manager
+                    && !d.external
+                    && !d.suspended
+                    && d.end.is_none_or(|end| end > now())
+            })
+        };
+        if !eligible {
+            return Err("所选管理设备已不可用，请核对设备权限和合同。".into());
+        }
+        Ok(())
+    }
+
+    // A transfer selects a manager, not a profile to replace or consolidate.
+    fn transfer_only(&self, rows: &Rows) -> bool {
+        self.candidate.is_none()
+            && self.account == self.source
+            && rows.get(&self.account).is_some_and(|row| {
+                !rows
+                    .iter()
+                    .any(|(id, other)| *id != self.account && same_email(row, other))
+            })
+    }
+
+    fn confirmed(&self, s: &Local) -> bool {
+        self.transfer_only(&s.base)
+            && s.shared(&self.account)
+            && s.claims[&s.group(&s.base[&self.account])]["steward"].as_str()
+                == Some(self.manager.as_str())
+    }
 }
 fn resolve_rows(
     s: &Local,
@@ -2132,7 +2220,6 @@ fn resolve_rows(
     let current = remote.get(&keep).ok_or(CHANGED)?;
     let group = s.group(current);
     if !s.shared(&keep)
-        || action.version != s.version
         || !(action.manager == IDLE_MANAGER
             || s.devices.iter().any(|d| d.id.to_string() == action.manager))
     {
@@ -2543,6 +2630,9 @@ pub(crate) fn guard_desktop(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
 
 pub fn guard_rebind_key(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
     if let Some(s) = load(v, path)? {
+        if s.held.contains(&id) {
+            return Err("请先在账号详情核对本机和团队邮箱，再进行换绑。".into());
+        }
         if s.shared(&id) && !s.can_manage(id) {
             return Err("请先核对该账号的管理权限和团队认领状态。".into());
         }
@@ -2626,6 +2716,9 @@ fn archive_target(state: Option<&Local>, id: Uuid, team: bool) -> Result<Option<
         return Err("账号共享范围已变化，请重新打开详情。".into());
     }
     if let Some(s) = shared {
+        if s.held.contains(&id) {
+            return Err("请先在账号详情核对本机和团队邮箱，再归档或恢复。".into());
+        }
         if s.parked.is_some() || !s.can_manage(id) {
             return Err("归档或恢复团队账号需要管理权限，请先核对认领和换绑状态。".into());
         }
@@ -3297,8 +3390,8 @@ async fn sync_inner(
     }
     let inverse = s.wire.iter().map(|(id, wire)| (*wire, *id)).collect();
     let mut remote = remap(wire_remote.clone(), &inverse)?;
-    if resolve.is_some() && s.version != res.version {
-        return Err(CHANGED.into());
+    if let Some(action) = resolve {
+        action.validate_revision(s, &remote, res.version)?;
     }
     if s.parked.is_some() {
         park(state, g, s, false)?;
@@ -3306,6 +3399,7 @@ async fn sync_inner(
     let mut edit = edit;
     let mut accepted = BTreeMap::new();
     let ordinary = selected.is_empty() && edit.is_none() && resolve.is_none();
+    let allow_refresh = ordinary || resolve.is_some_and(|a| a.transfer_only(&remote));
     // Recovery may retire an intent during this very pass. Keep the same
     // snapshot rules on both sides of the network request.
     let reviewed = s.intents.values().map(|intent| intent.id).collect();
@@ -3402,8 +3496,8 @@ async fn sync_inner(
                 .filter(|a| protected(a))
                 .map(|a| a.info.id)
                 .collect::<HashSet<_>>(),
-            sync_guard(s, &v.book.accounts, ordinary, &reviewed)?,
-            (ordinary && diagnostics_enabled())
+            sync_guard(s, &v.book.accounts, allow_refresh, &reviewed)?,
+            (allow_refresh && diagnostics_enabled())
                 .then(|| digest(&v.book.accounts))
                 .transpose()?,
             candidate,
@@ -3521,7 +3615,7 @@ async fn sync_inner(
         number(&mut merged, &remote);
     }
     let check = |v: &Vault, s: &Local| -> Result<()> {
-        if sync_guard(s, &v.book.accounts, ordinary, &reviewed)? != initial {
+        if sync_guard(s, &v.book.accounts, allow_refresh, &reviewed)? != initial {
             Err(if ordinary { LOCAL_EDIT } else { CHANGED }.into())
         } else {
             Ok(())
@@ -3842,6 +3936,11 @@ pub enum Action {
         number: String,
     },
     Cancel,
+    RenameDevice {
+        id: Uuid,
+        expected: String,
+        name: String,
+    },
     Rename {
         name: String,
     },
@@ -4294,6 +4393,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 parked: None,
                 device_access: res.device_access,
                 device_color: res.device_color,
+                can_rename_devices: res.can_rename_devices,
                 monitor_leases: res.monitor_leases,
                 announcements: res.announcements,
                 announcement: res.announcement,
@@ -4669,6 +4769,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                     Some(json!({"op":"retract","group":group}))
                 }
                 Action::Resolve { decision } => {
+                    let transfer = decision.transfer_only(&s.base);
                     let result = sync_inner(
                         state,
                         generation,
@@ -4679,7 +4780,21 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         false,
                     )
                     .await;
-                    expire_on_error(state, generation, &mut s, result)?;
+                    if transfer
+                        && matches!(&result, Err(reason) if reason == CHANGED || reason == PREPARE_STALE || reason == REVISION_CONFLICT)
+                    {
+                        // The upload may already have committed. Reload from disk and
+                        // reconcile once without resubmitting the transfer.
+                        s = unlocked(state, generation, |v| load(v, &state.path))?.ok_or(BAD)?;
+                        sync(state, generation, &mut s).await?;
+                        if !decision.confirmed(&s) {
+                            return Err(
+                                "已同步最新资料，账号归属与选择不一致，请核对后重新移交。".into()
+                            );
+                        }
+                    } else {
+                        expire_on_error(state, generation, &mut s, result)?;
+                    }
                     return Ok(s.view());
                 }
                 Action::Review {
@@ -4711,6 +4826,24 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 Action::Cancel if s.primary => Some(json!({"op":"cancel"})),
                 Action::Remove { id } if s.primary && id != s.device => {
                     Some(json!({"op":"remove","id":id}))
+                }
+                Action::RenameDevice { id, expected, name } => {
+                    if !s.primary || s.end().is_some() || id == s.device {
+                        return Err("仅 K8 主设备可修改下级设备名称。".into());
+                    }
+                    if !s.can_rename_devices {
+                        return Err("请升级团队服务端并同步后再修改下级设备名称。".into());
+                    }
+                    let target = s.devices.iter().find(|d| d.id == id).ok_or(CHANGED)?;
+                    if target.primary
+                        || target.end.is_some_and(|end| end <= now())
+                        || target.name != expected
+                    {
+                        return Err("设备名称或权限已变化，请同步后重新核对。".into());
+                    }
+                    Some(
+                        json!({"op":"renameDevice","id":id,"expected":expected,"name":device_name(&name)?}),
+                    )
                 }
                 Action::Rename { name } => Some(json!({"op":"rename","name":device_name(&name)?})),
                 Action::Color { color } => {
@@ -5524,6 +5657,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn refresh_during_upload_commits_without_losing_fresh_observation() {
+        refresh_during_upload(false).await;
+    }
+
+    #[tokio::test]
+    async fn transfer_preserves_concurrent_refresh_without_replaying_the_write() {
+        refresh_during_upload(true).await;
+    }
+
+    async fn refresh_during_upload(transfer: bool) {
         let dir = tempfile::tempdir().unwrap();
         let state = std::sync::Arc::new(AppState::new(dir.path()).unwrap());
         let mut s = test_local();
@@ -5531,7 +5673,11 @@ pub(crate) mod tests {
         let mut a = subscription_account();
         let id = a.info.id;
         s.base.insert(id, s.portable(&a, None));
-        a.info.notes = "intentional edit".into();
+        if !transfer {
+            a.info.notes = "intentional edit".into();
+        }
+        let notes = a.info.notes.clone();
+        let group = s.group(&s.base[&id]);
         let private = crate::import::plan(
             "private@example.com----fixture----",
             &[],
@@ -5544,7 +5690,8 @@ pub(crate) mod tests {
             json!({
                 "protocol":2, "book":s.book, "device":s.device, "primary":true,
                 "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
-                "claims":{}, "version":version, "registry":s.registry(&s.base)
+                "claims":{(group.clone()):{"steward":if transfer && version == 2 { IDLE_MANAGER.to_owned() } else { s.device.to_string() }}},
+                "idleManager":true, "version":version, "registry":s.registry(&s.base)
             })
         };
         let mut vault = Vault::new("qa-race-test-password").unwrap();
@@ -5580,13 +5727,34 @@ pub(crate) mod tests {
         });
         s.server = url;
         unlocked(&state, g, |v| store(v, &state.path, &s)).unwrap();
-        sync(&state, g, &mut s).await.unwrap();
-        assert_eq!(worker.join().unwrap().len(), 2);
+        if transfer {
+            let decision = Resolve {
+                expected: None,
+                account: id,
+                source: id,
+                candidate: None,
+                version: 1,
+                manager: IDLE_MANAGER.to_owned(),
+            };
+            process(&state, Action::Resolve { decision }, g)
+                .await
+                .unwrap();
+        } else {
+            sync(&state, g, &mut s).await.unwrap();
+        }
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        if transfer {
+            assert_eq!(requests[1]["resolve"]["manager"], IDLE_MANAGER);
+        }
         unlocked(&state, g, |v| {
             let stored = load(v, &state.path)?.unwrap();
             assert_eq!(stored.version, 2);
             assert_eq!(stored.base.len(), 1);
-            assert_eq!(stored.base[&id].info.notes, "intentional edit");
+            assert_eq!(stored.base[&id].info.notes, notes);
+            if transfer {
+                assert_eq!(stored.manager(&stored.base[&id]), IDLE_MANAGER);
+            }
             assert_eq!(
                 v.book.accounts[0]
                     .desktop
@@ -6542,6 +6710,7 @@ pub(crate) mod tests {
             parked: None,
             device_access: true,
             device_color: false,
+            can_rename_devices: false,
             monitor_leases: false,
             announcements: false,
             announcement: None,
@@ -6819,6 +6988,74 @@ pub(crate) mod tests {
         assert_eq!(s.manager(&r), other.to_string());
     }
     #[test]
+    fn pending_email_keeps_team_label_but_blocks_management_and_team_observations() {
+        let account = subscription_account();
+        let id = account.info.id;
+        let devices = json!({
+            "devices":[{"id":"peer","name":"办公电脑"}],
+            "accounts":{(id.to_string()):{"manager":"peer","pendingEmail":"team@example.com",
+                "canManage":false,"subscription":{"check":{"until":1234}}}}
+        });
+        let mut row = json!({});
+        annotate(&devices, &account, &mut row);
+        assert_eq!(row["deviceName"], "办公电脑");
+        assert_eq!(row["pendingEmail"], "team@example.com");
+        assert_eq!(row["archiveScope"], "readOnly");
+        assert_eq!(row["numberLocked"], true);
+        assert_eq!(row["deleteLocked"], true);
+        assert!(row["subscriptionUntil"].is_null());
+    }
+
+    #[test]
+    fn queued_transfer_follows_unrelated_revisions_only() {
+        let mut s = test_local();
+        s.idle_manager = true;
+        s.device_roles_v2 = true;
+        let a = subscription_account();
+        let id = a.info.id;
+        let row = s.portable(&a, None);
+        let group = s.group(&row);
+        s.claims = json!({(group.clone()):{"steward":s.device,"pending":[]}});
+        s.base.insert(id, row.clone());
+        let mut action = Resolve {
+            account: id,
+            source: id,
+            candidate: None,
+            manager: IDLE_MANAGER.into(),
+            version: s.version,
+            expected: s.transfer_stamp(&row),
+        };
+        assert!(action.expected.is_some());
+        s.version += 1;
+        let version = s.version + 1;
+        let mut remote = s.base.clone();
+        action.validate_revision(&s, &remote, version).unwrap();
+        remote.get_mut(&id).unwrap().info.number.push('X');
+        assert!(action.validate_revision(&s, &remote, version).is_err());
+        remote = s.base.clone();
+        remote.get_mut(&id).unwrap().info.email = "changed@example.com".into();
+        assert!(action.validate_revision(&s, &remote, version).is_err());
+        remote = s.base.clone();
+        remote.insert(Uuid::new_v4(), row.clone());
+        assert!(action.validate_revision(&s, &remote, version).is_err());
+        remote = s.base.clone();
+        action.candidate = Some(Uuid::new_v4());
+        assert!(action.validate_revision(&s, &remote, version).is_err());
+        action.candidate = None;
+        s.held.insert(id);
+        assert!(action.validate_revision(&s, &remote, version).is_err());
+        s.held.clear();
+        s.primary = false;
+        assert!(action.validate_revision(&s, &remote, version).is_err());
+        s.primary = true;
+        s.claims[&group]["steward"] = json!(Uuid::new_v4());
+        assert!(action.validate_revision(&s, &remote, version).is_err());
+        action.expected = None;
+        assert!(action.validate_revision(&s, &remote, version).is_err());
+        assert!(action.validate_revision(&s, &remote, s.version).is_err());
+    }
+
+    #[test]
     fn resolve_accepts_idle_for_primary_or_steward_and_rejects_others() {
         let mut s = test_local();
         s.version = 1;
@@ -6837,6 +7074,7 @@ pub(crate) mod tests {
         let mut remote = Rows::new();
         remote.insert(id, row.clone());
         let action = Resolve {
+            expected: None,
             candidate: None,
             account: id,
             source: id,
@@ -6844,6 +7082,11 @@ pub(crate) mod tests {
             version: 1,
         };
         let mut merged = remote.clone();
+        assert!(action.transfer_only(&remote));
+        assert!(!action.confirmed(&s));
+        let mut duplicate = remote.clone();
+        duplicate.insert(Uuid::new_v4(), row.clone());
+        assert!(!action.transfer_only(&duplicate));
         let value = resolve_rows(&s, &remote, &mut merged, &action, None).unwrap();
         assert_eq!(value["manager"], IDLE_MANAGER);
         assert!(merged.contains_key(&id));

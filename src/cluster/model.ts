@@ -169,7 +169,7 @@ export function clusterModel({
           ? '额度耗尽，请刷新额度后再试'
           : ''),
       accessBlock: desktopAccessBlock(a) || '',
-      transferBlock: !entry
+      transferBlock: a.pendingEmail ? '请先在账号详情核对本机和团队邮箱' : !entry
         ? '本地账号需先在团队空间完成同步'
         : !manage
           ? '无移交权限'

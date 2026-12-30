@@ -558,18 +558,18 @@ export function EmailReview({account,disabled,resolveEmail,error}:{
   const keep=choice==='keepEmail';
   return <section className="email-review" aria-label="换绑核对">
     <strong>登录邮箱不一致</strong>
-    <dl>
+    <dl className="details-list">
       <div><dt>本机</dt><dd>{account.email}</dd></div>
       <div><dt>团队</dt><dd>{account.pendingEmail}</dd></div>
     </dl>
     {!choice ? <>
-      <p>仅此账号暂停同步。可稍后处理，其他账号照常同步。</p>
+      <p>这是团队账号。核对邮箱前，已暂停此账号的同步、改号和移交。</p>
       <div className="connection-actions">
         {account.canKeepEmail&&<Button disabled={disabled} onClick={()=>choose('keepEmail')}>保留本机邮箱</Button>}
         {!account.linkProfile&&<Button disabled={disabled} onClick={()=>choose('acceptEmail')}>采用团队资料</Button>}
       </div>
       {account.linkProfile&&<p>采用团队资料前，请先清理旧邮箱的历史关联。</p>}
-      {!account.canKeepEmail&&<p>如需保留本机邮箱，请核对管理权限、重复邮箱及本机关联。</p>}
+      {!account.canKeepEmail&&<p>暂时无法保留本机邮箱。请检查同名账号、认领申请、旧邮箱关联和管理权限。</p>}
     </> : <>
       <p>{keep?'将本机邮箱、换绑信息、密码和两步验证资料同步到团队。编号、备注、标签和归档等其他资料采用团队版本。'
         :'团队资料将覆盖本机资料，保留历史用量。之后需要重新核验本机登录。'}</p>
@@ -640,6 +640,8 @@ export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError
           </div></div>
       </div>
       <div className="id-file-content">
+      {account.pendingEmail && <EmailReview key={JSON.stringify([account.email,account.pendingEmail,account.editVersion,account.canKeepEmail])}
+        account={account} disabled={busyAny||syncBusy} resolveEmail={resolveEmail} error={syncError}/>}
       <section className="dossier-cover"><div className="detail-section">
         {conflictPeer && <p className="connection-note text-warm" role="note">
           这条本地记录带有“同步冲突”标签，可能是旧版同步生成的副本。同邮箱的团队账号为 {conflictPeer.number}
@@ -648,7 +650,7 @@ export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError
         <div className="credential-heading"><h4><KeyRound size={15}/> 登录凭据</h4>
         <Button onClick={() => {setError(''); void pin().catch(reason => setError(String(reason)));}}><Pin size={15}/> 置顶登录凭据</Button></div>
         <div className="credential-item"><div><span>邮箱</span><strong>{account.email}</strong></div><div className="icon-group">
-          <Button disabled={busyAny||account.distributedReadOnly} onClick={rebind}><MailCheck size={15}/>换绑</Button>
+          <Button disabled={busyAny||account.distributedReadOnly||!!account.pendingEmail} title={account.pendingEmail?'请先核对本机和团队邮箱':undefined} onClick={rebind}><MailCheck size={15}/>换绑</Button>
           <Button className="icon-button" aria-label="复制邮箱" onClick={() => copy('email')}><Clipboard size={15}/></Button></div></div>
         <div className="credential-item"><div><span>密码</span><strong className={password ? 'revealed' : ''}>{account.hasPassword ? password || '••••••••••' : '未保存'}</strong></div>
           {account.hasPassword && <div className="icon-group"><Button aria-label={password ? '隐藏密码' : '显示密码'} className="icon-button" onClick={() => {
@@ -682,8 +684,6 @@ export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError
       <article className="dossier-record">
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
         <div className="connection-panel">
-          {account.pendingEmail && <EmailReview key={JSON.stringify([account.email,account.pendingEmail,account.editVersion,account.canKeepEmail])}
-            account={account} disabled={busyAny||syncBusy} resolveEmail={resolveEmail} error={syncError}/>}
           {account.pendingDisconnect ? <>
             <ConnectionPill account={account}/>
             <p className="connection-note">{busy === 'disconnect' ? '正在断开，已暂停检查。' :
@@ -804,12 +804,11 @@ export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError
          </div>}
        </div>
        <div className="detail-section">
-         {account.archiveScope === 'readOnly' ? <small>仅有管理权限的成员可以归档或恢复团队账号。</small> : <>
-         {account.archiveScope && <p>{account.archivedAt && !account.teamArchived
-           ? '这条归档仅在本机。同步前请重新填写要分享的原因。'
-           : '归档和恢复会同步给能查看此账号的团队成员。'}</p>}
-         {account.archiveScope && account.archivedAt && !account.teamArchived &&
-           <Button onClick={()=>archive(true)} disabled={busyAny}>同步归档到团队</Button>}
+         {account.archiveScope === 'readOnly' ? <small>{account.pendingEmail?'请先核对本机和团队邮箱，再归档或恢复。':'仅有管理权限的成员可以归档或恢复团队账号。'}</small> : <>
+         {account.archiveScope && account.archivedAt && !account.teamArchived && <>
+           <p>这条归档仅在本机。同步前请重新填写要分享的原因。</p>
+           <Button onClick={()=>archive(true)} disabled={busyAny}>同步归档到团队</Button>
+         </>}
          <Button onClick={()=>archive()} disabled={busyAny}>
            {account.archivedAt ? <><ArchiveRestore size={16}/> 恢复到账号列表</> : <><Archive size={16}/> 归档账号</>}
          </Button></>}

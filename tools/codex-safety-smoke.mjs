@@ -150,7 +150,16 @@ export async function verify(page,data,master) {
     assert.match(reason,expected);
   };
 
+  const checkAccessRow=async count=>{
+    const buttons=detail.locator('.dossier-access button');
+    assert.equal(await buttons.count(),count);
+    assert(await buttons.evaluateAll(nodes=>nodes.every(b=>
+      b.offsetTop===nodes[0].offsetTop && Math.abs(b.offsetWidth-nodes[0].offsetWidth)<=1 &&
+      b.scrollWidth<=b.clientWidth+1
+    )), 'Desktop access actions must fit in one equal-width row');
+  };
   await refused(/任务状态/);
+  await checkAccessRow(2);
   await button('管理本机授权',detail).click();
   const prompt = page.getByRole('dialog',{name:'自动切换 Codex 账号'});
   await prompt.waitFor();
@@ -197,6 +206,7 @@ export async function verify(page,data,master) {
   await button('确认冻结').click();
   await detail.getByText(/本机桌面授权待解除/).waitFor();
   assert((await get(4)).desktopRevokePending);
+  await checkAccessRow(3);
   await button('解除本机授权',detail).click();
   await button('确认解除',revoke).click();
   await prompt.getByText(/本机授权未完全解除/).waitFor();
