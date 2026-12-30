@@ -1308,10 +1308,87 @@ fn protocol_rebind_error(value: &Value) -> String {
         "cooldown_24h" => format!("本次换绑被暂缓 24 小时（安全冷却）：{message}"),
         "challenge_blocked" => "被 Cloudflare 拦截，请更换网络或代理后重试。".into(),
         "no_candidate_mailbox" | "no_available_mailbox" => "邮箱库里没有可用且未被占用的新邮箱。".into(),
+        "email_already_linked" => "该邮箱已绑定其他 OpenAI 账号，已停止换绑。".into(),
+        "new_mailbox_unusable" => "指定邮箱不可用：无法通过 Microsoft Graph 读取收件箱，请检查邮箱密码、clientId 和 refreshToken。".into(),
+        "mailbox_mismatch" => "凭据对应的邮箱与指定目标地址不一致，已停止换绑。".into(),
         "code_timeout" => "新邮箱在限定时间内没有收到验证码。".into(),
         "invalid_credentials" => "邮箱或密码错误。".into(),
         _ => format!("协议换绑失败（{code}）：{message}"),
     }
+}
+
+#[derive(Clone, serde::Serialize)]
+struct SpecifiedMailbox {
+    email: String,
+    password: String,
+    client_id: String,
+    refresh_token: String,
+}
+
+/// Parse exactly one pasted `email----password----clientId----refreshToken`
+/// record. Errors never echo any part of the pasted secret.
+fn parse_specified_mailbox(text: &str) -> Result<SpecifiedMailbox, String> {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(line) = lines.next() else {
+        return Err("请粘贴一条指定邮箱记录。".into());
+    };
+    if lines.next().is_some() {
+        return Err("一次只能指定一条邮箱记录，请只保留一行。".into());
+    }
+    let mut parts = line.splitn(4, "----");
+    let (Some(email), Some(password), Some(client_id), Some(refresh_token)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(
+            "记录格式不完整：需要邮箱、邮箱密码、clientId、refreshToken 四段，用四个半角连字符分隔。"
+                .into(),
+        );
+    };
+    let mailbox = SpecifiedMailbox {
+        email: email.trim().to_owned(),
+        password: password.trim().to_owned(),
+        client_id: client_id.trim().to_owned(),
+        refresh_token: refresh_token.trim().to_owned(),
+    };
+    if mailbox.email.is_empty()
+        || mailbox.password.is_empty()
+        || mailbox.client_id.is_empty()
+        || mailbox.refresh_token.is_empty()
+    {
+        return Err(
+            "记录中的字段不能为空：邮箱、邮箱密码、clientId 和 refreshToken 都必须填写。".into(),
+        );
+    }
+    if !valid_address(&mailbox.email) {
+        return Err("邮箱地址格式不正确。".into());
+    }
+    if [
+        &mailbox.password,
+        &mailbox.client_id,
+        &mailbox.refresh_token,
+    ]
+    .iter()
+    .any(|value| value.contains(['\0', '\r', '\n']))
+    {
+        return Err("记录中包含无效字符。".into());
+    }
+    Ok(mailbox)
+}
+
+/// Explicit target addresses may not be the current login, any address already
+/// in use by an account record, or a retired historical address.
+fn specified_target_conflict(book: &Book, current_email: &str, email: &str) -> Result<(), String> {
+    if email.eq_ignore_ascii_case(current_email) {
+        return Err("目标邮箱与当前账号的登录邮箱相同，不能换绑。".into());
+    }
+    if occupied(book).contains(&email.to_lowercase()) {
+        return Err("目标邮箱已被账号簿中的账号占用或曾用，已停止换绑。".into());
+    }
+    if book.retired_email_hashes.contains(&fingerprint(email)) {
+        return Err("目标邮箱曾用于历史登录，已停用，不能用于换绑。".into());
+    }
+    Ok(())
 }
 
 static PROTOCOL_CANCELS: LazyLock<StdMutex<HashMap<Uuid, Arc<tokio::sync::Notify>>>> =
@@ -1403,6 +1480,9 @@ async fn run_protocol_rebind_helper(
                             }
                             let mut payload = value;
                             if let Value::Object(map) = &mut payload {
+                                // The UI never needs a rotated mailbox token; keep
+                                // it out of WebView progress events.
+                                map.remove("mailbox_refresh_token");
                                 map.insert(
                                     "id".to_string(),
                                     Value::String(id.to_string()),
@@ -1449,15 +1529,47 @@ pub fn cancel_protocol_rebind(window: WebviewWindow, id: Uuid) -> bool {
 }
 
 #[tauri::command]
+pub fn check_protocol_target(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: Uuid,
+    email: String,
+    vault_generation: u64,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在主窗口检查目标邮箱。".into());
+    }
+    let email = email.trim();
+    if !valid_address(email) {
+        return Err("邮箱地址格式不正确。".into());
+    }
+    let mut inner = state.guard()?;
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let account = get_account(&vault.book.accounts, id)?;
+    if account.archived_at.is_some() {
+        return Err("账号已归档，无法换绑。".into());
+    }
+    specified_target_conflict(&vault.book, &account.info.email, email)
+}
+
+#[tauri::command]
 pub async fn protocol_rebind_email(
     window: WebviewWindow,
     state: State<'_, AppState>,
     id: Uuid,
     vault_generation: u64,
+    specified_mailbox: Option<String>,
 ) -> Result<Value, String> {
     if window.label() != "main" {
         return Err("请在主窗口执行协议换绑。".into());
     }
+    let specified = specified_mailbox
+        .as_deref()
+        .map(parse_specified_mailbox)
+        .transpose()?;
     let (old_email, password, totp, proxy_mode, used, retired) = {
         let mut inner = state.guard()?;
         if inner.generation != vault_generation {
@@ -1470,6 +1582,9 @@ pub async fn protocol_rebind_email(
         }
         if account.password.is_empty() || account.totp.is_empty() {
             return Err("账号缺少密码或 2FA 密钥，无法协议换绑。".into());
+        }
+        if let Some(mailbox) = &specified {
+            specified_target_conflict(&vault.book, &account.info.email, &mailbox.email)?;
         }
         (
             account.info.email.clone(),
@@ -1492,36 +1607,69 @@ pub async fn protocol_rebind_email(
     }
     let library = {
         let config = state.path.with_file_name("mail-library-path.txt");
-        let path = std::fs::read_to_string(&config).map_err(|_| {
+        std::fs::read_to_string(&config)
+            .ok()
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty())
+    };
+    let new_mailboxes = if specified.is_none() {
+        let library = library.clone().ok_or_else(|| {
             "请先在换绑界面选择邮箱库（助手要从邮箱库挑新邮箱并收验证码）。".to_string()
         })?;
-        let path = path.trim().to_string();
-        if path.is_empty() {
-            return Err("邮箱库路径为空。".into());
+        if !Path::new(&library).is_file() {
+            return Err("找不到邮箱库，请重新选择 TXT 或 CSV 文件。".into());
         }
-        path
+        let found = scan_clean_protocol_mailboxes(&state.path, &used, &retired, 12).await?;
+        if found.is_empty() {
+            return Err("邮箱库里没有可用且近期无 OpenAI 记录的新邮箱。".into());
+        }
+        Some(found)
+    } else {
+        None
     };
-    let new_mailboxes = scan_clean_protocol_mailboxes(&state.path, &used, &retired, 12).await?;
-    if new_mailboxes.is_empty() {
-        return Err("邮箱库里没有可用且近期无 OpenAI 记录的新邮箱。".into());
-    }
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "email": old_email,
         "password": password.as_str(),
         "totp_secret": totp.as_str(),
-        "mail_library_path": library,
-        "new_mailboxes": new_mailboxes,
         "proxy": proxy_mode.effective_proxy_url().unwrap_or_default(),
         "locale": "en-US",
         "timeout": 40,
-        "code_timeout": 120,
-        "mail_library_max_try": 12
+        "code_timeout": 120
     });
+    if let Some(mailbox) = &specified {
+        request["new_mailbox"] =
+            serde_json::to_value(mailbox).map_err(|_| "无法构建协议换绑请求。".to_string())?;
+        if let Some(library) = &library {
+            request["mail_library_path"] = Value::String(library.clone());
+        }
+        request["mail_library_max_try"] = serde_json::json!(1);
+    } else {
+        request["mail_library_path"] = Value::String(library.unwrap_or_default());
+        request["new_mailboxes"] = serde_json::json!(new_mailboxes.unwrap_or_default());
+        request["mail_library_max_try"] = serde_json::json!(12);
+    }
     let request_text =
         serde_json::to_string(&request).map_err(|_| "无法构建协议换绑请求。".to_string())?;
 
     let result =
         run_protocol_rebind_helper(&window, id, proxy_mode, &Zeroizing::new(request_text)).await?;
+    if let Some(mailbox) = &specified {
+        let reported = result
+            .get("new_email")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !reported.eq_ignore_ascii_case(&mailbox.email) {
+            let _ = mark_rebind_review(
+                &state.path,
+                id,
+                &old_email,
+                reported,
+                "助手返回的新邮箱与指定目标不一致",
+            );
+            return Err("LOCAL_RECONCILIATION_REQUIRED".to_string());
+        }
+    }
     // Never present a local failure after reported remote success as safe to retry.
     match save_reported_change(&state, id, vault_generation, &old_email, &result) {
         Ok(view) => {
@@ -2051,6 +2199,80 @@ mod tests {
         clear_rebind_review(&vault, id).unwrap();
         assert!(pending_rebind_reviews(&vault).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn specified_mailbox_parser_accepts_one_complete_record_without_echoing_input() {
+        let parsed = parse_specified_mailbox(
+            "\u{feff} new@example.org ---- pw-123 ---- cid-456 ---- rt-789 \r\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.email, "new@example.org");
+        assert_eq!(parsed.password, "pw-123");
+        assert_eq!(parsed.client_id, "cid-456");
+        assert_eq!(parsed.refresh_token, "rt-789");
+
+        let with_separator_in_token =
+            parse_specified_mailbox("new@example.org----pw----cid----part1----part2").unwrap();
+        assert_eq!(with_separator_in_token.refresh_token, "part1----part2");
+
+        for bad in [
+            "",
+            "new@example.org----pw----cid",
+            "new@example.org----pw----------rt",
+            "new@example.org----pw----cid----",
+            "not-an-email----pw----cid----rt",
+            "new@example.org----pw----cid----rt\nsecond@example.org----pw----cid----rt",
+        ] {
+            let error = parse_specified_mailbox(bad)
+                .err()
+                .expect("invalid record must be rejected");
+            assert!(!error.is_empty());
+            assert!(!error.contains("pw-123"));
+            assert!(!error.contains("second@example.org"));
+        }
+        assert!(parse_specified_mailbox("new@example.org----pw----cid")
+            .err()
+            .expect("incomplete record must be rejected")
+            .contains("四段"));
+    }
+
+    #[test]
+    fn specified_target_rejects_current_occupied_and_retired_addresses() {
+        let mut vault = Vault::new("synthetic-only-test").unwrap();
+        let (accounts, _) = crate::import::plan(
+            "one@example.org----mock----JBSWY3DPEHPK3PXP\nother@example.org----mock----JBSWY3DPEHPK3PXP",
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        vault.book.accounts = accounts;
+        let current = &vault.book.accounts[0];
+        assert!(
+            specified_target_conflict(&vault.book, &current.info.email, "one@example.org")
+                .unwrap_err()
+                .contains("当前账号")
+        );
+        assert!(
+            specified_target_conflict(&vault.book, &current.info.email, "other@example.org")
+                .unwrap_err()
+                .contains("占用")
+        );
+        let mut book = vault.book.clone();
+        book.accounts[0].info.previous_email = "prev@example.org".into();
+        assert!(
+            specified_target_conflict(&book, &current.info.email, "prev@example.org")
+                .unwrap_err()
+                .contains("占用")
+        );
+        book.retired_email_hashes
+            .insert(fingerprint("retired@example.org"));
+        assert!(
+            specified_target_conflict(&book, &current.info.email, "retired@example.org")
+                .unwrap_err()
+                .contains("停用")
+        );
+        assert!(specified_target_conflict(&book, &current.info.email, "fresh@example.org").is_ok());
     }
 
     #[test]

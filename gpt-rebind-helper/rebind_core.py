@@ -251,11 +251,16 @@ def _mailboxes_from_request(req: dict[str, Any], emit: Callable[[dict], None]) -
             }
         else:
             raise HelperError("invalid_request", "new_mailbox 类型错误")
+        if not all(str(row.get(key) or "").strip() for key in ("email", "password", "client_id", "refresh_token")):
+            raise HelperError("invalid_request", "new_mailbox 缺少必要字段")
         box = HotmailMailbox.from_row(row)
         try:
             info = box.probe(15)
+            owned = box.verify_ownership()
         except GraphError as exc:
             raise HelperError("new_mailbox_unusable", f"新邮箱取件失败：{exc}") from exc
+        if not owned:
+            raise HelperError("mailbox_mismatch", "邮箱凭据与指定地址不一致")
         emit({"type": "mailbox_ready", "email": row["email"], "messages": len(info["messages"])})
         return [(row, box)]
 
@@ -582,6 +587,7 @@ def rebind_account(request: dict[str, Any], emit: Callable[[dict], None] | None 
         return finish(False, err.code, f"检查账号安全设置失败：{err}")
 
     # 4) begin against candidates until one is accepted
+    explicit_target = bool(request.get("new_mailbox"))
     chosen: tuple[dict, HotmailMailbox] | None = None
     t_begin = 0.0
     for idx, (row, box) in enumerate(candidates):
@@ -599,6 +605,8 @@ def rebind_account(request: dict[str, Any], emit: Callable[[dict], None] | None 
         low = (raw or "").lower()
         if "email_already_linked" in low or "already linked" in low or "already_linked" in low:
             send({"type": "mailbox_rejected", "new_email": target, "reason": "email_already_linked"})
+            if explicit_target:
+                return finish(False, "email_already_linked", "新邮箱已绑定其他 OpenAI 账号（email_already_linked）")
             continue
         err = _api_error(status, data, raw, action="发送新邮箱验证码")
         return finish(False, err.code, str(err))

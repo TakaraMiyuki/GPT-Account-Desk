@@ -175,3 +175,47 @@ class HotmailMailbox:
             if "openai" in frm or "chatgpt" in frm or "openai" in subj or "chatgpt" in subj:
                 hits += 1
         return {"address": address, "messages": items, "openai_hits": hits}
+
+    def _inbox_folder_id(self, user: str | None = None) -> str:
+        base = GRAPH if user is None else f"{GRAPH}/users/{urllib.parse.quote(user, safe='')}"
+        data = self._get_json(f"{base}/mailFolders/inbox?$select=id")
+        return str(data.get("id") or "")
+
+    def verify_ownership(self) -> bool:
+        """Confirm this token's mailbox really is ``self.email``.
+
+        Read the profile first (mail / UPN / proxyAddresses). Mail.Read may not
+        expose the profile, in which case compare the own inbox folder id with
+        the inbox selected by this address — the same check the desktop client
+        performs before it accepts a mailbox line.
+        """
+        target = self.email.strip().lower()
+        if not target:
+            return False
+        try:
+            data = self._get_json(
+                f"{GRAPH}/me?$select=mail,userPrincipalName,proxyAddresses"
+            )
+        except GraphError as exc:
+            if "HTTP 401" in str(exc) or "HTTP 403" in str(exc):
+                data = {}
+            else:
+                raise
+        names: list[str] = []
+        if isinstance(data, dict):
+            for key in ("mail", "userPrincipalName"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    names.append(value.strip().lower())
+            proxy = data.get("proxyAddresses")
+            if isinstance(proxy, list):
+                for entry in proxy:
+                    if isinstance(entry, str) and ":" in entry:
+                        value = entry.split(":", 1)[1].strip().lower()
+                        if value:
+                            names.append(value)
+        if names:
+            return target in names
+        own = self._inbox_folder_id()
+        selected = self._inbox_folder_id(self.email)
+        return bool(own) and own == selected
