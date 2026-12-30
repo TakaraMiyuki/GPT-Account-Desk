@@ -666,12 +666,12 @@ export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError
           <Button aria-label="复制验证码" className="icon-button" onClick={() => copy('totp')}><Clipboard size={15}/></Button></div>}
         </div>
         {busy === 'switch-desktop' && <p className="login-progress" role="status">正在切换 Codex 桌面账号…</p>}
-        <div className="connection-actions">
+        <div className="connection-actions dossier-access">
           <Button kind="primary" disabled={busyAny || !!desktopAccessBlock(account)} onClick={()=>switchDesktop(desktopLogin||savedDesktop?'switch':'authorize')}
             title={desktopAccessBlock(account) ?? (desktopLogin?'打开当前客户端':savedDesktop?'查看切换确认':'在浏览器中授权一次')}>
             <Code2 size={15}/> {desktopLogin?'打开 Codex':savedDesktop?'一键切换':'授权 Codex'}
           </Button>
-          <Button disabled={busyAny} onClick={()=>switchDesktop(false)}>管理本机授权</Button>
+          <Button disabled={busyAny} onClick={()=>switchDesktop(false)}><ShieldCheck size={15}/>管理本机授权</Button>
           {(desktopLogin || account.desktopCurrent || savedDesktop || account.desktopRevokePending) &&
             <Button disabled={busyAny} onClick={()=>switchDesktop('revoke')}><Unlink size={15}/>解除本机授权</Button>}
         </div>
