@@ -18,7 +18,7 @@ await mkdir(dir, {recursive:true});
 // Only the full run needs a synthetic desktop usage response. Never write
 // a simulated session for a release binary or a user-specified older peer.
 const focused = Object.entries(process.env).some(([key,value]) =>
-  /^QA_(LEAVE|PUBLISH|DUPLICATES|ISSUES|LEGACY_CONFLICT|CONFLICT|DELTA|STABILITY|DISTRIBUTION|MONITOR|ANNOUNCEMENT)_ONLY$/.test(key) && value==='1');
+  /^QA_(LEAVE|PUBLISH|DUPLICATES|ISSUES|LEGACY_CONFLICT|CONFLICT|REBIND|DELTA|STABILITY|DISTRIBUTION|MONITOR|ANNOUNCEMENT)_ONLY$/.test(key) && value==='1');
 let fixtureDesktop;
 if (!focused || process.env.QA_MONITOR_ONLY==='1') {
   assert(!process.env.ACCOUNT_DESK_SMOKE_PEER, 'Use a focused scenario for mixed-version peers');
@@ -590,6 +590,39 @@ exercise: try{
     assert.equal(restored.archivedAt,null);
     assert.equal(restored.archiveReason,null);
     console.log('PASS: local number reuse and team archive / restore across devices');
+    break exercise;
+  }
+  if(process.env.QA_REBIND_ONLY==='1'){
+    const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
+    const row=state=>state.accounts.find(r=>r.id===id);
+    const team='atlas-team@example.com', local='atlas-local@example.com';
+    // Both edits start from one shared revision, before either device uploads.
+    for(const [page,email] of [[a,team],[b,local]]){
+      const state=await snap(page);
+      await invoke(page,'record_rebind',{id,email,editVersion:row(state).editVersion,vaultGeneration:state.vaultGeneration});
+    }
+    await command(a,'sync');
+    await command(b,'sync');
+    const pending=row(await snap(b));
+    assert.equal(pending.email,local);
+    assert.equal(pending.pendingEmail,team);
+    assert.equal(pending.canKeepEmail,true);
+    await b.reload();
+    await b.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
+    await openTeamAccount(b,id);
+    const panel=b.getByRole('region',{name:'换绑核对'});
+    await click(panel,'采用团队资料');
+    await click(panel,'返回');
+    await click(panel,'保留本机邮箱');
+    await click(panel,'确认保留并同步');
+    await panel.waitFor({state:'hidden'});
+    const saved=row(await snap(b));
+    assert.equal(saved.email,local);
+    assert(!saved.pendingEmail);
+    await command(a,'sync');
+    const peer=row(await snap(a));
+    assert.equal(peer.pendingEmail||peer.email,local);
+    console.log('PASS: concurrent rebinds, persisted review, back and keep local email after server confirmation');
     break exercise;
   }
   if(process.env.QA_CONFLICT_ONLY==='1'){

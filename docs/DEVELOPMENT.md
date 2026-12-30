@@ -192,6 +192,8 @@ node tools/observation-test.mjs
 
 设置 `$env:QA_CONFLICT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，验证两台模拟设备并发修改同一账号的备注后不会增加个人记录，并检查团队详情中的冲突资料仅在本机可见。运行其他场景前清除该变量。
 
+设置 `$env:QA_REBIND_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，在同一候选构建的两台模拟设备上分别换绑同一账号。检查重新加载后仍能核对邮箱、返回上一步、确认保留本机邮箱，并验证另一端同步后收到所选地址。运行其他场景前清除该变量。
+
 设置 `$env:QA_ANNOUNCEMENT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，在隔离双端模拟库测试公告预览、K8 权限、自动弹窗、本机关闭、重新查看与重连收取最新公告。运行其他场景前清除该变量。
 
 运行 `node tools/observation-test.mjs` 验证多设备额度汇总、空读数撤销登录徽标和更新提醒到期。桌面 Offline 场景还会在模拟库内验证本机刷新、退出登录和历史账号筛选。DefaultLogs 验证移除再接入默认目录会同步恢复历史记录。

@@ -6255,9 +6255,9 @@ pub(crate) mod tests {
             assert_eq!(
                 saved.base[&id].info.email,
                 if success {
-                    chosen.info.email
+                    chosen.info.email.as_str()
                 } else {
-                    incoming.info.email
+                    incoming.info.email.as_str()
                 }
             );
             assert_eq!(saved.base[&id].info.notes, "team");
