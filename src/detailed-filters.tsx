@@ -1,10 +1,9 @@
 import { ChevronDown, ListFilter } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { isShortTag } from './account-labels';
-import { type Account, connectionState, effectiveStatus, fingerprintFilterKey, planGroup, connectionLabels, plans, rebindLabels, statusFilterLabels, type DetailedFilters } from './domain';
+import { type Account, localAuthState, effectiveStatus, fingerprintFilterKey, planGroup, localAuthLabels, plans, rebindLabels, statusFilterLabels, type DetailedFilters } from './domain';
 import { Button } from './ui';
 
-const connectionOptions = {...connectionLabels, unlinked: '未连接'};
 const fingerprintOptions = {
   none: '指纹未测', astra: 'Astra', luna: 'Luna', other: '其他模型',
   overloaded: '疑似满载', timeout: '超时', failed: '失败',
@@ -23,7 +22,7 @@ export function matchesAccountFilters(row:Account, detailed:DetailedFilters, quo
     const short=row.tags.filter(isShortTag);
     if(!(short.length?short.some(tag=>detailed.tags?.includes(tag)):detailed.tags.includes('')))return false;
   }
-  if (detailed.connections && !detailed.connections.includes(connectionState(row) ?? 'unlinked')) return false;
+  if (detailed.connections && !detailed.connections.includes(localAuthState(row))) return false;
   if (detailed.fingerprints && !detailed.fingerprints.includes(fingerprintFilterKey(row.fingerprint))) return false;
   return true;
 }
@@ -39,7 +38,7 @@ export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
     {key: 'statuses', label: '状态', options: statusFilterLabels},
     {key: 'rebinds', label: '改绑', options: rebindLabels},
     {key: 'tags', label: '标签', options: Object.fromEntries([['', '无标签'], ...tags.map(tag => [tag, tag])])},
-    {key: 'connections', label: 'Codex 连接', options: connectionOptions},
+    {key: 'connections', label: 'Codex 授权', options: localAuthLabels},
     {key: 'fingerprints', label: '指纹', options: fingerprintOptions},
   ];
 
@@ -69,7 +68,7 @@ export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
       <div className="detailed-filter-groups">{groups.map(({key, label, options}) => {
         const entries = Object.entries(options);
         const selected: string[] | null = filters[key];
-        return <fieldset key={key}><legend>{label}</legend>
+        return <fieldset key={key}><legend data-hint={key==='connections' ? '已授权表示账号簿在本机保存了授权，不保证仍有效。没有保存时，依次检查多开实例和本机登录。' : undefined}>{label}</legend>
           {entries.map(([value, name]) => <label className="checkbox-text" key={value}>
             <input type="checkbox" checked={selected === null || selected.includes(value)} onChange={event => {
               const next = entries.filter(([entry]) => entry === value ? event.target.checked : selected === null || selected.includes(entry))

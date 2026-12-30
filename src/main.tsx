@@ -17,6 +17,7 @@ import {
 } from './domain';
 import { QuickImport } from './quick-import';
 import { InboxButton, RebindEmail } from './rebind';
+import { restoreAuthFilter } from './domain';
 import { defaultDetailedFilters, DetailedFilterPanel, matchesAccountFilters } from './detailed-filters';
 import { AccountRow, useRowActions } from './account-row';
 import { isShortTag } from './account-labels';
@@ -87,7 +88,7 @@ function restoreDetailed(filters: SavedDetailedFilters | null): DetailedFilters 
   const {availabilities, plans, ...detail} = filters;
   const legacyPlans = plans?.flatMap(plan => plan === 'pro' ? ['pro', 'pro100', 'pro200', 'pro500']
     : plan === 'business' ? ['business', 'team'] : [plan]) ?? null;
-  return {...detail, planGroups: detail.planGroups ?? legacyPlans, statuses: detail.statuses ?? restoreStatuses(availabilities), fingerprints: detail.fingerprints ?? null};
+  return {...detail, connections: restoreAuthFilter(detail.connections), planGroups: detail.planGroups ?? legacyPlans, statuses: detail.statuses ?? restoreStatuses(availabilities), fingerprints: detail.fingerprints ?? null};
 }
 
 function restoredFilters(filters: AccountFilters) {
@@ -96,7 +97,7 @@ function restoredFilters(filters: AccountFilters) {
       ...defaultDetailedFilters,
       statuses: restoreStatuses(filters.availabilities?.length === 1 ? null : filters.availabilities),
       tags: filters.tag ? [filters.tag] : null,
-      connections: filters.connection ? [filters.connection] : null,
+      connections: restoreAuthFilter(filters.connection ? [filters.connection] : null),
     },
     review: restoreDetailed(filters.reviewDetailed),
   };
@@ -1658,7 +1659,7 @@ function App() {
           <div className="table-scroller" data-cards={showCards}><table>
             <thead><tr><th className="check-col"><input ref={selectAll} type="checkbox" aria-label="选择当前列表所有账号" checked={allChecked} disabled={!visibleRows.length} onChange={toggleAll}/></th>
               <th><button type="button" className="sort-button" aria-label="按账号编号排序" onClick={() => current.manualOrder ? setOrder(false) : setDescending(!descending)}>账号 {!current.manualOrder && (descending ? <ArrowDown size={13}/> : <ArrowUp size={13}/>)}</button></th>
-              <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 连接</th><th className="fingerprint-column">模型指纹</th><th className="subscription-column">订阅</th>
+              <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 授权</th><th className="fingerprint-column">模型指纹</th><th className="subscription-column">订阅</th>
               {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
             {page === 'accounts' && groupMode === 'owner' && ownerGroups.map(owner => {
