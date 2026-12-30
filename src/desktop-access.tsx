@@ -1,7 +1,7 @@
 import {reasonFor,type DesktopReply,type RecordStatus} from './operation-status';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { Unlink, LoaderCircle, Monitor, ShieldCheck, PanelsTopLeft } from 'lucide-react';
+import { FileDown, FileUp, Unlink, LoaderCircle, Monitor, ShieldCheck, PanelsTopLeft } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Account, desktopAccessBlock, desktopSwitchBlock, formatDate } from './domain';
 import { Button, Modal } from './ui';
@@ -13,15 +13,16 @@ type Access = {
   supported: boolean; current: boolean; defaultMatch?: boolean; saved: boolean; valid: boolean;
   workspace: string | null; savedAt: number | null; instance: boolean;
 };
-type Action = 'authorize' | 'switch' | 'instance' | 'forget' | 'forgetInstance' | 'revoke';
+type Action = 'importAuth' | 'authorize' | 'switch' | 'instance' | 'forget' | 'forgetInstance' | 'revoke';
 type Step = {attempt:string; stage:string};
 
-export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed}: {
+export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed, exportAuthFile}: {
   freshPlan: FreshPlan; usedFresh:()=>void;
   hidden:boolean; minimize:()=>void; target: Account; generation:number; dismiss: () => void; confirm: (acknowledged: boolean) => void;
   recordStatus:RecordStatus;
   perform: (key:string, action:()=>Promise<DesktopReply>)=>Promise<DesktopReply|undefined>;
   failed?:()=>void;
+  exportAuthFile?:()=>void;
   direct:'switch'|'authorize'|'revoke'|false; updated:()=>void; switched: (message:string,changed:boolean)=>void;
 }) {
   const [fresh,setFresh] = useState(freshPlan.mode !== 'off');
@@ -77,6 +78,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
     const applyFresh = action==='switch' && fresh && access?.supported && !access.current;
     const id=crypto.randomUUID();
     attempt.current=id;
+    const isAuth=action==='authorize'||action==='importAuth';
     setAuthorizing(action==='authorize');setSteps([]);setWorking(true); setProgress('检查账号与设备权限'); setError(''); setMessage(''); setForget(undefined);
     let unlisten: (()=>void)|undefined;
     try {
@@ -88,7 +90,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         setSteps(old=>old.at(-1)===payload.stage?old:[...old,payload.stage]);
       }});
       if (!mounted.current) return;
-      const result=await perform(action==='authorize'?'authorize':'switch-desktop',()=>invoke<DesktopReply>('quick_desktop',{request:{
+      const result=await perform(isAuth?'authorize':'switch-desktop',()=>invoke<DesktopReply>('quick_desktop',{request:{
         action, id:target.id, editVersion:target.editVersion, vaultGeneration:generation,
         waitForIdle:wait, automatic, attempt:id, fresh:applyFresh ? freshPlan.options : undefined
       }}));
@@ -109,7 +111,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         if(reconnected)recordStatus(action==='switch'?'桌面换号':'本机授权','已恢复','online');
         if(rechecked)recordStatus(action==='switch'?'桌面换号':'本机授权','已恢复','verified');
         if(action==='revoke') setRevoked(true);
-        if(action==='switch'||action==='authorize') switched(result,action==='switch');
+        if(action==='switch'||isAuth) switched(result,action==='switch');
         else setMessage(result);
       }
     }catch(e){
@@ -154,10 +156,16 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
       <section className="da-card da-local">
         <div className="da-title"><ShieldCheck size={16}/> 本机桌面授权 <span>{!access?'读取中…':ready?state:canRevoke?'待核对':state}</span></div>
         {incompatible && <p>当前存储方式不支持快速切换。如使用系统钥匙串，请在 Codex 客户端退出登录。</p>}
-        {!revoking && !incompatible && !sourceIssue && <p>{needsAuth?'在浏览器中完成一次授权。当前桌面登录不变。':
+        {!revoking && !incompatible && !sourceIssue && <p>{needsAuth?'可通过浏览器登录或导入授权文件。当前桌面登录不变。':
           access?.current?'已在默认客户端登录。可直接打开并核对账号。':
           '切换会重启默认客户端。请先确认其他窗口和后台任务可以中断。'}</p>}
         {!revoking && access?.instance && !access.saved && !access.current && <p>切换会关闭此独立实例，并将其授权转到默认窗口。</p>}
+        {access?.supported && !forget && !blocked && <div className="da-file">
+          <div className="da-actions">
+            <Button onClick={()=>void start('importAuth')}><FileUp size={15}/>{access.saved?'用 auth.json 更新授权':'导入 auth.json'}</Button>
+          </div>
+          <p>仅选择本人的 Codex 授权文件。在线核对邮箱和工作区后，{access.saved?'替换原有本机授权缓存':'在本机加密保存'}。源文件保持不变。</p>
+        </div>}
         {canRevoke && !forget && <div className="da-actions da-revoke">
           <Button onClick={()=>setForget('revoke')}><Unlink size={14}/>解除本机授权</Button>
         </div>}
@@ -187,9 +195,16 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         <p>换号授权由 Windows 加密保存在本机，不随账号簿同步或备份。</p>
         <div className="da-actions">
           {ready && !needsAuth && <Button disabled={!!blocked||!!incompatible} onClick={()=>start('authorize')}>重新授权</Button>}
+          {exportAuthFile && <Button disabled={working || !access?.saved} onClick={exportAuthFile}
+            aria-describedby={!access?.saved ? 'auth-cache-note' : undefined}><FileDown size={15}/>导出通用 auth.json</Button>}
           {access?.saved && <Button disabled={working} onClick={()=>setForget('forget')}>清除缓存</Button>}
           {target.hasPassword && <label className="checkbox-text"><input type="checkbox" checked={automatic} disabled={working} onChange={e=>setAutomatic(e.target.checked)}/>自动填表</label>}
         </div>
+        {exportAuthFile && !access?.saved && <p id="auth-cache-note" role="status">
+          {!access ? (error ? '无法读取本机缓存状态。' : '正在检查本机缓存…') :
+            access.current ? '当前桌面已登录，但账号簿未保存此账号的本机缓存，无法导出通用 auth.json。' :
+            '账号簿未保存此账号的本机缓存，无法导出通用 auth.json。'}
+        </p>}
       <section className="da-row">
         <div><strong><PanelsTopLeft size={15}/> 独立实例</strong><p>单独授权和保存会话，不退出默认账号。</p></div>
         <div className="da-actions">

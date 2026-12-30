@@ -91,6 +91,37 @@ fn load(path: &Path, id: Uuid) -> Result<Bytes, String> {
     identify(raw)?;
     Ok(Zeroizing::new(raw.to_vec()))
 }
+
+/// Import a Codex OAuth auth.json into the same encrypted per-account cache
+/// used by the browser authorization flow. The account UUID prefix and
+/// identity checks are identical to `save`, so a mismatched/forged file is
+/// rejected before it can be selected by the desktop switcher.
+pub(crate) fn import_cached_auth(state: &AppState, id: Uuid, data: &[u8]) -> Result<(), String> {
+    let path = cache(state, id);
+    save(&path, id, data)
+}
+
+/// Read the decrypted per-account auth.json bytes from the desktop cache.
+pub(crate) fn read_cached_auth(state: &AppState, id: Uuid) -> Result<Vec<u8>, String> {
+    let path = cache(state, id);
+    Ok(load(&path, id)?.to_vec())
+}
+
+/// Read the encrypted cache only when it still belongs to the account's
+/// current email; returns the auth.json bytes and optional plan label.
+pub(crate) fn read_matching_cached_auth(
+    state: &AppState,
+    id: Uuid,
+    email: &str,
+) -> Option<(Vec<u8>, Option<String>)> {
+    let path = cache(state, id);
+    let data = load(&path, id).ok()?;
+    let identity = identify(&data).ok()?;
+    if !identity.email.eq_ignore_ascii_case(email) {
+        return None;
+    }
+    Some((data.to_vec(), identity.plan))
+}
 fn remove(path: &Path) -> Result<(), String> {
     vault::remove_file_retry(path).map_err(|_| "未能清理授权文件，请关闭相关实例后重试。".into())
 }
@@ -99,6 +130,7 @@ fn remove(path: &Path) -> Result<(), String> {
 #[serde(rename_all = "camelCase")]
 enum Action {
     Authorize,
+    ImportAuth,
     Switch,
     Instance,
     Forget,
@@ -141,7 +173,7 @@ impl Request {
     ) -> Result<Target, String> {
         let (vault, row) = self.validate_locked(inner, path, identity)?;
         let proxy = match self.action {
-            Action::Authorize | Action::Switch | Action::Instance => {
+            Action::Authorize | Action::ImportAuth | Action::Switch | Action::Instance => {
                 ProxyPlan::resolve(&vault.book, self.id)?
             }
             Action::Forget | Action::ForgetInstance | Action::Revoke | Action::RevokeFrozen => {
@@ -732,6 +764,7 @@ impl Runtime {
 }
 
 trait Desktop {
+    fn pick_auth(&self) -> Result<Option<PathBuf>, String>;
     fn progress(&self, attempt: Uuid, stage: &str);
     fn default_runtime(&self, launch: bool) -> Result<Runtime, String>;
     async fn verify(
@@ -749,6 +782,17 @@ trait Desktop {
     ) -> Result<String, String>;
 }
 impl Desktop for WebviewWindow {
+    fn pick_auth(&self) -> Result<Option<PathBuf>, String> {
+        use tauri_plugin_dialog::DialogExt;
+        crate::selected_path(
+            self.dialog()
+                .file()
+                .set_parent(self)
+                .set_title("选择本人的 Codex auth.json")
+                .add_filter("Codex 授权文件", &["json"])
+                .blocking_pick_file(),
+        )
+    }
     fn progress(&self, attempt: Uuid, stage: &str) {
         let _ = self.emit("desktop-step", json!({"attempt":attempt,"stage":stage}));
     }
@@ -1061,7 +1105,7 @@ impl<D: Desktop> Job<'_, D> {
     ) -> Result<String, String> {
         self.guard(None)?;
         let id = identify(raw)?;
-        if self.req.action != Action::Authorize
+        if !matches!(self.req.action, Action::Authorize | Action::ImportAuth)
             || id.workspace_id != obs.workspace_id
             || id.user_id != obs.user_id
             || !id.email.eq_ignore_ascii_case(&self.target.email)
@@ -1434,7 +1478,7 @@ impl<D: Desktop> Job<'_, D> {
     async fn run_tracked(&self, phase: &mut SwitchPhase) -> Result<String, String> {
         if matches!(
             self.req.action,
-            Action::Authorize | Action::Instance | Action::Switch
+            Action::Authorize | Action::ImportAuth | Action::Instance | Action::Switch
         ) {
             self.upstream().check()?;
         }
@@ -1449,8 +1493,33 @@ impl<D: Desktop> Job<'_, D> {
         if matches!(self.req.action, Action::Instance | Action::ForgetInstance) {
             return self.independent().await;
         }
-        if self.req.action == Action::Authorize {
-            let raw = self.stage(None).await?;
+        if matches!(self.req.action, Action::Authorize | Action::ImportAuth) {
+            let raw = if self.req.action == Action::ImportAuth {
+                self.guard(None)?;
+                self.step("选择 Codex 授权文件");
+                let Some(file) = self.window.pick_auth()? else {
+                    return Err("已取消选择，原授权不变。".into());
+                };
+                self.guard(None)?;
+                if !file.is_file()
+                    || !file
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                {
+                    return Err("请选择 Codex 的 auth.json 文件。".into());
+                }
+                let data =
+                    read(&file).map_err(|_| "无法读取文件，请选择不超过 1 MB 的 auth.json。")?;
+                let id = identify(&data)
+                    .map_err(|_| "授权文件无效，请选择使用 ChatGPT 登录生成的 auth.json。")?;
+                if !id.email.eq_ignore_ascii_case(&self.target.email) {
+                    return Err("文件邮箱与目标账号不符，未导入。".into());
+                }
+                self.guard(Some(&id))?;
+                data
+            } else {
+                self.stage(None).await?
+            };
             self.step("在线核对账号、工作区和套餐");
             let (id, obs) = if self.target.prefer_team {
                 crate::desktop_monitor::verify_desktop(self.upstream(), &raw, true).await?
@@ -2176,7 +2245,7 @@ pub async fn quick_desktop(
             Action::Forget | Action::ForgetInstance | Action::Revoke | Action::RevokeFrozen => {
                 crate::CodexJob::Cleanup(request.id)
             }
-            Action::Authorize | Action::Instance | Action::Switch => {
+            Action::Authorize | Action::ImportAuth | Action::Instance | Action::Switch => {
                 crate::CodexJob::Desktop(request.id)
             }
         })
@@ -2232,13 +2301,15 @@ pub async fn quick_desktop(
             _ => Activity::Failed,
         }),
         Action::Revoke if result.is_ok() => Some(Activity::Revoked),
-        Action::Authorize if result.is_ok() => Some(Activity::Authorized),
+        Action::Authorize | Action::ImportAuth if result.is_ok() => Some(Activity::Authorized),
         _ => None,
     };
     if let Some(kind) = signal {
         device_book::timeline::desktop(&state, request.vault_generation, request.id, kind);
     }
-    if request.action == Action::Revoke || (result.is_ok() && request.action == Action::Authorize) {
+    if request.action == Action::Revoke
+        || (result.is_ok() && matches!(request.action, Action::Authorize | Action::ImportAuth))
+    {
         let _ = window.emit("personal-changed", ());
     } else if result.is_ok() || phase == SwitchPhase::Verified {
         if let Some(obs) = job.sample.lock().ok().and_then(|mut s| s.take()) {

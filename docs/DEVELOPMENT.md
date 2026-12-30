@@ -238,6 +238,17 @@ cargo test --manifest-path src-tauri/Cargo.toml --release --features tauri/custo
 
 `update-smoke.ps1` 用独立模拟库检查 Windows 文件替换和保留 `--data-dir` 参数的重启，加 `-SimulateFailure` 可验证部分替换失败后的回退。发布时在同一 GitHub Release 上传 `Account-Desk-v<版本>-windows-x64.zip`，ZIP 根目录需包含 `Account Desk.exe` 和 `WebView2Loader.dll`。客户端用 GitHub API 返回的附件 SHA-256 校验下载。
 
+### 协议换绑与 Codex JSON 导出助手
+
+`gpt-rebind-helper/` 随仓库提供（Python 3.10+，唯一第三方依赖 `curl_cffi`），包含协议换绑入口 `rebind_helper.py` 与 Codex JSON 导出入口 `codex_export_helper.py`。干净检出后先安装一次依赖：
+
+```powershell
+python -m pip install -r gpt-rebind-helper/requirements.txt
+python -m unittest discover -s gpt-rebind-helper/tests -v
+```
+
+程序查找助手的顺序：`ACCOUNT_DESK_REBIND_HELPER` / `ACCOUNT_DESK_CODEX_EXPORT_HELPER` 环境变量（分别指向 `rebind_helper.py` / `codex_export_helper.py`）→ 程序所在目录及各级上级目录的 `gpt-rebind-helper/`（开发构建可从 `src-tauri/target/release` 逐级找到仓库根目录）→ 编译时源码根目录。发布时把 `gpt-rebind-helper/` 放在程序目录旁即可；不要把账号库、授权文件或邮箱库提交到仓库。
+
 ## 代码入口
 
 | 领域 | 文件 |
