@@ -1,10 +1,11 @@
 import {reasonFor,type DesktopReply,type RecordStatus} from './operation-status';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { FileDown, FileUp, LoaderCircle, Monitor, ShieldCheck, PanelsTopLeft } from 'lucide-react';
+import { FileDown, FileUp, Unlink, LoaderCircle, Monitor, ShieldCheck, PanelsTopLeft } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Account, desktopAccessBlock, desktopSwitchBlock, formatDate } from './domain';
 import { Button, Modal } from './ui';
+import { freshSummary, type FreshPlan } from './global-fresh';
 import './desktop-access.css';
 
 type Access = {
@@ -15,7 +16,8 @@ type Access = {
 type Action = 'importAuth' | 'authorize' | 'switch' | 'instance' | 'forget' | 'forgetInstance' | 'revoke';
 type Step = {attempt:string; stage:string};
 
-export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed, exportAuthFile}: {
+export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed, exportAuthFile}: {
+  freshPlan: FreshPlan; usedFresh:()=>void;
   hidden:boolean; minimize:()=>void; target: Account; generation:number; dismiss: () => void; confirm: (acknowledged: boolean) => void;
   recordStatus:RecordStatus;
   perform: (key:string, action:()=>Promise<DesktopReply>)=>Promise<DesktopReply|undefined>;
@@ -23,6 +25,7 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
   exportAuthFile?:()=>void;
   direct:'switch'|'authorize'|'revoke'|false; updated:()=>void; switched: (message:string,changed:boolean)=>void;
 }) {
+  const [fresh,setFresh] = useState(freshPlan.mode !== 'off');
   const [access,setAccess] = useState<Access>();
   const [checked,setChecked] = useState(false);
   const [wait,setWait] = useState(false);
@@ -72,6 +75,7 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
   }
   async function start(action:Action) {
     if (attempt.current || submitted) return;
+    const applyFresh = action==='switch' && fresh && access?.supported && !access.current;
     const id=crypto.randomUUID();
     attempt.current=id;
     const isAuth=action==='authorize'||action==='importAuth';
@@ -88,9 +92,10 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
       if (!mounted.current) return;
       const result=await perform(isAuth?'authorize':'switch-desktop',()=>invoke<DesktopReply>('quick_desktop',{request:{
         action, id:target.id, editVersion:target.editVersion, vaultGeneration:generation,
-        waitForIdle:wait, automatic, attempt:id
+        waitForIdle:wait, automatic, attempt:id, fresh:applyFresh ? freshPlan.options : undefined
       }}));
       if (result && mounted.current) {
+        if (applyFresh && (typeof result==='string' || result.outcome!=='restored')) usedFresh();
         updated();
         if(typeof result!=='string'){
           const {outcome,message}=result;
@@ -148,7 +153,7 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
           </div>
           <p>独立实例不会退出默认窗口。</p></>}
       </section>}
-      <section className="da-card">
+      <section className="da-card da-local">
         <div className="da-title"><ShieldCheck size={16}/> 本机桌面授权 <span>{!access?'读取中…':ready?state:canRevoke?'待核对':state}</span></div>
         {incompatible && <p>当前存储方式不支持快速切换。如使用系统钥匙串，请在 Codex 客户端退出登录。</p>}
         {!revoking && !incompatible && !sourceIssue && <p>{needsAuth?'可通过浏览器登录或导入授权文件。当前桌面登录不变。':
@@ -161,11 +166,17 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
           </div>
           <p>仅选择本人的 Codex 授权文件。在线核对邮箱和工作区后，{access.saved?'替换原有本机授权缓存':'在本机加密保存'}。源文件保持不变。</p>
         </div>}
-        {canRevoke && !forget && <div className="da-actions">
-          <Button onClick={()=>setForget('revoke')}>解除本机授权</Button>
+        {canRevoke && !forget && <div className="da-actions da-revoke">
+          <Button onClick={()=>setForget('revoke')}><Unlink size={14}/>解除本机授权</Button>
         </div>}
         {target.subscriptionUntil && <p>订阅有效至 {formatDate(target.subscriptionUntil,true)}</p>}
       </section>
+      {switching && !sourceIssue && !revoking && <label className="da-fresh">
+        <input type="checkbox" checked={fresh} onChange={event=>setFresh(event.target.checked)}/>
+        <span><strong>本次按新设备切换</strong>{freshPlan.mode==='always' && ' · 每次换号'}
+          <small>{fresh ? freshSummary(freshPlan.options) : '使用原有账号设置'}{fresh && freshPlan.options.storage && '，网页草稿可能丢失'}</small>
+        </span>
+      </label>}
       {revoking && canRevoke && <div role="alert" className="da-card">
         <strong>解除该账号的本机桌面授权？</strong>
         <p>请先保存任务。将尝试退出该账号的默认窗口和独立实例，删除对应登录文件和换号缓存。保留会话记录和其他设备的登录。</p>
@@ -208,14 +219,14 @@ export function SwitchPrompt({hidden,minimize,target, generation, dismiss, confi
 
         <label className="checkbox-text"><input type="checkbox" checked={wait} disabled={working} onChange={e=>setWait(e.target.checked)}/>检测到可见任务时最多等待 45 秒</label>
         <label className="checkbox-text"><input type="checkbox" checked={checked} disabled={working} onChange={e=>setChecked(e.target.checked)}/>我已确认其他会话和后台没有需要继续运行的任务</label>
-        <p>浏览器换号会先退出旧账号，再使用已保存的密码登录。</p>
+        <p>{target.hasFixedEgress ? browserBlocked : '浏览器换号会先退出旧账号，再使用已保存的密码登录。此方式不执行主窗口换新。'}</p>
         <Button disabled={!!browserBlocked||!checked} title={browserBlocked??'使用原有浏览器登录流程'} onClick={()=>confirm(checked)}>退出并自动登录</Button>
         </div>
       </details>}</>}
       {working && <section className="da-card"><div className="da-title">操作进度</div>
         {steps.slice(0,-1).map((step,i)=><p key={i}>✓ {step}</p>)}
         <div className="da-progress" role="status"><LoaderCircle size={16}/>{progress}
-        {progress.includes('浏览器') && <Button onClick={()=>invoke('copy_codex_login_url',{attempt:attempt.current}).then(()=>{setError('');setMessage('授权链接已复制。');}).catch(e=>setError(String(e)))}>复制授权链接</Button>}</div></section>}
+        {!target.hasFixedEgress && progress.includes('浏览器') && <Button onClick={()=>invoke('copy_codex_login_url',{attempt:attempt.current}).then(()=>{setError('');setMessage('授权链接已复制。');}).catch(e=>setError(String(e)))}>复制授权链接</Button>}</div></section>}
       {message && <p role="status">{message}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
     </div>

@@ -2312,7 +2312,21 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
     assert_eq!(request("1", pair).await.unwrap().status(), 200);
     let join = json!({"op":"join","name":"Notebook","ticket":"9".repeat(64)});
     assert_eq!(request("3", join).await.unwrap().status(), 200);
-    remove_row["version"] = result["version"].clone();
+    // Removing the old device no longer gives its accounts to the primary.
+    // Explicitly assign the idle account before testing a retained-manager link.
+    let result: Value = request(
+        "1",
+        json!({"op":"sync","version":result["version"],"registry":result["registry"],
+            "payload":"A".repeat(160),"resolve":{"group":group,"keep":id1,"manager":a["device"]}}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(result["claims"][&group]["steward"], a["device"]);
     // K7 can withdraw a different manager's account, exercised after linking below.
     // Link this device to the current record without transferring stewardship.
     let cipher = "D".repeat(96);
@@ -2382,6 +2396,140 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
     assert_eq!(fresh["devices"].as_array().unwrap().len(), 1);
     assert_eq!(fresh["version"], removed["version"]);
     assert_eq!(fresh["registry"], json!({}));
+}
+
+#[tokio::test]
+async fn primary_renames_only_current_subordinates_in_its_book() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |token: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(token.repeat(64))
+            .header("x-account-desk-distribution", "1")
+            .json(&body)
+            .send()
+    };
+    let ok = |res: Result<reqwest::Response, reqwest::Error>| async move {
+        res.unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let main = ok(request(
+        "1",
+        json!({"op":"create","name":"Main","setup":"a".repeat(64)}),
+    )
+    .await)
+    .await;
+    assert_eq!(main["canRenameDevices"], true);
+    let change = |id: &Value, before: &str, name: &str| json!({"op":"renameDevice","id":id,"expected":before,"name":name});
+    let end = account_desk_protocol::now_seconds() + 3600;
+    let mut ids = vec![main["device"].clone()];
+    for (token, label, primary, deadline, external) in [
+        ("2", "Peer", true, None, false),
+        ("3", "Office", false, None, false),
+        ("4", "Guest", false, Some(end), false),
+        ("5", "Outside", false, Some(end), true),
+    ] {
+        let ticket = token.repeat(64);
+        ok(request("1",json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96),"primary":primary,"end":deadline,"external":external})).await).await;
+        let member =
+            ok(request(token, json!({"op":"join","ticket":ticket,"name":label})).await).await;
+        assert_eq!(member["canRenameDevices"], primary);
+        ids.push(member["device"].clone());
+    }
+    for (actor, target) in [("1", 0), ("1", 1), ("3", 3), ("4", 2), ("5", 2)] {
+        assert_eq!(
+            request(actor, change(&ids[target], "Office", "Other"))
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    for (name, status) in [
+        ("Main", 409),
+        ("五个汉字名", 400),
+        (" ", 400),
+        ("x\ny", 400),
+    ] {
+        assert_eq!(
+            request("1", change(&ids[2], "Office", name))
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    for (i, token, old, new) in [
+        (2, "3", "Office", "办公本"),
+        (3, "4", "Guest", "临时"),
+        (4, "5", "Outside", "外部"),
+    ] {
+        let updated = ok(request("1", change(&ids[i], old, &format!(" {new} "))).await).await;
+        assert_eq!(updated["version"], main["version"]);
+        assert_eq!(updated["devices"][0]["name"], "Main");
+        let read = ok(request(token, json!({"op":"sync","version":0})).await).await;
+        let row = read["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == ids[i])
+            .unwrap();
+        assert_eq!(row["name"], new);
+        assert_eq!(row["badge"], i + 1);
+        assert_eq!(row["primary"], false);
+        assert_eq!(row["external"], i == 4);
+        assert_eq!(row["end"], if i == 2 { Value::Null } else { json!(end) });
+    }
+    assert_eq!(
+        request("2", change(&ids[2], "Office", "Stale"))
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    ok(request("3", json!({"op":"rename","name":"Self"})).await).await;
+    ok(request(
+        "1",
+        json!({"op":"access","id":ids[2],"primary":true,"end":null}),
+    )
+    .await)
+    .await;
+    assert_eq!(
+        request("1", change(&ids[2], "Self", "Other"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    sqlx::query("UPDATE book_devices SET deadline=1 WHERE id=?")
+        .bind(ids[3].as_str().unwrap())
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        request("1", change(&ids[3], "临时", "Expired"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    sqlx::query("INSERT INTO device_books(id,enrollment,changed) VALUES('other','other',1)")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO book_devices(id,book,label,auth,principal,seen,badge) VALUES('foreign','other','Outside','foreign',0,1,1)").execute(&s.pool).await.unwrap();
+    assert_eq!(
+        request("1", change(&json!("foreign"), "Outside", "Other"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
 }
 
 #[tokio::test]
@@ -2651,6 +2799,135 @@ async fn device_claims_can_be_cleared_and_resolving_clears_other_applicants() {
     assert_eq!(resolved["claims"][&group]["approved"], json!([]));
     assert_eq!(resolved["claims"][&group]["steward"], joined[0]["device"]);
     assert_ne!(resolved["device"], a["device"]);
+}
+
+#[tokio::test]
+async fn departing_device_releases_only_its_current_accounts_once() {
+    for removal in ["leave", "remove", "expire", "downgrade"] {
+        let s = spawn().await;
+        let url = format!("http://{}/v1/device-books", s.addr);
+        let request = |key: &str, body: Value| {
+            let response = client()
+                .post(&url)
+                .bearer_auth(key.repeat(64))
+                .json(&body)
+                .send();
+            async move {
+                response
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let team = request(
+            "1",
+            json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+        )
+        .await;
+        let ticket = "b".repeat(64);
+        request(
+            "1",
+            json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96),
+            "primary": removal == "leave"}),
+        )
+        .await;
+        let peer = request("2", json!({"op":"join","name":"Peer","ticket":ticket})).await;
+        let groups = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+        let ids = groups.each_ref().map(|_| uuid::Uuid::new_v4().to_string());
+        let mut registry = json!({});
+        for (i, group) in groups.iter().enumerate() {
+            registry[&ids[i]] = json!([(i + 1).to_string().repeat(64), group]);
+        }
+        let initial = if removal == "leave" {
+            request(
+                "1",
+                json!({"op":"sync","version":0,"payload":"A".repeat(160),"registry":{}}),
+            )
+            .await;
+            1
+        } else {
+            0
+        };
+        let mut sync =
+            json!({"op":"sync","version":initial,"payload":"A".repeat(160),"registry":registry});
+        request("2", sync.clone()).await;
+        // The peer introduced all three but already handed off the last one.
+        sync["version"] = json!(initial + 1);
+        sync["resolve"] = json!({"group":groups[2],"keep":ids[2],"manager":team["device"]});
+        let before = request("1", sync).await;
+        for group in &groups[..2] {
+            assert_eq!(before["claims"][group]["steward"], peer["device"]);
+        }
+        let pull = json!({"op":"sync","version":initial + 2});
+        let after = match removal {
+            "leave" => {
+                for _ in 0..2 {
+                    assert_eq!(
+                        request("2", json!({"op":"leave"})).await,
+                        json!({"left":true})
+                    );
+                }
+                // Leave must persist the change before another device syncs.
+                let raw: String = sqlx::query_scalar("SELECT claims FROM device_books WHERE id=?")
+                    .bind(team["book"].as_str().unwrap())
+                    .fetch_one(&s.pool)
+                    .await
+                    .unwrap();
+                let stored: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(stored[&groups[0]]["steward"], "idle");
+                request("1", pull.clone()).await
+            }
+            "remove" => request("1", json!({"op":"remove","id":peer["device"]})).await,
+            "expire" => {
+                let end = account_desk_protocol::now_seconds() + 900;
+                request("1", json!({"op":"access","id":peer["device"],"end":end})).await;
+                let frozen = request(
+                    "1",
+                    json!({"op":"suspend","id":peer["device"],"suspended":true}),
+                )
+                .await;
+                assert_eq!(frozen["claims"], before["claims"]);
+                sqlx::query("UPDATE book_devices SET deadline=1 WHERE id=?")
+                    .bind(peer["device"].as_str().unwrap())
+                    .execute(&s.pool)
+                    .await
+                    .unwrap();
+                request("1", pull.clone()).await
+            }
+            "downgrade" => {
+                let end = account_desk_protocol::now_seconds() + 900;
+                request(
+                    "1",
+                    json!({"op":"access","id":peer["device"],"end":end,"external":true}),
+                )
+                .await
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(after["version"], before["version"]);
+        assert_eq!(after["registry"], registry);
+        assert_eq!(after["claims"][&groups[2]], before["claims"][&groups[2]]);
+        let expected = if removal == "downgrade" {
+            &team["device"]
+        } else {
+            &json!("idle")
+        };
+        for group in &groups[..2] {
+            let claim = &after["claims"][group];
+            assert_eq!(&claim["steward"], expected);
+            let history = claim["history"].as_array().unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0]["kind"], "publish");
+            assert_eq!(history[1]["kind"], "return");
+            assert_eq!(history[1]["actor"], peer["device"]);
+            assert_eq!(&history[1]["target"], expected);
+        }
+        assert_eq!(request("1", pull).await["claims"], after["claims"]);
+    }
 }
 
 #[tokio::test]

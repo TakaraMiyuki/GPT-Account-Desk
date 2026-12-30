@@ -192,14 +192,30 @@ export interface TeamCandidate {
   conflict: boolean;
 }
 
-export interface Reading {device:string;at:number;quota:Quota}
+export interface Reading {device:string;at:number;quota:Quota;source?:'main'|'manual'|null}
 export interface DevicePerformance {
   micros:number;priced:number;unpriced:number;
   days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
 }
-export interface Machine {external?:boolean;login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
-export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
+export interface DeviceTotals {
+  first:number;last:number;requests:number;tokens:number;micros:number;unpriced:number;
+}
+export interface SyncDiagnosis {
+  operation:string;phase:string;stage:string;durationMs:number;requests:number;
+  http:number|null;retry:string|null;conflicts:number;reconnects:number;
+}
+export interface DeviceTimeline {
+  version:string;trimmed:boolean;
+  day?: (DeviceTotals & {
+    date:string;scanned:number;minutes:number;accounts:number;partial:boolean;groups:number;
+    rows:(DeviceTotals & {account:string;model:string;effort:string})[];
+  })|null;
+  signals:{kind:string;at:number;target?:string;account?:string;counts?:[number,number];detail?:string;diagnosis?:SyncDiagnosis}[];
+}
+export interface Machine {timeline?:DeviceTimeline|null;external?:boolean;login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
+export type SpaceEvent={id?:string;actor:string;target?:string|null;at:number;kind:string;verdict?:FingerprintVerdict;reading?:Reading};
 export interface DeviceState {
+  personalCopies?:{id:string;email:string;number:string;team:string}[];
   clusterLayouts?: boolean;
   layoutState?: 'synced' | 'pending' | 'invalid' | 'clearing' | 'local';
   layouts?: Record<string, {
@@ -209,6 +225,7 @@ export interface DeviceState {
   suspended?: boolean;
   deviceAccess?: boolean;
   deviceColor?: boolean;
+  canRenameDevices?: boolean;
   monitorLeases?: boolean;
   announcements?: boolean;
   announcement?: {id:string; publisher:string; at:number; text:string} | null;
@@ -235,12 +252,14 @@ export interface DeviceState {
   devices:Machine[];
   accounts:Record<string,{
     alternative?:{updatedAt:number;number:string;email:string;tags:string[];notes:string;credentialsDiffer:boolean}|null;
-    origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
-    candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
+    origin:string;manager:string;transferStamp?:string|null;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
+    conflictingLocal?:string;candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
     activity?:Record<string,number>;
+    edits?:{id:string;kind:string;actor:string;at:number;verdict?:FingerprintVerdict}[];
     claim?:{pending:string[];approved?:string[];steward:string|null;history?:SpaceEvent[];introduced?:number}|null
   }>;
 }
+export type FingerprintVerdict={status:string;model:string;effort:string;prediction:string;probabilityMilli:number|null;usedOutputs:number};
 export interface FingerprintCandidate {
   model: string;
   displayName: string;
@@ -273,6 +292,7 @@ export interface Account {
   archiveScope?: 'team' | 'readOnly';
   teamArchived?: boolean;
   pendingEmail?:string;
+  canKeepEmail?:boolean;
   numberLocked?:boolean;
   deleteLocked?:boolean;
   distributedReadOnly?:boolean;
@@ -280,6 +300,8 @@ export interface Account {
   deviceReading?:Reading & {name:string};
   monitor?:{device:string|null;mine:boolean;name:string|null;until:number|null};
   monitorPaused?:boolean;
+  monitorRefused?:boolean;
+  upstreamRetryAt?:number;
   monitorStatus?: string;
   nextCheck?: string;
 
@@ -309,11 +331,14 @@ export interface Account {
   observed: Observation | null;
   observedOnDesktop?: boolean;
   desktopCurrent?:boolean;
+  manualQuota?:string;
   desktopRevokePending?:boolean;
   subscriptionCheckedAt?:number;
   subscriptionDevice?:string;
   subscriptionSource?:'subscription'|'entitlement'|'free';
   desktopSaved?: boolean;
+  hasFixedEgress?: boolean;
+  requiresFixedEgress?: boolean;
   desktopIssue?: string;
   instanceReady?: boolean;
   subscriptionUntil?: number | null;
@@ -375,6 +400,38 @@ export function fingerprintFilterKey(fingerprint: FingerprintRecord | null | und
 export type SavedDetailedFilters = DetailedFilters & {plans: Plan[] | null; availabilities: Availability[] | null};
 
 export interface EditorOptions {presets:string[]; personalNumber?:string; previousNumber?:string|null; vaultGeneration:number}
+export interface EgressExit {
+  ip: string;
+  asn: string | null;
+  country: string | null;
+  timezone: string | null;
+  verifiedAt: number;
+  ok: boolean;
+  error: string | null;
+}
+
+export interface AccountEgress {
+  configured: boolean;
+  host: string | null;
+  label: string;
+  hasAuth: boolean;
+  exit?: EgressExit | null;
+}
+
+export interface AccountIdentity {
+  enabled: boolean;
+  installationTail: string | null;
+  updatedAt: number | null;
+}
+
+export interface IdentityAuditRow {
+  account: string;
+  present: boolean;
+  installationTail: string | null;
+  duplicateCount: number;
+  error: string | null;
+}
+
 export interface Unlocked {
   tagPresets?:string[];
   phase: 'unlocked';
@@ -384,6 +441,8 @@ export interface Unlocked {
   accountFilters: AccountFilters;
   team: TeamView;
   devices?:DeviceState|null;
+  accountEgress?: Record<string, AccountEgress>;
+  accountIdentity?: Record<string, AccountIdentity>;
   proxyReport: {
     source: 'process' | 'user' | 'system' | 'off';
     process: string[]; user: string[] | null; system?: string[] | null; effective: string[] | null;
@@ -515,6 +574,16 @@ export function connectionState(account: Account): ConnectionState | undefined {
 }
 
 export const isManuallyUnavailable = (account: Account) => account.availability === 'unavailable' || account.availability === 'frozen';
+export function missingEgress(account:Account) {
+  return account.requiresFixedEgress && !account.hasFixedEgress;
+}
+export function upstreamWait(account:Account, now=seconds()) {
+  const until = account.upstreamRetryAt;
+  if (!until || until<=now) return '';
+  const at = formatDate(Math.ceil(until / 60) * 60, true);
+  return at==='—' ? '上游要求等待，已暂停此账号的在线请求' : '上游要求等待，'+at+' 后可重试';
+}
+
 export function desktopAccessBlock(account: Account) {
   if (account.archivedAt) return '请先恢复归档账号';
   if (account.pendingEmail) return '请先核对团队换绑';
@@ -522,10 +591,11 @@ export function desktopAccessBlock(account: Account) {
   if (account.availability==='frozen') return '账号冻结中，请先解除冻结';
   if (isManuallyUnavailable(account)) return '账号已停用，请先确认可用';
   if (!account.editVersion) return '账号状态待更新，请重新打开详情';
-  return null;
+  if (missingEgress(account)) return '已启用新身份，请先在「设备身份」保存固定出口';
+  return upstreamWait(account) || null;
 }
 export function desktopSwitchBlock(account: Account) {
-  return desktopAccessBlock(account) ?? (!account.hasPassword ? '请先保存登录密码' : null);
+  return desktopAccessBlock(account) ?? (account.hasFixedEgress ? '浏览器换号不能更改已打开窗口的出口，请使用授权或一键切换' : !account.hasPassword ? '请先保存登录密码' : null);
 }
 export function manualStatusSummary(accounts: Account[]) {
   const counts = {available: 0, frozen: 0, unavailable: 0, unchecked: 0};
@@ -555,15 +625,15 @@ export function monitorPlan(row:Account, book:Unlocked, now:number, foreground=f
   const active=!!grant?.device && (grant.until??0)>now;
   const local=foreground || row.desktopCurrent;
   const selected=!settings.autoRefreshAccounts || settings.autoRefreshAccounts.includes(row.id);
-  const enabled=settings.desktopMonitor && selected && !row.monitorPaused && !row.pendingDisconnect
+  const wait = upstreamWait(row,now);
+  const enabled=settings.desktopMonitor && !wait && !row.monitorRefused && !missingEgress(row) && selected && !row.monitorPaused && !row.pendingDisconnect
     && !row.pendingEmail && !row.archivedAt && !isManuallyUnavailable(row) && !(entry && space?.suspended);
-  const canPoll=enabled && (!shared || (active && !!grant?.mine));
+  const canSubscribe=enabled && (!shared || (active && !!grant?.mine));
+  const canPoll=!!local && canSubscribe;
   const last=Math.max(row.observed?.onlineVerifiedAt??0, shared ? row.deviceReading?.at??0 : 0);
-  const activity=Math.max(0,...Object.values(entry?.activity??{}));
-  const idle=activity>0 && activity<=now-86400;
   const quota=displayObservation(row,now)?.quota;
   const resets=quota?.windows.filter(w=>w.usedPercent>=100 && (w.resetsAt??0)>last).map(w=>w.resetsAt!)??[];
-  const delay=local?60:settings.smartMonitor&&idle?900:300;
+  const delay=60;
   const sky=quota?.skydive;
   const skydiveActive=sky?.kind==='separate' && sky.windows.some(w=>
     w.usedPercent<100 && !windowEnded(w.resetsAt,now));
@@ -572,13 +642,15 @@ export function monitorPlan(row:Account, book:Unlocked, now:number, foreground=f
   }
   const due=settings.smartMonitor && resets.length
     ? Math.min(skydiveActive ? last+delay : Infinity, Math.max(last+60,Math.min(...resets)-60)) : last+delay;
-  const monitorStatus=shared && active ? (grant?.name??'团队设备')+(grant?.mine?'（本机）':'')
+  const monitorStatus=wait || (missingEgress(row) ? '缺少固定出口，本机监控暂停'
+    : row.monitorRefused ? '上游拒绝访问，本机监控暂停，请核对账号权限'
     : row.monitorPaused ? '授权核验未通过，后台监控暂停'
-    : shared ? '等待团队分配监控设备'
-    : enabled && (local || row.desktopSaved || row.instanceReady) ? '本机' : '';
-  const nextCheck=canPoll && (local||row.desktopSaved||row.instanceReady)
+    : shared && active ? (grant?.name??'团队设备')+(grant?.mine?'（本机）':'')
+    : !local ? '' : shared ? '等待团队分配监控设备'
+    : enabled ? '本机' : '');
+  const nextCheck=canPoll
     ? (due>now ? formatDate(due,true) : '等待后台检查') : '';
-  return {canPoll,due,monitorStatus,nextCheck};
+  return {canPoll,canSubscribe,due,monitorStatus,nextCheck};
 }
 
 // Synced measurements are for display only. They never imply a local login.

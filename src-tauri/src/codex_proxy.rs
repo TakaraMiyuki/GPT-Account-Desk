@@ -129,6 +129,7 @@ fn source(mode: Mode, process: &Group, user: Option<&Group>, system: Option<&Gro
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn configure(
     command: &mut Command,
     mode: Mode,
@@ -201,6 +202,7 @@ impl Mode {
         Ok(builder.no_proxy().proxy(proxy))
     }
 
+    #[allow(dead_code)]
     pub fn apply(self, command: &mut Command) -> Result<(), &'static str> {
         let process = KEYS.map(std::env::var_os);
         let user = match self {
@@ -222,6 +224,7 @@ impl Mode {
         configure(command, self, &process, user.as_ref(), system.as_ref())
     }
 
+    #[allow(dead_code)]
     pub fn apply_isolated(self, command: &mut Command) -> Result<(), &'static str> {
         for name in KEYS {
             if let Some(value) = std::env::var_os(name) {
@@ -269,6 +272,428 @@ impl Mode {
         let user = user_group();
         let system = system_group();
         describe(self, &process, user.as_ref(), system.as_ref())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EgressExit {
+    pub ip: String,
+    pub asn: Option<String>,
+    pub country: Option<String>,
+    pub timezone: Option<String>,
+    pub verified_at: u64,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AccountEgress {
+    pub url: String,
+    pub bypass: String,
+    pub label: String,
+    pub exit: Option<EgressExit>,
+}
+
+impl AccountEgress {
+    /// Frontend-safe descriptor: never includes credentials or the full URL.
+    pub fn summary(&self) -> Value {
+        let parsed = normalize_fixed_url(&self.url)
+            .ok()
+            .and_then(|url| url::Url::parse(&url).ok());
+        let host = parsed.as_ref().and_then(|url| {
+            let host = url.host_str()?;
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            })
+        });
+        let has_auth = parsed
+            .as_ref()
+            .is_some_and(|url| !url.username().is_empty() || url.password().is_some());
+        json!({
+            "configured": !self.url.trim().is_empty(),
+            "host": host,
+            "label": self.label,
+            "hasAuth": has_auth,
+            "exit": self.exit,
+        })
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) fn parse_ipinfo(value: &Value, at: u64) -> EgressExit {
+    let ip = value["ip"].as_str().unwrap_or("").trim().to_owned();
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return EgressExit {
+            ok: false,
+            error: Some("出口探测未返回 IP。".into()),
+            verified_at: at,
+            ..Default::default()
+        };
+    }
+    let text = |key: &str| {
+        value[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+    };
+    EgressExit {
+        ip,
+        asn: text("org").or_else(|| text("asn")),
+        country: text("country"),
+        timezone: text("timezone"),
+        verified_at: at,
+        ok: true,
+        error: None,
+    }
+}
+
+pub(crate) fn parse_ipwhois(value: &Value, at: u64) -> EgressExit {
+    let ip = value["ip"].as_str().unwrap_or("").trim().to_owned();
+    if value["success"].as_bool() == Some(false) || ip.parse::<std::net::IpAddr>().is_err() {
+        return EgressExit {
+            ok: false,
+            error: Some("出口探测未返回 IP。".into()),
+            verified_at: at,
+            ..Default::default()
+        };
+    }
+    let text = |key: &str| {
+        value[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+    };
+    let asn = match (
+        value["connection"]["asn"].as_u64(),
+        value["connection"]["org"].as_str(),
+    ) {
+        (Some(asn), Some(org)) => Some(format!("AS{asn} {org}")),
+        (Some(asn), None) => Some(format!("AS{asn}")),
+        (None, Some(org)) => Some(org.to_owned()),
+        (None, None) => None,
+    };
+    EgressExit {
+        ip,
+        asn,
+        country: text("country_code").or_else(|| text("country")),
+        timezone: value["timezone"]["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned),
+        verified_at: at,
+        ok: true,
+        error: None,
+    }
+}
+
+fn parse_ipify(value: &Value, at: u64) -> EgressExit {
+    let ip = value["ip"].as_str().unwrap_or("").trim().to_owned();
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return EgressExit {
+            ok: false,
+            error: Some("出口探测未返回 IP。".into()),
+            verified_at: at,
+            ..Default::default()
+        };
+    }
+    EgressExit {
+        ip,
+        verified_at: at,
+        ok: true,
+        ..Default::default()
+    }
+}
+
+/// Probe the public exit through this plan. Errors never contain the proxy URL
+/// or its credentials.
+pub(crate) async fn probe_exit(plan: &ProxyPlan) -> EgressExit {
+    let at = unix_now();
+    let failed = |message: &str| EgressExit {
+        ok: false,
+        error: Some(message.to_owned()),
+        verified_at: at,
+        ..Default::default()
+    };
+    let builder = match plan.client(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(12)),
+    ) {
+        Ok(builder) => builder,
+        Err(message) => return failed(message),
+    };
+    let client = match builder.build() {
+        Ok(client) => client,
+        Err(_) => return failed("无法创建出口探测请求。"),
+    };
+    // ipinfo.io rate-limits shared exits. Try a full info source first and
+    // fall back to another full source, then to an IP-only probe.
+    let mut last_error = "出口探测失败，请检查代理是否可用。".to_owned();
+    for (url, kind) in [
+        ("https://ipwho.is/", "ipwhois"),
+        ("https://ipinfo.io/json", "ipinfo"),
+        ("https://api.ipify.org?format=json", "ipify"),
+    ] {
+        let response = match client
+            .get(url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => response,
+            _ => continue,
+        };
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(_) => continue,
+        };
+        let value = match serde_json::from_str::<Value>(&body) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let exit = match kind {
+            "ipwhois" => parse_ipwhois(&value, at),
+            "ipinfo" => parse_ipinfo(&value, at),
+            _ => parse_ipify(&value, at),
+        };
+        if exit.ok {
+            return exit;
+        }
+        if let Some(error) = exit.error {
+            last_error = error;
+        }
+    }
+    failed(&last_error)
+}
+
+fn normalize_fixed_url(raw: &str) -> Result<String, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("代理地址无效。");
+    }
+    let candidate = proxy_url(raw).ok_or("代理地址无效。")?;
+    let parsed = url::Url::parse(&candidate).map_err(|_| "代理地址无效。")?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("仅支持 http:// 或 https:// 代理。");
+    }
+    if parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port() == Some(0)
+    {
+        return Err("请填写代理主机和端口，地址不能包含路径、查询参数或片段。");
+    }
+    Ok(candidate)
+}
+
+/// Complete outbound proxy decision for one account request or child process.
+/// An account fixed egress wins; otherwise the legacy global `Mode` resolves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyPlan {
+    group: Group,
+    inherit: bool,
+    explicit: bool,
+    // A change of the local identity also invalidates pending account work.
+    identity: Option<crate::identity::AccountIdentity>,
+}
+
+impl ProxyPlan {
+    pub(crate) fn has_fixed(book: &crate::model::Book, id: uuid::Uuid) -> bool {
+        book.account_egress
+            .get(&id)
+            .is_some_and(|e| normalize_fixed_url(e.url.trim()).is_ok())
+    }
+
+    pub(crate) fn requires_fixed(book: &crate::model::Book, id: uuid::Uuid) -> bool {
+        book.account_identity
+            .get(&id)
+            .is_some_and(|entry| entry.enabled)
+    }
+
+    /// The single policy for account-scoped network requests and launches.
+    /// Cleanup and recovery of local files must not depend on a working proxy.
+    pub(crate) fn resolve(book: &crate::model::Book, id: uuid::Uuid) -> Result<Self, &'static str> {
+        let identity = book.account_identity.get(&id).filter(|entry| entry.enabled);
+        let mut plan = Self::for_account(book.settings.codex_proxy, book.account_egress.get(&id))?;
+        if identity.is_some() && !plan.explicit {
+            return Err(
+                "此账号已启用新身份，请先在「设备身份」保存固定出口。授权、切换和额度查询已暂停。",
+            );
+        }
+        plan.identity = identity.cloned();
+        Ok(plan)
+    }
+
+    pub(crate) fn check_current(
+        &self,
+        book: &crate::model::Book,
+        id: uuid::Uuid,
+    ) -> Result<(), &'static str> {
+        if Self::resolve(book, id)? != *self {
+            return Err("账号出口或身份已更改，旧任务已停止，请重新操作。");
+        }
+        Ok(())
+    }
+
+    pub fn is_explicit(&self) -> bool {
+        self.explicit
+    }
+
+    pub fn for_account(global: Mode, egress: Option<&AccountEgress>) -> Result<Self, &'static str> {
+        if let Some(egress) = egress {
+            let raw = egress.url.trim();
+            if !raw.is_empty() {
+                let url = normalize_fixed_url(raw)?;
+                let bypass = if egress.bypass.trim().is_empty() {
+                    "localhost,127.0.0.1,::1".to_owned()
+                } else {
+                    egress.bypass.trim().to_owned()
+                };
+                let mut group = Group::default();
+                group[0] = Some(OsString::from(&url));
+                group[1] = Some(OsString::from(&url));
+                group[2] = Some(OsString::from(bypass));
+                group[3] = Some(OsString::from(url));
+                return Ok(Self {
+                    group,
+                    inherit: false,
+                    explicit: true,
+                    identity: None,
+                });
+            }
+        }
+        Self::from_mode(global)
+    }
+
+    pub fn from_mode(mode: Mode) -> Result<Self, &'static str> {
+        let process = KEYS.map(std::env::var_os);
+        let user = match mode {
+            Mode::User => user_group(),
+            Mode::Auto if process.iter().all(Option::is_none) => user_group(),
+            _ => None,
+        };
+        let system = match mode {
+            Mode::Auto
+                if process.iter().all(Option::is_none)
+                    && user
+                        .as_ref()
+                        .is_none_or(|group| group.iter().all(Option::is_none)) =>
+            {
+                system_group()
+            }
+            _ => None,
+        };
+        match source(mode, &process, user.as_ref(), system.as_ref()) {
+            Source::Process => Ok(Self {
+                group: process,
+                inherit: true,
+                explicit: false,
+                identity: None,
+            }),
+            Source::Off => Ok(Self {
+                group: Group::default(),
+                inherit: false,
+                explicit: false,
+                identity: None,
+            }),
+            Source::User => Ok(Self {
+                group: user.ok_or("无法读取 Windows 用户代理设置。")?,
+                inherit: false,
+                explicit: false,
+                identity: None,
+            }),
+            Source::System => Ok(Self {
+                group: system.ok_or("无法读取 Windows 系统代理设置。")?,
+                inherit: false,
+                explicit: false,
+                identity: None,
+            }),
+        }
+    }
+
+    pub fn client(
+        &self,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::ClientBuilder, &'static str> {
+        if self.inherit {
+            return Ok(builder);
+        }
+        let Some(url) = self.group[0]
+            .as_ref()
+            .or(self.group[1].as_ref())
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(builder.no_proxy());
+        };
+        let proxy = reqwest::Proxy::https(url.to_string_lossy().as_ref())
+            .map_err(|_| "请检查代理设置。")?
+            .no_proxy(
+                self.group[2]
+                    .as_ref()
+                    .and_then(|value| reqwest::NoProxy::from_string(&value.to_string_lossy())),
+            );
+        Ok(builder.no_proxy().proxy(proxy))
+    }
+
+    pub fn apply_isolated(&self, command: &mut Command) -> Result<(), &'static str> {
+        // Fingerprint workers clear their environment before applying this plan.
+        for name in KEYS {
+            command.env_remove(name);
+        }
+        for (name, value) in KEYS.iter().zip(&self.group) {
+            if let Some(value) = value {
+                command.env(name, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Chromium/Electron command line for an explicit account egress. Global
+    /// modes keep their existing system/inherited proxy behavior.
+    pub fn chromium_args(&self) -> Vec<OsString> {
+        if !self.explicit {
+            return Vec::new();
+        }
+        let Some(server) = self.group[0]
+            .as_ref()
+            .or(self.group[1].as_ref())
+            .filter(|value| !value.is_empty())
+        else {
+            return Vec::new();
+        };
+        // Process arguments are visible outside the child. Keep userinfo out.
+        let url = url::Url::parse(&server.to_string_lossy()).expect("validated account proxy");
+        let mut args = vec![OsString::from(format!(
+            "--proxy-server={}",
+            url.origin().ascii_serialization()
+        ))];
+        if let Some(bypass) = self.group[2].as_ref() {
+            // Chromium bypass lists use ';' and bracketed IPv6. Loopback is
+            // covered by localhost/127.0.0.1 here, so skip bare IPv6 entries.
+            let list = bypass
+                .to_string_lossy()
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && !value.contains(':'))
+                .collect::<Vec<_>>()
+                .join(";");
+            if !list.is_empty() {
+                args.push(OsString::from(format!("--proxy-bypass-list={list}")));
+            }
+        }
+        args
     }
 }
 
@@ -438,5 +863,160 @@ mod tests {
         );
         assert!(split[2].is_none());
         assert!(parse_system_proxy("", "").is_none());
+    }
+
+    #[test]
+    fn fixed_account_egress_overrides_global_and_redacts_credentials() {
+        let egress = AccountEgress {
+            url: "http://user:secret@127.0.0.1:18001".into(),
+            bypass: String::new(),
+            label: "a01".into(),
+            exit: None,
+        };
+        let plan = ProxyPlan::for_account(Mode::Off, Some(&egress)).unwrap();
+        assert!(plan.explicit);
+        assert!(!plan.inherit);
+        assert_eq!(
+            plan.group[0].as_deref(),
+            Some(std::ffi::OsStr::new("http://user:secret@127.0.0.1:18001"))
+        );
+        assert_eq!(
+            plan.group[2].as_deref(),
+            Some(std::ffi::OsStr::new("localhost,127.0.0.1,::1"))
+        );
+        let shown = egress.summary().to_string();
+        assert!(!shown.contains("secret"));
+        assert!(shown.contains("\"host\":\"127.0.0.1:18001\""));
+        assert!(shown.contains("\"hasAuth\":true"));
+        let args = plan.chromium_args();
+        assert_eq!(args[0], "--proxy-server=http://127.0.0.1:18001");
+        assert!(!format!("{args:?}").contains("secret"));
+        assert!(args
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with("--proxy-server=http://")));
+        assert!(
+            args.iter()
+                .any(|arg| arg
+                    == &std::ffi::OsString::from("--proxy-bypass-list=localhost;127.0.0.1"))
+        );
+    }
+
+    #[test]
+    fn account_egress_falls_back_when_absent_or_blank_and_validates() {
+        let inherited = ProxyPlan::for_account(Mode::Process, None).unwrap();
+        assert!(inherited.inherit);
+        assert!(!inherited.explicit);
+        let blank = AccountEgress {
+            url: "   ".into(),
+            ..Default::default()
+        };
+        let off = ProxyPlan::for_account(Mode::Off, Some(&blank)).unwrap();
+        assert!(!off.inherit);
+        assert_eq!(off.group, Group::default());
+        for bad in [
+            "ftp://127.0.0.1:1",
+            "http://",
+            "http://a b:1",
+            "http://host:0",
+            "http://host/path",
+            "http://host/?token=x",
+        ] {
+            let egress = AccountEgress {
+                url: bad.into(),
+                ..Default::default()
+            };
+            assert!(
+                ProxyPlan::for_account(Mode::Off, Some(&egress)).is_err(),
+                "{bad}"
+            );
+        }
+        let no_scheme = AccountEgress {
+            url: "127.0.0.1:18001".into(),
+            ..Default::default()
+        };
+        let plan = ProxyPlan::for_account(Mode::Off, Some(&no_scheme)).unwrap();
+        assert_eq!(
+            plan.group[0].as_deref(),
+            Some(std::ffi::OsStr::new("http://127.0.0.1:18001"))
+        );
+    }
+
+    #[test]
+    fn egress_summary_stays_safe_for_invalid_urls() {
+        let egress = AccountEgress {
+            url: "ftp://user:secret@example.test:1".into(),
+            ..Default::default()
+        };
+        let shown = egress.summary().to_string();
+        assert!(!shown.contains("secret"));
+        assert!(shown.contains("\"configured\":true"));
+        assert!(shown.contains("\"host\":null"));
+    }
+
+    #[test]
+    fn ipinfo_response_becomes_exit_summary_and_rejects_missing_ip() {
+        let exit = parse_ipinfo(
+            &json!({
+                "ip": "203.0.113.9",
+                "org": "AS64500 Example Residential",
+                "country": "JP",
+                "timezone": "Asia/Tokyo"
+            }),
+            42,
+        );
+        assert!(exit.ok);
+        assert_eq!(exit.ip, "203.0.113.9");
+        assert_eq!(exit.asn.as_deref(), Some("AS64500 Example Residential"));
+        assert_eq!(exit.country.as_deref(), Some("JP"));
+        assert_eq!(exit.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(exit.verified_at, 42);
+        let missing = parse_ipinfo(&json!({}), 42);
+        assert!(!missing.ok);
+        assert!(missing.ip.is_empty());
+        assert!(missing.error.is_some());
+    }
+
+    #[test]
+    fn probes_require_real_ip_addresses() {
+        let bad = json!({"ip": "unknown"});
+        assert!(!parse_ipify(&bad, 1).ok);
+        assert!(!parse_ipinfo(&bad, 1).ok);
+        assert!(!parse_ipwhois(&bad, 1).ok);
+        assert!(parse_ipify(&json!({"ip":"2001:db8::1"}), 1).ok);
+    }
+
+    #[test]
+    fn isolated_worker_receives_process_proxy_after_clearing_environment() {
+        let mut plan = ProxyPlan::from_mode(Mode::Process).unwrap();
+        plan.group[0] = Some("http://example.test:8080".into());
+        let mut command = Command::new("unused");
+        command.env_clear();
+        plan.apply_isolated(&mut command).unwrap();
+        assert!(command
+            .as_std()
+            .get_envs()
+            .any(|(key, value)| key == "HTTPS_PROXY" && value == plan.group[0].as_deref()));
+    }
+
+    #[test]
+    fn ipwhois_response_maps_country_timezone_and_asn() {
+        let exit = parse_ipwhois(
+            &json!({
+                "ip": "203.0.113.10",
+                "success": true,
+                "country": "Japan",
+                "country_code": "JP",
+                "timezone": {"id": "Asia/Tokyo"},
+                "connection": {"asn": 64500, "org": "Example Network"}
+            }),
+            42,
+        );
+        assert!(exit.ok);
+        assert_eq!(exit.ip, "203.0.113.10");
+        assert_eq!(exit.country.as_deref(), Some("JP"));
+        assert_eq!(exit.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(exit.asn.as_deref(), Some("AS64500 Example Network"));
+        let failed = parse_ipwhois(&json!({"success": false, "ip": ""}), 42);
+        assert!(!failed.ok);
     }
 }

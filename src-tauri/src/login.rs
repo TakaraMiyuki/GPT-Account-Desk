@@ -50,13 +50,13 @@ impl Attempt {
         self.progress().stage
     }
 
-    pub fn open(&self, url: &str, handoff: impl FnOnce() -> Stage) -> bool {
+    pub fn open(&self, copyable_url: Option<&str>, handoff: impl FnOnce() -> Stage) -> bool {
         let mut progress = self.progress();
         if progress.stage == Stage::Cancelling {
             return false;
         }
         progress.stage = handoff();
-        progress.url = Some(Zeroizing::new(url.to_owned()));
+        progress.url = copyable_url.map(|url| Zeroizing::new(url.to_owned()));
         true
     }
 
@@ -133,13 +133,15 @@ mod tests {
         let attempt = Attempt::new();
         let mut signal = attempt.subscribe();
         let url = "https://auth.openai.com/fixture";
-        assert!(attempt.open(url, || Stage::Manual));
+        assert!(attempt.open(Some(url), || Stage::Manual));
         assert!(attempt.stage() == Stage::Manual);
         assert_eq!(attempt.url().as_deref().map(String::as_str), Some(url));
         assert!(attempt.cancel());
         cancelled(&mut signal).await;
         assert!(attempt.url().is_none());
-        assert!(!attempt.open(url, || panic!("cancelled attempts cannot open a browser")));
+        assert!(!attempt.open(Some(url), || panic!(
+            "cancelled attempts cannot open a browser"
+        )));
         assert!(!attempt.begin_commit());
 
         let attempt = Attempt::new();

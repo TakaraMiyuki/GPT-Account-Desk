@@ -32,3 +32,18 @@
 .da-advanced[open] summary,.cli-options[open] summary {margin-bottom:8px}
 .da-advanced .da-row {margin:6px 0}
 .da-progress {flex-wrap:wrap}
+
+.modal.desktop-access .modal-body {grid-template-columns:minmax(0,1fr);gap:12px;}
+.da-target {padding:2px 0 4px;color:var(--muted);}
+.da-target .confirm-email {color:var(--ink);font-size:14px;}
+.da-local .da-title span {background:var(--paper);border:1px solid var(--line);padding:2px 9px;border-radius:18px;color:var(--accent,var(--green));}
+.da-local .da-revoke {border-top:1px solid var(--line);padding-top:9px;}
+.da-local .da-revoke .button {min-height:29px;padding:0 5px;background:transparent;border-color:transparent;color:var(--muted);}
+.da-local .da-revoke .button:not(:disabled):hover {background:var(--surface-hover);border-color:var(--line);color:var(--ink);}
+.desktop-access .da-advanced {border:1px solid var(--line);border-radius:10px;background:var(--paper);}
+.desktop-access .da-advanced summary {padding:10px 14px;font-weight:600;color:var(--ink);}
+.desktop-access .da-advanced[open] summary {border-bottom:1px solid var(--line);margin:0;}
+.da-advanced .da-checks {padding:12px 14px;gap:9px;}
+.da-advanced .da-checks>.da-actions .button {min-height:32px;padding-inline:9px;}
+.da-advanced .da-checks>.da-actions .checkbox-text {margin-left:0;}
+.desktop-access .modal-footer {background:var(--canvas);}

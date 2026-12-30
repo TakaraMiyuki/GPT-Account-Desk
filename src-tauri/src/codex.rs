@@ -1,8 +1,8 @@
 //! Desktop credentials are exchanged in memory. No shell, auth file staging or subprocess.
 use crate::{
-    codex_proxy::Mode,
     login,
     model::{now, ConnectionState, Observation},
+    upstream::AccountClient,
 };
 use data_encoding::BASE64URL_NOPAD;
 use rand::{rngs::OsRng, RngCore};
@@ -219,21 +219,23 @@ fn token_body(params: &[(&str, &str)]) -> Result<(&'static str, String), &'stati
     }
 }
 
-async fn exchange(proxy: Mode, params: &[(&str, &str)]) -> Result<Tokens, &'static str> {
-    let client = proxy
-        .quota_client(reqwest::Client::builder())?
+async fn exchange(net: AccountClient<'_>, params: &[(&str, &str)]) -> Result<Tokens, &'static str> {
+    let client = net
+        .proxy
+        .client(reqwest::Client::builder())?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(40))
         .build()
         .map_err(|_| TEMP)?;
     let (content_type, body) = token_body(params)?;
-    let mut response = client
+    let request = client
         .post(ENDPOINT)
         .header("Content-Type", content_type)
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| TEMP)?;
+        .body(body);
+    let mut response = net.send(request, |_| TEMP).await?;
+    if response.status().as_u16() == 403 {
+        return Err("授权服务拒绝访问（HTTP 403），请在官方客户端核对账号状态，未自动重试。");
+    }
     let mut body = Zeroizing::new(Vec::new());
     while let Some(chunk) = response.chunk().await.map_err(|_| TEMP)? {
         if body.len() + chunk.len() > 512 * 1024 {
@@ -281,13 +283,14 @@ async fn receive(
     }
 }
 
-pub async fn stage_desktop<F: Future<Output = ()>>(
-    proxy: Mode,
+pub async fn stage_desktop<F: Future<Output = Result<(), String>>>(
+    net: AccountClient<'_>,
     attempt: &login::Attempt,
     existing: Option<&[u8]>,
     open: impl FnOnce(&str) -> bool,
     fill: Option<impl FnOnce(Zeroizing<String>) -> F>,
 ) -> Result<Zeroizing<Vec<u8>>, login::Error> {
+    net.check()?;
     let mut signal = attempt.subscribe();
     let work = async {
         if let Some(raw) = existing {
@@ -299,7 +302,7 @@ pub async fn stage_desktop<F: Future<Output = ()>>(
                 .filter(|s| !s.is_empty())
                 .ok_or(Failure::SignedOut.message())?;
             let tokens = exchange(
-                proxy,
+                net,
                 &[
                     ("grant_type", "refresh_token"),
                     ("client_id", CLIENT),
@@ -320,7 +323,9 @@ pub async fn stage_desktop<F: Future<Output = ()>>(
         let state = secret();
         let verifier = secret();
         let uri = authorize_url(&redirect, &state, &verifier)?;
-        if !attempt.open(uri.as_str(), || {
+        // A copied link could reopen in a browser that ignores the account route.
+        let copyable_url = (!net.proxy.is_explicit()).then_some(uri.as_str());
+        if !attempt.open(copyable_url, || {
             if fill.is_some() {
                 login::Stage::Automating
             } else if open(uri.as_str()) {
@@ -331,20 +336,25 @@ pub async fn stage_desktop<F: Future<Output = ()>>(
         }) {
             return Err(login::Error::Cancelled);
         }
+        if net.proxy.is_explicit() && attempt.stage() == login::Stage::Manual {
+            return Err(crate::browser::FIXED_OPEN_FAILED.into());
+        }
         let automation = async {
             if let Some(fill) = fill {
-                fill(Zeroizing::new(uri.to_string())).await;
+                if let Err(error) = fill(Zeroizing::new(uri.to_string())).await {
+                    return error;
+                }
                 attempt.manual();
             }
-            std::future::pending::<()>().await
+            std::future::pending::<String>().await
         };
         let code = tokio::select! {
             r=receive(listener,&host,&state)=>r?,
-            _=automation=>unreachable!(),
+            error=automation=>return Err(error.into()),
         };
         attempt.finishing();
         let tokens = exchange(
-            proxy,
+            net,
             &[
                 ("grant_type", "authorization_code"),
                 ("client_id", CLIENT),
@@ -368,6 +378,7 @@ pub async fn stage_desktop<F: Future<Output = ()>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codex_proxy::ProxyPlan;
     #[test]
     fn grant_encoding_and_identity_validation() {
         let (mime, body) =
@@ -424,8 +435,45 @@ mod tests {
         .unwrap();
         assert_eq!(code.unwrap().as_str(), "demo");
     }
+    // These tests both request the preferred callback port. Keep it free
+    // between cancellation and the assertion that the listener was dropped.
+    static CALLBACK_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn fixed_browser_failure_never_exposes_an_unrouted_fallback_link() {
+        let _port = CALLBACK_PORT.lock().await;
+        let proxy = ProxyPlan::for_account(
+            crate::codex_proxy::Mode::Off,
+            Some(&crate::codex_proxy::AccountEgress {
+                url: "http://route.test:8080".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let limits = crate::upstream::Limits::default();
+        let net = limits.account(uuid::Uuid::new_v4(), &proxy);
+        for automatic in [false, true] {
+            let attempt = login::Attempt::new();
+            let fill = |_: Zeroizing<String>| async {
+                assert!(attempt.url().is_none());
+                Err(crate::browser::FIXED_OPEN_FAILED.to_owned())
+            };
+            let result = timeout(
+                Duration::from_secs(3),
+                stage_desktop(net, &attempt, None, |_| false, automatic.then_some(fill)),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(result, Err(login::Error::Failed(msg)) if msg == crate::browser::FIXED_OPEN_FAILED)
+            );
+            assert!(attempt.url().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn cancelling_a_browser_attempt_drops_the_callback_listener() {
+        let _port = CALLBACK_PORT.lock().await;
         let attempt = login::Attempt::new();
         let cancel = async {
             loop {
@@ -443,12 +491,14 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         };
+        let proxy = ProxyPlan::from_mode(crate::codex_proxy::Mode::Off).unwrap();
+        let limits = crate::upstream::Limits::default();
         let login = stage_desktop(
-            Mode::Off,
+            limits.account(uuid::Uuid::new_v4(), &proxy),
             &attempt,
             None,
             |_| false,
-            None::<fn(Zeroizing<String>) -> std::future::Ready<()>>,
+            None::<fn(Zeroizing<String>) -> std::future::Ready<Result<(), String>>>,
         );
         let (result, port) = timeout(Duration::from_secs(4), async {
             tokio::join!(login, cancel)

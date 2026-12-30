@@ -102,3 +102,20 @@ dialog.intake-modal>.modal-frame {height:auto;max-height:inherit;}
   .edit-sheets {padding:14px;}.intake-source textarea {min-height:110px;}
 }
 @media(max-height:590px){dialog:is(.dossier-modal,.studio-editor,.intake-modal) {height:calc(100dvh - 14px);max-height:calc(100dvh - 10px);}}
+
+.id-file-content .dossier-access {
+  display:grid;
+  grid-auto-flow:column;
+  grid-auto-columns:minmax(0,1fr);
+  gap:8px;
+  padding-top:13px;
+  border-top:1px solid var(--edge);
+}
+.id-file-content .dossier-access .button {min-height:36px;padding-inline:6px;font-size:12px;gap:6px;}
+.id-file-content .dossier-access .button-secondary {background:var(--paper);color:var(--ink);border-color:var(--edge);}
+.id-file-content .dossier-access .button-secondary:not(:disabled):hover {background:var(--surface-hover);border-color:var(--accent);color:var(--accent);}
+@media (max-width:410px) {
+  .id-file-content .dossier-access {gap:4px;}
+  .id-file-content .dossier-access .button {padding-inline:2px;font-size:11px;}
+  .id-file-content .dossier-access .button svg {display:none;}
+}

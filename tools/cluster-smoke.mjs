@@ -45,6 +45,7 @@ export async function verify(page, screenshot, master) {
     );
     await screenshot('cluster.png');
     const hint=board.getByRole('tooltip');
+    await page.mouse.move(1,1);
     await board.locator('[data-do=auto]').first().hover();
     await hint.filter({hasText:'整理布局'}).waitFor({timeout:3000});
     await orb.locator('.orb-core').hover();
@@ -129,7 +130,10 @@ export async function verify(page, screenshot, master) {
     await page.waitForTimeout(700);
     const scan = board.locator('.queue').filter({ hasText: '指纹测试' });
     const handle = await board.locator('.orb').nth(5).locator('.pull').boundingBox();
-    const dest = await scan.locator('.q-body').boundingBox();
+    const dropZone=scan.locator('.q-body');
+    await dropZone.waitFor({state:'visible',timeout:3000});
+    const dest = await dropZone.boundingBox();
+    assert(dest,'Fingerprint queue must have a visible drop target');
     await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
     await page.mouse.down();
     await page.mouse.move(dest.x + 35, dest.y + 25, { steps: 15 });
@@ -218,7 +222,20 @@ export async function verify(page, screenshot, master) {
     assert.equal(await empty.evaluate((el) => el.style.transform), pinned);
     assert.notEqual(await view(), camera);
     await empty.locator('.pin').click();
-    const previous = await positions();
+    // Read layout only after the canvas has finished moving. Keep the exact
+    // position comparison below and fail if the orbs never settle.
+    const settledPositions = async () => {
+      const deadline=Date.now()+3000;
+      let snapshot=await positions();
+      while(Date.now()<deadline){
+        await page.waitForTimeout(140);
+        const next=await positions();
+        if(next.length===count && snapshot.length===count && next.every((v,i)=>v===snapshot[i]))return next;
+        snapshot=next;
+      }
+      assert.fail('Cluster layout did not settle');
+    };
+    const previous = await settledPositions();
     await anchor.click({ button: 'right' });
     await screenshot('cluster-menu.png');
     await board.locator('#context [data-do=child]').click();
@@ -227,7 +244,7 @@ export async function verify(page, screenshot, master) {
     await board.locator('input[name=title]').fill('集群保存验证');
     await click('form .primary');
     await page.waitForTimeout(850);
-    const current = await positions();
+    const current = await settledPositions();
     assert(
       current.filter((position, i) => position === previous[i]).length >= Math.floor(current.length / 2),
       'Creating one group should leave unrelated accounts in place',

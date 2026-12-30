@@ -28,6 +28,12 @@ struct Claim {
     merged: BTreeSet<String>,
 }
 impl Claim {
+    fn return_to(&mut self, now: i64, target: &str) {
+        if let Some(previous) = self.steward.replace(target.to_owned()) {
+            self.log(now, "return", &previous, Some(target));
+        }
+    }
+
     fn log(&mut self, at: i64, kind: &str, actor: &str, target: Option<&str>) {
         self.history
             .push(json!({"at":at,"kind":kind,"actor":actor,"target":target}));
@@ -50,6 +56,24 @@ fn contains(reg: &Registry, tag: &str) -> bool {
     reg.values().any(|p| p[1] == tag)
 }
 type Claims = BTreeMap<String, Claim>;
+
+async fn save_claims(
+    db: &mut sqlx::SqliteConnection,
+    book: &str,
+    raw: &str,
+    claims: &Claims,
+) -> Result<(), ApiError> {
+    let encoded = serde_json::to_string(claims).map_err(ApiError::internal)?;
+    if encoded != raw {
+        sqlx::query("UPDATE device_books SET claims=? WHERE id=?")
+            .bind(encoded)
+            .bind(book)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
 fn duplicate(reg: &Registry, tag: &str) -> bool {
     reg.values().filter(|pair| pair[1] == tag).take(2).count() == 2
 }
@@ -118,6 +142,11 @@ pub enum Request {
     Remove {
         id: String,
     },
+    RenameDevice {
+        id: String,
+        expected: String,
+        name: String,
+    },
     Rename {
         name: String,
     },
@@ -176,6 +205,29 @@ fn label(name: &str) -> Result<&str, ApiError> {
     }
     Ok(name)
 }
+async fn rename_device(
+    db: &mut sqlx::SqliteConnection,
+    book: &str,
+    id: &str,
+    name: &str,
+    now: i64,
+) -> Result<(), ApiError> {
+    let next = label(name)?;
+    // Reclaim an expired label in the same transaction as the rename.
+    sqlx::query("UPDATE book_devices SET label='expired-device-'||id WHERE book=? AND deadline<=? AND label=?")
+        .bind(book).bind(now).bind(next).execute(&mut *db).await?;
+    let changed = sqlx::query("UPDATE OR IGNORE book_devices SET label=? WHERE book=? AND id=?")
+        .bind(next)
+        .bind(book)
+        .bind(id)
+        .execute(db)
+        .await?;
+    if changed.rows_affected() != 1 {
+        return Err(ApiError::conflict("设备名称已存在。"));
+    }
+    Ok(())
+}
+
 fn envelope(text: &str, limit: usize) -> Result<(), ApiError> {
     if text.len() > limit || !B64.decode(text).is_ok_and(|data| data.len() >= 29) {
         return Err(ApiError::bad_request("加密包损坏或过大。"));
@@ -571,6 +623,16 @@ pub async fn handle(
                 return Err(ApiError::forbidden());
             }
             distribution::remove_orphans(&mut tx, &book).await?;
+            // Leave returns before normal sync cleanup. Commit ownership and the
+            // receipt together, even when no remaining device is online.
+            for claim in claims.values_mut() {
+                claim.pending.remove(&device);
+                claim.approved.remove(&device);
+                if claim.steward.as_ref() == Some(&device) {
+                    claim.return_to(now, IDLE_MANAGER);
+                }
+            }
+            save_claims(&mut tx, &book, &raw, &claims).await?;
             sqlx::query("INSERT OR REPLACE INTO book_leave_receipts(auth,expires) VALUES(?,?)")
                 .bind(&digest)
                 .bind(now + 86400)
@@ -628,24 +690,21 @@ pub async fn handle(
             }
         }
         Request::Rename { name } => {
-            let next = label(&name)?;
-            // Release names held by already-expired devices just like Join does.
-            sqlx::query("UPDATE book_devices SET label='expired-device-'||id WHERE book=? AND deadline<=? AND label=?")
-                .bind(&book)
-                .bind(now)
-                .bind(next)
-                .execute(&mut *tx)
-                .await?;
-            if sqlx::query("UPDATE OR IGNORE book_devices SET label=? WHERE id=?")
-                .bind(next)
-                .bind(&device)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
-                != 1
-            {
-                return Err(ApiError::conflict("设备名称已存在。"));
+            rename_device(&mut tx, &book, &device, &name, now).await?;
+        }
+        Request::RenameDevice { id, expected, name }
+            if principal && deadline.is_none() && id != device =>
+        {
+            // Caller and target roles are read inside the same immediate transaction.
+            let current: String = sqlx::query_scalar(
+                "SELECT label FROM book_devices WHERE book=? AND id=? AND principal=0 AND (deadline IS NULL OR deadline>?)",
+            )
+            .bind(&book).bind(&id).bind(now).fetch_optional(&mut *tx).await?
+            .ok_or_else(ApiError::forbidden)?;
+            if current != expected {
+                return Err(ApiError::conflict("设备名称已变化。"));
             }
+            rename_device(&mut tx, &book, &id, &name, now).await?;
         }
         Request::Color { color } => {
             let color = device_color(color)?;
@@ -877,7 +936,12 @@ pub async fn handle(
                     {
                         return Err(ApiError::conflict("已有同名账号，请先认领。"));
                     }
-                    if registry.is_some() && !old.contains_key(id) && !contains(old, g) {
+                    // A new book can lose its first publisher before any legacy
+                    // backfill. Never infer ownership for a pre-existing snapshot.
+                    if (registry.is_some() || (version == 0 && groups[g.as_str()] == 1))
+                        && !old.contains_key(id)
+                        && !contains(old, g)
+                    {
                         let c = claims.entry(g.clone()).or_default();
                         c.introduced = Some(now);
                         c.steward = Some(device.clone());
@@ -1074,28 +1138,26 @@ pub async fn handle(
     claims.retain(|tag, c| {
         c.pending.retain(|id| eligible(id));
         c.approved.retain(|id| c.pending.contains(id));
-        if c.steward
+        if let Some(id) = c
+            .steward
             .as_deref()
-            .is_some_and(|id| id != IDLE_MANAGER && !eligible(id))
+            .filter(|&id| id != IDLE_MANAGER && !eligible(id))
         {
-            c.log(
-                now,
-                "return",
-                c.steward.clone().as_deref().unwrap_or_default(),
-                primary_id,
-            );
-            c.steward = primary_id.map(str::to_owned);
+            // A downgrade to K2 keeps the device in the team. Preserve the
+            // existing handoff in that case only, never on removal or expiry.
+            let target = if devices
+                .iter()
+                .any(|d| d["id"] == id && d["external"] == true)
+            {
+                primary_id.unwrap_or(IDLE_MANAGER)
+            } else {
+                IDLE_MANAGER
+            };
+            c.return_to(now, target);
         }
         registry.as_ref().is_some_and(|r| contains(r, tag))
     });
-    let encoded = serde_json::to_string(&claims).map_err(ApiError::internal)?;
-    if encoded != raw {
-        sqlx::query("UPDATE device_books SET claims=? WHERE id=?")
-            .bind(encoded)
-            .bind(&book)
-            .execute(&mut *tx)
-            .await?;
-    }
+    save_claims(&mut tx, &book, &raw, &claims).await?;
     let leases = if let Some(offer) = monitor {
         Some(monitors::coordinate(&mut tx, &book, &device, &devices, offer, now_seconds()).await?)
     } else {
@@ -1149,7 +1211,7 @@ pub async fn handle(
     tx.commit().await?;
     Ok(Json(
         json!({"externalDevices":true,"distribution":true,"deliveryCursor":delivery_cursor,"grants":grants,"copyTags":tags,"deliveries":deliveries,
-        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"canRenameDevices":principal && deadline.is_none() && !restricted,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "writeTurns":capable && !restricted,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
     ))
 }

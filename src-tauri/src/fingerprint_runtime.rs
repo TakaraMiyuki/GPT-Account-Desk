@@ -1,4 +1,4 @@
-use crate::codex_proxy::Mode;
+use crate::codex_proxy::ProxyPlan;
 use std::{
     ffi::OsStr,
     io,
@@ -32,7 +32,7 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub(crate) async fn install(proxy: Mode) -> Result<Self, String> {
+    pub(crate) async fn install(proxy: &ProxyPlan) -> Result<Self, String> {
         let (node, npm) = find_node()?;
         let root = tempfile::Builder::new()
             .prefix("account-desk-fingerprint-")
@@ -47,7 +47,7 @@ impl Runtime {
             .and_then(|_| std::fs::write(&global_config, ""))
             .map_err(|_| "无法准备指纹工具的锁定依赖。")?;
 
-        let mut command = node_command(&node, &npm, dir, proxy)?;
+        let mut command = node_command(&node, &npm, dir, Some(proxy))?;
         command
             .args([
                 "ci",
@@ -91,7 +91,7 @@ impl Runtime {
     {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         let dir = self.root.path();
-        let mut command = node_command(&self.node, &dir.join("detector.mjs"), dir, Mode::Off)?;
+        let mut command = node_command(&self.node, &dir.join("detector.mjs"), dir, None)?;
         command.args([model, effort]).stderr(Stdio::null());
         let failed = "指纹评分程序未能完成，请检查 Node.js 和工具版本。";
         let (_job, mut child, mut input) = start(command).await.map_err(|_| failed)?;
@@ -142,7 +142,12 @@ fn find_node() -> Result<(PathBuf, PathBuf), String> {
         .ok_or_else(|| "未找到 Node.js 22+ 和随附的 npm。".into())
 }
 
-fn node_command(node: &Path, entry: &Path, dir: &Path, proxy: Mode) -> Result<Command, String> {
+fn node_command(
+    node: &Path,
+    entry: &Path,
+    dir: &Path,
+    proxy: Option<&ProxyPlan>,
+) -> Result<Command, String> {
     let mut command = Command::new(node);
     command
         .args([OsStr::new("-e"), OsStr::new(START_GATE), OsStr::new("--")])
@@ -180,7 +185,9 @@ fn node_command(node: &Path, entry: &Path, dir: &Path, proxy: Mode) -> Result<Co
         "PATH",
         std::env::join_paths(paths).map_err(|_| "无法准备指纹工具的运行环境。")?,
     );
-    proxy.apply_isolated(&mut command)?;
+    if let Some(proxy) = proxy {
+        proxy.apply_isolated(&mut command)?;
+    }
     Ok(command)
 }
 
@@ -280,7 +287,7 @@ setInterval(() => {}, 1000);
 "#,
         )
         .unwrap();
-        let mut command = node_command(&node, &entry, temp.path(), Mode::Off).unwrap();
+        let mut command = node_command(&node, &entry, temp.path(), None).unwrap();
         command.arg(&marker);
         let task = tokio::spawn(run(command));
         let child = tokio::time::timeout(Duration::from_secs(10), async {

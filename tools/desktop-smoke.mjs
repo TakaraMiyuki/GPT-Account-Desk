@@ -191,7 +191,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
           [now - 2 * 3600 + 60, 0, shortReset, 95, weekReset]];
       }
     }
-    const id = performanceCount ? '00000000-0000-4000-8000-' + String(index + 1).padStart(12, '0')
+    // Cluster layout seeds its scatter from the UUID. Use the same deterministic
+    // cohort as performance runs so drag/drop and geometry checks are repeatable.
+    const id = performanceCount || endpoint === 'Cluster' ? '00000000-0000-4000-8000-' + String(index + 1).padStart(12, '0')
       : cohort?.[index] ?? randomUUID();
     accounts.push({id,number:'GPT-'+String(index+1).padStart(3,'0'),email:settings.email,
       previousEmail:'',plan:settings.manualPlan,availability:settings.manualStatus,rebind:['unknown','pending','changed','unchanged','unknown'][index % 5],
@@ -301,7 +303,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     });
   });
   if (endpoint === 'Health') await (await import('./health-smoke.mjs')).seed(localHome, accounts, now);
-  const clear = Buffer.from(JSON.stringify({accounts,usageSources,manualOrder:false,hasCustomOrder:false,
+  // Fingerprint and cluster flows use simulated, account-scoped routes only.
+  const accountEgress = ['Fingerprint','CodexSafety','Cluster'].includes(endpoint)
+    ? Object.fromEntries(accounts.filter((_,i)=>endpoint==='Cluster'||i<2||i===4)
+        .map((row,i)=>[row.id,{url:'http://127.0.0.1:'+(18101+i)}])) : {};
+  const clear = Buffer.from(JSON.stringify({accounts,accountEgress,usageSources,manualOrder:false,hasCustomOrder:false,
     ...(mode === 'fixture' ? {accountFilters:{query:'旧搜索',plan:'plus',availability:'available',rebind:'native',
       detailed:{availabilities:['unchecked','available'],tags:['筛选测试'],connections:['connected']}}} : {}),
     settings:{lockMinutes:5,reviewDays:30,autoRefreshMinutes:0,
@@ -658,7 +664,65 @@ if(mode==='editor'){
   await page.locator('.detailed-filters summary').click();
   await button('恢复默认').click();
   await page.keyboard.press('Escape');
-  await button('查看 GPT-001 详情').click();
+  const openDetail = () => button('查看 GPT-001 详情').click();
+  const outside = () => page.mouse.click(12, 120);
+  await openDetail();
+  await dialog.locator('.modal-heading h2').hover();
+  await page.mouse.down();
+  await page.mouse.move(12, 120, {steps: 8});
+  await page.mouse.up();
+  assert(await dialog.isVisible());
+  await page.mouse.click(12, 120, {delay: 600});
+  assert(await dialog.isVisible());
+  await outside();
+  await dialog.waitFor({state:'hidden'});
+  await button('设置').click();
+  const dismiss = page.getByLabel('点击空白区域关闭弹窗');
+  await dismiss.uncheck();
+  await button('账号枢纽').click();
+  await openDetail();
+  await outside();
+  assert(await dialog.isVisible());
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  await button('设置').click();
+  assert(!await dismiss.isChecked());
+  await dismiss.check();
+  await button('账号枢纽').click();
+  await openDetail();
+  // Exercise the real IPC and encrypted fixture without probing an external exit.
+  const identity = dialog.getByRole('region',{name:'设备身份'});
+  const action = name => identity.getByRole('button',{name,exact:true});
+  await action('设置出口').click();
+  const address = identity.getByLabel('该账号固定代理地址');
+  assert.equal(await address.getAttribute('type'),'password');
+  await address.fill('http://demo:fixture-only@127.0.0.1:18001');
+  await action('保存出口').click();
+  await identity.getByText('未测试',{exact:true}).waitFor();
+  assert.match(await identity.innerText(),/127\.0\.0\.1:18001/);
+  assert(!JSON.stringify(await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'))).includes('fixture-only@127.'));
+  await action('检查全部实例').click();
+  await identity.getByRole('status').filter({hasText:'已检查'}).waitFor();
+  await action('关闭检查结果').click();
+  if (process.env.CODEX_HOME === localHome) {
+    const toggle = identity.getByRole('switch',{name:'主窗口启用新身份'});
+    await toggle.click();
+    await identity.getByText('专属标识',{exact:true}).waitFor();
+    await identity.screenshot({path:join(output,'identity-panel.png'),animations:'disabled'});
+  }
+  await action('清除').click();
+  await action('确认清除').click();
+  if (process.env.CODEX_HOME === localHome) {
+    await identity.getByText('待设置',{exact:true}).waitFor();
+    const book = await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+    const row = book.accounts.find(a=>a.number==='GPT-001');
+    assert.equal(row.requiresFixedEgress,true);
+    assert.equal(row.hasFixedEgress,false);
+    await identity.getByRole('switch',{name:'主窗口启用新身份'}).click();
+    await identity.getByText('默认标识',{exact:true}).waitFor();
+  }
+  await identity.getByText('跟随全局',{exact:true}).waitFor();
+  console.log('PASS: account proxy save, redaction, identity audit and clear');
   await button('编辑账号').click();
   const editor=page.getByRole('dialog',{name:'编辑账号'});
   const snapshot=()=>page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
@@ -1869,7 +1933,13 @@ if (mode === 'update') {
   const defaultBeta = (await panel.getByText(/^当前版本 v/).innerText()).includes('-beta.');
   assert.equal(await beta.isChecked(), defaultBeta);
   assert.equal(await page.evaluate(() => window.lastCheckBeta), defaultBeta);
-  if (defaultBeta) await beta.uncheck();
+  if (defaultBeta) {
+    await beta.uncheck();
+    // Switching channels schedules a fresh automatic check. Let it finish
+    // before the manual scenarios so it cannot clear the install error.
+    await page.waitForFunction(() => window.lastCheckBeta === false);
+    await panel.getByRole('status').filter({hasText:'已是最新版本'}).waitFor();
+  }
   await page.evaluate(() => { window.fixtureCheckFails = true; });
   await panel.getByRole('button',{name:'检查更新'}).click();
   await panel.getByRole('status').filter({hasText:'未能确认最新版本'}).waitFor();

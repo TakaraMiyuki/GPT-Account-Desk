@@ -371,6 +371,17 @@ pub struct Book {
     pub usage_sources: Vec<crate::usage::Source>,
     #[serde(default)]
     pub default_usage_disabled: bool,
+    // Local-only fixed outbound proxy per account. Never synced to the team
+    // and never accepted through save_settings, so credentials stay in the vault.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_egress: std::collections::BTreeMap<Uuid, crate::codex_proxy::AccountEgress>,
+    // Original default-window installation id, kept so accounts without a
+    // main-window identity restore it when the default client switches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_installation_id: Option<String>,
+    // Per-account main-window identity assignments. Local only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_identity: std::collections::BTreeMap<Uuid, crate::identity::AccountIdentity>,
 }
 
 #[derive(Serialize)]
