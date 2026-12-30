@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::Read,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex as StdMutex},
 };
 use std::{process::Stdio, time::Duration};
@@ -1153,38 +1154,40 @@ fn clear_rebind_review(state_path: &std::path::Path, id: Uuid) -> Result<(), Str
     Ok(())
 }
 
-fn resolve_protocol_helper() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-    let mut candidates = Vec::new();
-    if let Ok(path) = std::env::var("ACCOUNT_DESK_REBIND_HELPER") {
-        candidates.push(std::path::PathBuf::from(path));
+// Both helpers receive secrets on stdin. Never search ancestor directories
+// or use the build machine's checkout path in a distributed client.
+fn helper_path(
+    configured: Option<PathBuf>,
+    exe: &Path,
+    filename: &str,
+    checkout: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = configured {
+        return (path.is_absolute() && path.is_file()).then_some(path);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut directory = exe.parent();
-        for _ in 0..8 {
-            let Some(current) = directory else {
-                break;
-            };
-            candidates.push(current.join("gpt-rebind-helper").join("rebind_helper.py"));
-            directory = current.parent();
-        }
-    }
-    candidates.push(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .map(|root| root.join("gpt-rebind-helper").join("rebind_helper.py"))
-            .unwrap_or_default(),
-    );
-    let helper = candidates
+    [exe.parent(), checkout]
         .into_iter()
+        .flatten()
+        .map(|root| root.join("gpt-rebind-helper").join(filename))
         .find(|path| path.is_file())
-        .ok_or_else(|| {
-            "未找到协议换绑助手：请保留仓库中的 gpt-rebind-helper 文件夹，并安装 Python 依赖（python -m pip install -r gpt-rebind-helper/requirements.txt）。".to_string()
-        })?;
-    let dir = helper
-        .parent()
-        .ok_or_else(|| "协议换绑助手路径无效。".to_string())?
-        .to_path_buf();
+}
+
+fn resolve_helper(key: &str, filename: &str) -> Result<(PathBuf, PathBuf), String> {
+    let exe = std::env::current_exe().map_err(|_| "无法确定程序目录。")?;
+    #[cfg(any(test, debug_assertions))]
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    #[cfg(not(any(test, debug_assertions)))]
+    let checkout = None;
+    let configured = std::env::var_os(key).map(PathBuf::from);
+    let helper = helper_path(configured, &exe, filename, checkout).ok_or_else(|| {
+        format!("未找到助手 {filename}。请检查 {key} 的绝对路径或程序目录下的 gpt-rebind-helper 文件夹。")
+    })?;
+    let dir = helper.parent().ok_or("助手路径无效。")?.to_owned();
     Ok((dir, helper))
+}
+
+fn resolve_protocol_helper() -> Result<(PathBuf, PathBuf), String> {
+    resolve_helper("ACCOUNT_DESK_REBIND_HELPER", "rebind_helper.py")
 }
 
 fn protocol_rebind_error(value: &Value) -> String {
@@ -1248,7 +1251,7 @@ async fn run_protocol_rebind_helper(
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .creation_flags(0x0800_0000)
             .kill_on_drop(true);
         if let Err(error) = proxy_mode.apply_isolated(&mut command) {
@@ -1276,10 +1279,6 @@ async fn run_protocol_rebind_helper(
         .stdout
         .take()
         .ok_or_else(|| "无法读取协议换绑助手输出。".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "无法读取协议换绑助手错误输出。".to_string())?;
     let cancel = Arc::new(tokio::sync::Notify::new());
     {
         let mut map = PROTOCOL_CANCELS
@@ -1288,17 +1287,6 @@ async fn run_protocol_rebind_helper(
         map.insert(id, cancel.clone());
     }
     let _cancel_guard = ProtocolCancelGuard(id);
-    let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        let mut collected = String::new();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if collected.len() < 4000 {
-                collected.push_str(&line);
-                collected.push('\n');
-            }
-        }
-        collected
-    });
     let mut reader = BufReader::new(stdout).lines();
     let mut result: Option<Value> = None;
     let mut cancelled = false;
@@ -1348,25 +1336,13 @@ async fn run_protocol_rebind_helper(
         let _ = child.kill().await;
     }
     let _ = child.wait().await;
-    let stderr = stderr_task.await.unwrap_or_default();
     if cancelled {
         return Err("已取消协议换绑".into());
     }
     match result {
         Some(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => Ok(value),
         Some(value) => Err(protocol_rebind_error(&value)),
-        None => {
-            let detail: String = if stderr.trim().is_empty() {
-                "".into()
-            } else {
-                stderr.trim().chars().take(200).collect()
-            };
-            if detail.is_empty() {
-                Err("协议换绑助手没有返回结果。".into())
-            } else {
-                Err(format!("协议换绑助手没有返回结果。{detail}"))
-            }
-        }
+        None => Err("协议换绑助手没有返回结果。请检查 Python 和助手依赖。".into()),
     }
 }
 
@@ -1590,45 +1566,8 @@ pub fn record_rebind(
     Ok(state.view(&inner))
 }
 
-fn resolve_codex_export_helper() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-    let mut candidates = Vec::new();
-    if let Ok(path) = std::env::var("ACCOUNT_DESK_CODEX_EXPORT_HELPER") {
-        candidates.push(std::path::PathBuf::from(path));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut directory = exe.parent();
-        for _ in 0..8 {
-            let Some(current) = directory else {
-                break;
-            };
-            candidates.push(
-                current
-                    .join("gpt-rebind-helper")
-                    .join("codex_export_helper.py"),
-            );
-            directory = current.parent();
-        }
-    }
-    candidates.push(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .map(|root| {
-                root.join("gpt-rebind-helper")
-                    .join("codex_export_helper.py")
-            })
-            .unwrap_or_default(),
-    );
-    let helper = candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            "未找到 Codex JSON 导出助手：请保留仓库中的 gpt-rebind-helper 文件夹，并安装 Python 依赖（python -m pip install -r gpt-rebind-helper/requirements.txt）。".to_string()
-        })?;
-    let dir = helper
-        .parent()
-        .ok_or_else(|| "Codex JSON 导出助手路径无效。".to_string())?
-        .to_path_buf();
-    Ok((dir, helper))
+fn resolve_codex_export_helper() -> Result<(PathBuf, PathBuf), String> {
+    resolve_helper("ACCOUNT_DESK_CODEX_EXPORT_HELPER", "codex_export_helper.py")
 }
 
 fn codex_export_error(value: &Value) -> String {
@@ -1672,7 +1611,7 @@ async fn run_codex_export_helper(proxy_mode: Mode, request: &str) -> Result<Valu
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .creation_flags(0x0800_0000)
             .kill_on_drop(true);
         if let Err(error) = proxy_mode.apply_isolated(&mut command) {
@@ -1701,7 +1640,6 @@ async fn run_codex_export_helper(proxy_mode: Mode, request: &str) -> Result<Valu
         .await
         .map_err(|_| "等待 Codex JSON 导出助手结束失败。".to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     let mut result: Option<Value> = None;
     for line in stdout.lines() {
         let line = line.trim();
@@ -1717,14 +1655,7 @@ async fn run_codex_export_helper(proxy_mode: Mode, request: &str) -> Result<Valu
     match result {
         Some(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => Ok(value),
         Some(value) => Err(codex_export_error(&value)),
-        None => {
-            let detail: String = stderr.trim().chars().take(200).collect();
-            if detail.is_empty() {
-                Err("Codex JSON 导出助手没有返回结果。".into())
-            } else {
-                Err(format!("Codex JSON 导出助手没有返回结果。{detail}"))
-            }
-        }
+        None => Err("Codex JSON 导出助手没有返回结果。请检查 Python 和助手依赖。".into()),
     }
 }
 
@@ -1956,6 +1887,30 @@ mod tests {
         clear_rebind_review(&vault, id).unwrap();
         assert!(pending_rebind_reviews(&vault).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_helper_ignores_ancestor_and_invalid_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("app").join("Account Desk.exe");
+        let name = "test.py";
+        let outside = root.path().join("gpt-rebind-helper").join(name);
+        let local = exe.parent().unwrap().join("gpt-rebind-helper").join(name);
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, "").unwrap();
+        assert_eq!(helper_path(None, &exe, name, None), None);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, "").unwrap();
+        assert_eq!(helper_path(None, &exe, name, None), Some(local));
+        assert_eq!(helper_path(Some(name.into()), &exe, name, None), None);
+        assert_eq!(
+            helper_path(Some(root.path().join("missing")), &exe, name, None),
+            None
+        );
+        assert_eq!(
+            helper_path(Some(outside.clone()), &exe, name, None),
+            Some(outside)
+        );
     }
 
     #[test]

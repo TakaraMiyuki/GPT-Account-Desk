@@ -247,7 +247,7 @@ python -m pip install -r gpt-rebind-helper/requirements.txt
 python -m unittest discover -s gpt-rebind-helper/tests -v
 ```
 
-程序查找助手的顺序：`ACCOUNT_DESK_REBIND_HELPER` / `ACCOUNT_DESK_CODEX_EXPORT_HELPER` 环境变量（分别指向 `rebind_helper.py` / `codex_export_helper.py`）→ 程序所在目录及各级上级目录的 `gpt-rebind-helper/`（开发构建可从 `src-tauri/target/release` 逐级找到仓库根目录）→ 编译时源码根目录。发布时把 `gpt-rebind-helper/` 放在程序目录旁即可；不要把账号库、授权文件或邮箱库提交到仓库。
+正式版更新包只包含客户端和 WebView2 加载器。导入授权文件和导出已有本机授权无需 Python。需要助手时，请从同一版本的源码中取出完整的 `gpt-rebind-helper/`，放到 `Account Desk.exe` 所在目录。客户端不会向上级目录查找脚本。也可将 `ACCOUNT_DESK_REBIND_HELPER` 或 `ACCOUNT_DESK_CODEX_EXPORT_HELPER` 设为对应入口脚本的绝对路径，配置无效时停止调用。仅调试构建和单元测试可回退到源码根目录。助手会处理账号凭据，请只使用可信脚本。不要把账号库、授权文件或邮箱库提交到仓库。
 
 ## 代码入口
 
