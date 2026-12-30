@@ -1590,8 +1590,14 @@ fn codex_export_error(value: &Value) -> String {
     }
 }
 
-async fn run_codex_export_helper(proxy_mode: Mode, request: &str) -> Result<Value, String> {
+async fn run_codex_export_helper(
+    proxy_mode: Mode,
+    request: &str,
+    stage: impl Fn(u8),
+) -> Result<Value, String> {
+    stage(5);
     let (dir, helper) = resolve_codex_export_helper()?;
+    stage(6);
     let mut candidates = Vec::new();
     if let Ok(python) = std::env::var("ACCOUNT_DESK_PYTHON") {
         if !python.trim().is_empty() {
@@ -1635,6 +1641,7 @@ async fn run_codex_export_helper(proxy_mode: Mode, request: &str) -> Result<Valu
             .await
             .map_err(|_| "无法把请求写入 Codex JSON 导出助手。".to_string())?;
     }
+    stage(7);
     let output = child
         .wait_with_output()
         .await
@@ -1670,10 +1677,15 @@ pub async fn export_codex_auth(
     state: State<'_, AppState>,
     id: Uuid,
     vault_generation: u64,
+    progress: tauri::ipc::Channel<u8>,
 ) -> Result<Value, String> {
     if window.label() != "main" {
         return Err("请在主窗口导出 Codex JSON。".into());
     }
+    // Only stage numbers cross the progress channel, never helper payloads.
+    let stage = |step: u8| {
+        let _ = progress.send(step);
+    };
     let (email, password, totp, number, workspace_kind, owner_workspace, proxy_mode) = {
         let mut inner = state.guard()?;
         if inner.generation != vault_generation {
@@ -1705,6 +1717,7 @@ pub async fn export_codex_auth(
     let library = std::fs::read_to_string(state.path.with_file_name("mail-library-path.txt"))
         .map(|value| value.trim().to_string())
         .unwrap_or_default();
+    stage(1);
     let output_dir = state.path.with_file_name("codex-auth");
     std::fs::create_dir_all(&output_dir)
         .map_err(|_| "无法创建 Codex JSON 输出目录。".to_string())?;
@@ -1724,10 +1737,12 @@ pub async fn export_codex_auth(
         stem
     };
     let output_path = output_dir.join(format!("{stem}_auth.json"));
+    stage(2);
     // Prefer an existing local authorization: exporting should not repeat a
     // protocol login when this account is already authorized on this machine.
     if let Some((bytes, plan)) = crate::quick_switch::read_matching_cached_auth(&state, id, &email)
     {
+        stage(9);
         std::fs::write(&output_path, &bytes)
             .map_err(|_| "写入 Codex auth.json 失败。".to_string())?;
         return Ok(serde_json::json!({
@@ -1742,10 +1757,12 @@ pub async fn export_codex_auth(
             "source": "local_cache",
         }));
     }
+    stage(3);
     if let Some(home) = crate::codex::local_home() {
         if let Ok(bytes) = std::fs::read(home.join("auth.json")) {
             if let Some(identity) = crate::desktop_monitor::file_identity(&bytes) {
                 if identity.email.eq_ignore_ascii_case(&email) {
+                    stage(9);
                     std::fs::write(&output_path, &bytes)
                         .map_err(|_| "写入 Codex auth.json 失败。".to_string())?;
                     let _ = crate::quick_switch::import_cached_auth(&state, id, &bytes);
@@ -1764,6 +1781,7 @@ pub async fn export_codex_auth(
             }
         }
     }
+    stage(4);
     if password.is_empty() || totp.is_empty() {
         return Err("账号没有本机 Codex 授权，且缺少密码或 2FA 密钥，无法协议登录导出。".into());
     }
@@ -1782,11 +1800,13 @@ pub async fn export_codex_auth(
     });
     let request_text = serde_json::to_string(&request)
         .map_err(|_| "无法构建 Codex JSON 导出请求。".to_string())?;
-    let result = run_codex_export_helper(proxy_mode, &Zeroizing::new(request_text)).await?;
+    let result = run_codex_export_helper(proxy_mode, &Zeroizing::new(request_text), &stage).await?;
+    stage(8);
     let result_email = result.get("email").and_then(Value::as_str).unwrap_or("");
     if !result_email.eq_ignore_ascii_case(&email) {
         return Err("导出的 Codex 凭证邮箱与账号当前邮箱不一致。".into());
     }
+    stage(9);
     let auth_bytes =
         std::fs::read(&output_path).map_err(|_| "导出成功但读取 auth.json 失败。".to_string())?;
     crate::quick_switch::import_cached_auth(&state, id, &auth_bytes)?;

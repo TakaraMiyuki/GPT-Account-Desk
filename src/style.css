@@ -892,3 +892,10 @@ button.radar-day:hover, button.radar-day[aria-pressed="true"] { outline: 1px sol
 .toast-export>svg {margin-top:3px;}
 .toast-export button.toast-folder {grid-column:3;justify-self:end;gap:5px;color:var(--accent,var(--green));border-color:var(--line);border-radius:6px;}
 .toast-export button:last-child {grid-column:4;}
+.export-progress {display:grid;grid-template-rows:1fr;grid-column:1/-1;min-width:0;animation:export-reveal .25s ease-out}
+@keyframes export-reveal {from{grid-template-rows:0fr;opacity:0}to{grid-template-rows:1fr;opacity:1}}
+@media(prefers-reduced-motion:reduce){.export-progress{animation:none}}
+.export-progress>div {overflow:hidden;min-width:0}
+.export-progress .protocol-panel {margin-top:10px}
+.export-progress .protocol-error,.export-output {user-select:text}
+.export-output code {display:block;margin:5px 0 10px;color:var(--ink)}

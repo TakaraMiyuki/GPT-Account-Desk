@@ -110,12 +110,24 @@ fn system_group() -> Option<Group> {
     parse_system_proxy(&server, &overrides)
 }
 
+// NO_PROXY lists exceptions. It does not specify a proxy endpoint.
+fn has_override(group: &Group) -> bool {
+    [0, 1, 3].iter().any(|&index| group[index].is_some())
+}
+
+fn proxy_address(group: &Group) -> Option<&OsString> {
+    group[0]
+        .as_ref()
+        .or(group[1].as_ref())
+        .or(group[3].as_ref())
+        .filter(|v| !v.is_empty())
+}
+
 fn source(mode: Mode, process: &Group, user: Option<&Group>, system: Option<&Group>) -> Source {
     match mode {
-        // An explicitly empty value, a partial group, and a lone NO_PROXY
-        // all belong to the launcher. Preserve each of them exactly.
-        Mode::Auto if process.iter().all(Option::is_none) => {
-            if user.is_some_and(|group| group.iter().any(Option::is_some)) {
+        // An explicit (even empty) endpoint still takes precedence.
+        Mode::Auto if !has_override(process) => {
+            if user.is_some_and(has_override) {
                 Source::User
             } else if system.is_some() {
                 Source::System
@@ -165,15 +177,13 @@ impl Mode {
         let process = KEYS.map(std::env::var_os);
         let user = match self {
             Mode::User => user_group(),
-            Mode::Auto if process.iter().all(Option::is_none) => user_group(),
+            Mode::Auto if !has_override(&process) => user_group(),
             _ => None,
         };
         let system = match self {
             Mode::Auto
-                if process.iter().all(Option::is_none)
-                    && user
-                        .as_ref()
-                        .is_none_or(|group| group.iter().all(Option::is_none)) =>
+                if !has_override(&process)
+                    && user.as_ref().is_none_or(|group| !has_override(group)) =>
             {
                 system_group()
             }
@@ -185,11 +195,7 @@ impl Mode {
             Source::System => system.as_ref().ok_or("无法读取 Windows 系统代理设置。")?,
             Source::Process => return Ok(builder),
         };
-        let Some(url) = group[0]
-            .as_ref()
-            .or(group[1].as_ref())
-            .filter(|v| !v.is_empty())
-        else {
+        let Some(url) = proxy_address(group) else {
             return Ok(builder.no_proxy());
         };
         let proxy = reqwest::Proxy::https(url.to_string_lossy().as_ref())
@@ -207,15 +213,13 @@ impl Mode {
         let process = KEYS.map(std::env::var_os);
         let user = match self {
             Mode::User => user_group(),
-            Mode::Auto if process.iter().all(Option::is_none) => user_group(),
+            Mode::Auto if !has_override(&process) => user_group(),
             _ => None,
         };
         let system = match self {
             Mode::Auto
-                if process.iter().all(Option::is_none)
-                    && user
-                        .as_ref()
-                        .is_none_or(|group| group.iter().all(Option::is_none)) =>
+                if !has_override(&process)
+                    && user.as_ref().is_none_or(|group| !has_override(group)) =>
             {
                 system_group()
             }
@@ -240,15 +244,13 @@ impl Mode {
         let process = KEYS.map(std::env::var_os);
         let user = match self {
             Mode::User => user_group(),
-            Mode::Auto if process.iter().all(Option::is_none) => user_group(),
+            Mode::Auto if !has_override(&process) => user_group(),
             _ => None,
         };
         let system = match self {
             Mode::Auto
-                if process.iter().all(Option::is_none)
-                    && user
-                        .as_ref()
-                        .is_none_or(|group| group.iter().all(Option::is_none)) =>
+                if !has_override(&process)
+                    && user.as_ref().is_none_or(|group| !has_override(group)) =>
             {
                 system_group()
             }
@@ -260,11 +262,7 @@ impl Mode {
             Source::System => system.as_ref()?,
             Source::Off => return None,
         };
-        group[0]
-            .as_ref()
-            .or(group[1].as_ref())
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_string_lossy().into_owned())
+        proxy_address(group).map(|value| value.to_string_lossy().into_owned())
     }
 
     pub fn report(self) -> Value {
@@ -581,15 +579,13 @@ impl ProxyPlan {
         let process = KEYS.map(std::env::var_os);
         let user = match mode {
             Mode::User => user_group(),
-            Mode::Auto if process.iter().all(Option::is_none) => user_group(),
+            Mode::Auto if !has_override(&process) => user_group(),
             _ => None,
         };
         let system = match mode {
             Mode::Auto
-                if process.iter().all(Option::is_none)
-                    && user
-                        .as_ref()
-                        .is_none_or(|group| group.iter().all(Option::is_none)) =>
+                if !has_override(&process)
+                    && user.as_ref().is_none_or(|group| !has_override(group)) =>
             {
                 system_group()
             }
@@ -630,11 +626,7 @@ impl ProxyPlan {
         if self.inherit {
             return Ok(builder);
         }
-        let Some(url) = self.group[0]
-            .as_ref()
-            .or(self.group[1].as_ref())
-            .filter(|value| !value.is_empty())
-        else {
+        let Some(url) = proxy_address(&self.group) else {
             return Ok(builder.no_proxy());
         };
         let proxy = reqwest::Proxy::https(url.to_string_lossy().as_ref())
@@ -666,11 +658,7 @@ impl ProxyPlan {
         if !self.explicit {
             return Vec::new();
         }
-        let Some(server) = self.group[0]
-            .as_ref()
-            .or(self.group[1].as_ref())
-            .filter(|value| !value.is_empty())
-        else {
+        let Some(server) = proxy_address(&self.group) else {
             return Vec::new();
         };
         // Process arguments are visible outside the child. Keep userinfo out.
@@ -727,6 +715,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bypass_only_does_not_hide_system_proxy() {
+        let bypass = [None, None, Some("localhost".into()), None];
+        let http = [None, None, None, Some("http://localhost:7897".into())];
+        assert_eq!(
+            source(Mode::Auto, &bypass, Some(&bypass), Some(&http)),
+            Source::System
+        );
+        assert_eq!(source(Mode::Auto, &bypass, Some(&http), None), Source::User);
+        assert_eq!(
+            source(Mode::Process, &bypass, None, Some(&http)),
+            Source::Process
+        );
+        assert_eq!(source(Mode::Off, &bypass, None, Some(&http)), Source::Off);
+        assert_eq!(proxy_address(&http), http[3].as_ref());
+        assert!(proxy_address(&bypass).is_none());
+    }
+
+    #[test]
     fn explorer_update_override_disable_and_bypass_are_atomic_and_private() {
         let unset = Group::default();
         let user = [
@@ -766,7 +772,7 @@ mod tests {
             source(Mode::User, &unset, Some(&unset), Some(&system)),
             Source::User
         );
-        for index in 0..4 {
+        for index in [0, 1, 3] {
             let mut explicit = Group::default();
             for value in ["", "launcher-setting"] {
                 explicit[index] = Some(value.into());
