@@ -585,9 +585,9 @@ export function EmailReview({account,disabled,resolveEmail,error}:{
   </section>;
 }
 
-export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, exportCodex, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint, identityPanel}:
+export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError, autoRefresh, takeOrigin, close, edit, mark, archive, remove, rebind, copy, pin, switchDesktop, exportCodex, exportPanel, exportRunning, reveal, code, disconnect, refresh, refreshSubscription, subscriptionQueryId, busy, refreshing, quotaNow, fingerprintJob, fingerprintError, startFingerprint, cancelFingerprint, identityPanel}:
   {account: Account; conflictPeer: Pick<Account, 'number' | 'archivedAt' | 'teamArchived'> | null; resolveEmail:(op:'acceptEmail'|'keepEmail')=>void; syncBusy:boolean; syncError:string; autoRefresh: boolean; takeOrigin: () => DOMRect | null; close: () => void; edit: () => void; mark: (status: Account['availability']) => void;
-    archive: (publish?:boolean) => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; exportCodex: () => void; reveal: () => Promise<string>; code: () => Promise<Code>;
+    archive: (publish?:boolean) => void; remove: () => void; rebind: () => void; copy: (kind: string) => void; pin: () => Promise<unknown>; switchDesktop: (direct:'authorize'|'switch'|'revoke'|false) => void; exportCodex: () => void; exportPanel: ReactNode; exportRunning: boolean; reveal: () => Promise<string>; code: () => Promise<Code>;
     disconnect: () => void; refresh: () => void; refreshSubscription:()=>void; subscriptionQueryId:string|null; busy: string; refreshing: boolean; quotaNow: number;
     fingerprintJob: FingerprintJob | null; fingerprintError: string;
     startFingerprint: (model: string, effort: string) => void; cancelFingerprint: () => void; identityPanel: ReactNode;}) {
@@ -675,13 +675,14 @@ export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError
             <Code2 size={15}/> {desktopLogin?'打开 Codex':savedDesktop?'一键切换':'授权 Codex'}
           </Button>
           <Button disabled={busyAny} onClick={()=>switchDesktop(false)}><ShieldCheck size={15}/>管理本机授权</Button>
-          <Button disabled={busyAny || !!account.archivedAt || ((!account.hasPassword || !account.hasTotp) && !account.desktopSaved && !account.desktopCurrent && !account.instanceReady)} onClick={exportCodex}
+          <Button aria-expanded={!!exportPanel} aria-controls={exportPanel ? "export-details" : undefined} disabled={!exportRunning && (busyAny || !!account.archivedAt || ((!account.hasPassword || !account.hasTotp) && !account.desktopSaved && !account.desktopCurrent && !account.instanceReady))} onClick={exportCodex}
             title="已有本机 Codex 授权时直接导出；没有时才通过协议登录导出，并写入本机授权缓存">
-            <ArrowDownToLine size={15}/> 导出 Codex JSON
+            <ArrowDownToLine size={15}/> {exportRunning ? (exportPanel ? '收起进度' : '查看进度') : '协议导出'}
           </Button>
           {(desktopLogin || account.desktopCurrent || savedDesktop || account.desktopRevokePending) &&
             <Button disabled={busyAny} onClick={()=>switchDesktop('revoke')}><Unlink size={15}/>解除本机授权</Button>}
         </div>
+        {exportPanel}
         {account.desktopRevokePending && <p className="connection-note" role="alert">本机桌面授权待解除。请结束任务并退出对应窗口，或点「解除本机授权」重试。</p>}
         {error && <p className="form-error" role="alert">{error}</p>}
       </div>

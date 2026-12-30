@@ -3,7 +3,7 @@ import {appendStatus,reasonFor,reasons,type Entry,type RecordStatus} from './ope
 import { SwitchPrompt } from './desktop-access';
 import { Network } from 'lucide-react';
 import { clusterModel, type Dispatch as ClusterDispatch, type TaskResult } from './cluster/model';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck, FileDown, FolderOpen,
@@ -105,6 +105,11 @@ const HistoryView = lazy(() => import('./health-view'));
 
 const ClusterPage = lazy(()=>import('./cluster/ClusterPage'));
 type Page = 'accounts' | 'cluster' | 'archive' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
+type ExportView = {
+  id: string; step: number; visited: number[];
+  error?: string; path?: string; source?: string;
+};
+
 type Notice = {text: string; error?: boolean; sync?:boolean; folder?: {path:string; source?:string}};
 type FingerprintBatch = {total: number; done: number; succeeded: number; failed: number; skipped: number; running: string[]; cancelling: boolean};
 const FINGERPRINT_WORKERS = 8;
@@ -280,6 +285,8 @@ function App() {
   fingerprintToastsRef.current = fingerprintToasts;
   const fingerprintToastTimers = useRef(new Map<string, number>());
   const busyRef = useRef('');
+  const [showExport, setShowExport] = useState(false);
+  const [exportView, setExportView] = useState<ExportView | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [activity,setActivity]=useState<Entry[]>([]);
   const epoch = useRef(0);
@@ -357,6 +364,7 @@ function App() {
     setBackgroundAuth(false);
     pendingAuthorizations.current=[];
     setShowReminders(false); setFreezeIds([]); setReport(null); setShowReport(false);
+    setExportView(null);
     setPassId('');
     setQuickSwitchId(null); setLane('all'); setPage('pool'); setAccountPreset(false); setQuickFilters(defaultQuickFilters); setSelected(new Set()); setActiveId(null);
     setCollapsedPlans(new Set());
@@ -510,6 +518,48 @@ function App() {
       if (String(reason).includes('已锁定')) {
         invoke<Snapshot>('snapshot').then(applySnapshot).catch(() => {});
       }
+    }
+  }
+
+  const exporting = !!exportView && exportView.id === activeId && !exportView.error && !exportView.path;
+  const visibleExport = showExport && exportView?.id === activeId;
+  const panelVisible = useRef(false);
+  panelVisible.current = visibleExport;
+  useEffect(() => { setShowExport(false); }, [activeId]);
+
+  async function startExport(account: Account, generation: number) {
+    if (busyRef.current) return;
+    const started = epoch.current;
+    const progress = new Channel<number>();
+    const view: ExportView = {id: account.id, step: 0, visited: [0]};
+    setNotice(null);
+    setShowExport(true);
+    setExportView(view);
+    progress.onmessage = step => {
+      if (epoch.current !== started || step > 9) return;
+      setExportView(old => old && step > old.step ? {...old,step,visited:[...old.visited,step]} : old);
+    };
+    try {
+      const result = await perform('export-codex', () =>
+        invoke<{output_path:string; source?:string}>('export_codex_auth',
+          {id: account.id, vaultGeneration: generation, progress}));
+      if (!result) return;
+      const source = result.source === 'local_cache' ? '本机已保存的授权'
+        : result.source === 'local_current' ? '本机当前登录' : '协议登录';
+      const visited = result.source === 'local_cache' ? [0,1,2,9]
+        : result.source === 'local_current' ? [0,1,2,3,9] : [0,1,2,3,4,5,6,7,8,9];
+      setExportView({...view, step: 10, path: result.output_path, source, visited});
+      if (!panelVisible.current) setNotice({text:'已导出 Codex JSON',folder:{path:result.output_path,source}});
+      void refreshSnapshot();
+    } catch (reason) {
+      if (epoch.current !== started) return;
+      const error = errText(reason) || '导出未完成，请核对账号状态。';
+      if (!panelVisible.current) setNotice({text:error,error:true});
+      setExportView(old => old && {...old, error});
+      recordStatus('账号簿','待核对',reasonFor(error));
+      if (error.includes('已锁定')) void refreshSnapshot();
+    } finally {
+      progress.onmessage = () => {};
     }
   }
 
@@ -1716,13 +1766,10 @@ function App() {
       remove={() => setConfirmation('remove')} rebind={() => setConfirmation('rebind')} copy={kind => void copy(active.id, kind)}
       pin={() => invoke('pin_credential', {id: active.id})}
       switchDesktop={direct => {if(backgroundAuth){setNotice({text:'已有授权正在进行，请在标题栏查看。'});return;}setDirectDesktop(direct);setConfirmation('switch-desktop');}}
-      exportCodex={() => void run('export-codex', () => invoke<{output_path:string; imported?:boolean; plan?:string; source?:string}>('export_codex_auth', {id: active.id, vaultGeneration: current.vaultGeneration}), result => {
-        const sourceLabel = result.source === 'local_cache' ? '使用本机已保存的授权 · 未重新登录'
-          : result.source === 'local_current' ? '使用本机当前登录 · 未重新登录'
-          : '通过协议登录导出';
-        setNotice({text: '已导出 Codex JSON', folder: {path: result.output_path, source: sourceLabel}});
-        void refreshSnapshot();
-      })}
+      exportRunning={exporting}
+      exportCodex={() => exporting ? setShowExport(!showExport) : void startExport(active, current.vaultGeneration)}
+      exportPanel={visibleExport && exportView ? <ExportProgress view={exportView} close={()=>setShowExport(false)}
+        openFolder={() => void invoke('open_codex_auth_folder').catch(reason => setNotice({text:errText(reason),error:true}))}/> : null}
       reveal={() => invoke('reveal_password', {id: active.id})}
       code={() => readCode(active.id)} disconnect={() => setConfirmation('disconnect')}
       refresh={() => refreshOne(active.id)} refreshSubscription={()=>void checkSubscription(active,true)} subscriptionQueryId={subscriptionIds.has(active.id)?active.id:null} busy={busy} refreshing={sampling.has(active.id) || (localActiveId===active.id && localLogin.checking)} quotaNow={quotaNow}
@@ -1883,3 +1930,48 @@ createRoot(document.getElementById('root')!).render(<>
   <HintLayer/>
   {credentialHash === '#pinned-credential' ? <CredentialsWindow/> : <App/>}
 </>);
+
+
+function ExportProgress({view,close,openFolder}: {view:ExportView;close:()=>void;openFolder:()=>void}) {
+  const {step,path,error,visited} = view;
+  const labels = ['核对账号状态','准备输出目录','检查已保存的授权','检查当前桌面登录','检查导出条件','查找导出助手','启动助手','等待协议登录和导出结果','核对返回的账号','保存文件和本机授权'];
+  if (!visited.includes(4)) labels[9] = '写入 JSON 文件';
+  const running = !path && !error;
+  const groups = ['准备','本机授权','协议登录','保存'];
+  const group = step < 2 ? 0 : step < 4 ? 1 : step < 8 ? 2 : 3;
+  return <div className="export-progress" id="export-details"><div>
+    <section className="protocol-panel" aria-label="协议导出进度">
+      <div className="protocol-heading">
+        <strong>协议导出</strong>
+        <span>{path ? '已完成' : error ? '未完成' : '进行中'}</span>
+        <Button kind="primary" onClick={close}>收起</Button>
+      </div>
+      <ol className="protocol-phases">
+        {groups.map((label,i) => {
+          const skip = i === 2 && group === 3 && !visited.includes(4);
+          const done = !skip && (i < group || !!path);
+          const active = !path && i === group;
+          return <li key={label} className={done ? 'done' : active ? 'active' : ''}
+            aria-current={active ? 'step' : undefined}>
+            <span>{done ? <Check size={13}/> : skip ? '–' : i+1}</span>{skip ? '已跳过' : label}
+          </li>;
+        })}
+      </ol>
+      <div className="protocol-detail" role="status">
+        <strong>{Math.min(step+1,labels.length)} / {labels.length} · {path ? '已导出 Codex JSON' : labels[step]}</strong>
+        {path && <div>{view.source}</div>}
+        {running && <div>{step===7 ? '正在等待助手返回，收起后仍会继续。' : '收起进度不会中断导出。'}</div>}
+      </div>
+      {error && <div className="protocol-error" role="alert"><CircleAlert size={15}/><span>{error}</span></div>}
+      {path && <div className="export-output">文件含登录凭据，请妥善保管。<code>{path}</code>
+        <Button onClick={openFolder}><FolderOpen size={14}/>打开文件夹</Button></div>}
+      <details className="protocol-list">
+        <summary>查看全部 {labels.length} 个步骤</summary>
+        <ol>{labels.map((label,i) =>
+          <li key={i} aria-current={i===step ? 'step' : undefined}>
+            {label}{i<step && !visited.includes(i) ? '（已跳过）' : ''}
+          </li>)}</ol>
+      </details>
+    </section>
+  </div></div>;
+}
