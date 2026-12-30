@@ -188,9 +188,13 @@ node tools/observation-test.mjs
 
 双端专项回归（QA_*_ONLY）默认两台设备都用候选构建。设置 `$env:ACCOUNT_DESK_SMOKE_PEER` 为另一份可执行文件的绝对路径，可让设备 B 使用旧构建，仍使用 `.qa` 下的模拟账号、登录和 WebView 数据。分别设置 `QA_DELTA_ONLY=1`、`QA_CONFLICT_ONLY=1` 运行 `node tools/team-pair-smoke.mjs`，检查增量上传、响应丢失和冲突保留。测试后清除场景变量和 `ACCOUNT_DESK_SMOKE_PEER`。同一候选构建可另设 `QA_STABILITY_ONLY=1` 检查连续编辑、离线重启和恢复同步。
 
+设置 `$env:QA_QUEUE_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，在第一笔移交等待上传时提交第二笔，切换页面后核对两台设备的归属、事件条数，并验证过期的归属选择不能覆盖新归属。运行其他场景前清除该变量。
+
 设置 `$env:QA_LEAVE_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，将两个账号移交给第二台模拟设备，让它退出团队。第一台设备连续同步两次，核对两个账号均为空闲、首次来源不变、每个账号只新增一条退组记录，并在账号历史中检查归属变化。运行其他场景前清除该变量。
 
 设置 `$env:QA_CONFLICT_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，验证两台模拟设备并发修改同一账号的备注后不会增加个人记录，并检查团队详情中的冲突资料仅在本机可见。运行其他场景前清除该变量。
+
+设置 `$env:QA_RENAME_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，检查 K8 在设备工作台修改下级设备名称、对端心跳刷新、权限与账号归属保持不变，以及旧名称和同级改名被拒绝。运行其他场景前清除该变量。
 
 设置 `$env:QA_REBIND_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，在同一候选构建的两台模拟设备上分别换绑同一账号。检查重新加载后仍能核对邮箱、返回上一步、确认保留本机邮箱，并验证另一端同步后收到所选地址。运行其他场景前清除该变量。
 

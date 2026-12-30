@@ -59,6 +59,7 @@ pub(super) fn operation(action: &Action) -> &'static str {
         Action::Renumber { .. } => "renumber",
         Action::Cancel => "cancel",
         Action::Rename { .. } => "rename",
+        Action::RenameDevice { .. } => "renameDevice",
         Action::Color { .. } => "color",
         Action::LocalNumber { .. } => "localNumber",
         Action::ScanDuplicates => "scanDuplicates",

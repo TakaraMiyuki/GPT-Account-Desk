@@ -225,6 +225,7 @@ export interface DeviceState {
   suspended?: boolean;
   deviceAccess?: boolean;
   deviceColor?: boolean;
+  canRenameDevices?: boolean;
   monitorLeases?: boolean;
   announcements?: boolean;
   announcement?: {id:string; publisher:string; at:number; text:string} | null;
@@ -251,7 +252,7 @@ export interface DeviceState {
   devices:Machine[];
   accounts:Record<string,{
     alternative?:{updatedAt:number;number:string;email:string;tags:string[];notes:string;credentialsDiffer:boolean}|null;
-    origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
+    origin:string;manager:string;transferStamp?:string|null;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
     conflictingLocal?:string;candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
     activity?:Record<string,number>;
     edits?:{id:string;kind:string;actor:string;at:number;verdict?:FingerprintVerdict}[];

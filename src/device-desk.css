@@ -298,7 +298,6 @@
 .wb-distribution-list b{color:var(--bad,#b03f3f)}
 .wb-distribution-list [data-selected=true] b{color:var(--accent)}
 
-.sync-pending {color:var(--muted);font-size:13px;padding:8px 12px;line-height:1.5;overflow-wrap:anywhere}
 .sync-log {display:inline-flex;gap:6px;align-items:center;vertical-align:middle;flex-wrap:wrap}
 .sync-log button,.toast .sync-log button {display:inline-flex;align-items:center;gap:5px;white-space:nowrap;color:inherit;font:inherit;font-weight:600;border:none;background:transparent;padding:4px 6px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 .sync-log button:hover {background:color-mix(in srgb,currentColor 8%,transparent);border-radius:5px}

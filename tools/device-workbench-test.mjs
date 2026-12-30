@@ -25,7 +25,7 @@ devices[2].joined=now-172800;
 const local=devices[grade===2?2:8-window.grade];
 devices[1].seen=now-600;
 const accounts=Array.from({length:grade===8?25:10},(_,i)=>({id:'a'+i,tags:[],notes:'',number:'GPT-'+String(i).padStart(3,'0'),email:(i<2?'atlas':'sample'+i)+'@example.com'}));
-const space={protocol:2,externalDevices:true,external:grade===2,distribution:true,grants:grade>=7?{d2:['a2']}:undefined,deviceRolesV2:true,deviceAccess:true,devicePass:true,retainManager:true,enabled:true,primaryAccountControl:local.primary,primary:local.primary,devices,device:local.id,end:local.end,version:42,server:'https://sync.example.com',last:now,accounts:Object.fromEntries(accounts.map(({id},i)=>[id,{origin:'d'+i%3,manager:'d'+i%3,canManage:i>1&&(grade>=7||grade===6&&i%3===2),claim:i<2?{steward:null,pending:window.grade===6?[]:['d2']}:null}]))};
+const space={protocol:2,externalDevices:true,external:grade===2,distribution:true,grants:grade>=7?{d2:['a2']}:undefined,deviceRolesV2:true,deviceAccess:true,canRenameDevices:grade===8,devicePass:true,retainManager:true,enabled:true,primaryAccountControl:local.primary,primary:local.primary,devices,device:local.id,end:local.end,version:42,server:'https://sync.example.com',last:now,accounts:Object.fromEntries(accounts.map(({id},i)=>[id,{origin:'d'+i%3,manager:'d'+i%3,canManage:i>1&&(grade>=7||grade===6&&i%3===2),claim:i<2?{steward:null,pending:window.grade===6?[]:['d2']}:null}]))};
 delete space.accounts.a3;
 space.accounts.a2.claim={introduced:now-4200,steward:'d1',pending:[],history:[
   {kind:'publish',actor:'d2',at:now-4200},
@@ -139,6 +139,7 @@ const sync={busy:false,error:'',pending:{},failures:{},batchFinished(){},submit(
   return space;
 }};
 const root=createRoot(document.getElementById("root"));
+window.renameCapability=enabled=>{space.canRenameDevices=enabled;render();};
 window.accountLog=()=>{
   const account=accounts.find(a=>a.id==='a2');
   const tests=space.accounts.a2.edits.filter(e=>e.kind==='fingerprint');
@@ -155,14 +156,17 @@ function SlowServer(){
   return <DeviceDesk book={book} sync={session} settings open={()=>{}}/>;
 }
 window.delayServer=()=>{
+  space.accounts.a2.transferStamp="stamp-a2";
   window.notices=[];
   window.replies={};
+  window.transfers=[];
   window.__TAURI_INTERNALS__={invoke:(cmd,payload)=>{
     if(cmd==='export_sync_log'){window.exported=true;return Promise.resolve(true)}
     if(cmd!=='device_action')return Promise.reject(Error(cmd));
     return new Promise((resolve,reject)=>{
       const {action}=payload;
-      window.replies[action.op]={action,ok:()=>resolve(space),fail:()=>reject('等待上传确认超时')};
+      if(action.op==="resolve")window.transfers.push(action.decision);
+      window.replies[action.op]={action,ok:()=>resolve(space),rebase:()=>resolve({retry:'changed',kind:'rebase'}),fail:()=>reject('等待上传确认超时')};
     });
   }};
   root.render(<SlowServer/>);
@@ -219,6 +223,24 @@ for(const grade of [8,7,6,2]){
  assert.equal(await btn('配对新设备').count(),grade===8?1:0);
  await machine('办公本').click();
  assert.equal(await btn('管理权限').count(),grade===8?1:0);
+ assert.equal(await btn('修改设备名').count(),grade===8?1:0);
+ if(grade===8){
+   await page.evaluate(()=>window.renameCapability(false));
+   await btn('修改设备名').waitFor({state:'hidden'});
+   await page.evaluate(()=>window.renameCapability(true));
+   await btn('修改设备名').click();
+   const name=page.getByLabel('设备名称',{exact:true});
+   assert.equal(await name.inputValue(),'办公本');
+   for(const text of ['办公本','   ','主机','五个汉字名']){
+     await name.fill(text);
+     assert(await btn('保存名称').isDisabled());
+   }
+   await name.fill(' 书房电脑 ');
+   await shot('rename');
+   await btn('保存名称').click();
+   assert.deepEqual(await call(),{op:'renameDevice',id:'d1',name:'书房电脑',expected:'办公本'});
+   await page.evaluate(()=>{window.calls.length=0;});
+ }
  if(grade===8){
    await page.getByLabel('工作台搜索').fill('GPT-004');
    await btn('管理权限').click();
@@ -229,6 +251,7 @@ for(const grade of [8,7,6,2]){
    assert.equal(await page.locator('.wb-item').count(),1);
  }
  await machine('本机').click();
+ assert.equal(await btn('修改设备名').count(),0);
  await btn('本机资料').click();
  const editName=page.getByLabel('设备名称',{exact:true});
  for (const name of ['四个汉字','手机123456','ABCDEFGHIJKL','😀😀😀']) {
@@ -394,6 +417,7 @@ for(const grade of [8,7,6,2]){
  }
  }
  await machine('随身电脑').click();
+ assert.equal(await btn('修改设备名').count(),grade===8?1:0);
  assert.equal(await btn(/^分发账号/).count(),grade>=7?1:0);
  if(grade>=7){
    await btn(/^分发账号/).click();
@@ -565,6 +589,8 @@ for(const grade of [8,7,6,2]){
    await btn('确认保存').click();
    assert.equal(await page.getByRole('dialog').count(),0);
    await page.waitForFunction(()=>!!window.replies.distribute);
+   assert.equal(await page.getByText(/等待服务器确认，可以离开此页/).count(),0);
+   assert.equal(await page.evaluate(()=>window.notices.some(t=>t.includes('已提交'))),false);
    assert.equal(await page.evaluate(()=>window.session.submit(window.replies.distribute.action)),false);
    await machine('办公本').click();
    await btn('管理权限').click();
@@ -587,6 +613,31 @@ for(const grade of [8,7,6,2]){
    assert.equal(await page.evaluate(()=>window.session.submit({op:'rename',name:'电脑'})),true);
    await page.evaluate(()=>{window.replies.rename.ok();window.replies.sync.ok()});
    await page.waitForFunction(()=>!window.session.background&&!Object.keys(window.session.pending).length);
+   await page.evaluate(()=>{
+     window.notices=[];
+     void window.session.run({op:'sync',background:true});
+     window.replies.sync.rebase();
+   });
+   await page.waitForFunction(()=>!window.session.background);
+   assert.deepEqual(await page.evaluate(()=>[window.session.waiting,...window.notices]),['']);
+   await page.evaluate(()=>{
+     for(const account of ['a2','a4','a5']){
+       const decision={account,source:account,manager:'d0',version:42};
+       window.session.submit({op:'resolve',decision});
+     }
+   });
+   await page.waitForFunction(()=>window.transfers.length===1);
+   assert.deepEqual(await page.evaluate(()=>Object.keys(window.session.pending).sort()),['a2','a4','a5']);
+   assert.equal(await page.evaluate(()=>window.transfers[0].expected),'stamp-a2');
+   await page.evaluate(()=>window.replies.resolve.ok());
+   await page.waitForFunction(()=>window.transfers.length===2);
+   await page.evaluate(()=>window.replies.resolve.fail());
+   await page.waitForFunction(()=>window.transfers.length===3);
+   await page.evaluate(()=>window.replies.resolve.ok());
+   await page.waitForFunction(()=>!Object.keys(window.session.pending).length);
+   assert.deepEqual(await page.evaluate(()=>window.transfers.map(d=>d.account)),['a2','a4','a5']);
+   assert(await page.evaluate(()=>!!window.session.failures.a4&&!window.session.failures.a5));
+   console.log('PASS transfer order and queue progress after a failed acknowledgement');
    console.log('PASS pending writes, manual sync, duplicate prevention, navigation and failed acknowledgement export');
    await page.evaluate(()=>window.accountLog());
    await page.getByLabel('筛选账号历史').selectOption('fingerprint');

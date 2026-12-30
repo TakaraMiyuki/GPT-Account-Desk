@@ -2399,6 +2399,140 @@ async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
 }
 
 #[tokio::test]
+async fn primary_renames_only_current_subordinates_in_its_book() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |token: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(token.repeat(64))
+            .header("x-account-desk-distribution", "1")
+            .json(&body)
+            .send()
+    };
+    let ok = |res: Result<reqwest::Response, reqwest::Error>| async move {
+        res.unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let main = ok(request(
+        "1",
+        json!({"op":"create","name":"Main","setup":"a".repeat(64)}),
+    )
+    .await)
+    .await;
+    assert_eq!(main["canRenameDevices"], true);
+    let change = |id: &Value, before: &str, name: &str| json!({"op":"renameDevice","id":id,"expected":before,"name":name});
+    let end = account_desk_protocol::now_seconds() + 3600;
+    let mut ids = vec![main["device"].clone()];
+    for (token, label, primary, deadline, external) in [
+        ("2", "Peer", true, None, false),
+        ("3", "Office", false, None, false),
+        ("4", "Guest", false, Some(end), false),
+        ("5", "Outside", false, Some(end), true),
+    ] {
+        let ticket = token.repeat(64);
+        ok(request("1",json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96),"primary":primary,"end":deadline,"external":external})).await).await;
+        let member =
+            ok(request(token, json!({"op":"join","ticket":ticket,"name":label})).await).await;
+        assert_eq!(member["canRenameDevices"], primary);
+        ids.push(member["device"].clone());
+    }
+    for (actor, target) in [("1", 0), ("1", 1), ("3", 3), ("4", 2), ("5", 2)] {
+        assert_eq!(
+            request(actor, change(&ids[target], "Office", "Other"))
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    for (name, status) in [
+        ("Main", 409),
+        ("五个汉字名", 400),
+        (" ", 400),
+        ("x\ny", 400),
+    ] {
+        assert_eq!(
+            request("1", change(&ids[2], "Office", name))
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    for (i, token, old, new) in [
+        (2, "3", "Office", "办公本"),
+        (3, "4", "Guest", "临时"),
+        (4, "5", "Outside", "外部"),
+    ] {
+        let updated = ok(request("1", change(&ids[i], old, &format!(" {new} "))).await).await;
+        assert_eq!(updated["version"], main["version"]);
+        assert_eq!(updated["devices"][0]["name"], "Main");
+        let read = ok(request(token, json!({"op":"sync","version":0})).await).await;
+        let row = read["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == ids[i])
+            .unwrap();
+        assert_eq!(row["name"], new);
+        assert_eq!(row["badge"], i + 1);
+        assert_eq!(row["primary"], false);
+        assert_eq!(row["external"], i == 4);
+        assert_eq!(row["end"], if i == 2 { Value::Null } else { json!(end) });
+    }
+    assert_eq!(
+        request("2", change(&ids[2], "Office", "Stale"))
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    ok(request("3", json!({"op":"rename","name":"Self"})).await).await;
+    ok(request(
+        "1",
+        json!({"op":"access","id":ids[2],"primary":true,"end":null}),
+    )
+    .await)
+    .await;
+    assert_eq!(
+        request("1", change(&ids[2], "Self", "Other"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    sqlx::query("UPDATE book_devices SET deadline=1 WHERE id=?")
+        .bind(ids[3].as_str().unwrap())
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        request("1", change(&ids[3], "临时", "Expired"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    sqlx::query("INSERT INTO device_books(id,enrollment,changed) VALUES('other','other',1)")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO book_devices(id,book,label,auth,principal,seen,badge) VALUES('foreign','other','Outside','foreign',0,1,1)").execute(&s.pool).await.unwrap();
+    assert_eq!(
+        request("1", change(&json!("foreign"), "Outside", "Other"))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+}
+
+#[tokio::test]
 async fn device_color_is_validated_shared_between_devices_and_clearable() {
     let s = spawn().await;
     let url = format!("http://{}/v1/device-books", s.addr);

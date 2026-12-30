@@ -163,9 +163,8 @@ export function TeamControls({account,book,sync,dirty,onUpdate,onDraft}:{
         '将管理权从 '+machine(space,entry.manager)+' 移交给 '+machine(space,target)+'？'}</span>
       <button type="button" disabled={sync.busy} onClick={discard}>取消操作</button>
       <button type="button" disabled={blocked||!changed||version!==space.version} onClick={()=>void submit()}>{confirm==='number'?'确认改号':'确认移交'}</button>
-    </div>:<small>{conflict?'请先在设备工作台处理待核对事项。':!transfer&&!entry.canManage?'当前设备仅可查看团队归属。':
+    </div>:<small>{account.pendingEmail?'请先在账号详情核对本机和团队邮箱。':conflict?'请先在设备工作台处理待核对事项。':!transfer&&!entry.canManage?'当前设备仅可查看团队归属。':
       dirty?'请先保存资料，再执行团队操作。':'改号与移交需单独确认，确认后立即同步。'}</small>}
-    {pending&&<small role="status">{pending} · 等待确认，可以关闭此页</small>}
     {sync.failures[account.id]&&<small role="alert">{sync.failures[account.id]} <SyncLog/></small>}
   </section>;
 }

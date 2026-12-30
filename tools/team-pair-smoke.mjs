@@ -18,7 +18,7 @@ await mkdir(dir, {recursive:true});
 // Only the full run needs a synthetic desktop usage response. Never write
 // a simulated session for a release binary or a user-specified older peer.
 const focused = Object.entries(process.env).some(([key,value]) =>
-  /^QA_(LEAVE|PUBLISH|DUPLICATES|ISSUES|LEGACY_CONFLICT|CONFLICT|REBIND|DELTA|STABILITY|DISTRIBUTION|MONITOR|ANNOUNCEMENT)_ONLY$/.test(key) && value==='1');
+  /^QA_(LEAVE|PUBLISH|DUPLICATES|ISSUES|LEGACY_CONFLICT|CONFLICT|QUEUE|RENAME|REBIND|DELTA|STABILITY|DISTRIBUTION|MONITOR|ANNOUNCEMENT)_ONLY$/.test(key) && value==='1');
 let fixtureDesktop;
 if (!focused || process.env.QA_MONITOR_ONLY==='1') {
   assert(!process.env.ACCOUNT_DESK_SMOKE_PEER, 'Use a focused scenario for mixed-version peers');
@@ -259,7 +259,7 @@ exercise: try{
   await writeFile(config,'bind = "'+address+'"\ndatabase = '+JSON.stringify(join(dir,'pair.sqlite'))+
     '\ntoken_pepper = "'+randomBytes(32).toString('hex')+'"\ndevice_setup_hash = "'+hash+'"\n');
   await serve();
-  if(lostReplies||legacyClaims||deltaOnly||stabilityOnly){
+  if(lostReplies||legacyClaims||deltaOnly||stabilityOnly||process.env.QA_QUEUE_ONLY==='1'){
     fixture.listen(0,'127.0.0.1');
     await once(fixture,'listening');
     url='http://127.0.0.1:'+fixture.address().port;
@@ -494,12 +494,65 @@ exercise: try{
     console.log('PASS: hub selection and search, local overwrite with retained manager, automatic number and restore, stale row isolation');
     break exercise;
   }
+  if(process.env.QA_QUEUE_ONLY==='1'){
+    await desk(a);
+    const start=await snap(a);
+    const peer=before.devices.device;
+    const rows=start.accounts.filter(row=>start.devices.accounts[row.id]);
+    assert.equal(rows.length,2);
+    const transfer=async row=>{
+      await a.locator('.wb-target').filter({hasText:row.email}).click();
+      await a.getByLabel('移交管理设备').selectOption(peer);
+      await click(a,'移交管理');
+      await click(a,'确认移交');
+      await a.locator('.wb-dialog').waitFor({state:'hidden'});
+    };
+    pausePrepare=true;
+    await transfer(rows[0]);
+    await until(()=>!!resumePrepare,'first transfer waiting to upload');
+    try{
+      await transfer(rows[1]);
+      await nav(a,'账号枢纽');
+      assert.equal((await snap(a)).devices.version,start.devices.version);
+    }finally{resumePrepare();}
+    await until(async()=>{
+      const state=(await snap(a)).devices;
+      return rows.every(row=>state.accounts[row.id]?.manager===peer);
+    },'both queued transfers confirmed');
+    const result=(await snap(a)).devices;
+    assert.equal(result.version,start.devices.version+2);
+    await pull(b);
+    const remote=(await snap(b)).devices;
+    for(const {id} of rows){
+      assert.equal(remote.accounts[id].manager,peer);
+      assert.equal(remote.accounts[id].claim.history.filter(e=>e.kind==='transfer').length,1);
+    }
+    const account=rows[0].id;
+    const expected=start.devices.accounts[account].transferStamp;
+    assert(expected);
+    // The old view must not overwrite the actual change of this same account.
+    const decision={account,source:account,manager:'idle',version:start.devices.version,expected};
+    await assert.rejects(()=>command(a,'resolve',{decision}),/归属与选择不一致/);
+    const checked=(await snap(a)).devices;
+    assert.equal(checked.accounts[account].manager,peer);
+    assert.equal(checked.version,result.version);
+    console.log('PASS: two transfers from one view, navigation, single writes, stale owner rejection');
+    break exercise;
+  }
   if(process.env.QA_LEAVE_ONLY==='1'){
     const peer=before.devices.device;
     const ids=Object.keys((await snap(a)).devices.accounts);
     for(const account of ids){
       const {version}=(await snap(a)).devices;
-      await command(a,'resolve',{decision:{account,source:account,manager:peer,version}});
+      const decision={account,source:account,manager:peer,version};
+      await command(a,'resolve',{decision});
+      // A stale confirmation must check the server without resending the transfer.
+      const current=(await snap(a)).devices;
+      await command(a,'resolve',{decision});
+      await assert.rejects(()=>command(a,'resolve',{decision:{...decision,manager:'idle'}}),/归属与选择不一致/);
+      const checked=(await snap(a)).devices;
+      assert.equal(checked.accounts[account].manager,peer);
+      assert.equal(checked.version,current.version);
     }
     await pull(b);
     await command(b,'detach');
@@ -592,6 +645,40 @@ exercise: try{
     console.log('PASS: local number reuse and team archive / restore across devices');
     break exercise;
   }
+  if(process.env.QA_RENAME_ONLY==='1'){
+    const state=(await snap(a)).devices;
+    const target=before.devices.device;
+    const get=(space,id)=>space.devices.find(d=>d.id===id);
+    const old=get(state,target);
+    assert(state.primary&&state.canRenameDevices&&!old.primary&&!before.devices.canRenameDevices);
+    await assert.rejects(()=>command(b,'renameDevice',{id:state.device,expected:get(state,state.device).name,name:'新名称'}),/仅 K8/);
+    await desk(a);
+    await machine(a,old.name).click();
+    await click(a,'修改设备名');
+    const dialog=a.getByRole('dialog',{name:'修改设备名称'});
+    const field=dialog.getByLabel('设备名称',{exact:true});
+    await field.fill(get(state,state.device).name);
+    assert(await dialog.getByRole('button',{name:'保存名称'}).isDisabled());
+    await field.fill('办公电脑');
+    await click(dialog,'保存名称');
+    await until(async()=>get((await snap(a)).devices,target)?.name==='办公电脑','K8 rename acknowledgement');
+    await command(b,'heartbeat');
+    const peer=(await snap(b)).devices;
+    const renamed=get(peer,target);
+    assert.equal(renamed.name,'办公电脑');
+    for(const key of ['id','badge','primary','end','external','suspended','color'])assert.equal(renamed[key],old[key]);
+    assert.equal(get(peer,state.device).name,get(state,state.device).name);
+    assert.equal(peer.version,before.devices.version);
+    assert.deepEqual(Object.keys(peer.accounts).sort(),Object.keys(before.devices.accounts).sort());
+    await command(b,'rename',{name:'自己改名'});
+    await assert.rejects(()=>command(a,'renameDevice',{id:target,expected:'办公电脑',name:'旧页面'}),/改名|变化/);
+    await command(a,'sync');
+    assert.equal(get((await snap(a)).devices,target).name,'自己改名');
+    await command(a,'access',{id:target,primary:true,end:null});
+    await assert.rejects(()=>command(a,'renameDevice',{id:target,expected:'自己改名',name:'同级'}),/变化|权限/);
+    console.log('PASS: K8 rename by ID, peer heartbeat, stable membership, stale name and peer K8 rejection');
+    break exercise;
+  }
   if(process.env.QA_REBIND_ONLY==='1'){
     const id=original.accounts.find(r=>r.email==='atlas@example.com').id;
     const row=state=>state.accounts.find(r=>r.id===id);
@@ -606,11 +693,19 @@ exercise: try{
     const pending=row(await snap(b));
     assert.equal(pending.email,local);
     assert.equal(pending.pendingEmail,team);
+    assert.equal(pending.deviceName,'书房电脑');
+    assert.equal(pending.archiveScope,'readOnly');
+    assert(pending.numberLocked&&pending.deleteLocked);
     assert.equal(pending.canKeepEmail,true);
     await b.reload();
     await b.getByRole('heading',{name:'ChatGPT 账号簿'}).waitFor();
     await openTeamAccount(b,id);
+    const teamLabel=b.locator('tr[data-row="'+id+'"] .account-number.team-number');
+    assert.match(await teamLabel.textContent(),/书房电脑/);
     const panel=b.getByRole('region',{name:'换绑核对'});
+    const detail=b.getByRole('dialog',{name:'账号详情'});
+    assert(await detail.getByRole('button',{name:'换绑',exact:true}).isDisabled());
+    await detail.getByText('请先核对本机和团队邮箱，再归档或恢复。').waitFor();
     await click(panel,'采用团队资料');
     await click(panel,'返回');
     await click(panel,'保留本机邮箱');
