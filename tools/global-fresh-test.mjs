@@ -14,8 +14,9 @@ const js = await build({
     import {FreshDialog,loadFreshPlan} from './src/global-fresh';
     const root = createRoot(document.getElementById('app'));
     window.calls = [];
+    window.closes = 0;
     function show(plan) {
-      root.render(<FreshDialog plan={plan} busy={false} close={()=>root.render(null)}
+      root.render(<FreshDialog plan={plan} busy={false} close={()=>{window.closes++;root.render(null);}}
         save={next=>{window.saved=next;show(next);}}
         reset={async (options,confirmedCleanup)=>{
           window.calls.push({options,confirmedCleanup});
@@ -63,6 +64,44 @@ try {
   }
   await closed();
   await inspect('fluent','default');
+  const panel=page.locator('dialog.fresh-modal');
+  const exit=await panel.evaluate(async dialog=>{
+    await Promise.allSettled(dialog.getAnimations({subtree:true}).filter(a=>a instanceof CSSTransition).map(a=>a.finished));
+    dialog.querySelector('[aria-label="关闭"]').click();
+    dialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+    const transitions=dialog.getAnimations({subtree:true}).filter(a=>a instanceof CSSTransition);
+    for(const a of transitions){
+      a.pause();
+      a.currentTime=a.effect.getTiming().duration/2;
+    }
+    const style=getComputedStyle(dialog);
+    const mid={inert:dialog.inert,modal:dialog.matches(':modal'),opacity:Number(style.opacity),
+      scale:new DOMMatrix(style.transform).a,shade:Number(getComputedStyle(dialog,'::backdrop').opacity)};
+    for(const a of transitions)a.play();
+    return mid;
+  });
+  assert(exit.inert && exit.modal && exit.opacity>0 && exit.opacity<1 && exit.scale>.95 && exit.scale<1,JSON.stringify(exit));
+  assert(exit.shade>0 && exit.shade<1,JSON.stringify(exit));
+  await panel.waitFor({state:'detached'});
+  assert.equal(await page.evaluate(()=>window.closes),1);
+  await page.evaluate(()=>window.openConsole());
+  await closed();
+  await page.mouse.click(5,5);
+  await panel.waitFor({state:'detached'});
+  // Reverse the entrance while it is still in flight, without snapping to full opacity.
+  await page.evaluate(()=>window.openConsole());
+  const reversal=await panel.evaluate(el=>{
+    const animations=el.getAnimations({subtree:true}).filter(a=>a instanceof CSSTransition);
+    for(const a of animations)a.currentTime=a.effect.getTiming().duration*.4;
+    const before=Number(getComputedStyle(el).opacity);
+    el.querySelector('[aria-label="关闭"]').click();
+    return [before,Number(getComputedStyle(el).opacity)];
+  });
+  assert(reversal[0]>0 && reversal[0]<1 && Math.abs(reversal[0]-reversal[1])<.01,JSON.stringify(reversal));
+  await panel.waitFor({state:'detached'});
+  await page.evaluate(()=>window.openConsole());
+  await closed();
+  await panel.evaluate(el=>Promise.allSettled(el.getAnimations().map(a=>a.finished)));
   assert.equal(await modal.getByRole('switch').count(),0);
   const card=await modal.getByRole('group',{name:'生效范围'}).boundingBox();
   const stage=await modal.locator('.launcher-control').boundingBox();
@@ -190,7 +229,8 @@ try {
   assert(await range.isDisabled());
   assert.deepEqual(await page.evaluate(()=>window.saved),{mode:'always',options:{installation:true,cache:true,cookies:true,storage:false}});
   await page.keyboard.press('Escape');
-  await modal.waitFor({state:'hidden'});
+  await panel.waitFor({state:'detached'});
+  assert.equal(await page.evaluate(()=>window.saved.mode),'always');
   await page.evaluate(()=>window.openConsole());
   await button('关闭自动换新').click();
   await closed();
@@ -226,8 +266,13 @@ try {
   await page.getByRole('button',{name:'确认断开全部授权'}).click();
   await modal.getByText('模拟主窗口仍在运行').waitFor();
   assert.equal(await page.evaluate(()=>window.calls[1].confirmedCleanup),'disconnect');
+  assert.equal(await panel.evaluate(el=>{
+    el.querySelector('[aria-label="关闭"]').click();
+    return el.getAnimations().length;
+  }),0);
+  await panel.waitFor({state:'detached'});
   assert.deepEqual(errors,[]);
-  console.log('PASS: synchronized hinge and camera, scope card, rising tremor, pressure, cancellation, scopes, toggle, reload, guarded manual cleanup, reduced motion and layouts');
+  console.log('PASS: panel and backdrop exit, synchronized hinge and camera, scope card, rising tremor, pressure, cancellation, scopes, toggle, reload, guarded manual cleanup, reduced motion and layouts');
 } finally {
   await browser.close();
 }

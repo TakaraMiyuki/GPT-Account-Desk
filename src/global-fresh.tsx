@@ -141,6 +141,7 @@ export function FreshDialog({plan,busy,save,reset,close}: {
   reset:(options:FreshOptions,confirmedCleanup?:ConfirmedCleanup)=>Promise<string>; close:()=>void;
 }) {
   const active=plan.mode!=='off';
+  const consoleDialog=useRef<HTMLDialogElement|null>(null);
   const [preferred,setPreferred]=useState<typeof modes[number]['key']>(plan.mode==='always'?'always':'once');
   const [level,setLevel]=useState(()=>initialLevel(plan.options));
   const [armed,setArmed]=useState(active);
@@ -192,7 +193,17 @@ export function FreshDialog({plan,busy,save,reset,close}: {
     if (busy) return;
     if (confirming) {setConfirming(false);setArmed(false);return;}
     if (armed && !running) {setArmed(false);return;}
-    close();
+    const dialog=consoleDialog.current;
+    if (!dialog || dialog.inert) return;
+    // Keep the native modal barrier until both the panel and its backdrop fade.
+    dialog.inert=true;
+    dialog.dataset.closing='true';
+    const transitions=dialog.getAnimations({subtree:true}).filter(animation=>
+      animation instanceof CSSTransition && (animation.effect as KeyframeEffect)?.target===dialog);
+    if (!transitions.length) return close();
+    void Promise.allSettled(transitions.map(animation=>animation.finished)).then(()=>{
+      if (dialog===consoleDialog.current) close();
+    });
   }
   function select(value:number) {
     if (locked) return;
@@ -216,7 +227,11 @@ export function FreshDialog({plan,busy,save,reset,close}: {
     !armed ? '新设备身份未启用' : holding ? '正在启动新身份' : '新设备身份已就绪';
   const detail=result || (active ? freshSummary(plan.options) :
     armed ? '启动时更换安装标识 · '+mode.label : '打开保护罩启用新身份，长按红钮后生效。');
-  return <Modal key="console" title={featureName} caption="Codex 主窗口 · 所有账号通用" variant="fresh-modal" close={dismiss}>
+  return <Modal key="console" title={featureName} caption="Codex 主窗口 · 所有账号通用" variant="fresh-modal" close={dismiss}
+    onPresent={dialog=>{
+      consoleDialog.current=dialog;
+      return ()=>{consoleDialog.current=null;};
+    }}>
     <div className="modal-body" onClick={event=>{
       if (armed && !locked && !(event.target as Element).closest('button,input,.fresh-scope,.fresh-range')) setArmed(false);
     }}>

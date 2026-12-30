@@ -31,6 +31,23 @@
   --ceramic-mid:#6b83ad; --ceramic-shade:#536b91; --cast:#030d2155;
   --well:#748eb4; --joint:#364e76; --glass:#79bdf8; --glass-edge:#94c2ed;
 }
+@media (prefers-reduced-motion:no-preference) {
+  .modal.fresh-modal[open] .modal-frame {animation:none;}
+  .modal.fresh-modal[open] {
+    transform-origin:50% 40%;
+    transition:transform 240ms cubic-bezier(.2,.8,.25,1),opacity 180ms ease-out;
+  }
+  .modal.fresh-modal[open]::backdrop {transition:opacity 210ms ease-in-out;}
+  .modal.fresh-modal[open][data-closing] {
+    opacity:0;transform:translateY(-10px) scale(.955);
+    transition:transform 210ms cubic-bezier(.38,0,.5,1),opacity 210ms ease-in-out;
+  }
+  .modal.fresh-modal[open][data-closing]::backdrop {opacity:0;}
+  @starting-style {
+    .modal.fresh-modal[open] {opacity:0;transform:translateY(-8px) scale(.97);}
+    .modal.fresh-modal[open]::backdrop {opacity:0;}
+  }
+}
 .fresh-modal .modal-heading {min-height:54px;}
 .fresh-modal .editor-caption {margin-right:auto;color:var(--muted);font-size:12px;}
 .fresh-modal .modal-body {padding:16px 22px;scrollbar-width:thin;color:var(--ink);font-size:13px;}
