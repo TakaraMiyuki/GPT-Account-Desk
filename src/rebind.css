@@ -64,3 +64,35 @@
   box-shadow:0 0 0 3px rgb(255 20 79 / 22%);
 }
 .mail-choices .button.mail-stop:not(:disabled):hover { background:#bd0033; border-color:#bd0033; }
+
+.protocol-panel {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:12px; padding:14px;
+  border:1px solid var(--edge); border-radius:14px; background:var(--paper);
+  font-size:12px; line-height:1.55; min-width:0; overflow-wrap:anywhere;
+}
+.protocol-heading { display:flex; align-items:center; gap:9px; flex-wrap:wrap; }
+.protocol-heading strong { font-size:15px; }
+.protocol-heading span { color:var(--muted); }
+.protocol-heading .button { margin-left:auto; min-height:32px; }
+.protocol-phases { display:grid; grid-template-columns:repeat(4,1fr); list-style:none; padding:0; margin:0; }
+.protocol-phases li { position:relative; display:grid; gap:5px; justify-items:center; color:var(--muted); }
+.protocol-phases li:not(:last-child)::after {
+  content:""; position:absolute; top:11px; left:calc(50% + 18px); width:calc(100% - 36px);
+  height:2px; background:var(--edge);
+}
+.protocol-phases li span {
+  display:grid; place-items:center; width:24px; height:24px; border-radius:50%;
+  border:1px solid var(--edge); font-weight:650; font-variant-numeric:tabular-nums;
+}
+.protocol-phases .done,.protocol-phases .active { color:var(--accent); font-weight:650; }
+.protocol-phases .done span,.protocol-phases .active span { background:var(--accent-soft); border-color:currentColor; }
+.protocol-phases li.done::after { background:var(--accent); }
+.protocol-phases .active span { box-shadow:0 0 0 4px var(--accent-soft); }
+.protocol-detail { background:var(--canvas); border-radius:8px; padding:9px 11px; color:var(--muted); }
+.protocol-detail strong,.protocol-mail strong { color:var(--ink); }
+.protocol-error { display:flex; gap:7px; padding:9px 11px; border-radius:8px; color:#942934; background:#fff0ef; }
+.protocol-error svg { flex:none; margin-top:2px; }
+.protocol-list { border-top:1px solid var(--edge); padding-top:9px; color:var(--muted); }
+.protocol-list summary { cursor:pointer; width:fit-content; }
+.protocol-list ol { padding-left:24px; margin:8px 0 0; line-height:1.85; }
+.protocol-list [aria-current] { font-weight:650; color:var(--accent); }

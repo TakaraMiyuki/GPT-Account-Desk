@@ -1782,6 +1782,12 @@ function App() {
           onClick={()=>void startFingerprintBatch(chosenRows,batchPreview.total-previewRows.length,batchPreview.cluster)}>{batchPreview.cluster?`测试 ${chosenRows.length} 个账号`:"确认测试"}</Button></div>
     </Modal>}
     {confirmation === 'rebind' && active && <RebindEmail key={active.id} account={active} vaultGeneration={current.vaultGeneration}
+      protocolRebound={(result) => {
+        applySnapshot(result);
+        setConfirmation(null);
+        setNotice({text: '协议换绑成功：登录邮箱已更新，密码与 2FA 不变。'});
+      }}
+      reviewUpdated={() => void refreshSnapshot()}
       close={() => setConfirmation(null)} save={async (source, email) => {
         const result = await perform('rebind', () => invoke<Unlocked>('record_rebind', {
           id: source.id, email, editVersion: source.editVersion, vaultGeneration: current.vaultGeneration,

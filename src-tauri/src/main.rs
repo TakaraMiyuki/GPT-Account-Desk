@@ -221,6 +221,7 @@ impl AppState {
                     Some((&self.team_activity, inner.generation)),
                 );
                 let desktop_flags = quick_switch::snapshot_flags(self, vault.book.accounts.len());
+                let rebind_reviews = rebind::pending_rebind_reviews(&self.path);
                 let frozen_login = vault
                     .book
                     .accounts
@@ -258,6 +259,12 @@ impl AppState {
                             value["desktopRevokePending"] = Value::Bool(true);
                         }
                         value["desktopCurrent"] = json!(active == Some(account.info.id));
+                        if let Some(review) = rebind_reviews.get(&account.info.id.to_string()) {
+                            if !account.info.email.eq_ignore_ascii_case(&review.new_email) {
+                                value["rebindReview"] =
+                                    serde_json::to_value(review).unwrap_or(Value::Null);
+                            }
+                        }
                         let desktop = account.desktop.as_ref().filter(|obs| {
                             obs.email
                                 .as_ref()
@@ -1613,6 +1620,9 @@ fn main() {
             set_main_identity,
             save_account,
             account_activity::account_history,
+            rebind::protocol_rebind_email,
+            rebind::cancel_protocol_rebind,
+            rebind::confirm_rebind_review,
             rebind::choose_rebind_file,
             rebind::open_chatgpt_page,
             rebind::cancel_chatgpt_page,

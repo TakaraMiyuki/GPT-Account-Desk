@@ -294,6 +294,7 @@ export interface Account {
   pendingEmail?:string;
   canKeepEmail?:boolean;
   numberLocked?:boolean;
+  rebindReview?:{oldEmail:string;newEmail:string;reportedAt:number;reason?:string};
   deleteLocked?:boolean;
   distributedReadOnly?:boolean;
   deviceName?:string;

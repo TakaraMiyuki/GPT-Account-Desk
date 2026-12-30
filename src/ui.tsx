@@ -76,6 +76,7 @@ export function RebindPill({account}: {account: Account}) {
 export function ConnectionPill({account}: {account: Account}) {
   const local = useContext(LocalAccount) === account.id || !!account.desktopCurrent;
   if (account.pendingEmail) return <Pill tone="warm" title="请在账号详情中核对换绑后的邮箱">换绑待核对</Pill>;
+  if (account.rebindReview) return <Pill tone="warm" title="上次协议换绑的本地保存待核对，请打开账号详情的「换绑」核对">协议换绑待核对</Pill>;
   if (account.pendingDisconnect) return <Pill tone="warm" title="请在账号详情中核对断开状态">断开待核对</Pill>;
   const status = connectionState(account);
   if (status === 'connected' && account.observed?.identityUnverified) return <Pill tone="warm" title="目前仅匹配邮箱，账号身份尚未核验">身份待核对</Pill>;
@@ -686,6 +687,9 @@ export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError
       </div>
       </section>
       <article className="dossier-record">
+        {account.rebindReview && <div className="connection-note" role="alert">
+          上次协议换绑已完成，但本地保存未获确认：{account.rebindReview.oldEmail} → {account.rebindReview.newEmail}。请打开「换绑」核对网页实际邮箱与账号簿记录，确认前不要重复换绑。
+        </div>}
       <div className="detail-section"><h4><ShieldCheck size={16}/> Codex 连接</h4>
         <div className="connection-panel">
           {account.pendingDisconnect ? <>
