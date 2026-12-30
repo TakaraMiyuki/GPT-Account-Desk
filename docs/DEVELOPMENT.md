@@ -240,14 +240,16 @@ cargo test --manifest-path src-tauri/Cargo.toml --release --features tauri/custo
 
 ### 协议换绑与 Codex JSON 导出助手
 
-`gpt-rebind-helper/` 随仓库提供（Python 3.10+，唯一第三方依赖 `curl_cffi`），包含协议换绑入口 `rebind_helper.py` 与 Codex JSON 导出入口 `codex_export_helper.py`。干净检出后先安装一次依赖：
+`gpt-rebind-helper/` 随仓库提供源码（Python 3.10+，唯一运行时第三方依赖 `curl_cffi`），包含协议换绑入口 `rebind_helper.py` 与 Codex JSON 导出入口 `codex_export_helper.py`。干净检出后先安装一次依赖：
 
 ```powershell
 python -m pip install -r gpt-rebind-helper/requirements.txt
 python -m unittest discover -s gpt-rebind-helper/tests -v
 ```
 
-正式版更新包只包含客户端和 WebView2 加载器。导入授权文件和导出已有本机授权无需 Python。需要助手时，请从同一版本的源码中取出完整的 `gpt-rebind-helper/`，放到 `Account Desk.exe` 所在目录。客户端不会向上级目录查找脚本。也可将 `ACCOUNT_DESK_REBIND_HELPER` 或 `ACCOUNT_DESK_CODEX_EXPORT_HELPER` 设为对应入口脚本的绝对路径，配置无效时停止调用。仅调试构建和单元测试可回退到源码根目录。助手会处理账号凭据，请只使用可信脚本。不要把账号库、授权文件或邮箱库提交到仓库。
+正式版把助手打包成自包含的 `src-tauri/embedded/account-desk-helper.exe` 并嵌入主程序，更新包仍然只包含客户端和 WebView2 加载器。最终用户不需要安装 Python，也不需要把 `gpt-rebind-helper/` 放到程序目录。客户端运行时会把内置助手释放到 `%LOCALAPPDATA%\AccountDesk\helper\`（按内容哈希命名并校验），再通过 `--mode rebind|codex-export --stdin` 调用，不向上级目录查找脚本。
+
+修改 `gpt-rebind-helper/` 源码后，先运行 `gpt-rebind-helper/build_windows.ps1` 重新生成 `src-tauri/embedded/account-desk-helper.exe`，再提交或构建客户端（需要 `pyinstaller`、`curl_cffi`）。调试构建和单元测试在没有内置产物时仍可回退到源码根目录的 Python 脚本。需要用外部脚本调试时，可把 `ACCOUNT_DESK_REBIND_HELPER` 或 `ACCOUNT_DESK_CODEX_EXPORT_HELPER` 设为入口文件的绝对路径；`.py` 走系统 Python，`.exe` 直接带模式参数执行，配置无效时停止调用。助手会处理账号凭据，请只使用可信脚本。不要把账号库、授权文件或邮箱库提交到仓库。
 
 ## 代码入口
 

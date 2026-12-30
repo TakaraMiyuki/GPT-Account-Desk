@@ -1154,39 +1154,142 @@ fn clear_rebind_review(state_path: &std::path::Path, id: Uuid) -> Result<(), Str
     Ok(())
 }
 
-// Both helpers receive secrets on stdin. Never search ancestor directories
-// or use the build machine's checkout path in a distributed client.
-fn helper_path(
-    configured: Option<PathBuf>,
-    exe: &Path,
-    filename: &str,
-    checkout: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(path) = configured {
-        return (path.is_absolute() && path.is_file()).then_some(path);
+// The distributed client embeds a self-contained helper executable. During
+// development/test it still prefers the Python checkout unless an explicit
+// absolute override is supplied. Never search ancestor directories.
+const EMBEDDED_HELPER: &[u8] = include_bytes!("../embedded/account-desk-helper.exe");
+static EMBEDDED_HELPER_PATH: LazyLock<Result<PathBuf, String>> = LazyLock::new(|| {
+    embedded_helper_cache().and_then(|base| materialize_helper_in(&base, EMBEDDED_HELPER))
+});
+
+#[derive(Debug)]
+enum HelperLaunch {
+    Python { dir: PathBuf, script: PathBuf },
+    Bundled { exe: PathBuf },
+}
+
+impl HelperLaunch {
+    fn commands(&self, mode: &str) -> Vec<Command> {
+        match self {
+            HelperLaunch::Bundled { exe } => {
+                let mut command = Command::new(exe);
+                command
+                    .arg("--mode")
+                    .arg(mode)
+                    .arg("--stdin")
+                    .current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
+                    .env("PYTHONIOENCODING", "utf-8");
+                vec![command]
+            }
+            HelperLaunch::Python { dir, script } => {
+                let mut candidates = Vec::new();
+                if let Ok(python) = std::env::var("ACCOUNT_DESK_PYTHON") {
+                    if !python.trim().is_empty() {
+                        candidates.push(python);
+                    }
+                }
+                candidates.push("python".to_string());
+                candidates.push("py".to_string());
+                candidates
+                    .into_iter()
+                    .map(|python| {
+                        let mut command = Command::new(python);
+                        command
+                            .arg(script)
+                            .arg("--stdin")
+                            .current_dir(dir)
+                            .env("PYTHONIOENCODING", "utf-8");
+                        command
+                    })
+                    .collect()
+            }
+        }
     }
-    [exe.parent(), checkout]
-        .into_iter()
-        .flatten()
-        .map(|root| root.join("gpt-rebind-helper").join(filename))
-        .find(|path| path.is_file())
 }
 
-fn resolve_helper(key: &str, filename: &str) -> Result<(PathBuf, PathBuf), String> {
-    let exe = std::env::current_exe().map_err(|_| "无法确定程序目录。")?;
+fn configured_helper(configured: Option<PathBuf>, key: &str) -> Result<Option<PathBuf>, String> {
+    match configured {
+        Some(path) if path.is_absolute() && path.is_file() => Ok(Some(path)),
+        Some(_) => Err(format!("{key} 必须是存在的助手文件的绝对路径。")),
+        None => Ok(None),
+    }
+}
+
+fn checkout_helper(filename: &str) -> Option<PathBuf> {
     #[cfg(any(test, debug_assertions))]
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
+        let script = root.join("gpt-rebind-helper").join(filename);
+        return script.is_file().then_some(script);
+    }
     #[cfg(not(any(test, debug_assertions)))]
-    let checkout = None;
-    let configured = std::env::var_os(key).map(PathBuf::from);
-    let helper = helper_path(configured, &exe, filename, checkout).ok_or_else(|| {
-        format!("未找到助手 {filename}。请检查 {key} 的绝对路径或程序目录下的 gpt-rebind-helper 文件夹。")
-    })?;
-    let dir = helper.parent().ok_or("助手路径无效。")?.to_owned();
-    Ok((dir, helper))
+    {
+        let _ = filename;
+        None
+    }
 }
 
-fn resolve_protocol_helper() -> Result<(PathBuf, PathBuf), String> {
+fn embedded_helper_cache() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("AccountDesk")
+        .join("helper");
+    std::fs::create_dir_all(&base).map_err(|error| format!("无法创建内置助手目录：{error}"))?;
+    Ok(base)
+}
+
+fn materialize_helper_in(base: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(bytes)[..8]);
+    let target = base.join(format!("account-desk-helper-{hash}.exe"));
+    if let Ok(existing) = std::fs::read(&target) {
+        if existing.as_slice() == bytes {
+            return Ok(target);
+        }
+    }
+    let temp = base.join(format!(
+        ".account-desk-helper-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    std::fs::write(&temp, bytes).map_err(|error| format!("无法写入内置助手：{error}"))?;
+    if let Err(error) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        if let Ok(existing) = std::fs::read(&target) {
+            if existing.as_slice() == bytes {
+                return Ok(target);
+            }
+        }
+        return Err(format!("无法释放内置助手：{error}"));
+    }
+    Ok(target)
+}
+
+fn resolve_helper(key: &str, filename: &str) -> Result<HelperLaunch, String> {
+    if let Some(script) = configured_helper(std::env::var_os(key).map(PathBuf::from), key)? {
+        let is_exe = script
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("exe"));
+        if is_exe {
+            return Ok(HelperLaunch::Bundled { exe: script });
+        }
+        let dir = script.parent().ok_or("助手路径无效。")?.to_owned();
+        return Ok(HelperLaunch::Python { dir, script });
+    }
+    if let Some(script) = checkout_helper(filename) {
+        let dir = script.parent().ok_or("助手路径无效。")?.to_owned();
+        return Ok(HelperLaunch::Python { dir, script });
+    }
+    let exe = EMBEDDED_HELPER_PATH
+        .as_ref()
+        .map(PathBuf::clone)
+        .map_err(Clone::clone)?;
+    Ok(HelperLaunch::Bundled { exe })
+}
+
+fn resolve_protocol_helper() -> Result<HelperLaunch, String> {
     resolve_helper("ACCOUNT_DESK_REBIND_HELPER", "rebind_helper.py")
 }
 
@@ -1231,24 +1334,11 @@ async fn run_protocol_rebind_helper(
     request: &str,
 ) -> Result<Value, String> {
     let window = window.clone();
-    let (dir, helper) = resolve_protocol_helper()?;
-    let mut candidates = Vec::new();
-    if let Ok(python) = std::env::var("ACCOUNT_DESK_PYTHON") {
-        if !python.trim().is_empty() {
-            candidates.push(python);
-        }
-    }
-    candidates.push("python".to_string());
-    candidates.push("py".to_string());
+    let launch = resolve_protocol_helper()?;
     let mut child = None;
     let mut launch_error = String::new();
-    for python in candidates {
-        let mut command = Command::new(&python);
+    for mut command in launch.commands("rebind") {
         command
-            .arg(&helper)
-            .arg("--stdin")
-            .current_dir(&dir)
-            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1263,12 +1353,10 @@ async fn run_protocol_rebind_helper(
                 child = Some(process);
                 break;
             }
-            Err(error) => launch_error = format!("{python}: {error}"),
+            Err(error) => launch_error = error.to_string(),
         }
     }
-    let mut child = child.ok_or_else(|| {
-        format!("无法启动协议换绑助手（需要 Python 3 和 curl_cffi）：{launch_error}")
-    })?;
+    let mut child = child.ok_or_else(|| format!("无法启动协议换绑助手：{launch_error}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(request.as_bytes())
@@ -1342,7 +1430,7 @@ async fn run_protocol_rebind_helper(
     match result {
         Some(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => Ok(value),
         Some(value) => Err(protocol_rebind_error(&value)),
-        None => Err("协议换绑助手没有返回结果。请检查 Python 和助手依赖。".into()),
+        None => Err("协议换绑助手没有返回结果。".into()),
     }
 }
 
@@ -1566,7 +1654,7 @@ pub fn record_rebind(
     Ok(state.view(&inner))
 }
 
-fn resolve_codex_export_helper() -> Result<(PathBuf, PathBuf), String> {
+fn resolve_codex_export_helper() -> Result<HelperLaunch, String> {
     resolve_helper("ACCOUNT_DESK_CODEX_EXPORT_HELPER", "codex_export_helper.py")
 }
 
@@ -1596,25 +1684,12 @@ async fn run_codex_export_helper(
     stage: impl Fn(u8),
 ) -> Result<Value, String> {
     stage(5);
-    let (dir, helper) = resolve_codex_export_helper()?;
+    let launch = resolve_codex_export_helper()?;
     stage(6);
-    let mut candidates = Vec::new();
-    if let Ok(python) = std::env::var("ACCOUNT_DESK_PYTHON") {
-        if !python.trim().is_empty() {
-            candidates.push(python);
-        }
-    }
-    candidates.push("python".to_string());
-    candidates.push("py".to_string());
     let mut child = None;
     let mut launch_error = String::new();
-    for python in candidates {
-        let mut command = Command::new(&python);
+    for mut command in launch.commands("codex-export") {
         command
-            .arg(&helper)
-            .arg("--stdin")
-            .current_dir(&dir)
-            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1629,12 +1704,10 @@ async fn run_codex_export_helper(
                 child = Some(process);
                 break;
             }
-            Err(error) => launch_error = format!("{python}: {error}"),
+            Err(error) => launch_error = error.to_string(),
         }
     }
-    let mut child = child.ok_or_else(|| {
-        format!("无法启动 Codex JSON 导出助手（需要 Python 3 和 curl_cffi）：{launch_error}")
-    })?;
+    let mut child = child.ok_or_else(|| format!("无法启动 Codex JSON 导出助手：{launch_error}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(request.as_bytes())
@@ -1662,7 +1735,7 @@ async fn run_codex_export_helper(
     match result {
         Some(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => Ok(value),
         Some(value) => Err(codex_export_error(&value)),
-        None => Err("Codex JSON 导出助手没有返回结果。请检查 Python 和助手依赖。".into()),
+        None => Err("Codex JSON 导出助手没有返回结果。".into()),
     }
 }
 
@@ -1910,36 +1983,64 @@ mod tests {
     }
 
     #[test]
-    fn release_helper_ignores_ancestor_and_invalid_overrides() {
+    fn helper_override_requires_an_existing_absolute_file() {
         let root = tempfile::tempdir().unwrap();
-        let exe = root.path().join("app").join("Account Desk.exe");
-        let name = "test.py";
-        let outside = root.path().join("gpt-rebind-helper").join(name);
-        let local = exe.parent().unwrap().join("gpt-rebind-helper").join(name);
-        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
-        std::fs::write(&outside, "").unwrap();
-        assert_eq!(helper_path(None, &exe, name, None), None);
-        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
-        std::fs::write(&local, "").unwrap();
-        assert_eq!(helper_path(None, &exe, name, None), Some(local));
-        assert_eq!(helper_path(Some(name.into()), &exe, name, None), None);
+        let script = root.path().join("helper.py");
+        std::fs::write(&script, "").unwrap();
+        assert_eq!(configured_helper(None, "KEY").unwrap(), None);
+        assert!(configured_helper(Some(PathBuf::from("relative.py")), "KEY").is_err());
+        assert!(configured_helper(Some(root.path().join("missing")), "KEY").is_err());
         assert_eq!(
-            helper_path(Some(root.path().join("missing")), &exe, name, None),
-            None
-        );
-        assert_eq!(
-            helper_path(Some(outside.clone()), &exe, name, None),
-            Some(outside)
+            configured_helper(Some(script.clone()), "KEY").unwrap(),
+            Some(script)
         );
     }
 
     #[test]
+    fn embedded_helper_materializes_verifies_and_repairs() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(EMBEDDED_HELPER.starts_with(b"MZ"));
+        let first = materialize_helper_in(root.path(), EMBEDDED_HELPER).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), EMBEDDED_HELPER);
+        let second = materialize_helper_in(root.path(), EMBEDDED_HELPER).unwrap();
+        assert_eq!(first, second);
+        std::fs::write(&first, b"corrupt").unwrap();
+        let repaired = materialize_helper_in(root.path(), EMBEDDED_HELPER).unwrap();
+        assert_eq!(repaired, first);
+        assert_eq!(std::fs::read(&repaired).unwrap(), EMBEDDED_HELPER);
+    }
+
+    #[tokio::test]
+    async fn embedded_helper_executes_both_modes_without_python() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = materialize_helper_in(root.path(), EMBEDDED_HELPER).unwrap();
+        let launch = HelperLaunch::Bundled { exe };
+        for mode in ["rebind", "codex-export"] {
+            let mut command = launch.commands(mode).remove(0);
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = command.spawn().expect("spawn embedded helper");
+            child.stdin.take().unwrap().write_all(b"{}").await.unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("\"invalid_request\""), "{mode}: {stdout}");
+        }
+    }
+
+    #[test]
     fn bundled_protocol_helper_is_available_in_the_checkout() {
-        let (dir, helper) = resolve_protocol_helper().expect("bundled protocol helper");
-        assert_eq!(helper.file_name().unwrap(), "rebind_helper.py");
-        assert!(dir.join("rebind_core.py").is_file());
-        assert!(dir.join("engine").join("protocol_login.py").is_file());
-        assert!(dir.join("requirements.txt").is_file());
+        match resolve_protocol_helper().expect("protocol helper") {
+            HelperLaunch::Python { dir, script } => {
+                assert_eq!(script.file_name().unwrap(), "rebind_helper.py");
+                assert!(dir.join("rebind_core.py").is_file());
+                assert!(dir.join("engine").join("protocol_login.py").is_file());
+                assert!(dir.join("requirements.txt").is_file());
+            }
+            HelperLaunch::Bundled { exe } => assert!(exe.is_file()),
+        }
     }
 
     #[test]
@@ -2115,10 +2216,14 @@ mod tests {
 
     #[test]
     fn bundled_codex_export_helper_is_available_in_the_checkout() {
-        let (dir, helper) = resolve_codex_export_helper().expect("bundled export helper");
-        assert_eq!(helper.file_name().unwrap(), "codex_export_helper.py");
-        assert!(dir.join("rebind_core.py").is_file());
-        assert!(dir.join("engine").join("protocol_login.py").is_file());
-        assert!(dir.join("requirements.txt").is_file());
+        match resolve_codex_export_helper().expect("codex export helper") {
+            HelperLaunch::Python { dir, script } => {
+                assert_eq!(script.file_name().unwrap(), "codex_export_helper.py");
+                assert!(dir.join("rebind_core.py").is_file());
+                assert!(dir.join("engine").join("protocol_login.py").is_file());
+                assert!(dir.join("requirements.txt").is_file());
+            }
+            HelperLaunch::Bundled { exe } => assert!(exe.is_file()),
+        }
     }
 }
