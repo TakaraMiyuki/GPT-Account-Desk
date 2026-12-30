@@ -1765,7 +1765,10 @@ pub(crate) fn ensure_json_dir(
         return Ok(current);
     }
     let initial = current.unwrap_or_else(|| vault.with_file_name("codex-auth"));
-    let mut picker = window.dialog().file().set_parent(window)
+    let mut picker = window
+        .dialog()
+        .file()
+        .set_parent(window)
         .set_title("设置 Codex JSON 导入和导出目录（请选择本机私密文件夹）");
     if initial.is_dir() {
         picker = picker.set_directory(initial);
