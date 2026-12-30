@@ -7,6 +7,7 @@ await mkdir(dir,{recursive:true});
 const bundle=await build({stdin:{contents:`
 import {createRoot} from "react-dom/client";
 import {DeviceDesk,useDeviceSync} from "./src/device-desk";
+import {AccountHistory} from "./src/account-history";
 import "./src/style.css";
 import "./src/fluent.css";
 import "./src/workspace.css";
@@ -35,6 +36,13 @@ space.accounts.a2.manager='d1';
 space.accounts.a2.canManage=grade>=7;
 space.accounts.a2.activity={d1:now-120};
 space.accounts.a2.edits=[{id:'t1',actor:'d2',at:now-405,kind:'notes'},{id:'t2',actor:'d2',at:now-900,kind:'desktopVerified'}];
+space.accounts.a2.edits.push(
+  {id:'f1',actor:'d2',at:now-61,kind:'fingerprint',verdict:{model:'gpt-6.2-sol',effort:'high',prediction:'GPT-6.2 Sol',status:'ok',usedOutputs:3,probabilityMilli:973}},
+  {id:'f2',actor:'d2',at:now-131,kind:'fingerprint',verdict:{model:'gpt-6.2-sol',effort:'high',prediction:'',status:'timeout',usedOutputs:0}},
+  {id:'f3',actor:'d2',at:now-181,kind:'fingerprint'});
+for(const [i,source] of ['manual','main',null].entries()){
+  space.accounts['a'+(i+4)].reading={device:'d2',at:now-45-i,source,quota:{windows:[{durationMinutes:300,usedPercent:43}]}};
+}
 if(grade!==6){
  const totals={first:now-3900,last:now-128,tokens:384250,requests:38,micros:2498320,unpriced:1};
  const date=new Date().toLocaleDateString('sv-SE');
@@ -128,6 +136,15 @@ const sync={busy:false,error:'',pending:{},failures:{},batchFinished(){},submit(
   return space;
 }};
 const root=createRoot(document.getElementById("root"));
+window.accountLog=()=>{
+  const account=accounts.find(a=>a.id==='a2');
+  const tests=space.accounts.a2.edits.filter(e=>e.kind==='fingerprint');
+  account.fingerprint={model:'gpt-6.2-sol',effort:'high',status:'ok',predictionName:'GPT-6.2 Sol',probability:.973,detectedAt:tests[0].at,usedOutputs:3};
+  account.fingerprintHistory=[account.fingerprint,{...account.fingerprint,detectedAt:tests[2].at,predictionName:'早期结果'}];
+  window.__TAURI_INTERNALS__={invoke:async cmd=>cmd==='account_history'?[...tests,
+    {kind:'fingerprint',actor:'d1',at:tests[0].at,id:'other',verdict:{...tests[0].verdict,prediction:'另一台设备'}}]:{switches:[]}};
+  root.render(<AccountHistory account={account} book={{vaultGeneration:11,devices:space,accounts}}/>);
+};
 function SlowServer(){
   const book={vaultGeneration:11,devices:space,accounts};
   const session=useDeviceSync(book,async()=>{},(text)=>window.notices.push(text),()=>{});
@@ -227,7 +244,8 @@ for(const grade of [8,7,6,2]){
  assert.equal(await btn('从团队移除').count(),grade===2?0:1);
  assert.equal(await page.getByLabel('移交管理设备').count(),grade===2?0:1);
  await page.locator('.wb-target').filter({hasText:'GPT-002'}).click();
- assert.equal(await page.locator('.wb-events li').count(),4);
+ assert.equal(await page.locator('.wb-events li').count(),7);
+ await page.locator('.wb-events').getByText(/GPT-6.2 Sol · 概率 97.3%/).waitFor();
  assert.equal(await btn('改编号').count(),grade<7?0:1);
  assert.equal(await btn('从团队移除').count(),grade<7?0:1);
  await shot('account-details');
@@ -286,6 +304,7 @@ for(const grade of [8,7,6,2]){
    assert.equal(await page.getByLabel('工作台搜索').inputValue(),'simulated-104@example.com');
    await page.getByLabel('工作台搜索').fill('');
    await page.evaluate(()=>window.removeReviewFixture());
+   await page.waitForFunction(()=>document.querySelectorAll('.wb-item').length===1);
  }
  assert.equal(await page.locator('.wb-item').count(),1);
  await page.getByRole('checkbox',{name:/选择同步/}).check();
@@ -385,20 +404,33 @@ for(const grade of [8,7,6,2]){
  }
  await shot('devices');
  await page.locator('.wb-fleet').screenshot({path:dir+'/'+grade+'-presence.png'});
- await page.locator('.wb-recent summary').click();
+ await page.locator('.dt-launch').click();
  await page.getByText('活动时间线',{exact:true}).waitFor();await shot('profile');
  const trace=page.locator('.dt-panel');
+ assert(await trace.evaluate(el=>el.matches(':modal')));
+ assert.equal(await trace.getByText(/主窗口额度更新|手动刷新额度|历史额度快照/).count(),0);
+ assert((await trace.locator('li time').allTextContents()).every(s=>/^\d{4}\.\d\d\.\d\d \d\d:\d\d:\d\d$/.test(s)));
  assert(await trace.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
  await trace.screenshot({path:dir+'/'+grade+'-timeline.png'});
+ await trace.getByRole('button',{name:/指纹测试/}).click();
+ assert.equal(await trace.locator('li').count(),3);
+ await trace.getByText('GPT-6.2 Sol',{exact:true}).waitFor();
+ await trace.getByText(/97.3%/).waitFor();
+ await trace.getByText('测试超时').waitFor();
+ await trace.getByText('未收到这次测试的结果').waitFor();
+ await trace.getByRole('button',{name:/额度快照/}).click();
+ assert.equal(await trace.locator('li').count(),3);
+ for(const title of ['主窗口额度更新','手动刷新额度','历史额度快照'])await trace.getByText(title,{exact:true}).waitFor();
+ await trace.getByRole('button',{name:/全部活动/}).click();
  if(grade!==6){
    assert.deepEqual(await trace.locator('dd').allTextContents(),['23','1','38','384,250','$2.498*']);
    await trace.getByRole('button',{name:/消费行为/}).click();
    await trace.getByText('gpt-6.2-sol · high').waitFor();
    assert.equal(await trace.locator('li').count(),1);
-   await trace.getByRole('button',{name:'仅异常'}).click();
-   assert.equal(await trace.locator('li').count(),2);
+   await trace.getByRole('button',{name:/仅异常/}).click();
+   assert.equal(await trace.locator('li').count(),3);
    await trace.getByText('上传超时').waitFor();
-   await trace.getByRole('button',{name:'仅异常'}).click();
+   await trace.getByRole('button',{name:/仅异常/}).click();
    if(grade>=7)await trace.getByText(/分发 4 个 · 收回 1 个/).waitFor();
  }else await trace.getByText('暂无团队用量汇总').waitFor();
  await trace.getByRole('searchbox').fill('备注');
@@ -407,7 +439,8 @@ for(const grade of [8,7,6,2]){
  await trace.getByRole('searchbox').clear();
  await trace.getByRole('button',{name:/设备状态/}).click();
  await trace.locator('.dt-contact').getByText(/最近联系/).waitFor();
- await page.locator('.wb-recent summary').click();
+ await page.keyboard.press('Escape');
+ await trace.waitFor({state:'detached'});
  await page.locator('.wb-relations button').filter({hasText:'当前管理'}).click();
  assert.equal(await page.locator('.wb-target').filter({hasText:'GPT-002'}).count(),0);
  await page.locator('.wb-relations button').filter({hasText:'首次带入'}).click();
@@ -531,6 +564,12 @@ for(const grade of [8,7,6,2]){
    await page.evaluate(()=>{window.replies.rename.ok();window.replies.sync.ok()});
    await page.waitForFunction(()=>!window.session.background&&!Object.keys(window.session.pending).length);
    console.log('PASS pending writes, manual sync, duplicate prevention, navigation and failed acknowledgement export');
+   await page.evaluate(()=>window.accountLog());
+   await page.getByLabel('筛选账号历史').selectOption('fingerprint');
+   const log=page.locator('.history-panel');
+   for(const text of ['早期结果','另一台设备','测试超时','GPT-6.2 Sol'])await log.locator('li').filter({hasText:text}).waitFor();
+   assert.equal(await log.locator('li').count(),4);
+   console.log('PASS account log merges event IDs, same-second peers and legacy unique results');
  }
  assert.deepEqual(errors,[]);
  console.log('PASS K'+grade);

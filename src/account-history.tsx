@@ -2,14 +2,14 @@ import {SyncLog} from './sync-log';
 import {invoke} from '@tauri-apps/api/core';
 import {ArrowRightLeft, Fingerprint, History, KeyRound, Monitor, PencilLine, Users} from 'lucide-react';
 import {useEffect, useState} from 'react';
-import {formatDate, type Account, type DeviceState, type Unlocked} from './domain';
+import {type FingerprintVerdict, type Reading, type Account, type DeviceState, type Unlocked} from './domain';
 import {labels, spaceEvents, type Sync} from './device-desk';
 import type {SwitchRow} from './health-data';
 import {IDLE_OWNER} from './owner-colors';
 
-import {accountActions} from './account-event-labels';
+import {accountActions,eventTime,fillVerdicts,quotaLabel,quotaDetail,verdictText,verdictFromRecord} from './account-event-labels';
 const titles:Record<string,string>={...labels,...accountActions};
-type Entry={at:number;kind:string;actor?:string;target?:string|null;detail?:string};
+type Entry={id?:string;verdict?:FingerprintVerdict;reading?:Reading;at:number;kind:string;actor?:string;target?:string|null;detail?:string};
 function machine(space:DeviceState|undefined|null,id?:string){
   if(!id)return '本机';
   if(id===IDLE_OWNER)return '空闲';
@@ -53,43 +53,41 @@ export function AccountHistory({account,book}:{account:Account;book:Unlocked}){
     if(row.kind==='verified'&&records.some(e=>e.kind==='desktopVerified'&&(!e.actor||e.actor===space?.device)&&Math.abs(e.at-row.at)<3))continue;
     events.push(row);
   }
-  const fingerprints=[...account.fingerprintHistory??[],...account.fingerprint?[account.fingerprint]:[]];
-  const seen=new Set<string>();
-  for(const fp of fingerprints){
-    const key=[fp.detectedAt,fp.model,fp.effort].join('/');
-    if(seen.has(key))continue;
-    seen.add(key);
-    const result=fp.status==='ok'?(fp.predictionName||fp.prediction||'已评分'):fp.status==='timeout'?'超时':fp.status==='overloaded'?'疑似满载':'未成功';
-    const detail=result+' · '+fp.model;
-    const match=events.find(e=>e.kind==='fingerprint'&&e.at===fp.detectedAt&&!e.detail);
-    if(match)match.detail=detail;
-    else events.push({at:fp.detectedAt,kind:'fingerprint',actor:'unknown',detail});
-  }
   if(entry&&space){
     for(const e of spaceEvents(space,account)){
-      if(!events.some(item=>item.at===e.at&&item.kind===e.kind&&item.actor===e.actor))events.push(e);
+      const existing=events.find(item=>e.id?item.id===e.id:item.at===e.at&&item.kind===e.kind&&item.actor===e.actor);
+      if(!existing)events.push({...e});
+      else if(e.verdict)existing.verdict??=e.verdict;
     }
     if(entry.claim?.introduced&&!events.some(e=>e.kind==='publish'))events.push({at:entry.claim.introduced,kind:'publish',actor:entry.origin});
+  }
+  for(const fp of fillVerdicts(events,account)){
+    events.push({at:fp.detectedAt,kind:'fingerprint',actor:'unknown',verdict:verdictFromRecord(fp)});
+  }
+  for(const e of events){
+    if(e.kind==='fingerprint')e.detail=verdictText(e.verdict);
+    if(e.reading)e.detail=quotaDetail(e.reading);
   }
   if(account.verifiedAt&&!events.some(e=>e.at===account.verifiedAt&&e.kind===account.availability))
     events.push({at:account.verifiedAt,kind:account.availability,actor:'unknown',detail:'上次人工核验'});
   const visible=events.filter(e=>{
     if(filter==='team')return e.actor&&e.actor!=='unknown';
+    if(filter==='fingerprint')return e.kind==='fingerprint';
     if(filter==='access')return ['login','desktopVerified','disconnect','fingerprint','switch','verified'].includes(e.kind);
     return true;
   }).sort((a,b)=>b.at-a.at);
   return <section className="history-panel">
     <div><h3><History size={17}/>账号历史</h3>
       <select aria-label="筛选账号历史" value={filter} onChange={e=>{setFilter(e.target.value);more(20);}}>
-        <option value="all">全部</option><option value="access">登录与指纹</option><option value="team">团队</option>
+        <option value="all">全部</option><option value="access">登录与指纹</option><option value="fingerprint">指纹测试</option><option value="team">团队</option>
       </select></div>
     {switchError&&<small role="alert">本机换号记录读取失败。</small>}
     {error&&<small role="alert">{error}</small>}
     <ol>{visible.slice(0,limit).map((e,i)=>{
       const Icon=e.kind==='fingerprint'?Fingerprint:e.kind==='password'?KeyRound:e.kind==='transfer'?ArrowRightLeft:
         ['login','desktopVerified','disconnect','switch','verified'].includes(e.kind)?Monitor:labels[e.kind]?Users:PencilLine;
-      const date=formatDate(e.at,true);
-      return <li key={i}><i><Icon size={14}/></i><div><b>{titles[e.kind]??'更新账号'}</b>
+      const date=eventTime(e.at);
+      return <li key={i}><i><Icon size={14}/></i><div><b>{e.reading?quotaLabel(e.reading):titles[e.kind]??'更新账号'}</b>
         {e.detail&&<span>{e.detail}</span>}
         <small>{e.actor==='unknown'?'设备未记录':machine(space,e.actor)}{e.target&&e.target!==e.actor?' → '+machine(space,e.target):''}</small>
         <time>{date}</time></div></li>;

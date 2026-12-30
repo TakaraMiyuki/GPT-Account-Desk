@@ -186,6 +186,10 @@ struct Pulse {
     version: String,
     day: Option<Day>,
     signals: Vec<Signal>,
+    // External members cannot write shared account rows. Their own recent
+    // results travel with the pass and never grant write access to the book.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tests: Vec<(Uuid, Event)>,
     trimmed: bool,
 }
 
@@ -222,10 +226,14 @@ fn fit(mut data: Pulse, report: &mut DeviceReport) {
             }
         }
         let rows = data.day.as_ref().map_or(0, |d| d.rows.len());
-        if data.signals.len() > rows.max(2) || rows == 0 && !data.signals.is_empty() {
+        if data.tests.len() > rows.max(data.signals.len()).max(1) {
+            data.tests.pop();
+        } else if data.signals.len() > rows.max(2) || rows == 0 && !data.signals.is_empty() {
             data.signals.pop();
         } else if let Some(day) = data.day.as_mut().filter(|_| rows > 0) {
             day.rows.pop();
+        } else if !data.tests.is_empty() {
+            data.tests.pop();
         } else {
             return;
         }
@@ -243,10 +251,32 @@ fn local_id(s: &Local, wire: Uuid) -> Option<Uuid> {
         .then_some(id)
 }
 
-pub(super) fn view(s: &Local, report: &DeviceReport) -> Value {
+pub(super) fn view(
+    s: &Local,
+    device: &Machine,
+    report: &DeviceReport,
+    tests: &mut BTreeMap<Uuid, Vec<Event>>,
+) -> Value {
     let Some(mut data) = decode(report) else {
         return Value::Null;
     };
+    for (wire, event) in std::mem::take(&mut data.tests) {
+        if device.suspended
+            || !is_external(device, s.distribution, s.external_devices)
+            || event.actor != Some(device.id)
+            || event.kind != crate::account_activity::Kind::Fingerprint
+            || (device.id != s.device
+                && !s
+                    .grants
+                    .get(&device.id)
+                    .is_some_and(|ids| ids.contains(&wire)))
+        {
+            continue;
+        }
+        if let Some(id) = local_id(s, wire) {
+            tests.entry(id).or_default().push(event);
+        }
+    }
     if let Some(day) = &mut data.day {
         day.rows.retain_mut(|row| {
             if let Some(id) = local_id(s, row.account) {
@@ -276,6 +306,35 @@ pub(super) fn attach(
     presence_only: bool,
 ) {
     let mut pulse = decode(last).unwrap_or_default();
+    pulse.tests.clear();
+    if s.external() {
+        pulse.tests = unlocked(state, g, |v| {
+            let mut tests = vec![];
+            for (id, history) in &v.book.history {
+                if !s.shared(id) || s.held.contains(id) {
+                    continue;
+                }
+                let wire = *s.wire.get(id).unwrap_or(id);
+                tests.extend(
+                    history
+                        .iter()
+                        .rev()
+                        .filter(|e| {
+                            e.actor == Some(s.device)
+                                && e.kind == crate::account_activity::Kind::Fingerprint
+                                && e.verdict.is_some()
+                                && now().saturating_sub(e.at) < 7 * 86400
+                        })
+                        .take(6)
+                        .map(|e| (wire, e.clone())),
+                );
+            }
+            tests.sort_by_key(|(_, e)| std::cmp::Reverse((e.at, e.id)));
+            tests.truncate(6);
+            Ok(tests)
+        })
+        .unwrap_or_default();
+    }
     let mut signals = state.team_activity.read(g, s.device);
     let version = env!("CARGO_PKG_VERSION");
     if !pulse.version.is_empty() && pulse.version != version {
@@ -342,6 +401,55 @@ pub(super) fn attach(
 mod tests {
     use super::*;
     #[test]
+    fn external_test_only_appears_for_assigned_account_and_reporting_actor() {
+        use super::super::tests::{fingerprint, subscription_account, test_local};
+        let mut s = test_local();
+        let a = subscription_account();
+        let id = a.info.id;
+        let wire = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        s.base.insert(id, Portable::local(&a, s.device, None));
+        s.wire.insert(id, wire);
+        s.distribution = true;
+        let mut machine: Machine = serde_json::from_value(
+            json!({"id":peer,"name":"external","primary":false,"external":true,"seen":now()}),
+        )
+        .unwrap();
+        let event = Event {
+            id: Uuid::new_v4(),
+            kind: crate::account_activity::Kind::Fingerprint,
+            actor: Some(peer),
+            at: now(),
+            verdict: Some((&fingerprint(now(), "test-model")).into()),
+        };
+        let mut forged = event.clone();
+        forged.actor = Some(s.device);
+        forged.id = Uuid::new_v4();
+        let mut report = DeviceReport::default();
+        fit(
+            Pulse {
+                tests: vec![(wire, event.clone()), (wire, forged)],
+                ..Default::default()
+            },
+            &mut report,
+        );
+        machine.performance = Some(
+            seal(
+                &s.key,
+                &format!("pass/1/{}/{peer}", s.book),
+                &serde_json::to_vec(&report).unwrap(),
+            )
+            .unwrap(),
+        );
+        s.devices.push(machine);
+        let edits = |s: &Local| s.view()["accounts"][id.to_string()]["edits"].clone();
+        assert_eq!(edits(&s), json!([]));
+        s.grants.insert(peer, vec![wire]);
+        assert_eq!(edits(&s), json!([event]));
+        s.held.insert(id);
+        assert_eq!(edits(&s), json!([]));
+    }
+    #[test]
     fn populated_pass_hides_peer_details_after_withdrawal_or_role_change() {
         use super::super::tests::{subscription_account, test_local};
         let mut space = test_local();
@@ -384,6 +492,7 @@ mod tests {
                 version: env!("CARGO_PKG_VERSION").into(),
                 day: Some(serde_json::from_value(day).unwrap()),
                 signals: vec![switch, Signal::new(Kind::Connected)],
+                tests: vec![],
                 trimmed: false,
             },
             &mut report,

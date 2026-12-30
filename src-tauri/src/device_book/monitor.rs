@@ -13,6 +13,7 @@ pub(super) struct Lease {
 }
 #[derive(Default)]
 pub(crate) struct Schedule {
+    manual: BTreeMap<Uuid, Manual>,
     device: Option<Uuid>,
     grants: BTreeMap<Uuid, (Uuid, Instant)>,
     paused: HashSet<Uuid>,
@@ -23,7 +24,130 @@ pub(crate) struct Schedule {
     accepted: Option<Instant>,
 }
 
+struct Manual {
+    token: Uuid,
+    wire: Uuid,
+    group: String,
+    reading: Reading,
+}
+
+// A manual refresh grants exactly one sample, not permission to publish the
+// account's next observed value. Locking the vault discards unsent samples.
+pub(crate) fn manual(inner: &mut crate::Inner, path: &Path, id: Uuid) {
+    let Some(v) = inner.current.as_ref() else {
+        return;
+    };
+    let Ok(Some(s)) = load(v, path) else { return };
+    let Ok(a) = crate::get_account(&v.book.accounts, id) else {
+        return;
+    };
+    let Some(reading) = Reading::checked(a, s.device, "manual") else {
+        return;
+    };
+    if !s.shared(&id)
+        || s.held.contains(&id)
+        || s.external()
+        || s.parked.is_some()
+        || s.leaving
+        || s.leave_requested
+        || !s.base[&id].info.email.eq_ignore_ascii_case(&a.info.email)
+    {
+        return;
+    }
+    inner.monitor.manual.insert(
+        id,
+        Manual {
+            token: Uuid::new_v4(),
+            wire: *s.wire.get(&id).unwrap_or(&id),
+            group: s.group(&s.base[&id]),
+            reading,
+        },
+    );
+}
+
+pub(super) fn prepare(
+    state: &AppState,
+    g: u64,
+    s: &Local,
+    local: &mut Rows,
+) -> Result<Vec<(Uuid, Uuid)>> {
+    let mut inner = state.guard()?;
+    inner.expire();
+    if inner.generation != g {
+        return Err(LOCKED.into());
+    }
+    let active = inner.verified_desktop.as_ref().and_then(|v| v.account(g));
+    let vault = inner.current.as_ref().ok_or(LOCKED)?;
+    Ok(inner
+        .monitor
+        .collect(s, local, &vault.book.accounts, active))
+}
+
+pub(super) fn acknowledge(state: &AppState, g: u64, sent: &[(Uuid, Uuid)]) {
+    if let Ok(mut inner) = state.guard() {
+        if inner.generation == g {
+            inner.monitor.acknowledge(sent);
+        }
+    }
+}
+
 impl Schedule {
+    fn collect(
+        &self,
+        s: &Local,
+        local: &mut Rows,
+        accounts: &[Account],
+        active: Option<Uuid>,
+    ) -> Vec<(Uuid, Uuid)> {
+        let mut sent = Vec::new();
+        for a in accounts {
+            let id = a.info.id;
+            let Some(row) = local.get_mut(&id) else {
+                continue;
+            };
+            if s.held.contains(&id)
+                || a.archived_at.is_some()
+                || a.is_manually_unavailable()
+                || a.pending_disconnect().is_some()
+                || !row.info.email.eq_ignore_ascii_case(&a.info.email)
+            {
+                continue;
+            }
+            let mut sample = None;
+            if let Some(m) = self.manual.get(&id).filter(|m| {
+                m.reading.device == s.device
+                    && s.shared(&id)
+                    && m.wire == *s.wire.get(&id).unwrap_or(&id)
+                    && m.group == s.group(row)
+            }) {
+                sent.push((id, m.token));
+                sample = Some(m.reading.clone());
+            }
+            if active == Some(id) {
+                if let Some(auto) = Reading::checked(a, s.device, "main") {
+                    if sample.as_ref().is_none_or(|r| auto.at > r.at) {
+                        sample = Some(auto);
+                    }
+                }
+            }
+            if let Some(sample) =
+                sample.filter(|r| row.reading.as_ref().is_none_or(|old| r.at > old.at))
+            {
+                row.reading = Some(match row.reading.take() {
+                    Some(old) => old.merge(sample),
+                    None => sample,
+                });
+            }
+        }
+        sent
+    }
+    fn acknowledge(&mut self, sent: &[(Uuid, Uuid)]) {
+        for (id, token) in sent {
+            if self.manual.get(id).is_some_and(|m| m.token == *token) {
+                self.manual.remove(id);
+            }
+        }
+    }
     pub(crate) fn take_release(
         &mut self,
         vault: Option<&Vault>,
@@ -46,6 +170,13 @@ impl Schedule {
         })
     }
     pub(crate) fn annotate(&self, devices: &Value, id: Uuid, out: &mut Value) {
+        if let Some(m) = self
+            .manual
+            .get(&id)
+            .filter(|m| devices["device"] == json!(m.reading.device))
+        {
+            out["manualQuota"] = json!(m.token);
+        }
         out["monitorPaused"] = json!(self.paused.contains(&id));
         if self.refused.contains(&id) {
             out["monitorRefused"] = json!(true);
@@ -134,9 +265,7 @@ pub(super) fn offer(state: &AppState, generation: u64, s: &Local) -> Result<Valu
             }
             if foreground == Some(id) {
                 active = Some(tag(s, id));
-            } else if !crate::quick_switch::has_saved(state, id)
-                && !crate::quick_switch::has_instance(state, id)
-            {
+            } else {
                 continue;
             }
             candidates.push(tag(s, id));
@@ -228,6 +357,54 @@ pub(crate) fn allowed(state: &AppState, generation: u64, id: Uuid) -> Result<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_main_or_exact_manual_sample_is_sent_and_late_acks_do_not_erase_new_work() {
+        use super::super::tests::{subscription_account, test_local};
+        let mut s = test_local();
+        let mut a = subscription_account();
+        let id = a.info.id;
+        a.desktop.as_mut().unwrap().quota = Some(Quota {
+            windows: vec![],
+            status: crate::quota::QuotaStatus::Available,
+            reset_cards: None,
+            next_card_expiry: None,
+            card_expiries: vec![],
+            cards_checked_at: None,
+            skydive: None,
+        });
+        s.base.insert(id, s.portable(&a, None));
+        let mut schedule = Schedule::default();
+        let sample = |schedule: &Schedule, active| {
+            let mut rows = s.base.clone();
+            let sent = schedule.collect(&s, &mut rows, std::slice::from_ref(&a), active);
+            (rows.remove(&id).unwrap().reading, sent)
+        };
+        assert!(sample(&schedule, None).0.is_none());
+        assert!(sample(&schedule, Some(Uuid::new_v4())).0.is_none());
+        assert_eq!(
+            sample(&schedule, Some(id)).0.unwrap().extensions["source"],
+            "main"
+        );
+        let mut reading = Reading::checked(&a, s.device, "manual").unwrap();
+        reading.at = 55;
+        schedule.manual.insert(
+            id,
+            Manual {
+                reading,
+                group: s.group(&s.base[&id]),
+                token: Uuid::new_v4(),
+                wire: id,
+            },
+        );
+        let (r, sent) = sample(&schedule, None);
+        assert_eq!(r.unwrap().at, 55);
+        schedule.manual.get_mut(&id).unwrap().token = Uuid::new_v4();
+        schedule.acknowledge(&sent);
+        let (r, next) = sample(&schedule, None);
+        assert_eq!(r.unwrap().extensions["source"], "manual");
+        schedule.acknowledge(&next);
+        assert!(sample(&schedule, None).0.is_none());
+    }
     #[test]
     fn only_current_device_with_live_grant_can_poll() {
         let a = Uuid::new_v4();

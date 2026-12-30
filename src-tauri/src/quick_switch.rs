@@ -1710,6 +1710,15 @@ fn store_sample(
     proxy: &ProxyPlan,
     obs: crate::model::Observation,
 ) -> Result<(), String> {
+    commit_sample(state, request, proxy, obs, false)
+}
+fn commit_sample(
+    state: &AppState,
+    request: &Request,
+    proxy: &ProxyPlan,
+    obs: crate::model::Observation,
+    manual: bool,
+) -> Result<(), String> {
     let mut inner = state.guard()?;
     inner.expire();
     if inner.generation != request.vault_generation {
@@ -1749,6 +1758,9 @@ fn store_sample(
     row.record_desktop(obs);
     vault.commit(&state.path, book)?;
     inner.monitor.resume(request.id);
+    if manual {
+        device_book::monitor::manual(&mut inner, &state.path, request.id);
+    }
     Ok(())
 }
 
@@ -1913,8 +1925,9 @@ pub async fn refresh_saved_desktop(
     if window.label() != "main" {
         return Err(crate::LOCKED.into());
     }
-    if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
-        return Err("监控分配已变化，等待下一轮同步。".into());
+    // Background reads use monitor_desktop, which verifies the main window.
+    if automatic != Some(false) {
+        return Err("监控分配已变化，仅自动检查主窗口当前登录账号。".into());
     }
     let req = desktop_request(id, vault_generation, edit_version);
     req.check(&state, None)?;
@@ -1930,9 +1943,6 @@ pub async fn refresh_saved_desktop(
     else {
         return Ok(false);
     };
-    if automatic == Some(true) && !device_book::monitor::allowed(&state, vault_generation, id)? {
-        return Ok(false);
-    }
     finish_saved_sample(&state, &req, &target.proxy, &data, result)
 }
 
@@ -1960,7 +1970,7 @@ fn finish_saved_sample(
         }
     })?;
     req.check(state, Some(&verified))?;
-    store_sample(state, req, proxy, obs)?;
+    commit_sample(state, req, proxy, obs, true)?;
     Ok(true)
 }
 

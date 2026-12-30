@@ -9,6 +9,7 @@ mod layout;
 pub(crate) mod monitor;
 mod publish;
 pub(crate) mod timeline;
+mod verdicts;
 use crate::account_activity::{combine, Event};
 use crate::{
     model::{now, Account, AccountInfo, Book, SubscriptionCheck, TeamArchive, TeamSubscription},
@@ -91,6 +92,28 @@ struct Reading {
 }
 
 impl Reading {
+    fn checked(a: &Account, device: Uuid, source: &str) -> Option<Self> {
+        if a.is_manually_unavailable()
+            || a.archived_at.is_some()
+            || a.pending_disconnect().is_some()
+        {
+            return None;
+        }
+        let obs = a.desktop.as_ref()?;
+        if !matches!(obs.state, crate::model::ConnectionState::Connected)
+            || obs.identity_unverified
+            || obs.user_id.is_none()
+            || !obs.email.as_ref()?.eq_ignore_ascii_case(&a.info.email)
+        {
+            return None;
+        }
+        Some(Self {
+            extensions: BTreeMap::from([("source".into(), json!(source))]),
+            device,
+            at: obs.online_verified_at?,
+            quota: obs.quota.clone()?,
+        })
+    }
     fn merge(self, other: Self) -> Self {
         let (mut newest, older) = if self.at > other.at {
             (self, other)
@@ -150,28 +173,6 @@ impl Portable {
             .and_then(|r| r.reading.clone());
         if a.is_manually_unavailable() {
             reading = None;
-        } else if let Some(obs) = a.observation().filter(|o| {
-            matches!(o.state, crate::model::ConnectionState::Connected)
-                && !o.identity_unverified
-                && o.user_id.is_some()
-                && o.email
-                    .as_ref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(&info.email))
-        }) {
-            if let (Some(at), Some(quota)) = (obs.online_verified_at, obs.quota.as_ref()) {
-                if reading.as_ref().is_none_or(|r| at > r.at) {
-                    let sample = Reading {
-                        extensions: BTreeMap::new(),
-                        device,
-                        at,
-                        quota: quota.clone(),
-                    };
-                    reading = Some(match reading.take() {
-                        Some(old) => old.merge(sample),
-                        None => sample,
-                    });
-                }
-            }
         }
         Self {
             extensions: old.map(|r| r.extensions.clone()).unwrap_or_default(),
@@ -758,6 +759,7 @@ impl Local {
             let devices:Vec<_>=self.devices.iter().filter(|d|d.id==self.device).map(|d|json!({"id":d.id,"name":d.name,"badge":d.badge,"seen":d.seen,"joined":d.joined,"end":d.end,"external":self.external(),"primary":false,"suspended":true,"color":d.color})).collect();
             return json!({"external":self.external(),"externalDevices":self.external_devices,"protocol":self.protocol,"deviceAccess":true,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"enabled":true,"suspended":true,"end":self.end(),"server":self.server,"device":self.device,"primary":false,"devices":devices,"version":self.version,"last":self.last,"idleManager":self.idle_manager,"accounts":{}});
         }
+        let mut tests = BTreeMap::new();
         let devices: Vec<_> = self
             .devices
             .iter()
@@ -766,7 +768,7 @@ impl Local {
                 view["external"] = json!(is_external(d, self.distribution, self.external_devices));
                 let report = self.performance(d).unwrap_or_default();
                 if !self.external() || d.id == self.device {
-                    view["timeline"] = timeline::view(self, &report);
+                    view["timeline"] = timeline::view(self, d, &report, &mut tests);
                 }
                 view["login"] = json!(report
                     .login
@@ -795,8 +797,8 @@ impl Local {
                 })),
                 "candidate":self.intents.get(&self.group(r)).map(|i|i.id),
                 "localClaim":self.intents.get(&self.group(r)).is_some_and(|i| i.draft),
-                "edits":r.events.iter().rev().filter(|event| event.actor.is_some() && !self.held.contains(id)).take(64).collect::<Vec<_>>(),
-                "activity":r.activity,"reading":r.reading.as_ref().map(|x|json!({"at":x.at,"device":x.device,"quota":x.quota})),"claim":self.claims.get(self.tag("email/",&r.info.email)),
+                "edits":r.visible_history(self.held.contains(id),tests.remove(id).unwrap_or_default()),
+                "activity":r.activity,"reading":r.reading.as_ref().map(|x|json!({"at":x.at,"device":x.device,"quota":x.quota,"source":x.extensions.get("source")})),"claim":self.claims.get(self.tag("email/",&r.info.email)),
                 "personalNumber":self.owned.as_ref().and_then(|owned|owned.get(id))})))
             .collect();
         json!({"external":self.external(),"externalDevices":self.external_devices,"distribution":self.distribution,"grants":distribution::view(self),"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
@@ -992,7 +994,7 @@ pub fn team_events(v: &Vault, path: &Path, id: Uuid) -> Result<Vec<Event>> {
     Ok(load(v, path)?
         .filter(|s| s.shared(&id) && s.parked.is_none() && !s.held.contains(&id))
         .and_then(|mut s| s.base.remove(&id))
-        .map(|r| r.events)
+        .map(|r| r.history())
         .unwrap_or_default())
 }
 pub fn save_personal(
@@ -1830,8 +1832,8 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
         row.info.extensions.clone_from(&other.info.extensions);
         row.origin = other.origin;
         row.activity = other.activity.clone();
-        row.events = other.events.clone();
-        combine(&mut row.events, mine.events.iter().cloned(), 64);
+        row.events.clear();
+        row.merge_history(other.history().into_iter().chain(mine.history()));
         row.reading = [mine, other]
             .iter()
             .filter(|r| r.info.email.eq_ignore_ascii_case(&row.info.email))
@@ -1839,20 +1841,8 @@ fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> R
             .reduce(Reading::merge);
         out.insert(*id, row);
     }
-    for (id, (email, reading)) in &s.pending {
-        if !s.shared(id) || s.held.contains(id) {
-            continue;
-        }
-        if let Some(r) = out
-            .get_mut(id)
-            .filter(|r| r.info.email.eq_ignore_ascii_case(email))
-        {
-            r.reading = Some(match r.reading.take() {
-                Some(old) => old.merge(reading.clone()),
-                None => reading.clone(),
-            });
-        }
-    }
+    // Pre-upgrade pending observations carry no proof of a foreground
+    // session or explicit refresh. The next commit retires them locally.
     for r in out.values_mut().filter(|r| r.info.availability.blocked()) {
         r.reading = None;
     }
@@ -2097,6 +2087,7 @@ fn resolve_rows(
     selected.origin = current.origin;
     for id in ids {
         let r = merged.remove(&id).ok_or(CHANGED)?;
+        selected.merge_history(r.history());
         if r.reading.as_ref().map(|r| r.at) > selected.reading.as_ref().map(|r| r.at) {
             selected.reading = r.reading;
         }
@@ -2108,7 +2099,6 @@ fn resolve_rows(
                 .chain(&r.info.team_subscription),
         )
         .cloned();
-        combine(&mut selected.events, r.events, 64);
         for (dev, t) in r.activity {
             let v = selected.activity.entry(dev).or_default();
             *v = (*v).max(t);
@@ -3246,15 +3236,13 @@ async fn sync_inner(
         Ok((
             {
                 let mut local = rows(s, &v.book.accounts, &accepted);
-                for (id, row) in &mut local {
-                    if s.shared(id) && !s.held.contains(id) {
-                        if let Some(events) = v.book.history.get(id) {
-                            combine(
-                                &mut row.events,
-                                events.iter().filter(|e| e.actor == Some(s.device)).cloned(),
-                                64,
-                            );
-                        }
+                for account in &v.book.accounts {
+                    let id = &account.info.id;
+                    if !s.shared(id) || s.held.contains(id) {
+                        continue;
+                    }
+                    if let (Some(row), Some(events)) = (local.get_mut(id), v.book.history.get(id)) {
+                        row.merge_local_history(s.device, account, events);
                     }
                 }
                 local
@@ -3321,6 +3309,8 @@ async fn sync_inner(
     }
     original.retain(|id, _| !s.held.contains(id));
     diagnostics::stage("merge");
+    // Authorizations and saved instance snapshots are never an automatic source.
+    let manual = monitor::prepare(state, g, s, &mut local)?;
     let Merge {
         shared: mut merged,
         conflicts,
@@ -3447,6 +3437,7 @@ async fn sync_inner(
         && background
         && ordinary
         && res.registry.is_some()
+        && manual.is_empty()
         && s.pending.is_empty()
         && s.publishing.is_empty()
         && confirmed.is_none()
@@ -3618,6 +3609,7 @@ async fn sync_inner(
             },
         )
     })?;
+    monitor::acknowledge(state, g, &manual);
     distribution::refresh(&client, s, &res, &s.base).await
 }
 
@@ -5451,7 +5443,7 @@ pub(crate) mod tests {
         assert!(fallback.contains("HTTP 409"));
     }
 
-    fn fingerprint(at: u64, prediction: &str) -> crate::fingerprint::FingerprintRecord {
+    pub(super) fn fingerprint(at: u64, prediction: &str) -> crate::fingerprint::FingerprintRecord {
         crate::fingerprint::FingerprintRecord {
             model: "gpt-6.3-astra".into(),
             effort: "low".into(),
@@ -5708,10 +5700,14 @@ pub(crate) mod tests {
             skydive: None,
         });
         let mut old = s.portable(&a, None);
+        assert!(old.reading.is_none());
+        old.reading = Reading::checked(&a, s.device, "main");
         old.reading.as_mut().unwrap().device = Uuid::new_v4();
         s.base.insert(id, old.clone());
         let merge_one = |account: &Account| {
-            let local = BTreeMap::from([(id, s.portable(account, Some(&old)))]);
+            let mut sample = s.portable(account, Some(&old));
+            sample.reading = Reading::checked(account, s.device, "main");
+            let local = BTreeMap::from([(id, sample)]);
             merge(&s, &local, &s.base, &HashSet::new())
                 .unwrap()
                 .shared

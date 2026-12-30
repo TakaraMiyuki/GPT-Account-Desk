@@ -672,31 +672,28 @@ function App() {
     && !row.pendingDisconnect && !row.pendingEmail && row.id !== localActiveId && !!row.editVersion
     && !upstreamWait(row,quotaNow)
   ), [accounts, localActiveId, quotaNow]);
-  const savedChecks=useRef(new Map<string,number>());
   const [sampling,setSampling]=useState<Set<string>>(new Set());
   const manualRefreshing = refreshing || (!!refreshDesktop && localLogin.checking);
-  function sampleSaved(row:Account,manual=false){
+  function sampleSaved(row:Account){
     if(!current || !row.editVersion)return Promise.resolve(false);
     const start=epoch.current;
     return quotaTasks.run(row.id,async()=>{
       if(start!==epoch.current)return false;
       setSampling(ids=>new Set(ids).add(row.id));
       try{
-        const applied=await invoke<boolean>('refresh_saved_desktop',{automatic:!manual,id:row.id,editVersion:row.editVersion,vaultGeneration:current.vaultGeneration});
+        const applied=await invoke<boolean>('refresh_saved_desktop',{automatic:false,id:row.id,editVersion:row.editVersion,vaultGeneration:current.vaultGeneration});
         if(start!==epoch.current || !applied)return false;
         setDesktopIssues(prev=>prev[row.id]?{...prev,[row.id]:''}:prev);
-        savedChecks.current.set(row.id,seconds()+60);
         return true;
       }catch(e){
         if(start!==epoch.current)return false;
         const issue=errText(e);
         const deferred=/监控分配已变化|正在处理桌面授权|正在检查额度/.test(issue);
-        savedChecks.current.set(row.id,seconds()+(deferred?15:900));
         if(!deferred){
           recordStatus('额度检查','待核对',reasonFor(issue));
           setDesktopIssues(prev=>({...prev,[row.id]:issue}));
         }
-        if(manual)setNotice({text:issue,error:true});
+        setNotice({text:issue,error:true});
         return false;
       }finally{
         setSampling(ids=>{const next=new Set(ids);next.delete(row.id);return next;});
@@ -738,18 +735,13 @@ function App() {
   checkSaved.current=()=>{
     if(!current?.settings.desktopMonitor)return;
     const now=seconds();
-    const due=savedRows.filter(a=>{
-      const plan=monitorPlan(a,current,now);
-      return plan.canPoll && !a.desktopCurrent && (savedChecks.current.get(a.id)??0)<=now && plan.due<=now;
-    }).filter(a=>!quotaTasks.has(a.id)).slice(0,4);
-    if(due.length)void Promise.all(due.map(a=>sampleSaved(a))).then(()=>refreshSnapshot());
     const subscription=accounts.find(a=>(a.desktopCurrent||a.desktopSaved||a.instanceReady)
-      && monitorPlan(a,current,now).canPoll
+      && monitorPlan(a,current,now).canSubscribe
       && now-Math.max(subscriptionAttempts.current.get(a.id)??0,a.subscriptionCheckedAt??0)>=3600);
     if(subscription)void checkSubscription(subscription);
   };
   useEffect(()=>{
-    savedChecks.current.clear();subscriptionAttempts.current.clear();setDesktopIssues({});
+    subscriptionAttempts.current.clear();setDesktopIssues({});
     if(!current?.settings.desktopMonitor)return;
     const timer=setInterval(()=>checkSaved.current(),5000);
     return ()=>clearInterval(timer);
@@ -761,7 +753,7 @@ function App() {
     setRefreshing(true);setReport(null);
     try{
       const rows=activeRow && refreshDesktop ? [activeRow,...savedRows] : savedRows;
-      const results=await Promise.all(rows.map(row=>row.id===localActiveId?localLogin.refresh(row.id):sampleSaved(row,true)));
+      const results=await Promise.all(rows.map(row=>row.id===localActiveId?localLogin.refresh(row.id):sampleSaved(row)));
       const checked=new Set(rows.filter((_,i)=>results[i]).map(row=>row.id));
       const snapshot=await invoke<Snapshot>('snapshot');
       if(start!==epoch.current||snapshot.phase!=='unlocked'||snapshot.vaultGeneration!==current.vaultGeneration)return;
@@ -775,7 +767,7 @@ function App() {
   }
   function refreshOne(id:string){
     const row=savedRows.find(a=>a.id===id);
-    if(row)void sampleSaved(row,true).then(()=>refreshSnapshot());
+    if(row)void sampleSaved(row).then(()=>refreshSnapshot());
     else if(localActiveId===id && refreshDesktop)void localLogin.refresh(id);
     else setNotice({text:'请先授权此账号或核验本机登录。',error:true});
   }
@@ -1710,7 +1702,7 @@ function App() {
     {active && editing === null && !confirmation && <Detail key={active.id} account={active} conflictPeer={legacyConflictPeer(active, current)} syncBusy={deviceSync.busy} syncError={deviceSync.error} acceptEmail={()=>{
         if(active.pendingEmail && current.devices && active.editVersion)
           void deviceSync.run({op:'acceptEmail',account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
-      }} autoRefresh={!active.archivedAt && !!current.settings.desktopMonitor && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
+      }} autoRefresh={active.id===localActiveId && !active.archivedAt && !!current.settings.desktopMonitor && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => setActiveId(null)} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
        archive={publish => active.archivedAt && !publish ? archiveAccount(active) : setConfirmation('archive')}
       remove={() => setConfirmation('remove')} rebind={() => setConfirmation('rebind')} copy={kind => void copy(active.id, kind)}
@@ -1808,14 +1800,14 @@ function App() {
           return summary;
         } finally {
           if (confirmedCleanup) {
-            savedChecks.current.clear(); subscriptionAttempts.current.clear();setDesktopIssues({});
+            subscriptionAttempts.current.clear();setDesktopIssues({});
             void refreshSnapshot();
           }
         }
       }}/>}
     {(confirmation === 'switch-desktop' || backgroundAuth) && switchTarget && <SwitchPrompt
       freshPlan={freshPlan} usedFresh={()=>setFreshPlan(old=>old.mode==='once'?{...old,mode:'off'}:old)}
-      hidden={backgroundAuth} minimize={()=>{setQuickSwitchId(switchTarget.id);setBackgroundAuth(true);setConfirmation(null);setActiveId(null);}} key={switchTarget.id} direct={directDesktop} updated={()=>{savedChecks.current.delete(switchTarget.id);subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
+      hidden={backgroundAuth} minimize={()=>{setQuickSwitchId(switchTarget.id);setBackgroundAuth(true);setConfirmation(null);setActiveId(null);}} key={switchTarget.id} direct={directDesktop} updated={()=>{subscriptionAttempts.current.delete(switchTarget.id);setDesktopIssues(prev=>({...prev,[switchTarget.id]:''}));void refreshSnapshot();}}
       failed={()=>{if(clusterAuth.current===switchTarget.id)taskResult(switchTarget.id,'auth','failed','授权未完成，请查看登录提示');}}
       target={switchTarget} generation={current.vaultGeneration} dismiss={dismissSwitch} confirm={confirmAction}
       recordStatus={recordStatus} perform={(key,action)=>key==='authorize'?action():perform(key,action)} switched={(message,changed)=>{

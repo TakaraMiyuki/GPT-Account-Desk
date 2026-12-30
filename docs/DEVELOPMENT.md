@@ -213,7 +213,7 @@ cargo build --manifest-path server/Cargo.toml --locked
 node ./tools/team-pair-smoke.mjs
 ```
 
-运行 `node tools/observation-test.mjs` 检查自动调度。用 PowerShell 设置 `$env:QA_MONITOR_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，可单独验证两个模拟库同时申领同一任务、非持有者禁止自动查询、新身份缺少固定出口时拒绝手动查询、监控移交与恢复、禁用后的接管和设置页面。测试在 .qa 生成模拟授权存在标记，不使用实际登录。执行完整配对回归前清除该环境变量。
+运行 `node tools/observation-test.mjs` 检查自动调度。用 PowerShell 设置 `$env:QA_MONITOR_ONLY='1'` 后运行 `node tools/team-pair-smoke.mjs`，可单独验证两个模拟库同时申领同一任务、非持有者禁止自动查询、新身份缺少固定出口时拒绝手动查询、监控移交与恢复、禁用后的接管和设置页面。测试先确认仅保存授权不会申请任务，再用 Rust 测试程序和隔离的模拟主窗口验证同账号监控移交。执行完整配对回归前清除该环境变量。
 
 运行 `node --test tools/egress-policy.test.mjs` 和 `node tools/identity-panel-test.mjs` 核对旧账号、缺授权、缺出口、清除出口和恢复全局设置时的提示。Rust 单测用合成授权、临时目录和模拟窗口检查浏览器参数、授权失败、排队期间变更配置、迟到样本与换号回滚。以上检查不连接真实代理，也不验证公网 IP。
 

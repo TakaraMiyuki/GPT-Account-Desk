@@ -83,6 +83,10 @@ test('remote changes and quota changes coalesce without delaying edits or skippi
 test('quota signature ignores private/unauthorized accounts and verification clocks',()=>{
   const a={id:'a',observed:{state:'connected',userId:'u',onlineVerifiedAt:2,quota:{windows:[{usedPercent:4}],cardsCheckedAt:1}}};
   const read=()=>quotaSignature([a],{accounts:{a:{}}});
+  assert.equal(read(),'');
+  a.manualQuota='manual-id';assert(read());
+  delete a.manualQuota;
+  a.desktopCurrent=true;
   const before=read();assert(before);
   a.observed.onlineVerifiedAt++;a.observed.quota.cardsCheckedAt++;
   assert.equal(read(),before);

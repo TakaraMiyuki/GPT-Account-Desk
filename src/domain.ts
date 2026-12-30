@@ -192,7 +192,7 @@ export interface TeamCandidate {
   conflict: boolean;
 }
 
-export interface Reading {device:string;at:number;quota:Quota}
+export interface Reading {device:string;at:number;quota:Quota;source?:'main'|'manual'|null}
 export interface DevicePerformance {
   micros:number;priced:number;unpriced:number;
   days:{date:string;tokens:number;micros:number;priced:number;unpriced:number}[];
@@ -209,7 +209,7 @@ export interface DeviceTimeline {
   signals:{kind:string;at:number;target?:string;account?:string;counts?:[number,number];detail?:string}[];
 }
 export interface Machine {timeline?:DeviceTimeline|null;external?:boolean;login?:{account:string;at:number}|null;suspended?:boolean;performance?:DevicePerformance|null;id:string;primary:boolean;name:string;seen:number;badge:number;joined:number;end:number|null;color?:string|null}
-export type SpaceEvent={actor:string;target?:string|null;at:number;kind:string};
+export type SpaceEvent={id?:string;actor:string;target?:string|null;at:number;kind:string;verdict?:FingerprintVerdict;reading?:Reading};
 export interface DeviceState {
   personalCopies?:{id:string;email:string;number:string;team:string}[];
   clusterLayouts?: boolean;
@@ -250,10 +250,11 @@ export interface DeviceState {
     origin:string;manager:string;personalNumber?:string|null;reading:Reading|null;canManage:boolean;
     conflictingLocal?:string;candidate?:string;localClaim?:boolean;passwordDiff?:boolean;totpDiff?:boolean;stale?:boolean;
     activity?:Record<string,number>;
-    edits?:{id:string;kind:string;actor:string;at:number}[];
+    edits?:{id:string;kind:string;actor:string;at:number;verdict?:FingerprintVerdict}[];
     claim?:{pending:string[];approved?:string[];steward:string|null;history?:SpaceEvent[];introduced?:number}|null
   }>;
 }
+export type FingerprintVerdict={status:string;model:string;effort:string;prediction:string;probabilityMilli:number|null;usedOutputs:number};
 export interface FingerprintCandidate {
   model: string;
   displayName: string;
@@ -324,6 +325,7 @@ export interface Account {
   observed: Observation | null;
   observedOnDesktop?: boolean;
   desktopCurrent?:boolean;
+  manualQuota?:string;
   desktopRevokePending?:boolean;
   subscriptionCheckedAt?:number;
   subscriptionDevice?:string;
@@ -620,13 +622,12 @@ export function monitorPlan(row:Account, book:Unlocked, now:number, foreground=f
   const wait = upstreamWait(row,now);
   const enabled=settings.desktopMonitor && !wait && !row.monitorRefused && !missingEgress(row) && selected && !row.monitorPaused && !row.pendingDisconnect
     && !row.pendingEmail && !row.archivedAt && !isManuallyUnavailable(row) && !(entry && space?.suspended);
-  const canPoll=enabled && (!shared || (active && !!grant?.mine));
+  const canSubscribe=enabled && (!shared || (active && !!grant?.mine));
+  const canPoll=!!local && canSubscribe;
   const last=Math.max(row.observed?.onlineVerifiedAt??0, shared ? row.deviceReading?.at??0 : 0);
-  const activity=Math.max(0,...Object.values(entry?.activity??{}));
-  const idle=activity>0 && activity<=now-86400;
   const quota=displayObservation(row,now)?.quota;
   const resets=quota?.windows.filter(w=>w.usedPercent>=100 && (w.resetsAt??0)>last).map(w=>w.resetsAt!)??[];
-  const delay=local?60:settings.smartMonitor&&idle?900:300;
+  const delay=60;
   const sky=quota?.skydive;
   const skydiveActive=sky?.kind==='separate' && sky.windows.some(w=>
     w.usedPercent<100 && !windowEnded(w.resetsAt,now));
@@ -639,11 +640,11 @@ export function monitorPlan(row:Account, book:Unlocked, now:number, foreground=f
     : row.monitorRefused ? '上游拒绝访问，本机监控暂停，请核对账号权限'
     : row.monitorPaused ? '授权核验未通过，后台监控暂停'
     : shared && active ? (grant?.name??'团队设备')+(grant?.mine?'（本机）':'')
-    : shared ? '等待团队分配监控设备'
-    : enabled && (local || row.desktopSaved || row.instanceReady) ? '本机' : '');
-  const nextCheck=canPoll && (local||row.desktopSaved||row.instanceReady)
+    : !local ? '' : shared ? '等待团队分配监控设备'
+    : enabled ? '本机' : '');
+  const nextCheck=canPoll
     ? (due>now ? formatDate(due,true) : '等待后台检查') : '';
-  return {canPoll,due,monitorStatus,nextCheck};
+  return {canPoll,canSubscribe,due,monitorStatus,nextCheck};
 }
 
 // Synced measurements are for display only. They never imply a local login.

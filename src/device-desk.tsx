@@ -1,4 +1,5 @@
 import {DeviceTimelinePanel} from './device-timeline';
+import {eventTime,fillVerdicts,quotaDetail,quotaLabel,verdictText} from './account-event-labels';
 import {cleanTokenInput,normalizeServerInput,sanitizeDeviceName} from './server-input';
 import {reasonFor,retryLabel,type RecordStatus,type RetryReply} from './operation-status';
 import {invoke} from '@tauri-apps/api/core';
@@ -185,7 +186,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   // Observe only shared rows. Changing a private account never publishes it.
   const signature=useMemo(()=>space?.enabled&&!space.suspended&&!space.external
     ? book?.accounts.filter(a=>Object.hasOwn(space.accounts,a.id))
-        .map(a=>[a.id,a.editVersion,a.archivedAt].join('/')).sort().join('|') : undefined,
+        .map(a=>[a.id,a.editVersion,a.archivedAt,a.fingerprint?.detectedAt].join('/')).sort().join('|') : undefined,
     [book?.accounts,space]);
   const quota=useMemo(()=>space?.enabled&&book?quotaSignature(book.accounts,space):'',[book,space]);
   const revision=space?.version;
@@ -437,12 +438,14 @@ type Group={email:string;rows:Account[]};
 type Relation='all'|'origin'|'manager'|'used';
 const teamOrder=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
 const keyOf=(a:Account)=>a.email.trim().toLowerCase();
-export const labels:Record<string,string>={publish:'首次带入',request:'发起认领',approve:'通过申请',reject:'驳回申请',cancel:'撤回申请',claim:'完成认领',link:'合并同步，保留原管理设备',merge:'合并旧版重复账号',transfer:'移交管理',return:'离开团队，管理权交回',email:'更新了登录邮箱',number:'修改了团队编号',use:'最近一次已归属请求',quota:'核验了本机额度',join:'加入团队'};
+export const labels:Record<string,string>={publish:'首次带入',request:'发起认领',approve:'通过申请',reject:'驳回申请',cancel:'撤回申请',claim:'完成认领',link:'合并同步，保留原管理设备',merge:'合并旧版重复账号',transfer:'移交管理',return:'离开团队，管理权交回',email:'更新了登录邮箱',number:'修改了团队编号',use:'最近一次已归属请求',quota:'额度快照',fingerprint:'模型指纹测试',join:'加入团队'};
 export function spaceEvents(space:DeviceState,a:Account){
   const r=space.accounts[a.id];
   const items:SpaceEvent[]=[...r.claim?.history??[]];
   for(const [actor,at] of Object.entries(r.activity??{}))items.push({actor,at,kind:'use'});
-  if(r.reading)items.push({actor:r.reading.device,at:r.reading.at,kind:'quota'});
+  if(r.reading)items.push({actor:r.reading.device,at:r.reading.at,kind:'quota',reading:r.reading});
+  const tests=(r.edits??[]).filter(e=>e.kind==='fingerprint').map(e=>({...e}));
+  if(tests.length){fillVerdicts(tests,a);items.push(...tests);}
   return items;
 }
 function shortDate(at:number){
@@ -462,10 +465,12 @@ function Timeline({events,name}:{events:(SpaceEvent&{email?:string})[];name:(id:
       const Icon=claimKinds.has(e.kind)?(e.kind==='transfer'?ArrowRightLeft:GitMerge):e.kind==='publish'?CloudUpload:e.kind==='join'?Monitor:Activity;
       return <li key={i}>
         <span className="wb-event-icon" data-claim={claimKinds.has(e.kind)}><Icon size={15}/></span>
-        <span className="wb-event-copy"><b>{labels[e.kind]??e.kind}</b>
+        <span className="wb-event-copy"><b>{e.reading?quotaLabel(e.reading):labels[e.kind]??e.kind}</b>
+          {e.kind==='fingerprint'&&<span>{verdictText(e.verdict)}</span>}
+          {e.reading&&<span>{quotaDetail(e.reading)}</span>}
           <span>{name(e.actor)}{e.target&&e.target!==e.actor?' → '+name(e.target):''}</span>
           {e.email&&<small>{e.email}</small>}</span>
-        <time data-hint={formatDate(e.at,true)}>{shortDate(e.at)}</time>
+        <time>{eventTime(e.at)}</time>
       </li>
     })}</ol>
     {ordered.length>limit&&<Button kind="ghost" onClick={()=>setLimit(limit+12)}>查看更多活动</Button>}

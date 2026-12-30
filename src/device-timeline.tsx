@@ -1,13 +1,15 @@
 import {useMemo,useState} from 'react';
-import {Activity,ArrowRightLeft,ChevronRight,Clock3,FilePenLine,History,Monitor,Search,TriangleAlert} from 'lucide-react';
+import {createPortal} from 'react-dom';
+import {Modal} from './ui';
+import {Fingerprint,Gauge,Activity,ArrowRightLeft,ChevronRight,Clock3,FilePenLine,History,Monitor,Search,TriangleAlert} from 'lucide-react';
 import {formatDate,type Account,type DeviceState,type Machine,type SpaceEvent} from './domain';
-import {accountActions} from './account-event-labels';
+import {accountActions,eventTime,quotaDetail,quotaLabel,verdictParts} from './account-event-labels';
 import './device-timeline.css';
 
-const categories=['全部','账号使用','消费行为','账号管理','团队操作','设备状态'] as const;
+const categories=['全部活动','指纹测试','账号使用','消费行为','账号管理','团队操作','设备状态','额度快照'] as const;
 type Category=typeof categories[number];
-type Item={at:number;title:string;category:Category;actor:string;target?:string|null;account?:Account;info?:string;warning?:boolean};
-const icons={全部:History,账号使用:Clock3,消费行为:Activity,账号管理:FilePenLine,团队操作:ArrowRightLeft,设备状态:Monitor};
+type Item={at:number;title:string;category:Category;actor:string;target?:string|null;account?:Account;info?:string;outcome?:string;warning?:boolean};
+const icons={全部活动:History,指纹测试:Fingerprint,额度快照:Gauge,账号使用:Clock3,消费行为:Activity,账号管理:FilePenLine,团队操作:ArrowRightLeft,设备状态:Monitor};
 const signals:Record<string,string>={
   connected:'已连接同步服务',recovered:'同步恢复',syncError:'同步异常',upgrade:'客户端版本更新',
   distribute:'调整账号分发',access:'调整权限或合同',freeze:'冻结团队访问',resume:'恢复团队访问',remove:'移除设备',rename:'修改设备名称',
@@ -44,7 +46,7 @@ function Daily({device}:{device:Machine}){
     <div className="dt-line"><strong>{day.date===today?'今日':day.date} · 团队账号</strong>
       <span>{day.first>0&&time(day.first)+' – '+time(day.last)+'　'}扫描于 {formatDate(day.scanned,true)}</span></div>
     <dl>{metrics.map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-    <small>按上报设备自然日统计，活跃分钟按有请求的分钟去重。仅含可归属的团队请求。
+    <small>按设备当地日期统计。每分钟有请求即计 1 分钟，费用按 API 费率估算。
       {day.unpriced>0&&' '+day.unpriced+' 次未计价。'}{day.partial&&' 部分来源不可读。'}
       {day.rows.length<day.groups&&' 仅展示最近 '+day.rows.length+' / '+day.groups+' 组用量明细。'}</small>
   </section>;
@@ -61,8 +63,11 @@ function assemble({device,space,team,history,labels}:Props){
   const stamp=(row:SpaceEvent,accountId?:string)=>[row.at,row.kind,row.actor,accountId].join('/');
   const seen=new Set<string>();
   for(const e of history){
-    const category=e.kind==='use'?'账号使用':['quota','email','number'].includes(e.kind)?'账号管理':e.kind==='join'?'设备状态':'团队操作';
-    events.push({...e,category,title:labels[e.kind]??'团队活动',account:accounts.get(e.accountId??'')});
+    const category=e.kind==='use'?'账号使用':e.kind==='fingerprint'?'指纹测试':e.kind==='quota'?'额度快照':['email','number'].includes(e.kind)?'账号管理':e.kind==='join'?'设备状态':'团队操作';
+    const test=e.kind==='fingerprint';
+    const [outcome,...detail]=test?verdictParts(e.verdict):[];
+    events.push({...e,category,title:e.reading?quotaLabel(e.reading):labels[e.kind]??'团队活动',account:accounts.get(e.accountId??''),
+      outcome,info:e.reading?quotaDetail(e.reading):detail.join(' · '),warning:test&&!!e.verdict&&e.verdict.status!=='ok'});
     seen.add(stamp(e,e.accountId));
   }
   for(const account of team){
@@ -96,61 +101,88 @@ function assemble({device,space,team,history,labels}:Props){
 }
 
 export function DeviceTimelinePanel(props:Props){
-  const {device,space,team,history,labels,name,openAccount}=props;
-  const [category,select]=useState<Category>('全部');
+  const [open,setOpen]=useState(false);
+  const {device,space,team,history,labels}=props;
+  const events=useMemo(()=>assemble(props),[space,team,device,history,labels]);
+  const latest=events.find(e=>e.category!=='额度快照');
+  return <>
+    <button type="button" className="dt-launch" aria-haspopup="dialog" onClick={()=>setOpen(true)}>
+      <History size={16}/><span>{latest?[latest.title,latest.outcome,latest.account?.number].filter(Boolean).join(' · '):'暂无设备活动'}</span>
+      {latest&&<time>{eventTime(latest.at)}</time>}<b>设备日志</b><ChevronRight size={15}/>
+    </button>
+    {open&&createPortal(<ActivityDialog {...props} events={events} close={()=>setOpen(false)}/>,document.body)}
+  </>;
+}
+
+function ActivityDialog({events,device,name,team,close,openAccount}:Props&{events:Item[];close:()=>void}){
+  const [category,select]=useState<Category>('全部活动');
   const [query,search]=useState('');
   const [issues,flag]=useState(false);
-  const [limit,more]=useState(12);
-  const events=useMemo(()=>assemble({device,space,team,history,labels,name,openAccount}),[space,team,device,history,labels]);
+  const [limit,more]=useState(30);
   const q=query.trim().toLowerCase();
-  const matching=events.filter(row=>(!issues||row.warning)&&(!q||[row.title,row.info,row.account?.email,row.account?.number,
-    name(row.actor),row.target&&name(row.target)].some(value=>value?.toLowerCase().includes(q))));
-  const filtered=matching.filter(row=>category==='全部'||row.category===category);
-  const latest=events[0];
+  const matching=events.filter(row=>!q||[row.title,row.outcome,row.info,row.account?.email,row.account?.number,
+    name(row.actor),row.target&&name(row.target)].some(value=>value?.toLowerCase().includes(q)));
+  const counts=new Map<Category,number>();
+  const warnings=matching.filter(e=>e.warning).length;
+  for(const row of matching){
+    if(issues&&!row.warning)continue;
+    counts.set(row.category,(counts.get(row.category)??0)+1);
+    if(row.category!=='额度快照')counts.set('全部活动',(counts.get('全部活动')??0)+1);
+  }
+  const filtered=matching.filter(row=>(!issues||row.warning)&&(category==='全部活动'?row.category!=='额度快照':row.category===category));
   const now=Date.now()/1000;
   const login=device.login&&now-device.login.at<120&&now-device.seen<120&&!device.suspended?
     team.find(a=>a.id===device.login?.account):undefined;
-  return <details className="wb-recent dt-panel">
-    <summary><History size={15}/><span>{latest?latest.title+(latest.account?' · '+latest.account.email:''):'暂无设备活动'}</span>
-      {latest&&<time>{formatDate(latest.at,true)}</time>}<b>活动记录</b><ChevronRight size={14}/></summary>
-    <Daily device={device}/>
-    <div className="dt-line dt-heading"><h3>活动时间线</h3>
-      {login&&<span>近期登录 · {login.number}</span>}
-      {device.timeline?.version&&<span>v{device.timeline.version}</span>}
-      <label className="dt-search"><Search size={14}/><input type="search" aria-label="搜索活动" placeholder="设备、账号或操作"
-        value={query} onChange={e=>{search(e.target.value);more(12)}}/></label>
+  const status=device.suspended?'访问已冻结':!device.seen?'尚未联系':now-device.seen>=90?'近期未联系':'近期在线';
+  const caption=[device.name,status,login&&'近期登录 '+login.number,device.timeline?.version&&'v'+device.timeline.version].filter(Boolean).join('  ·  ');
+  return <Modal title="设备日志" caption={caption} variant="dt-panel" close={close}>
+    <div className="dt-body">
+      <Daily device={device}/>
+      <div className="dt-tools">
+        <h3>活动时间线</h3>
+        <label className="dt-search"><Search size={15}/><input type="search" aria-label="搜索活动" placeholder="搜索账号、模型、设备或操作"
+          value={query} onChange={e=>{search(e.target.value);more(30)}}/></label>
+        <button type="button" className="dt-warnings" aria-pressed={issues} onClick={()=>{flag(!issues);select('全部活动');more(30)}}>
+          <TriangleAlert size={14}/>仅异常 <span>{warnings}</span>
+        </button>
+      </div>
+      <div className="dt-tabs" role="group" aria-label="活动分类">
+        {categories.map(key=><button type="button" key={key} aria-pressed={category===key} onClick={()=>{
+          select(key);more(30);if(key==='额度快照')flag(false);
+        }}>{key}<small>{key==='额度快照'&&issues?matching.filter(e=>e.category===key).length:counts.get(key)??0}</small></button>)}
+      </div>
+      {category==='设备状态'&&<div className="dt-contact">
+        <span>{device.seen&&now-device.seen>=90&&!device.suspended?'超过 90 秒未联系，可能离线':status}</span>
+        {!!device.seen&&<time>最近联系　{eventTime(device.seen)}</time>}
+      </div>}
+      {category==='额度快照'&&<div className="dt-contact">每个账号只保留最新读数。历史快照可能来自授权或后台检查，来源未记录。</div>}
+      <div className="dt-columns"><span>{category==='额度快照'?'额度来源':'活动与结果'}</span><span>关联账号或设备</span><span>本机时间</span></div>
+      <div className="dt-scroll" key={category+query+issues}>
+        <ol>{filtered.slice(0,limit).map((row,i)=>{
+          const Icon=icons[row.category];
+          const a=row.account;
+          const source=row.actor===device.id?device.name:name(row.actor);
+          const related=row.target?source+' → '+name(row.target):source;
+          return <li key={i} data-warning={row.warning} data-category={row.category}>
+            <div className="dt-event">
+              <span className="dt-icon"><Icon size={17}/></span>
+              <div className="dt-copy">
+                <div><b>{row.title}</b>{row.outcome&&<strong data-missing={!row.info&&!row.warning}>{row.outcome}</strong>}</div>
+                {row.info&&<span>{row.info}</span>}
+              </div>
+            </div>
+            {a?<button type="button" className="dt-account" title={a.email} disabled={!openAccount} onClick={()=>{close();openAccount?.(a.id)}}>
+              <b>{a.number}</b><span>{a.email}</span>
+            </button>:<span className="dt-related">{related}</span>}
+            <time>{eventTime(row.at)}</time>
+          </li>;
+        })}</ol>
+        {!filtered.length&&<p className="dt-blank">{!events.length?'暂无活动记录':issues?'没有符合条件的异常':'没有符合条件的记录'}</p>}
+        {filtered.length>limit&&<button className="dt-more" type="button" onClick={()=>more(limit+30)}>查看更多 · 还有 {filtered.length-limit} 条</button>}
+      </div>
+      <footer><span>{filtered.length} 条{category==='额度快照'?'快照':'活动'}</span>
+        <span>{device.timeline?.trimmed&&'部分明细已精简。'}{category==='指纹测试'?'旧版没有保存每次测试的结果。':category==='额度快照'?'重复检查且额度未变时保留原读数。':'用量按账号、模型和推理强度汇总。额度快照单独列出。'}</span>
+      </footer>
     </div>
-    <div className="dt-tabs" role="group" aria-label="活动分类">
-      {categories.map(key=><button type="button" key={key} aria-pressed={category===key} onClick={()=>{select(key);more(12)}}>
-        {key}<small>{key==='全部'?matching.length:matching.filter(row=>row.category===key).length}</small>
-      </button>)}
-      <button type="button" className="dt-warnings" aria-pressed={issues} onClick={()=>{flag(!issues);select('全部');more(12)}}>
-        <TriangleAlert size={13}/>仅异常
-      </button>
-    </div>
-    {category==='设备状态'&&!issues&&!q&&<div className="dt-contact">
-      {device.suspended?'访问已冻结':!device.seen?'尚未联系':now-device.seen>=90?'超过 90 秒未联系，可能离线':'90 秒内联系过同步服务'}
-      {!!device.seen&&<time>最近联系　{formatDate(device.seen,true)}</time>}
-    </div>}
-    <div className="dt-scroll" key={category+query+issues}>
-      <ol className="wb-events">{filtered.slice(0,limit).map((row,i)=>{
-        const Icon=icons[row.category];
-        const date=formatDate(row.at,true);
-        const previous=i?formatDate(filtered[i-1].at,true).slice(0,-6):'';
-        return <li key={i} data-warning={row.warning} data-category={row.category}>
-          <span className="wb-event-icon"><Icon size={15}/></span>
-          <div className="wb-event-copy">
-            <b>{row.title}</b>
-            {row.account&&<button type="button" title={row.account.email} disabled={!openAccount} onClick={()=>openAccount?.(row.account!.id)}>{row.account.number} · {row.account.email}</button>}
-            <span>{row.actor!==device.id||row.target?name(row.actor)+(row.target?' → '+name(row.target):''):''}
-              {row.info&&((row.target?'　':'')+row.info)}</span>
-          </div>
-          <time title={date}>{date.slice(0,-6)===previous?time(row.at):date}</time>
-        </li>;
-      })}</ol>
-      {!filtered.length&&<p className="dt-note">{events.length?'没有符合筛选条件的活动':'暂无活动记录'}</p>}
-      {filtered.length>limit&&<button className="dt-more" type="button" onClick={()=>more(limit+12)}>查看更多活动 · 还有 {filtered.length-limit} 条</button>}
-    </div>
-    <small className="dt-note">{device.timeline?.trimmed&&'同步包仅保留部分近期明细。'}使用和额度核验仅显示最新记录，登录标记不代表正在发出请求。时间按本机时区显示。</small>
-  </details>;
+  </Modal>;
 }

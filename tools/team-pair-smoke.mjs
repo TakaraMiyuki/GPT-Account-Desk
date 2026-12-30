@@ -20,7 +20,7 @@ await mkdir(dir, {recursive:true});
 const focused = Object.entries(process.env).some(([key,value]) =>
   /^QA_(LEAVE|PUBLISH|DUPLICATES|ISSUES|LEGACY_CONFLICT|CONFLICT|DELTA|STABILITY|DISTRIBUTION|MONITOR|ANNOUNCEMENT)_ONLY$/.test(key) && value==='1');
 let fixtureDesktop;
-if (!focused) {
+if (!focused || process.env.QA_MONITOR_ONLY==='1') {
   assert(!process.env.ACCOUNT_DESK_SMOKE_PEER, 'Use a focused scenario for mixed-version peers');
   const output=execFileSync('cargo',['test','--manifest-path','src-tauri/Cargo.toml','--release',
     '--features','tauri/custom-protocol','--locked','--no-run','--message-format=json-render-diagnostics'],
@@ -852,6 +852,7 @@ exercise: try{
   await assert.rejects(()=>command(b,'publish',{versions:{[mine]:before.accounts.find(r=>r.id===mine).editVersion}}),/同名/);
   if(process.env.QA_MONITOR_ONLY==='1') {
     assert.equal(before.devices.monitorLeases,true);
+    const first=original.accounts.find(r=>r.email==='atlas@example.com').id;
     // Just a synthetic presence marker. No login or user account is opened.
     for(const name of ['A','B']){
       const folder=join(dir,name,'desktop-local');
@@ -859,6 +860,11 @@ exercise: try{
       await writeFile(join(folder,first+'.dpapi'),'mock-indicator-only');
     }
     const account=async p=>(await snap(p)).accounts.find(r=>r.id===first);
+    await Promise.all([command(a,'heartbeat'),command(b,'heartbeat')]);
+    for(const p of [a,b])assert(!((await account(p)).monitor?.mine));
+    console.log('PASS: saved authorization alone cannot acquire a quota lease');
+    await verifyDesktop(a,'A',first);
+    await verifyDesktop(b,'B',first);
     await Promise.all([command(a,'heartbeat'),command(b,'heartbeat')]);
     await Promise.all([command(a,'heartbeat'),command(b,'heartbeat')]);
     const current=await Promise.all([account(a),account(b)]);
@@ -1200,9 +1206,10 @@ exercise: try{
   await machine(a,'出差电脑').click();
   await a.locator('.wb-context').waitFor();
   assert.equal(await a.locator('.wb-panel').count(),1);
-  await a.locator('.wb-recent summary').click();
-  await a.locator('.wb-context .wb-events').waitFor();
+  await a.locator('.dt-launch').click();
+  await a.locator('.dt-panel .dt-scroll').waitFor();
   await a.screenshot({path:join(dir,'selected-device.png')});
+  await a.keyboard.press('Escape');
   await click(a,'管理权限');
   await a.locator('.wb-options button').filter({hasText:'K6'}).click();
   await click(a,'保存权限');

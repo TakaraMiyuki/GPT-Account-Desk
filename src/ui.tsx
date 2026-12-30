@@ -902,24 +902,24 @@ export function SettingsView({quickPreferences, book, onSave, trust, exportBacku
     <section id="pref-1" className="settings-card" aria-label="账号监控">
       <div className="settings-heading"><div className="section-icon"><RefreshCw size={18}/></div><h3>账号监控</h3></div>
       <label className="settings-row">
-        <span className="path-info"><strong>自动监控已授权账号</strong><small>解锁后每分钟查当前账号，约每 5 分钟查其他账号，每小时查订阅。</small></span>
+        <span className="path-info"><strong>自动监控主窗口账号</strong><small>仅自动检查主窗口当前登录账号的额度。已保存授权和独立实例需要手动刷新。</small></span>
         <input type="checkbox" checked={settings.desktopMonitor} onChange={e=>setSettings({...settings,desktopMonitor:e.target.checked})}/>
       </label>
       <label className="settings-row">
         <span className="path-info"><strong>团队协同监控</strong><small>{!book.devices?.enabled?'配对后由团队分配监控任务，个人账号仍由本机检查。'
           :!book.devices.monitorLeases?'当前服务端不支持协同监控，暂由各设备独立检查。'
-          :!settings.cooperativeMonitor?'本机独立检查已授权账号，可能与其他设备重复。'
-          :'优先由正在使用账号的设备检查。离线后其他设备自动接管，悬停额度可查看负责人。'}</small></span>
+          :!settings.cooperativeMonitor?'本机检查主窗口当前账号，可能与其他设备重复。'
+          :'同一账号在多台主窗口登录时，由其中一台检查。悬停额度可查看负责设备。'}</small></span>
         <input type="checkbox" checked={settings.cooperativeMonitor} disabled={!settings.desktopMonitor}
           onChange={e=>setSettings({...settings,cooperativeMonitor:e.target.checked})}/>
       </label>
       <label className="settings-row">
-        <span className="path-info"><strong>智能调整监控频率</strong><small>闲置超过一天改为每 15 分钟检查。额度用尽后等到重置前约 1 分钟再查。</small></span>
+        <span className="path-info"><strong>智能调整监控频率</strong><small>额度用尽后等到重置前约 1 分钟再查。</small></span>
         <input type="checkbox" checked={settings.smartMonitor} disabled={!settings.desktopMonitor}
           onChange={e=>setSettings({...settings,smartMonitor:e.target.checked})}/>
       </label>
       <label className="settings-row">
-        <span className="path-info"><strong>后台检查范围</strong><small>适用于已授权账号，手动刷新不限。</small></span>
+        <span className="path-info"><strong>后台检查范围</strong><small>选中账号在主窗口登录后才会自动检查。手动刷新团队账号仅同步该次读数。</small></span>
         <span className="select-wrap"><select aria-label="后台检查范围" disabled={!!busy}
           value={selection === null ? 'all' : 'selected'}
           onChange={event => setSettings({...settings, autoRefreshAccounts: event.target.value === 'all' ? null : book.settings.autoRefreshAccounts ?? []})}>

@@ -737,6 +737,9 @@ pub async fn monitor_desktop(
         vault.commit(&state.path, book)?;
         inner.monitor.resume(target);
         inner.verified_desktop = Some(VerifiedDesktop::new(generation, target));
+        if automatic == Some(false) {
+            crate::device_book::monitor::manual(&mut inner, &state.path, target);
+        }
         id
     };
     drop(_desktop);

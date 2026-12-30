@@ -13,8 +13,17 @@ const {outputFiles} = await build({
   bundle: true, write: false, format: 'esm', platform: 'node',
 });
 const policy = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
-const old = { id:'test', editVersion:'1', hasPassword:true, desktopSaved:true };
+const old = { id:'test', editVersion:'1', hasPassword:true, desktopSaved:true,desktopCurrent:true };
 const book = { settings:{desktopMonitor:true} };
+
+test('saved authorization and isolated instance do not enter automatic quota polling',()=>{
+  for(const instanceReady of [true,false]){
+    const row={...old,desktopCurrent:false,instanceReady};
+    assert.equal(policy.monitorPlan(row,book,100).canPoll,false);
+    assert.equal(policy.monitorPlan(row,book,100).nextCheck,'');
+    assert.equal(policy.monitorPlan(row,book,100,true).canPoll,true);
+  }
+});
 
 test('server wait supersedes a valid lease and expires without modifying account preferences', () => {
   const now=Math.floor(Date.now()/1000);
@@ -40,7 +49,7 @@ test('legacy account can log in and refresh, but a probe needs its own route', (
 });
 
 test('missing authorization or frozen account takes precedence over a missing route', () => {
-  const row = {...old, requiresFixedEgress:true, desktopSaved:false};
+  const row = {...old, requiresFixedEgress:true, desktopSaved:false,desktopCurrent:false};
   assert.match(policy.fingerprintBlock(row), /授权/);
   assert.equal(policy.needsFingerprintEgress(row), false);
   assert.match(policy.fingerprintBlock({...row,availability:'frozen'}), /冻结/);

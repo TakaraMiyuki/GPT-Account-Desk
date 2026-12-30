@@ -9,7 +9,9 @@ export function quotaSignature(accounts: Account[], space: DeviceState) {
   const rows:string[]=[];
   for(const a of accounts){
     const o=a.observed, q=o?.quota;
-    if(!Object.hasOwn(space.accounts,a.id)||a.pendingEmail||!q||!o?.onlineVerifiedAt||o.state!=='connected'||o.identityUnverified||!o.userId)continue;
+    if(!Object.hasOwn(space.accounts,a.id)||a.pendingEmail)continue;
+    if(a.manualQuota)rows.push(JSON.stringify([a.id,a.manualQuota]));
+    if(!a.desktopCurrent||!q||!o?.onlineVerifiedAt||o.state!=='connected'||o.identityUnverified||!o.userId)continue;
     rows.push(JSON.stringify([a.id,q.status,q.windows,q.skydive,q.resetCards,q.nextCardExpiry,q.cardExpiries]));
   }
   return rows.sort().join('|');
