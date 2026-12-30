@@ -1071,6 +1071,7 @@ pub fn annotate(devices: &Value, account: &Account, out: &mut Value) {
     }
     if let Some(email) = entry["pendingEmail"].as_str() {
         out["pendingEmail"] = json!(email);
+        out["canKeepEmail"] = entry["canKeepEmail"].clone();
         out["numberLocked"] = json!(true);
         out["deleteLocked"] = json!(true);
         return;
@@ -1156,6 +1157,16 @@ pub fn summary(v: &Vault, p: &Path, session: Option<(&timeline::Journal, u64)>) 
                 if s.held.contains(id) {
                     let entry = &mut view["accounts"][id.to_string()];
                     entry["pendingEmail"] = json!(r.info.email);
+                    entry["canKeepEmail"] = json!(v
+                        .book
+                        .accounts
+                        .iter()
+                        .find(|a| a.info.id == *id)
+                        .is_some_and(|a| a.pending_disconnect().is_none()
+                            && a.link
+                                .as_ref()
+                                .is_none_or(|l| l.email.eq_ignore_ascii_case(&a.info.email))
+                            && may_rebind(&s, &s.base, *id, &a.info.email)));
                     entry["reading"] = Value::Null;
                     entry["canManage"] = json!(false);
                 }
@@ -1762,6 +1773,84 @@ fn reconcile(base: &Portable, mine: &Portable, peer: &Portable) -> Option<Portab
 struct Merge {
     shared: Rows,
     conflicts: Rows,
+}
+
+// Resolve identity before the generic profile merge. An offline note edit
+// must never be interpreted as a request to restore a previous address.
+fn isolate_rebinds(s: &mut Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) {
+    s.held.retain(|id| {
+        local
+            .get(id)
+            .zip(remote.get(id))
+            .is_some_and(|(a, b)| !same_email(a, b))
+    });
+    for (id, mine) in local {
+        let (Some(base), Some(peer)) = (s.base.get(id), remote.get(id)) else {
+            continue;
+        };
+        if same_email(mine, peer) || !s.shared(id) {
+            continue;
+        }
+        let local_change = !same_email(base, mine);
+        let team_change = !same_email(base, peer);
+        let deliberate = mine.events.iter().any(|e| {
+            e.actor == Some(s.device)
+                && matches!(e.kind, crate::account_activity::Kind::Email)
+                && !base.events.iter().any(|old| old.id == e.id)
+        });
+        // A stale peer can publish an old address without recording any
+        // explicit rebind. Never silently undo this device's own last edit.
+        let unrecorded_rollback = base
+            .events
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, crate::account_activity::Kind::Email))
+            .is_some_and(|e| e.actor == Some(s.device))
+            && !peer.events.iter().any(|e| {
+                matches!(e.kind, crate::account_activity::Kind::Email)
+                    && !base.events.iter().any(|old| old.id == e.id)
+            });
+        if team_change && (protected.contains(id) || !mine.same_core(base) || unrecorded_rollback)
+            || local_change && (!deliberate || !may_rebind(s, remote, *id, &mine.info.email))
+        {
+            s.held.insert(*id);
+        }
+    }
+}
+
+fn keep_email(s: &Local, remote: &Rows, merged: &mut Rows, mine: &Portable) -> Result<()> {
+    let id = mine.info.id;
+    if !s.held.contains(&id)
+        || !may_rebind(s, remote, id, &mine.info.email)
+        || merged.iter().any(|(k, r)| *k != id && same_email(mine, r))
+    {
+        return Err("无法保留本机邮箱，请核对管理权限、认领申请及重复邮箱。".into());
+    }
+    let row = merged.get_mut(&id).ok_or(CHANGED)?;
+    // Keep team notes, status, numbering and archive. Credentials belong
+    // with the selected address, never splice them from a different login.
+    row.info.email.clone_from(&mine.info.email);
+    row.info
+        .previous_email
+        .clone_from(&mine.info.previous_email);
+    row.info.rebind = mine.info.rebind.clone();
+    row.info.rebind_date.clone_from(&mine.info.rebind_date);
+    row.info.two_factor = mine.info.two_factor.clone();
+    row.password = mine.password.clone();
+    row.totp = mine.totp.clone();
+    row.info.updated_at = now();
+    // A confirmed address change is not a foreground quota sample.
+    row.reading = None;
+    row.info.team_subscription = mine.info.team_subscription.clone();
+    row.info.team_fingerprint = mine.info.team_fingerprint.clone();
+    row.merge_history([Event {
+        id: Uuid::new_v4(),
+        actor: Some(s.device),
+        kind: crate::account_activity::Kind::Email,
+        at: now(),
+        verdict: None,
+    }]);
+    Ok(())
 }
 
 fn merge(s: &Local, local: &Rows, remote: &Rows, protected: &HashSet<Uuid>) -> Result<Merge> {
@@ -2461,6 +2550,30 @@ pub fn guard_rebind_key(v: &Vault, path: &Path, id: Uuid) -> Result<()> {
     Ok(())
 }
 
+fn may_rebind(s: &Local, rows: &Rows, id: Uuid, target: &str) -> bool {
+    let Some(current) = rows.get(&id) else {
+        return false;
+    };
+    let manager = s.manager(current);
+    s.shared(&id)
+        && !s.leaving
+        && !s.leave_requested
+        && s.parked.is_none()
+        && crate::model::validate_email(target)
+        && s.index_allowed(
+            current,
+            !rows
+                .iter()
+                .any(|(key, r)| *key != id && same_email(current, r)),
+        )
+        && (s.device_roles_v2
+            || manager == s.device.to_string()
+            || (s.primary && s.primary_account_control && manager == IDLE_MANAGER))
+        && !rows
+            .values()
+            .any(|r| r.info.email.eq_ignore_ascii_case(target))
+}
+
 pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
     let Some(s) = load(v, path)? else {
         return Ok(());
@@ -2475,14 +2588,8 @@ pub fn guard_email(v: &Vault, path: &Path, a: &Account) -> Result<()> {
         return Err(distribution::LIMITED.into());
     }
     let previous = &s.base[&a.info.id];
-    let manager = s.manager(previous);
-    let idle_primary = s.primary && s.primary_account_control && manager == IDLE_MANAGER;
     if !previous.info.email.eq_ignore_ascii_case(&a.info.email)
-        && (!s.can_manage(a.info.id)
-            || (!s.device_roles_v2 && manager != s.device.to_string() && !idle_primary)
-            || s.base
-                .values()
-                .any(|r| r.info.email.eq_ignore_ascii_case(&a.info.email)))
+        && !may_rebind(&s, &s.base, a.info.id, &a.info.email)
     {
         return Err("改绑前请确认管理权，并先处理团队中的同名账号。".into());
     }
@@ -2875,6 +2982,12 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
 }
 enum IndexEdit<'a> {
     PublishBatch(&'a mut publish::Batch),
+    KeepEmail {
+        account: Uuid,
+        email: String,
+        version: i64,
+        edit: String,
+    },
     Checkpoint,
     Withdraw(Uuid),
     Renumber(Uuid, String),
@@ -3197,6 +3310,27 @@ async fn sync_inner(
     // snapshot rules on both sides of the network request.
     let reviewed = s.intents.values().map(|intent| intent.id).collect();
     let (mut local, protected_ids, initial, full_snapshot, candidate) = unlocked(state, g, |v| {
+        if let Some(IndexEdit::KeepEmail {
+            account,
+            email,
+            version,
+            edit,
+        }) = &edit
+        {
+            let a = crate::get_account(&v.book.accounts, *account)?;
+            v.check_edit_version(a, Some(edit))?;
+            if s.version != *version
+                || res.version != *version
+                || !s.held.contains(account)
+                || !remote.get(account).is_some_and(|r| r.info.email == *email)
+                || a.pending_disconnect().is_some()
+                || a.link
+                    .as_ref()
+                    .is_some_and(|l| !l.email.eq_ignore_ascii_case(&a.info.email))
+            {
+                return Err("资料已变化或本机关联待清理，请重新同步后核对邮箱。".into());
+            }
+        }
         // Record personal ownership before recovering a first upload into the shared baseline.
         remember_local(s, &v.book.accounts);
         // An earlier push may have committed on the server but lost its reply.
@@ -3308,20 +3442,7 @@ async fn sync_inner(
             }
         }
     }
-    // A verified local association must not move to a different address implicitly.
-    // Keep the remote baseline current, but isolate this row from both directions.
-    s.held
-        .retain(|id| remote.contains_key(id) && local.contains_key(id));
-    for (id, mine) in &local {
-        if protected_ids.contains(id)
-            && remote.get(id).is_some_and(|r| !same_email(mine, r))
-            && s.base
-                .get(id)
-                .is_some_and(|b| same_email(mine, b) || !same_email(b, &remote[id]))
-        {
-            s.held.insert(*id);
-        }
-    }
+    isolate_rebinds(s, &local, &remote, &protected_ids);
     original.retain(|id, _| !s.held.contains(id));
     diagnostics::stage("merge");
     // Authorizations and saved instance snapshots are never an automatic source.
@@ -3363,11 +3484,18 @@ async fn sync_inner(
             }
         }
     }
+    let mut kept_email = None;
     if let Some(edit) = edit {
         // Apply the number to the proposed snapshot only. A rejected write must
         // not leave an unsynced number in the local vault.
         match edit {
             IndexEdit::PublishBatch(_) | IndexEdit::Checkpoint => {}
+            IndexEdit::KeepEmail { account, .. } => {
+                let mine = local.get(&account).ok_or(CHANGED)?;
+                keep_email(s, &remote, &mut merged, mine)?;
+                original.insert(account, mine.clone());
+                kept_email = Some(account);
+            }
             IndexEdit::Withdraw(id) => {
                 checked_index_row(s, &remote, id)?;
                 merged.remove(&id);
@@ -3608,6 +3736,9 @@ async fn sync_inner(
                 REFRESHES_DURING_SYNC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        if let Some(id) = kept_email {
+            s.held.remove(&id);
+        }
         let hidden = fold_local(s, &v.book.accounts, &mut merged, &mut original, confirmed)?;
         s.private_collisions
             .retain(|id| merged.contains_key(id) && !selected.contains_key(id));
@@ -3739,6 +3870,12 @@ pub enum Action {
     },
     Remove {
         id: Uuid,
+    },
+    KeepEmail {
+        account: Uuid,
+        email: String,
+        version: i64,
+        edit: String,
     },
     AcceptEmail {
         account: Uuid,
@@ -4260,6 +4397,31 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 } => Some(distribution::distribute(
                     &s, id, version, expected, accounts,
                 )?),
+                Action::KeepEmail {
+                    account,
+                    email,
+                    version,
+                    edit,
+                } => {
+                    if !s.held.contains(&account) || s.version != version {
+                        return Err(CHANGED.into());
+                    }
+                    sync_selection(
+                        state,
+                        generation,
+                        &mut s,
+                        &BTreeMap::new(),
+                        Some(IndexEdit::KeepEmail {
+                            account,
+                            email,
+                            version,
+                            edit,
+                        }),
+                        false,
+                    )
+                    .await?;
+                    return Ok(s.view());
+                }
                 Action::AcceptEmail {
                     account,
                     email,
@@ -6023,6 +6185,162 @@ pub(crate) mod tests {
         let a = next();
         let b = next();
         assert!(a.key == b.key && a.token == b.token);
+    }
+
+    #[tokio::test]
+    async fn confirm_local_email_waits_for_server_ack() {
+        for success in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = AppState::new(dir.path()).unwrap();
+            let mut s = test_local();
+            s.protocol = 2;
+            s.device_roles_v2 = true;
+            let account = subscription_account();
+            let id = account.info.id;
+            let chosen = s.portable(&account, None);
+            let mut incoming = chosen.clone();
+            incoming.info.email = "stale@example.com".into();
+            incoming.info.notes = "team".into();
+            s.base.insert(id, incoming.clone());
+            s.held.insert(id);
+            let reply = |version: i64, row: Portable| {
+                json!({"protocol":2,"book":s.book,"device":s.device,
+                "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+                "primary":true,"deviceRolesV2":true,"claims":{},"version":version,
+                "registry":s.registry(&Rows::from([(id,row)]))})
+            };
+            let ack = if success {
+                (200, reply(2, chosen.clone()))
+            } else {
+                (409, json!({}))
+            };
+            let (url, worker) = retry_fixture(vec![(200, reply(1, incoming.clone())), ack], |_| {});
+            s.server = url;
+            let mut vault = Vault::new("rebind-fixture").unwrap();
+            vault
+                .commit(
+                    &state.path,
+                    crate::model::Book {
+                        accounts: vec![account],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let edit = vault.edit_version(&vault.book.accounts[0]).unwrap();
+            store(&vault, &state.path, &s).unwrap();
+            let g = {
+                let mut inner = state.guard().unwrap();
+                inner.current = Some(vault);
+                inner.generation
+            };
+            let result = process(
+                &state,
+                Action::KeepEmail {
+                    account: id,
+                    email: incoming.info.email.clone(),
+                    version: 1,
+                    edit,
+                },
+                g,
+            )
+            .await;
+            assert_eq!(result.is_ok(), success, "{:?}", result.err());
+            let requests = worker.join().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1]["payload"].is_string());
+            let saved = unlocked(&state, g, |v| load(v, &state.path))
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.held.contains(&id), !success);
+            assert_eq!(
+                saved.base[&id].info.email,
+                if success {
+                    chosen.info.email
+                } else {
+                    incoming.info.email
+                }
+            );
+            assert_eq!(saved.base[&id].info.notes, "team");
+        }
+    }
+
+    #[test]
+    fn stale_notes_never_revert_a_remote_rebind() {
+        let mut s = test_local();
+        let a = subscription_account();
+        let id = a.info.id;
+        s.base.insert(id, s.portable(&a, None));
+        let mut mine = s.base.clone();
+        mine.get_mut(&id).unwrap().info.notes = "offline edit".into();
+        let mut remote = s.base.clone();
+        remote.get_mut(&id).unwrap().info.email = "new@example.com".into();
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::new());
+        assert!(s.held.contains(&id));
+        let out = merge(&s, &mine, &remote, &HashSet::new()).unwrap().shared;
+        assert!(out[&id].same_core(&remote[&id]));
+        s.base = remote.clone();
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::new());
+        assert!(s.held.contains(&id));
+        isolate_rebinds(&mut s, &mine, &mine, &HashSet::new());
+        assert!(s.held.is_empty());
+    }
+
+    #[test]
+    fn only_an_unsynced_local_email_edit_can_change_the_team_address() {
+        let mut s = test_local();
+        s.device_roles_v2 = true;
+        let a = subscription_account();
+        let id = a.info.id;
+        s.base.insert(id, s.portable(&a, None));
+        let remote = s.base.clone();
+        let mut mine = s.base.clone();
+        mine.get_mut(&id).unwrap().info.email = "chosen@example.com".into();
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::new());
+        assert!(s.held.remove(&id));
+        let event = Event {
+            id: Uuid::new_v4(),
+            kind: crate::account_activity::Kind::Email,
+            actor: Some(s.device),
+            at: now(),
+            verdict: None,
+        };
+        mine.get_mut(&id).unwrap().events.push(event.clone());
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::from([id]));
+        assert!(s.held.is_empty());
+        s.base.get_mut(&id).unwrap().events.push(event);
+        isolate_rebinds(&mut s, &mine, &remote, &HashSet::new());
+        assert!(s.held.contains(&id));
+    }
+
+    #[test]
+    fn keep_email_preserves_team_fields_and_checks_permissions_and_duplicates() {
+        let mut s = test_local();
+        s.device_roles_v2 = true;
+        let a = subscription_account();
+        let id = a.info.id;
+        let mine = s.portable(&a, None);
+        let mut peer = mine.clone();
+        peer.info.email = "team@example.com".into();
+        peer.info.notes = "team notes".into();
+        peer.info.availability = crate::model::Availability::Frozen;
+        s.base.insert(id, peer);
+        let mut out = s.base.clone();
+        assert!(keep_email(&s, &s.base, &mut out, &mine).is_err());
+        s.held.insert(id);
+        keep_email(&s, &s.base, &mut out, &mine).unwrap();
+        assert!(same_email(&out[&id], &mine));
+        assert_eq!(out[&id].info.notes, "team notes");
+        assert!(out[&id].info.availability.blocked() && out[&id].reading.is_none());
+        assert!(s.held.contains(&id));
+        assert_eq!(out[&id].events.last().unwrap().actor, Some(s.device));
+        s.devices = serde_json::from_value(
+            json!([{"id":s.device,"name":"QA","primary":false,"seen":1,"external":true}]),
+        )
+        .unwrap();
+        assert!(keep_email(&s, &s.base, &mut out, &mine).is_err());
+        s.devices.clear();
+        s.base.insert(Uuid::new_v4(), mine.clone());
+        assert!(keep_email(&s, &s.base, &mut out, &mine).is_err());
     }
 
     #[test]

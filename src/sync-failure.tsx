@@ -34,7 +34,7 @@ const operations:Record<string,string>={
   distribute:'分发账号',publish:'发布账号',withdraw:'收回账号',pair:'设备配对',suspend:'调整访问状态',access:'调整设备权限',
   claim:'认领账号',submitApproval:'提交审批',retract:'撤回申请',resolve:'处理认领',review:'审核申请',renumber:'修改编号',
   cancel:'取消申请',rename:'修改设备名称',color:'修改设备颜色',localNumber:'修改本机编号',scanDuplicates:'查找重复账号',
-  mergeDuplicates:'合并重复账号',adoptTeam:'采用团队记录',clearClaims:'清理认领',remove:'移除设备',acceptEmail:'确认邮箱',detach:'退出团队',
+  mergeDuplicates:'合并重复账号',adoptTeam:'采用团队记录',clearClaims:'清理认领',remove:'移除设备',keepEmail:'保留本机邮箱',acceptEmail:'采用团队邮箱',detach:'退出团队',
 };
 const phases:Record<string,string>={upload:'上传',pull:'拉取',prepare:'准备同步',control:'服务请求'};
 const stages:Record<string,string>={

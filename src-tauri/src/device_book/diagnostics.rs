@@ -66,6 +66,7 @@ pub(super) fn operation(action: &Action) -> &'static str {
         Action::AdoptTeam { .. } => "adoptTeam",
         Action::ClearClaims { .. } => "clearClaims",
         Action::Remove { .. } => "remove",
+        Action::KeepEmail { .. } => "keepEmail",
         Action::AcceptEmail { .. } => "acceptEmail",
         Action::Detach => "detach",
     }

@@ -1699,9 +1699,9 @@ function App() {
       <strong>{accountById.get(drag.from)?.number}</strong></div>}
     {receiptOpen && <AccountReceipt rows={visibleRows} accountId={receiptId} close={() => setReceiptId(null)} select={setReceiptId}
       ledger={ledger} connected={!!usageKey}/>}
-    {active && editing === null && !confirmation && <Detail key={active.id} account={active} conflictPeer={legacyConflictPeer(active, current)} syncBusy={deviceSync.busy} syncError={deviceSync.error} acceptEmail={()=>{
+    {active && editing === null && !confirmation && <Detail key={active.id} account={active} conflictPeer={legacyConflictPeer(active, current)} syncBusy={deviceSync.busy} syncError={deviceSync.error} resolveEmail={op=>{
         if(active.pendingEmail && current.devices && active.editVersion)
-          void deviceSync.run({op:'acceptEmail',account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
+          void deviceSync.run({op,account:active.id,email:active.pendingEmail,version:current.devices.version,edit:active.editVersion});
       }} autoRefresh={active.id===localActiveId && !active.archivedAt && !!current.settings.desktopMonitor && (!refreshAccounts || refreshAccounts.includes(active.id))} takeOrigin={() => {const origin = passOrigin.current; passOrigin.current = null; return origin;}}
       close={() => setActiveId(null)} edit={() => setEditing(active.id)} mark={status => mark([active.id], status)}
        archive={publish => active.archivedAt && !publish ? archiveAccount(active) : setConfirmation('archive')}
