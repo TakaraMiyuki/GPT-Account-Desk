@@ -70,6 +70,8 @@ async function fixture() {
       short:25, week:35, cards:2, weekDays:5, cardDays:[0.15,2.5]},
     {email:'bay@example.com', manualPlan:'edu', manualStatus:'available', plan:'edu',
       short:25, week:35, cards:0, weekDays:5},
+    {email:'weekly@example.com',manualPlan:'business',manualStatus:'available',plan:'self_serve_business_prolite',week:18,cards:0,period:10080},
+    {email:'daily@example.com',manualPlan:'free',manualStatus:'available',plan:'free',short:22,cards:0,period:1440},
   ] : [
     {email: 'atlas@example.com', manualPlan:'free', manualStatus:'available', plan:'pro',
       short:32, week:53, cards:2, renewal:-27},
@@ -183,6 +185,15 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         Object.assign(link.observation,{state:'connected',plan:settings.plan,userId:'user_fixture_'+index,
           checkedAt:now,lastSuccessAt:now,onlineVerifiedAt:now,detail:null,
           quota:{windows,status:settings.reached?'limitReached':'available',resetCards:settings.cards}});
+      }
+      if(mode==='ranking-fixture'){
+        const windows=settings.period?[{durationMinutes:settings.period,usedPercent:settings.week??settings.short,resetsAt:now+86400}]:
+          [{durationMinutes:300,usedPercent:settings.short,resetsAt:now+(settings.resetMinutes??135)*60},
+           {durationMinutes:10080,usedPercent:settings.week,resetsAt:now+Math.round((settings.weekDays??3)*86400)}];
+        const cardExpiries=settings.cards?(settings.cardDays??[4]).map(days=>now+Math.round(days*86400)):[];
+        Object.assign(link.observation,{state:settings.network?'unreachable':'connected',plan:settings.plan,userId:'user_fixture_'+index,
+          checkedAt:now,lastSuccessAt:now,onlineVerifiedAt:now,quota:{windows,status:settings.reached?'limitReached':'available',
+          resetCards:settings.cards,cardExpiries,nextCardExpiry:cardExpiries[0]??null}});
       }
       if (mode === 'pool-fixture' && index < 3) {
         const shortReset = now + settings.resetMinutes * 60;
@@ -2581,18 +2592,28 @@ if (mode === 'ranking') {
   assert((await breakdown('GPT-014','用卡续航机会')) > 0);
   assert.equal(await breakdown('GPT-015','用卡续航机会'),0);
   await page.getByRole('region',{name:'待核验',exact:true}).getByText('检查失败',{exact:true}).waitFor();
-  const profiles = join(data,'codex');
-  for (const profile of await readdir(profiles)) {
-    const path = join(profiles,profile,'fixture.json');
-    const sample = JSON.parse(await readFile(path,'utf8'));
-    if (sample.index < 2) {
-      sample.short += 3;
-      if (sample.index === 1) sample.resetsAt += 60;
-      await writeFile(path,JSON.stringify(sample));
-    }
-  }
-  await new Promise(resolve => setTimeout(resolve,1100));
-  await button('刷新 Codex').click();
+  assert.deepEqual(await order('Business Premium'),['GPT-016']);
+  assert.equal(await page.locator('.ranking-index').count(),0);
+  assert.equal(await page.locator('.ranking-layout').getByText('GPT-017',{exact:true}).count(),0);
+  assert.equal(await plus.first().locator('.quota-column progress').count(),2);
+  assert(await page.evaluate(()=>Math.abs(document.querySelector('.ranking-tables').getBoundingClientRect().left-document.querySelector('.value-podium').getBoundingClientRect().left)<2));
+  await page.locator('.value-table details[open] summary').evaluateAll(items=>items.forEach(el=>el.click()));
+  await page.evaluate(()=>document.querySelector('.value-podium').scrollIntoView({block:'start'}));
+  await screenshot('account-value-aligned.png');
+  await page.setViewportSize({width:890,height:800});
+  await screenshot('account-value-narrow.png');
+  await page.setViewportSize({width:1320,height:900});
+  await page.getByLabel('查找排行账号').fill('016');
+  await page.locator('.value-table .quota-column .quota-line').getByText('82%',{exact:true}).waitFor();
+  assert.equal(await plus.count(),0);
+  await page.getByLabel('查找排行账号').fill('');
+  await page.getByLabel('仅看有额度').check();
+  assert.equal(await plus.count(),2);
+  await page.getByLabel('仅看有额度').uncheck();
+  await page.getByLabel('查找排行账号').fill('016');
+  await screenshot('account-value-single.png');
+  await page.getByLabel('查找排行账号').fill('');
+  assert(await button('刷新 Codex').isDisabled(),'fixture has no saved desktop authorization');
   assert.equal(await plus.getByText('最近有消耗',{exact:true}).count(),0);
   await screenshot('account-value-preview.png');
   await button('查看 GPT-001 详情').click();

@@ -228,3 +228,27 @@ body:has(.pinned-credential) {min-width:0;background:var(--canvas);}
 .report-limits>div{grid-column:1/-1;display:grid;grid-template-columns:subgrid}
 .report-limits strong,.report-limits b{color:var(--ink);font-weight:600}
 .report-limits>div>span:last-child,.report-head>span:nth-child(5){text-align:right}
+
+.ranking-layout .usage-toolbar {flex-wrap:wrap;gap:12px}
+.rank-filter {margin-left:auto}
+.rank-filter input {height:34px;max-width:165px;background:var(--paper);border:1px solid var(--edge);color:var(--ink);border-radius:8px;padding-inline:12px}
+.rank-only {display:flex;align-items:center;gap:5px;font-size:13px}
+.ranking-tables .usage-heading {display:flex;justify-content:flex-start;align-items:center;gap:10px}
+.rank-count {color:var(--muted);font-size:12px}
+.ranking-tables .usage-table {table-layout:fixed;min-width:660px}
+.ranking-tables .usage-table :is(th,td) {text-align:left;vertical-align:middle;white-space:normal;padding:13px 12px;overflow-wrap:anywhere}
+.ranking-tables .usage-table :is(th,td):first-child {width:24%;padding-left:10px}
+.ranking-tables .usage-table :is(th,td):nth-child(2) {width:24%;overflow:visible}
+.ranking-tables .usage-table :is(th,td):nth-child(3) {width:32%}
+.ranking-tables .usage-table :is(th,td):last-child {width:48px;padding-inline:5px;text-align:right}
+.ranking-tables .value-email {white-space:nowrap;max-width:100%}
+.ranking-tables .quota-column .quota-meter {gap:5px;max-width:360px}
+.ranking-tables .quota-line {grid-template-columns:40px minmax(0,1fr) 40px 49px;gap:6px}
+.ranking-tables .quota-line :is(.quota-duration,strong,.quota-reset) {font-size:11px}
+.ranking-tables .quota-line progress {height:6px}
+.ranking-tables .value-first {white-space:nowrap}
+@media(max-width:950px){
+  .ranking-tables .usage-table :is(th,td){padding-inline:7px}
+  .ranking-tables .quota-line {grid-template-columns:36px minmax(0,1fr) 34px 42px;gap:4px}
+}
+.rank-owner {display:inline-block;margin-left:6px;font-size:11px;color:var(--accent);background:var(--accent-soft);border-radius:5px;padding:2px 5px}
