@@ -5,20 +5,18 @@ import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import {Bell,BookOpen,Check,ChevronLeft,ChevronRight,Copy,Expand,ExternalLink,ImageOff,Info,Lightbulb,Mail,Megaphone,Monitor,ShieldCheck,TriangleAlert,Wrench,X} from 'lucide-react';
 import {Button} from './ui';
 
-export const kinds={
+const kinds={
   megaphone:['团队通知',Megaphone],book:['使用指南',BookOpen],wrench:['维护通知',Wrench],
   alert:['重要提醒',TriangleAlert],shield:['安全提示',ShieldCheck],bell:['活动通知',Bell],
   monitor:['设备管理',Monitor],mail:['邮件通知',Mail],tip:['使用技巧',Lightbulb],
 } as const;
-export type IconKey=keyof typeof kinds;
+type IconKey=keyof typeof kinds;
 export const kind=(name:string)=>Object.hasOwn(kinds,name)?kinds[name as IconKey]:kinds.megaphone;
-export type Doc={title:string;text:string;icon:string;images:string[];author?:string};
+type Doc={title:string;text:string;icon:string;images:string[];author?:string};
 export type Notice={id:string;root:string;at:number;publisher:string;current:boolean;pinned:boolean;text:string;document?:Doc};
-export type Request=<T>(action:Record<string,unknown>)=>Promise<T>;
-export const attachment=/^attachment:([0-9a-f-]{36})$/;
-export function references(text:string){
-  return [...new Set(Array.from(text.matchAll(/!\[[^\]\n]*\]\(attachment:([0-9a-f-]{36})\)/g),m=>m[1]))];
-}
+type ReadAction={kind:'list';before?:number|null}|{kind:'image';root:string;id:string}|{kind:'link';url:string};
+export type Request=<T>(action:ReadAction)=>Promise<T>;
+const attachment=/^attachment:([0-9a-f-]{36})$/;
 
 type Reading={images:string[]; load:(id:string)=>Promise<string>;open:(id:string)=>void;link:(url:string)=>void};
 const ReadingContext=createContext<Reading|null>(null);

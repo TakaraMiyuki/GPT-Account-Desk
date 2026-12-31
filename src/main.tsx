@@ -75,11 +75,6 @@ import './identity-panel.css';
 import './global-fresh.css';
 import { ArchivePrompt, ArchivedAccounts } from './archived-accounts';
 
-// Native drag interception is off so the announcement editor can receive File
-// objects. A file dropped elsewhere must never navigate the account window.
-for(const event of ['dragover','drop'] as const){
-  window.addEventListener(event,e=>{if(e.dataTransfer?.types.includes('Files'))e.preventDefault()});
-}
 const desktop = isTauri();
 const defaultQuickFilters = {query: '', plan: '', availability: ''};
 const defaultSavedFilters = {accounts: defaultDetailedFilters, review: defaultDetailedFilters};

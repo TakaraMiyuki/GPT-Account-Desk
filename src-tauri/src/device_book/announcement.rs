@@ -5,7 +5,7 @@ use super::{
 mod media;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -53,6 +53,7 @@ pub(crate) async fn publish(
     path: &Path,
     text: &str,
     markdown: bool,
+    pictures: &[PathBuf],
     apply: bool,
 ) -> Result<()> {
     let text = if markdown {
@@ -61,19 +62,34 @@ pub(crate) async fn publish(
         body(text)?
     };
     let local = load(vault, path)?.ok_or("当前账号库尚未配对团队空间。")?;
-    if !local.primary || local.parked.is_some() || local.leaving || local.leave_requested {
+    active(&local, local.device)?;
+    if !local.primary || local.external() || local.end().is_some() {
         return Err("仅已配对且可用的 K8 设备可发布公告。".into());
     }
     if markdown {
-        let doc = markdown_document(text);
+        let mut doc = markdown_document(text);
+        let image_ids = bind_images(&mut doc, pictures.len())?;
         let id = Uuid::new_v4();
-        let action = prepare(&local, id, None, doc)?;
+        let action = prepare(&local, id, doc)?;
+        // Validate the whole batch before the first upload, including during preview.
+        let files = pictures
+            .iter()
+            .map(|path| media::read_picture(path))
+            .collect::<Result<Vec<_>>>()?;
         if !apply {
             println!(
-                "Markdown 公告预览（{} 字节）\n{text}\n加 --apply 发布。",
-                text.len()
+                "Markdown 公告预览（{} 字节，{} 张图片）\n{text}",
+                text.len(),
+                files.len()
             );
+            for (index, file) in pictures.iter().enumerate() {
+                println!("图片 {} · {}", index + 1, file.display());
+            }
+            println!("加 --apply 发布。");
             return Ok(());
+        }
+        for (image, data) in image_ids.into_iter().zip(files) {
+            media::upload(&local, image, &data).await?;
         }
         let reply = send(&local, action).await?;
         verify_post(&reply, id, &local)?;
@@ -112,7 +128,7 @@ pub(crate) async fn publish(
 const UPGRADE: &str = "图文公告需要团队服务端 0.3.0-dev.25 或更高版本，请升级后同步一次。";
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Document {
+struct Document {
     title: String,
     text: String,
     icon: String,
@@ -145,6 +161,39 @@ fn markdown_document(text: &str) -> Document {
         images: vec![],
         author: None,
     }
+}
+
+// image:1 refers to the first --image argument. Repeated references share
+// one upload. A typo or an unused argument must never send an extra file.
+fn bind_images(doc: &mut Document, count: usize) -> Result<Vec<Uuid>> {
+    if count > 9 {
+        return Err("每篇公告最多 9 张图片。".into());
+    }
+    let pattern = regex::Regex::new(r"!\[([^\]\r\n]*)\]\(image:([^\)\r\n]*)\)").map_err(|_| BAD)?;
+    let ids = (0..count).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+    let mut used = vec![false; count];
+    let mut body = String::new();
+    let mut offset = 0;
+    for capture in pattern.captures_iter(&doc.text) {
+        let index = capture[2]
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&n| n < count)
+            .ok_or("请用 image:1、image:2 等编号引用对应的 --image 文件。")?;
+        let matched = capture.get(0).ok_or(BAD)?;
+        body.push_str(&doc.text[offset..matched.start()]);
+        body.push_str(&format!("![{}](attachment:{})", &capture[1], ids[index]));
+        used[index] = true;
+        offset = matched.end();
+    }
+    if used.contains(&false) {
+        return Err("有 --image 图片未被公告正文引用。".into());
+    }
+    body.push_str(&doc.text[offset..]);
+    doc.text = body;
+    doc.images = ids.clone();
+    Ok(ids)
 }
 
 fn markdown_body(text: &str) -> Result<&str> {
@@ -187,7 +236,7 @@ fn doc_context(book: Uuid, publisher: Uuid, id: Uuid) -> String {
     format!("announcement/2/{book}/{publisher}/{id}")
 }
 
-fn prepare(local: &Local, id: Uuid, replace: Option<Uuid>, mut doc: Document) -> Result<Value> {
+fn prepare(local: &Local, id: Uuid, mut doc: Document) -> Result<Value> {
     if local.announcement_epoch.is_none() {
         return Err(UPGRADE.into());
     }
@@ -238,7 +287,7 @@ fn prepare(local: &Local, id: Uuid, replace: Option<Uuid>, mut doc: Document) ->
         body(&summary)?.as_bytes(),
     )?;
     Ok(
-        json!({"kind":"post","id":id,"replace":replace,"document":document,"ciphertext":ciphertext,"images":doc.images}),
+        json!({"kind":"post","id":id,"document":document,"ciphertext":ciphertext,"images":doc.images}),
     )
 }
 
@@ -315,36 +364,15 @@ fn verify_post(reply: &Reply, id: Uuid, local: &Local) -> Result<()> {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+// This is the complete WebView command surface, including on K8 devices.
+// Publishing is reachable only through the separate CLI entry point.
 pub(crate) enum Action {
-    List {
-        before: Option<i64>,
-    },
-    Image {
-        id: Uuid,
-        root: Uuid,
-    },
-    Upload {
-        id: Uuid,
-        data: String,
-    },
-    Post {
-        id: Uuid,
-        replace: Option<Uuid>,
-        document: Document,
-    },
-    Pin {
-        id: Uuid,
-        pinned: bool,
-    },
-    Withdraw {
-        id: Uuid,
-    },
-    Link {
-        url: String,
-    },
+    List { before: Option<i64> },
+    Image { id: Uuid, root: Uuid },
+    Link { url: String },
 }
 
-fn active(local: &Local, device: Uuid, write: bool) -> Result<()> {
+fn active(local: &Local, device: Uuid) -> Result<()> {
     if local.device != device
         || local.parked.is_some()
         || local.leave_requested
@@ -352,9 +380,6 @@ fn active(local: &Local, device: Uuid, write: bool) -> Result<()> {
         || local.end().is_some_and(|e| e <= now())
     {
         return Err("团队访问状态已变化，请重新同步。".into());
-    }
-    if write && (!local.primary || local.external() || local.end().is_some()) {
-        return Err("只有当前 K8 主设备可管理团队公告。".into());
     }
     Ok(())
 }
@@ -380,14 +405,10 @@ pub(crate) async fn bulletin(
     device: Uuid,
     action: Action,
 ) -> Result<Value> {
-    let write = !matches!(
-        action,
-        Action::List { .. } | Action::Image { .. } | Action::Link { .. }
-    );
     let read = || {
         unlocked(&state, generation, |v| {
             let local = load(v, &state.path)?.ok_or(BAD)?;
-            active(&local, device, write)?;
+            active(&local, device)?;
             Ok(local)
         })
     };
@@ -400,7 +421,6 @@ pub(crate) async fn bulletin(
         Ok(())
     };
     let result = async {
-        let mut published = None;
         let command = match action {
             Action::Link { url } => {
                 let u = https_link(&url)?;
@@ -410,23 +430,9 @@ pub(crate) async fn bulletin(
             Action::Image { id, root } => {
                 return media::download(&local, &state.path, root, id, &guard).await
             }
-            Action::Upload { id, data } => return media::upload(&local, id, data, &guard).await,
             Action::List { before } => json!({"kind":"list","before":before}),
-            Action::Post {
-                id,
-                replace,
-                document,
-            } => {
-                published = Some(id);
-                prepare(&local, id, replace, document)?
-            }
-            Action::Pin { id, pinned } => json!({"kind":"pin","id":id,"pinned":pinned}),
-            Action::Withdraw { id } => json!({"kind":"withdraw","id":id}),
         };
         let reply = send(&local, command).await?;
-        if let Some(id) = published {
-            verify_post(&reply, id, &local)?;
-        }
         let epoch = reply.epoch.ok_or(BAD)?;
         let mut entries = Vec::new();
         let mut damaged = 0;
@@ -440,7 +446,7 @@ pub(crate) async fn bulletin(
             let _lock = state.devices.lock().await;
             unlocked(&state, generation, |v| {
                 let mut latest = load(v, &state.path)?.ok_or(BAD)?;
-                active(&latest, device, write)?;
+                active(&latest, device)?;
                 if latest.book != local.book || latest.server != local.server {
                     return Err(BAD.into());
                 }
@@ -478,6 +484,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn webview_accepts_only_reader_actions() {
+        let id = Uuid::new_v4();
+        for action in [
+            json!({"kind":"upload","id":id,"data":"AA=="}),
+            json!({"kind":"post","id":id,"document":{"title":"t","text":"x","icon":"tip","images":[]}}),
+            json!({"kind":"withdraw","id":id}),
+            json!({"kind":"pin","id":id,"pinned":true}),
+            json!({"kind":"list","op":"publishAnnouncement","ciphertext":"AA=="}),
+        ] {
+            assert!(serde_json::from_value::<Action>(action).is_err());
+        }
+        for action in [
+            json!({"kind":"list"}),
+            json!({"kind":"image","id":id,"root":id}),
+            json!({"kind":"link","url":"https://example.test/"}),
+        ] {
+            assert!(serde_json::from_value::<Action>(action).is_ok());
+        }
+    }
+
+    #[test]
+    fn cli_images_require_explicit_matching_arguments() {
+        let mut doc = markdown_document("# 图文\n![一](image:1) ![二](image:1) ![图标](icon:tip)");
+        assert!(bind_images(&mut doc, 0).is_err());
+        assert!(bind_images(&mut doc, 2).is_err());
+        let ids = bind_images(&mut doc, 1).unwrap();
+        assert_eq!(doc.images, ids);
+        assert_eq!(doc.text.matches(&ids[0].to_string()).count(), 2);
+        assert!(doc.text.contains("![图标](icon:tip)"));
+        assert!(bind_images(&mut markdown_document("![路径](image:0)"), 1).is_err());
+        assert!(bind_images(&mut markdown_document("![文件](file:///test.png)"), 1).is_err());
+    }
+
+    #[test]
     fn markdown_title_is_not_repeated_or_truncated() {
         let doc = markdown_document("# 使用指南\r\n\r\n请先**同步**。");
         assert_eq!(doc.title, "使用指南");
@@ -502,7 +542,7 @@ mod tests {
                 "中".repeat(8500)
             ),
         };
-        let prepared = prepare(&s, id, None, doc).unwrap();
+        let prepared = prepare(&s, id, doc).unwrap();
         let entry = |id| Entry {
             message: Envelope {
                 id,

@@ -1,7 +1,7 @@
 use super::{open, seal, send, Local, Path, Result, Uuid, BAD};
 use data_encoding::BASE64;
 use serde_json::{json, Value};
-use std::fs;
+use std::{fs, io::Read};
 use zeroize::Zeroizing;
 
 const PART: usize = 5 * 1024 * 1024 / 2;
@@ -10,6 +10,10 @@ const INVALID: &str = "请使用不超过 5 MB 的 PNG、JPEG、WebP 或 GIF 图
 fn format(bytes: &[u8]) -> Result<&'static str> {
     if bytes.len() > 2 * PART || bytes.len() < 12 {
         return Err(INVALID.into());
+    }
+    let size = imagesize::blob_size(bytes).map_err(|_| INVALID)?;
+    if !(1..=32_000_000).contains(&size.width.saturating_mul(size.height)) {
+        return Err("图片分辨率无效或超过 3200 万像素。".into());
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok("png")
@@ -27,17 +31,22 @@ fn context(book: Uuid, id: Uuid, part: u8, parts: u8) -> String {
     format!("announcement/image/1/{book}/{id}/{part}/{parts}")
 }
 
-pub(super) async fn upload(
-    local: &Local,
-    id: Uuid,
-    data: String,
-    guard: &impl Fn() -> Result<()>,
-) -> Result<Value> {
-    if data.len() > BASE64.encode_len(PART * 2) {
+// Only read paths explicitly supplied on the command line. Never resolve
+// a path or a URL from the contents of a Markdown document.
+pub(super) fn read_picture(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    let file = fs::File::open(path).map_err(|_| "无法打开公告图片。")?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(INVALID.into());
     }
-    let bytes = Zeroizing::new(BASE64.decode(data.as_bytes()).map_err(|_| INVALID)?);
+    file.take((PART * 2 + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取公告图片。")?;
     format(&bytes)?;
+    Ok(bytes)
+}
+
+pub(super) async fn upload(local: &Local, id: Uuid, bytes: &[u8]) -> Result<()> {
     let parts = bytes.len().div_ceil(PART) as u8;
     for (part, chunk) in bytes.chunks(PART).enumerate() {
         let ciphertext = seal(
@@ -45,7 +54,6 @@ pub(super) async fn upload(
             &context(local.book, id, part as u8, parts),
             chunk,
         )?;
-        guard()?;
         let reply = send(
             local,
             json!({"kind":"upload","id":id,"part":part,"parts":parts,"ciphertext":ciphertext}),
@@ -55,7 +63,7 @@ pub(super) async fn upload(
             return Err(BAD.into());
         }
     }
-    Ok(json!(id))
+    Ok(())
 }
 
 // Cache only authenticated ciphertext. Reauthorize even a cache hit so that

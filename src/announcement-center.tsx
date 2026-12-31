@@ -1,10 +1,9 @@
 import {useCallback,useEffect,useEffectEvent,useMemo,useRef,useState} from 'react';
 import {invoke} from '@tauri-apps/api/core';
-import {CheckCheck,History,Inbox,Pencil,Pin,PinOff,Plus,RefreshCw,Search,Undo2} from 'lucide-react';
+import {CheckCheck,History,Inbox,Pin,RefreshCw,Search} from 'lucide-react';
 import {formatDate,type DeviceState} from './domain';
 import {Modal,Button} from './ui';
 import {Content,kind,type Notice,type Request} from './announcement-content';
-import {Editor} from './announcement-editor';
 import './announcement.css';
 
 type Props={space:DeviceState;generation:number;close:(seen?:string)=>void;refresh:()=>void};
@@ -26,7 +25,6 @@ function stored(device:string){
 
 export default function AnnouncementCenter({space,generation,close,refresh}:Props){
   const {device,announcementEpoch:epoch}=space;
-  const admin=space.primary&&!space.external&&!space.end;
   const request=useCallback<Request>(action=>invoke('bulletin',{device,generation,action}),[device,generation]);
   const [rows,setRows]=useState<Notice[]>([]);
   const [seen,setSeen]=useState(()=>stored(device));
@@ -38,21 +36,13 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
   const [loading,setLoading]=useState(true);
   const [failure,setFailure]=useState('');
   const [warning,setWarning]=useState('');
-  const [busy,setBusy]=useState(false);
-  const [withdraw,setWithdraw]=useState<Notice>();
-  const [editor,edit]=useState<Notice|'new'>();
-  const [closeSignal,setCloseSignal]=useState(0);
   const [latest,setLatest]=useState(space.announcement?.id);
   const [loaded,setLoaded]=useState(false);
-  const alive=useRef(true);
   const article=useRef<HTMLElement>(null);
   const refreshView=useEffectEvent(()=>refresh());
   const author=useCallback((row:Notice)=>row.document?.author||space.devices.find(d=>d.id===row.publisher)?.name||'团队管理员',[space.devices]);
   const opened=useRef<string|undefined>(undefined);
-  useEffect(()=>{alive.current=true;return ()=>{alive.current=false}},[]);
-  useEffect(()=>{if(!admin){edit(undefined);setWithdraw(undefined)}},[admin]);
   useEffect(()=>{
-    if(editor)return;
     let stopped=false;
     async function load(){
       setLoading(true);setFailure('');setWarning('');
@@ -80,13 +70,13 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
       }catch(e){
         if(!stopped){
           setFailure(String(e));
-          setRows([]);setLoaded(false);setCursor(undefined);setWithdraw(undefined);refreshView();
+          setRows([]);setLoaded(false);setCursor(undefined);refreshView();
         }
       }finally{if(!stopped)setLoading(false)}
     }
     void load();
     return ()=>{stopped=true};
-  },[request,epoch,reload,editor]);
+  },[request,epoch,reload]);
 
   const current=useMemo(()=>rows.filter(row=>row.current),[rows]);
   const fallback=space.announcement;
@@ -104,7 +94,7 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
   },[]);
   useEffect(()=>{try{localStorage.setItem(key(device),JSON.stringify([...seen]))}catch{}},[device,seen]);
   useEffect(()=>{
-    if(message?.id&&message.current&&!editor){
+    if(message?.id&&message.current){
       read([message.id]);
       if(message.id===latest){
         opened.current=message.id;
@@ -112,12 +102,15 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
       }
     }
     article.current?.scrollTo(0,0);
-  },[message?.id,message?.current,read,latest,device,editor]);
+  },[message?.id,message?.current,read,latest,device]);
   const filtered=current.filter(m=>[titleOf(m),m.document?.text??m.text,author(m),m.id,m.root].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
     .sort((a,b)=>Number(b.pinned)-Number(a.pinned));
   const group=(m:Notice)=>m.pinned?'置顶':month(m.at);
-  const root=editor&&editor!=='new'?editor.root:message?.root;
-  const loadImage=useCallback((id:string)=>request<string>({kind:'image',id,root}),[request,root]);
+  const root=message?.root;
+  const loadImage=useCallback(async(id:string)=>{
+    if(!root)throw Error('未选择公告。');
+    return request<string>({kind:'image',id,root});
+  },[request,root]);
   const [label,Icon]=kind(message?.document?.icon??'megaphone');
   function containFocus(dialog:HTMLDialogElement){
     function cycle(e:KeyboardEvent){
@@ -135,26 +128,9 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
   function dismiss(){
     const overlay=document.querySelector<HTMLButtonElement>('.ann-lightbox button,.ann-confirm [role="alertdialog"] footer button');
     if(overlay){overlay.click();return}
-    if(busy)return;
-    if(withdraw)setWithdraw(undefined);
-    else if(editor)setCloseSignal(n=>n+1);
-    else close(opened.current);
+    close(opened.current);
   }
-  async function manage(row:Notice,remove=false){
-    if(busy||!admin)return;
-    setBusy(true);setFailure('');
-    try{
-      await request(remove?{kind:'withdraw',id:row.id}:{kind:'pin',id:row.id,pinned:!row.pinned});
-      if(!alive.current)return;
-      if(remove){select(undefined);setRows(old=>old.filter(r=>r.root!==row.root));setWithdraw(undefined)}
-      refresh();bump(n=>n+1);
-    }catch(e){setFailure(String(e));setWithdraw(undefined);refresh()}
-    finally{setBusy(false)}
-  }
-  const editing=admin&&editor;
   return <Modal title="团队公告" variant="team-announcement ann-center" close={dismiss} onPresent={containFocus}>
-    {editing?<Editor original={editing==='new'?undefined:editing} request={request} load={loadImage} closeSignal={closeSignal}
-      cancel={()=>edit(undefined)} onSaved={id=>{select(id);setQuery('');edit(undefined);refresh()}}/>:<>
       <div className="ann-layout">
         <aside className="ann-history">
           <div className="ann-search"><Search size={15}/><input aria-label="搜索公告" type="search" value={query} placeholder="搜索公告" onChange={e=>setQuery(e.target.value)}/></div>
@@ -172,7 +148,7 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
               </div>;
             })}
             {!filtered.length&&<p>{loading?'正在读取…':query?'没有匹配的公告':'暂无公告'}</p>}
-            {cursor&&<Button kind="ghost" disabled={loading||busy} onClick={()=>{resume.current={...cursor,rows};bump(n=>n+1)}}>{query?'搜索更早的公告':'加载更早的公告'}</Button>}
+            {cursor&&<Button kind="ghost" disabled={loading} onClick={()=>{resume.current={...cursor,rows};bump(n=>n+1)}}>{query?'搜索更早的公告':'加载更早的公告'}</Button>}
           </nav>
         </aside>
         <section className="ann-reader" ref={article} aria-label="公告详情">
@@ -187,22 +163,12 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
             <div className="ann-by"><strong data-hint={'发布设备 '+message.publisher}>{author(message)}</strong>
               <time>{formatDate(message.at,true)}</time><span data-hint={'公告编号 '+message.root+' · 版本 '+message.id}>#{message.root.slice(0,8)}</span></div>
             {message.document?<Content doc={message.document} request={request} load={loadImage}/>:<p className="announcement-text">{message.text}</p>}
-          </article>:<div className="ann-empty"><Inbox/><strong>{loading?'正在读取公告…':failure?'公告暂时不可用':'暂无团队公告'}</strong>{admin&&!failure&&!loading&&<span>可以发布第一条团队公告。</span>}</div>}
+          </article>:<div className="ann-empty"><Inbox/><strong>{loading?'正在读取公告…':failure?'公告暂时不可用':'暂无团队公告'}</strong></div>}
         </section>
       </div>
       <footer className="modal-footer">
-        <Button kind="ghost" className="icon-button" aria-label="刷新公告" disabled={loading||busy} onClick={()=>bump(n=>n+1)}><RefreshCw/></Button>
-        {admin&&<Button onClick={()=>edit('new')} disabled={busy||loading||!loaded}><Plus/>发布公告</Button>}
-        {admin&&active&&message?.current&&<>
-          <Button kind="ghost" disabled={busy||loading} onClick={()=>edit(active)}><Pencil/>修改</Button>
-          <Button kind="ghost" disabled={busy||loading} onClick={()=>manage(active)}>{active.pinned?<PinOff/>:<Pin/>}{active.pinned?'取消置顶':'置顶'}</Button>
-          <Button kind="ghost" disabled={busy||loading} onClick={()=>setWithdraw(active)}><Undo2/>撤回</Button>
-        </>}
-        <Button kind="primary" className="ann-done" disabled={busy} onClick={dismiss}>知道了</Button>
+        <Button kind="ghost" className="icon-button" aria-label="刷新公告" disabled={loading} onClick={()=>bump(n=>n+1)}><RefreshCw/></Button>
+        <Button kind="primary" className="ann-done" onClick={dismiss}>知道了</Button>
       </footer>
-      {withdraw&&<div className="ann-confirm"><div role="alertdialog" aria-label="撤回公告"><strong>撤回这条公告？</strong>
-        <p>「{titleOf(withdraw)}」的所有版本和图片会从服务端删除。已离线的设备下次联网后才会更新。</p>
-        <footer><Button autoFocus disabled={busy} onClick={()=>setWithdraw(undefined)}>取消</Button><Button kind="danger" disabled={busy} onClick={()=>manage(withdraw,true)}>确认撤回</Button></footer></div></div>}
-    </>}
   </Modal>;
 }

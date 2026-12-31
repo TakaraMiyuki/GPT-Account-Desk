@@ -361,7 +361,7 @@ exercise: try{
     assert.match((await post('A',false)).stdout,/公告预览/);
     await assert.rejects(()=>post('B'),err=>err.stderr.includes('K8'));
     await pull(b);
-    assert(await b.getByRole('button',{name:'查看公告'}).isDisabled());
+    for(const p of [a,b])assert(await p.getByRole('button',{name:'查看公告'}).isDisabled());
     assert.match((await post('A')).stdout,/团队公告已发布/);
     for(const p of [b,a]){
       await click(p,'立即同步');
@@ -400,7 +400,8 @@ exercise: try{
     assert(!(await readFile(join(dir,'pair.sqlite'))).includes(Buffer.from(latest)));
     console.log('PASS: K8-only CLI, literal legacy text, local dismissal, single popup after reconnect');
     const md=join(dir,'notice.md');
-    const postMarkdown=()=>promisify(execFile)(desktop,['--announce-team',md,'--data-dir',join(dir,'A'),'--apply'],
+    const postMarkdown=({device='A',apply=true,images=[]}={})=>promisify(execFile)(desktop,
+      ['--announce-team',md,'--data-dir',join(dir,device),...images.flatMap(file=>['--image',file]),...(apply?['--apply']:[])],
       {windowsHide:true,encoding:'utf8',timeout:30000,env:{...process.env,NO_PROXY:'127.0.0.1,localhost'}});
     if((await snap(a)).devices.announcementEpoch==null){
       await writeFile(md,'# 测试\n\n**正文**');
@@ -455,68 +456,63 @@ exercise: try{
     await click(dialog(b),'知道了');
     await pull(a);
     await dialog(a).locator('.announcement-text').filter({hasText:latest}).waitFor();
-    await click(dialog(a),'发布公告');
+    const readOnly=async p=>{
+      assert.equal(await dialog(p).getByRole('button',{name:/^(发布公告|修改|置顶|取消置顶|撤回|编辑公告|确认发布)$/}).count(),0);
+      assert.equal(await dialog(p).locator('textarea,input[type=file],[contenteditable=true]').count(),0);
+    };
+    const bulletin=async(p,action)=>{
+      const {devices,vaultGeneration}=await snap(p);
+      return invoke(p,'bulletin',{device:devices.device,generation:vaultGeneration,action});
+    };
+    await readOnly(a);
+    await click(dialog(a),'知道了');
+    for(const p of [a,b]){
+      const page=await bulletin(p,{kind:'list'});
+      const id=page.latest;
+      assert.equal(page.entries.length,3);
+      for(const action of [
+        {kind:'post',id:randomUUID(),document:{title:'不应发布',text:'test',images:[],icon:'tip'}},
+        {kind:'upload',id:randomUUID(),data:'AA=='},
+        {kind:'pin',id,pinned:true},
+        {kind:'withdraw',id},
+      ]){
+        await assert.rejects(()=>bulletin(p,action),/unknown variant/);
+      }
+      assert.equal((await bulletin(p,{kind:'list'})).epoch,page.epoch);
+    }
     const title='维护与同步指引';
-    const source='## 设备安排\n\n请 **完成同步** 后再退出。\n\n> 如果邮箱不一致，请先核对本机和团队资料。\n\n';
-    const field=dialog(a).getByLabel('公告正文');
-    await dialog(a).getByLabel('公告标题').fill(title);
-    await dialog(a).getByLabel('公告类型').selectOption('wrench');
-    await field.fill(source+'[不安全](javascript:alert(1)) <script>window.bad=1</script>');
-    assert.equal(await dialog(a).locator('.ann-rich script,.ann-rich a,.ann-rich .ann-url').count(),0);
-    await field.fill(source);
-    await field.press('Control+End');
-    // Pad the synthetic fixture to exercise both full-sized encrypted parts.
+    const source='## 设备安排\n\n请 **完成同步** 后再退出。\n\n> 如果邮箱不一致，请先核对本机和团队资料。';
+    await writeFile(md,'# '+title+'\n\n'+source+'\n\n![核对邮箱](image:1)\n\n![提示](icon:tip) 请及时保存进度。');
+    // Both authenticated parts reach the maximum size.
     const picture=Buffer.alloc(5*1024*1024);
     (await readFile('docs/screenshots/team-email-review.png')).copy(picture);
-    await dialog(a).locator('input[type="file"]').setInputFiles({name:'sample.png',mimeType:'image/png',buffer:picture});
-    const waitForImage=p=>until(()=>dialog(p).locator('.ann-picture img').first().evaluate(im=>im.complete&&im.naturalWidth>0),'inline picture');
-    await waitForImage(a);
-    assert.equal(await dialog(a).locator('.ann-rich strong').textContent(),'完成同步');
-    await a.screenshot({path:join(dir,'announcement-editor.png'),animations:'disabled'});
-    await click(dialog(a),'预览公告');
-    await click(dialog(a),'确认发布');
-    await confirmVisible(a,title);
-    await click(dialog(a),'置顶');
-    await dialog(a).getByRole('button',{name:'取消置顶'}).waitFor();
-    await click(dialog(a),'知道了');
-    await pull(b);
-    await confirmVisible(b,title);
-    await waitForImage(b);
-    assert.equal(await dialog(b).locator('.ann-picture img').evaluate(im=>atob(im.src.split(',')[1]).length),picture.length);
-    assert.equal(await rows(b).count(),4);
-    assert.equal(await dialog(b).getByRole('button',{name:'撤回'}).count(),0);
-    await b.screenshot({path:join(dir,'announcement-rich.png'),animations:'disabled'});
-    await dialog(b).locator('.ann-picture').click();
-    await dialog(b).getByRole('group',{name:'图片预览'}).waitFor();
-    await b.keyboard.press('Escape');
-    await dialog(b).locator('.ann-lightbox').waitFor({state:'hidden'});
-    await click(dialog(b),'知道了');
-    await click(a,'查看公告');
-    await click(dialog(a),'修改');
-    const updated=title+'（修订）';
-    await dialog(a).getByLabel('公告标题').fill(updated);
-    await click(dialog(a),'预览公告');
-    await click(dialog(a),'确认发布');
-    await confirmVisible(a,updated);
-    await pull(b);
-    await confirmVisible(b,updated);
-    const history=dialog(b).getByLabel('查看历史版本');
-    await history.selectOption({index:1});
-    await confirmVisible(b,title);
-    await waitForImage(b);
-    await history.selectOption({index:0});
-    await waitForImage(b);
-    await click(dialog(b),'知道了');
-    await click(dialog(a),'撤回');
-    await click(dialog(a),'确认撤回');
-    await until(async()=>await rows(a).count()===3,'withdraw both revisions');
-    await click(dialog(a),'知道了');
-    await pull(b);
-    assert.equal(await dialog(b).count(),0);
-    await click(b,'查看公告');
-    await until(async()=>await rows(b).count()===3,'withdrawal propagated');
-    assert.equal(await byTitle(b,title).count(),0);
-    await click(dialog(b),'知道了');
+    const file=join(dir,'本机 邮箱.png');
+    await writeFile(file,picture);
+    const images=[file];
+    await assert.rejects(()=>postMarkdown({images,device:'B'}),err=>err.stderr.includes('K8'));
+    await assert.rejects(()=>postMarkdown(),err=>err.stderr.includes('--image'));
+    await assert.rejects(()=>postMarkdown({images:[file,file]}),err=>err.stderr.includes('未被公告正文引用'));
+    assert.match((await postMarkdown({images,apply:false})).stdout,/1 张图片/);
+    assert.equal((await bulletin(a,{kind:'list'})).entries.length,3);
+    assert.match((await postMarkdown({images})).stdout,/团队公告已发布/);
+    for(const p of [a,b]){
+      await pull(p);
+      await confirmVisible(p,title);
+      await readOnly(p);
+      const image=reader(p).locator('.ann-picture img');
+      await image.waitFor();
+      await until(()=>image.evaluate(im=>im.complete&&im.naturalWidth>0),'inline image');
+      assert.equal(await image.evaluate(im=>atob(im.src.split(',')[1]).length),picture.length);
+      assert.equal(await reader(p).locator('.ann-rich strong').textContent(),'完成同步');
+      assert.equal(await reader(p).locator('.ann-symbol').count(),1);
+      assert.equal(await rows(p).count(),4);
+      await p.screenshot({path:join(dir,p===a?'announcement-k8.png':'announcement-member.png'),animations:'disabled'});
+      await dialog(p).locator('.ann-picture').click();
+      await dialog(p).getByRole('group',{name:'图片预览'}).waitFor();
+      await p.keyboard.press('Escape');
+      await dialog(p).locator('.ann-lightbox').waitFor({state:'hidden'});
+      await click(dialog(p),'知道了');
+    }
     await writeFile(md,'# 周报\n\n**进度**\n\n|设备|状态|\n|---|---|\n|甲|完成|');
     await postMarkdown();
     await pull(b);
@@ -528,7 +524,7 @@ exercise: try{
       assert(!bytes.includes(Buffer.from(title)));
       assert(!bytes.includes(Buffer.from('完成同步')));
     }
-    console.log('PASS: history search, K8 editor, image encryption and zoom, pin, edit history, withdrawal, Markdown CLI and unchanged book revision');
+    console.log('PASS: both desktops read-only, write commands rejected, K8 CLI image preview and publication, history, zoom, Markdown table, unchanged book revision');
     break exercise;
   }
   if(issuesOnly){

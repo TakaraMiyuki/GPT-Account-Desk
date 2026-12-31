@@ -3,7 +3,7 @@ import {build} from 'esbuild';
 import {chromium} from 'playwright-core';
 import {mkdir,readFile} from 'node:fs/promises';
 import assert from 'node:assert/strict';
-const dir='.qa/announcement-ui';
+const dir='.qa/announcement-readonly';
 await mkdir(dir,{recursive:true});
 const source=`
 import {createRoot} from 'react-dom/client';
@@ -20,11 +20,14 @@ const message={id:'aaa00001',root:'aaa00001',current:true,pinned:false,text:'最
 const space={device:'local',devices:[{name:'主设备',id:'owner'}],primary:window.admin,announcementEpoch:4,announcement:message};
 const second={...message,id:'bbb00002',root:'bbb00002',at:1798500000,document:{title:'同步维护时间调整',icon:'wrench',images:[],text:'> 原定 21:00 的维护推迟一小时。'}};
 const third={...message,id:'ccc00003',root:'ccc00003',at:1798128000,document:null,text:'登录邮箱不一致 <b>纯文本</b>'};
-const entries=[message,second,third];
-const images={};
+const old={...message,id:'aaa00000',current:false,document:{...message.document,images:[],text:'[旧版说明](https://example.test/) [重点](style:mark) ![外图](https://outside.test/track) [不安全](javascript:alert(1)) <img src="https://outside.test/x">'}};
+const entries=[message,second,third,old];
+window.actions=[];
 window.__TAURI_INTERNALS__={invoke:async(cmd,{device,generation,action})=>{
   if(cmd!=='bulletin'||device!=='local'||generation!==7)throw Error('unexpected IPC');
+  window.actions.push(action.kind);
   if(action.kind==='list'){
+    if(window.empty)return {entries:[],latest:null,epoch:4,damaged:0};
     const page={entries:[...entries],latest:entries[0].id,epoch:4,damaged:0};
     if(window.longHistory){
       const end=action.before??161;
@@ -39,11 +42,6 @@ window.__TAURI_INTERNALS__={invoke:async(cmd,{device,generation,action})=>{
     return page;
   }
   if(action.kind==='image')return window.photo;
-  if(action.kind==='upload'){images[action.id]=action.data;return action.id}
-  if(action.kind==='post'){
-    if(!action.document.images.every(id=>images[id]))throw Error('image missing');
-    entries.unshift({...message,root:action.id,id:action.id,document:action.document});return {};
-  }
   throw Error('unexpected operation');
 }};
 const root=createRoot(document.getElementById('root'));
@@ -69,6 +67,11 @@ try{
     });
     for(const f of bundle.outputFiles)await (f.path.endsWith('.css')?page.addStyleTag({content:f.text}):page.addScriptTag({content:f.text}));
     const button=name=>page.getByRole('button',{name,exact:true});
+    const readOnly=async()=>{
+      assert.equal(await page.getByRole('button',{name:/^(发布公告|修改|置顶|取消置顶|撤回|编辑公告|确认发布)$/}).count(),0);
+      assert.equal(await page.locator('textarea, input[type=file], [contenteditable=true], .ann-compose').count(),0);
+      assert.equal(await page.getByText('可以发布第一条团队公告。').count(),0);
+    };
     const shot=async name=>{
       await page.waitForTimeout(300);
       assert(await page.locator('dialog').evaluate(el=>el.scrollWidth<=el.clientWidth&&el.scrollHeight<=el.clientHeight+1));
@@ -76,45 +79,33 @@ try{
     };
     await page.locator('.ann-picture img').waitFor();
     assert.equal(await page.locator('.ann-rich strong').last().innerText(),'「归属 → 套餐」');
+    await readOnly();
     await shot(admin?'reader':'small');
     await button('全部标为已读').click();
     assert.equal(await page.locator('.ann-row em').count(),0);
     await page.locator('.ann-row').last().click();
     assert.equal(await page.locator('.announcement-text').innerText(),'登录邮箱不一致 <b>纯文本</b>');
-    assert.equal(await button('发布公告').count(),Number(admin));
+    await readOnly();
     if(admin){
-      await button('发布公告').click();
-      const field=page.getByLabel('公告正文');
-      await page.getByLabel('公告标题').fill('如何核对登录邮箱');
-      await field.fill('先核对本机与团队邮箱');
-      await field.selectText();await button('粗体').click();
-      assert.equal(await page.locator('.ann-rich strong').innerText(),'先核对本机与团队邮箱');
-      await field.fill('请 [核对](style:mark) 邮箱。\n\n![外图](https://outside.test/track) [不安全](javascript:alert(1)) <img src="https://outside.test/x">');
+      await page.locator('.ann-row').first().click();
+      const history=page.getByLabel('查看历史版本');
+      await history.selectOption({index:1});
       await page.locator('.ann-rich mark').waitFor();
-      assert.equal(await page.locator('.ann-rich img,.ann-rich a,.ann-rich .ann-url').count(),0);
-      await button('预览公告').click();
-      await page.getByRole('alert').filter({hasText:'外部图片'}).waitFor();
-      await field.fill('请先[核对](style:mark) **本机** 和 **团队** 邮箱，再选择要保留的资料。\n\n> 不确定时可以稍后处理。\n\n');
-      await field.press('Control+End');
-      const data=(await readFile('docs/screenshots/team-email-review.png')).toString('base64');
-      const add=async type=>field.evaluate((el,{data,type})=>{
-        const transfer=new DataTransfer();
-        transfer.items.add(new File([Uint8Array.from(atob(data),s=>s.charCodeAt(0))],'test.png',{type:'image/png'}));
-        el.dispatchEvent(type==='paste'?new ClipboardEvent('paste',{clipboardData:transfer,bubbles:true}):new DragEvent('drop',{dataTransfer:transfer,bubbles:true}));
-      },{data,type});
-      await add('paste');
-      await page.locator('.ann-picture img').waitFor();
-      await shot('editor');
-      await add('drop');
-      await page.locator('.ann-picture img').nth(1).waitFor();
-      await button('移除图片 1').click();
-      await button('预览公告').click();await button('确认发布').click();
-      await page.locator('.ann-reader h3').filter({hasText:'如何核对登录邮箱'}).waitFor();
-      await button('撤回').click();
+      await readOnly();
+      assert.equal(await page.locator('.ann-rich img,.ann-rich a,.ann-rich script').count(),0);
+      assert.equal(await page.locator('.ann-url').count(),1);
+      await page.locator('.ann-url').click();
+      await page.getByRole('alertdialog').waitFor();
       await page.keyboard.press('Shift+Tab');
-      assert(await button('确认撤回').evaluate(button=>document.activeElement===button));
+      assert(await button('打开链接').evaluate(button=>document.activeElement===button));
       await page.keyboard.press('Escape');
       await page.getByRole('alertdialog').waitFor({state:'hidden'});
+      await history.selectOption({index:0});
+      await page.locator('.ann-picture img').waitFor();
+      await page.locator('.ann-picture').click();
+      await page.locator('.ann-lightbox img').waitFor();
+      await page.keyboard.press('Escape');
+      await page.locator('.ann-lightbox').waitFor({state:'hidden'});
     }else{
       await page.evaluate(()=>{window.longHistory=true});
       await button('刷新公告').click();
@@ -128,7 +119,12 @@ try{
       assert.equal(await page.locator('.ann-row').count(),161);
     }
     assert.deepEqual(errors,[]);assert.deepEqual(remote,[]);
-    console.log('PASS: '+(admin?'editor, clipboard and drag fixtures, preview, local images only':'read-only, minimum window')+', unread and literal legacy content');
+    await page.evaluate(()=>{window.empty=true});
+    await button('刷新公告').click();
+    await page.getByText('暂无团队公告').waitFor();
+    await readOnly();
+    assert(await page.evaluate(()=>window.actions.every(kind=>['list','image'].includes(kind))));
+    console.log('PASS: '+(admin?'K8, revisions, local images, link confirmation':'member, minimum window, archive pagination')+', read-only on current, legacy and empty views');
     await page.close();
   }
 }finally{await browser.close()}

@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "label": "main", "dragDropEnabled": false, "title": "账号簿", "width": 1320, "height": 900,
+        "label": "main", "title": "账号簿", "width": 1320, "height": 900,
         "minWidth": 840, "minHeight": 620, "center": true, "decorations": false
       }
     ],

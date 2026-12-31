@@ -979,7 +979,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:De
     <header className="page-header k-heading"><h1>{settings?'同步管理':'成员工牌'}</h1>
       {settings&&ready&&local&&<div className="wb-identity">
         <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!sync.syncError&&!sync.waiting&&!!space.last} data-hint={formatDate(space.last,true)}>{space.suspended?'访问已暂停':sync.syncError?'同步异常':busy?'同步中…':sync.edited?'本机已保存，等待同步':sync.background?'后台同步中':sync.waiting?'等待自动同步':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
-        {!space.suspended && <Button className="announcement-link" disabled={!space.announcement&&!(space.announcementEpoch!=null&&(space.primary||space.announcementEpoch>0))}
+        {!space.suspended && <Button className="announcement-link" disabled={!space.announcement&&!space.announcementEpoch}
           title={space.announcementEpoch!=null?'查看团队公告和历史记录':space.announcement?'查看最新团队公告':space.announcements?'暂无团队公告':'当前服务端暂不支持公告'}
           onClick={sync.showAnnouncement}><Megaphone size={16}/>查看公告</Button>}
         <Button aria-label="立即同步" title="立即同步" disabled={busy||sync.background} onClick={()=>void run({op:'sync'})}><RefreshCw size={16} className={busy||sync.background?'spin':''}/></Button>
