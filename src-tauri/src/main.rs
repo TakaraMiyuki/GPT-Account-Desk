@@ -1628,7 +1628,6 @@ fn main() {
             rebind::cancel_chatgpt_page,
             rebind::prepare_rebind,
             rebind::copy_rebind_field,
-            rebind::export_rebind_batch,
             rebind::record_rebind,
             rebind::codex_json_dir,
             rebind::export_codex_auth,

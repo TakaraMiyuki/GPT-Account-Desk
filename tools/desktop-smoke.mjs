@@ -1154,13 +1154,12 @@ if (mode === 'rebind') {
   await page.getByRole('region',{name:'详细筛选',exact:true}).getByRole('button',{name:'恢复默认',exact:true}).click();
   await page.keyboard.press('Escape');
   const selectVisible = page.getByRole('checkbox',{name:'选择当前列表所有账号'});
-  const batchExport = button('批量换绑导出');
-  assert.equal(await batchExport.count(),0);
   await selectVisible.check();
-  await batchExport.waitFor();
-  assert(await batchExport.isEnabled());
+  const bulkBar = page.locator('.bulk-bar');
+  await bulkBar.getByRole('button',{name:'冻结账号',exact:true}).waitFor();
+  assert.equal(await button('批量换绑导出').count(),0);
   await selectVisible.uncheck();
-  await batchExport.waitFor({state:'detached'});
+  await bulkBar.waitFor({state:'detached'});
   await button('收件箱').click();
   const list = page.getByLabel('邮箱地址列表');
   await list.waitFor();

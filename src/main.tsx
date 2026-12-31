@@ -6,7 +6,7 @@ import { clusterModel, type Dispatch as ClusterDispatch, type TaskResult } from 
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck, FileDown, FolderOpen,
+  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck, FolderOpen,
   ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
@@ -562,21 +562,6 @@ function App() {
     } finally {
       progress.onmessage = () => {};
     }
-  }
-
-  async function exportSelectedRebindBatch() {
-    if (!current || page !== 'accounts') return;
-    const ids = visibleRows.filter(row => selected.has(row.id)).map(row => row.id);
-    if (!ids.length) return;
-    await run<{count: number; oldFile: string; newFile: string} | null>(
-      'rebind-batch-export',
-      () => invoke('export_rebind_batch', {ids, vaultGeneration: current.vaultGeneration}),
-      result => {
-        if (!result) return;
-        setSelected(new Set());
-        setNotice({text: `已导出 ${result.count} 组换绑资料，文件保存在 ${result.oldFile}；${result.newFile}`});
-      },
-    );
   }
 
   async function unlock(password: string, remember: boolean) {
@@ -1649,7 +1634,6 @@ function App() {
                 </select><ChevronDown size={13}/></label>}
           </div>
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
-            {page==='accounts' && <Button disabled={!!busy} onClick={() => void exportSelectedRebindBatch()}><FileDown size={15}/>批量换绑导出</Button>}
             {page==='review'&&<Button disabled={batchDisabled} onClick={previewFingerprintBatch}><Fingerprint size={15}/>测试已选</Button>}
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'frozen')}>冻结账号</Button>
