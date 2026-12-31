@@ -68,7 +68,7 @@ $env:QA_ANNOUNCEMENT_ONLY='1'
 try { node tools/team-pair-smoke.mjs } finally { Remove-Item Env:QA_ANNOUNCEMENT_ONLY }
 ```
 
-在同一个场景中另设 `ACCOUNT_DESK_SMOKE_PEER` 指向旧客户端，可核对图文公告的纯文本摘要。另一次只设 `ACCOUNT_DESK_SMOKE_SERVER` 指向旧服务端，核对纯文本发布与图文升级提示。若同时将 `ACCOUNT_DESK_SMOKE_UPGRADE_SERVER` 指向新版服务端，脚本将在同一个模拟库中升级，核对最后一条公告、已读状态和新公告发布。每次均使用独立模拟库，运行后清除环境变量。
+在同一个场景中另设 `ACCOUNT_DESK_SMOKE_PEER` 指向 v2.4.4，在 dev.26 及以上服务端核对旧设备能同步账号，但同步和心跳都收不到公告或摘要。脚本随后用新版程序打开同一份模拟库，验证原配对可接收最新图文公告并补看历史。另一次只设 `ACCOUNT_DESK_SMOKE_SERVER` 指向 dev.24，核对纯文本发布与图文升级提示。若同时将 `ACCOUNT_DESK_SMOKE_UPGRADE_SERVER` 指向新版服务端，脚本将在同一个模拟库中升级，核对最后一条公告、已读状态和新公告发布。每次均使用独立模拟库，运行后清除环境变量。
 
 ## 同名账号回归
 

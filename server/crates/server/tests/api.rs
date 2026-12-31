@@ -2063,7 +2063,104 @@ async fn cluster_layout_is_optional_and_only_replaces_the_calling_devices_snapsh
 }
 
 #[tokio::test]
-async fn bulletin_revisions_images_and_legacy_clients_share_one_authorized_history() {
+async fn announcement_delivery_follows_the_requesting_client_without_changing_membership() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let http = client();
+    let current = "AccountDesk/2.5.0";
+    let old = "AccountDesk/2.4.4";
+    let request = |device: &str, ua: &str, body: Value| {
+        let req = http
+            .post(&url)
+            .bearer_auth(device.repeat(64))
+            .json(&body)
+            .header("x-account-desk-delta", "1")
+            .header("x-account-desk-distribution", "1");
+        if ua.is_empty() {
+            req
+        } else {
+            req.header("user-agent", ua)
+        }
+    };
+    async fn ok(req: reqwest::RequestBuilder) -> Value {
+        req.send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    let hidden = |reply: &Value| {
+        assert_eq!(reply["announcements"], false);
+        assert!(reply["announcement"].is_null());
+        assert!(reply["announcementEpoch"].is_null());
+        assert!(reply.get("entries").is_none());
+        assert!(!reply.to_string().contains(&"B".repeat(96)));
+        assert_eq!(reply["version"], 0);
+    };
+    let create = json!({"op":"create","name":"Desk","setup":"a".repeat(64)});
+    ok(request("1", current, create)).await;
+    let text = json!({"op":"publishAnnouncement","ciphertext":"B".repeat(96)});
+    let first = ok(request("1", current, text.clone())).await;
+    assert_eq!(first["announcementEpoch"], 1);
+    let ticket = "b".repeat(64);
+    ok(request(
+        "1",
+        current,
+        json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)}),
+    ))
+    .await;
+    let joined = ok(request(
+        "2",
+        old,
+        json!({"op":"join","ticket":ticket,"name":"Peer"}),
+    ))
+    .await;
+    hidden(&joined);
+    let sync = json!({"op":"sync","version":0});
+    let id = remote_id();
+    let post = json!({"op":"bulletin","action":{"kind":"post","id":id,"images":[],
+        "ciphertext":"B".repeat(96),"document":"C".repeat(96)}});
+    let rich = ok(request("1", current, post)).await;
+    assert_eq!(rich["latest"]["id"], id);
+    for ua in [
+        old,
+        "",
+        "AccountDesk/2.5.0-beta.1",
+        "AccountDesk/2.5",
+        "Other/3.0.0",
+    ] {
+        let pull = ok(request("2", ua, sync.clone())).await;
+        hidden(&pull);
+        assert_eq!(pull["device"], joined["device"]);
+        let pulse =
+            ok(request("2", ua, sync.clone()).header("x-account-desk-heartbeat", "1")).await;
+        assert!(pulse["heartbeat"].is_object());
+        hidden(&pulse);
+    }
+    let list = json!({"op":"bulletin","action":{"kind":"list"}});
+    let image =
+        json!({"op":"bulletin","action":{"kind":"image","root":id,"id":remote_id(),"part":0}});
+    for op in [list.clone(), image, text] {
+        assert_eq!(request("1", old, op).send().await.unwrap().status(), 400);
+    }
+    for ua in [current, "AccountDesk/2.10.0", "AccountDesk/3.0.0"] {
+        let upgraded =
+            ok(request("2", ua, sync.clone()).header("x-account-desk-heartbeat", "1")).await;
+        assert_eq!(upgraded["device"], joined["device"]);
+        assert_eq!(upgraded["announcements"], true);
+        assert_eq!(upgraded["announcement"], rich["latest"]);
+        assert_eq!(upgraded["announcementEpoch"], 2);
+    }
+    let history = ok(request("2", current, list)).await;
+    assert_eq!(history["entries"].as_array().unwrap().len(), 2);
+    hidden(&ok(request("2", old, sync)).await);
+}
+
+#[tokio::test]
+async fn bulletin_revisions_images_and_text_share_one_authorized_history() {
     async fn ok(result: reqwest::Result<reqwest::Response>) -> Value {
         result
             .unwrap()
@@ -2078,6 +2175,7 @@ async fn bulletin_revisions_images_and_legacy_clients_share_one_authorized_histo
     let req = |d: &str, body: Value| {
         client()
             .post(&url)
+            .header("user-agent", "AccountDesk/2.5.0")
             .header("x-account-desk-distribution", "1")
             .bearer_auth(d.repeat(64))
             .json(&body)
@@ -2220,6 +2318,7 @@ async fn only_current_k8_can_replace_the_latest_announcement_without_changing_bo
     let request = |d: &str, body: Value| {
         client()
             .post(&url)
+            .header("user-agent", "AccountDesk/2.5.0")
             .bearer_auth(d.repeat(64))
             .json(&body)
             .send()

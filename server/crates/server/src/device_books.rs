@@ -442,6 +442,17 @@ pub async fn handle(
             "团队库访问已冻结。",
         ));
     }
+    let supports_announcements = announcements::supported(&headers);
+    if !supports_announcements
+        && matches!(
+            action,
+            Request::Bulletin { .. } | Request::PublishAnnouncement { .. }
+        )
+    {
+        return Err(ApiError::bad_request(
+            "团队公告需要账号簿 v2.5.0 或更高版本。",
+        ));
+    }
     if let Request::Bulletin { action } = action {
         if !state.rate_limit.allow(&device) {
             return Err(ApiError::rate_limited());
@@ -556,8 +567,9 @@ pub async fn handle(
     }
     let (index, raw, message, mut epoch): (Option<String>, String, Option<String>, i64) =
         sqlx::query_as(
-            "SELECT registry,claims,announcement,announcement_epoch FROM device_books WHERE id=?",
+            "SELECT registry,claims,CASE WHEN ? THEN announcement END,announcement_epoch FROM device_books WHERE id=?",
         )
+        .bind(supports_announcements)
         .bind(&book)
         .fetch_one(&mut *tx)
         .await?;
@@ -1268,7 +1280,9 @@ pub async fn handle(
         (Some(claims), None)
     };
     let mut reply = json!({"externalDevices":true,"distribution":true,"deliveryCursor":delivery_cursor,"grants":grants,"copyTags":tags,"deliveries":deliveries,
-        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcementEpoch":epoch,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"canRenameDevices":principal && deadline.is_none() && !restricted,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,
+        "announcements":supports_announcements,"announcementEpoch":supports_announcements.then_some(epoch),"announcement":announcement,
+        "monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"canRenameDevices":principal && deadline.is_none() && !restricted,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "writeTurns":capable && !restricted,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)});
     if let Some(hint) = hint {
         reply["heartbeat"] = hint;

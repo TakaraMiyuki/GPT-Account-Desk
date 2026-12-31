@@ -85,7 +85,7 @@ pub(crate) async fn publish(
             for (index, file) in pictures.iter().enumerate() {
                 println!("图片 {} · {}", index + 1, file.display());
             }
-            println!("加 --apply 发布。");
+            println!("加 --apply 发布。服务端 dev.26 起仅 v2.5.0 及以上客户端可接收。");
             return Ok(());
         }
         for (image, data) in image_ids.into_iter().zip(files) {
@@ -98,7 +98,7 @@ pub(crate) async fn publish(
     }
     if !apply {
         println!(
-            "公告预览（{} 字节）\n{text}\n加 --apply 发布给本团队所有设备，新版服务端会保留历史。",
+            "公告预览（{} 字节）\n{text}\n加 --apply 发布。服务端 dev.26 起仅 v2.5.0 及以上客户端可接收。",
             text.len()
         );
         return Ok(());
@@ -252,7 +252,8 @@ fn prepare(local: &Local, id: Uuid, mut doc: Document) -> Result<Value> {
         &doc_context(local.book, local.device, id),
         &bytes,
     )?;
-    // Keep the original envelope readable without exposing an attachment ID or raw markup.
+    // The announcement center uses a compact notification while loading history.
+    // The server withholds this envelope from desktops older than 2.5.0.
     let mut summary = doc.title.clone();
     let text = regex::Regex::new(r"!?\[([^\]\n]*)\]\([^\)\n]*\)")
         .map_err(|_| BAD)?

@@ -89,7 +89,7 @@ const fixture=createTestServer(async(req,res)=>{
       await new Promise(done=>{resumePrepare=done;});
     }
     const extra={};
-    for(const key of ['x-account-desk-delta','x-account-desk-samples','x-account-desk-turns','x-account-desk-turn','x-account-desk-heartbeat']){
+    for(const key of ['user-agent','x-account-desk-delta','x-account-desk-samples','x-account-desk-turns','x-account-desk-turn','x-account-desk-heartbeat']){
       if(req.headers[key])extra[key]=req.headers[key];
     }
     const result=await fetch(origin+'/v1/device-books',{method:'POST',body,
@@ -198,7 +198,7 @@ const snap=p=>invoke(p,'snapshot');
 async function command(p,op,fields={}){
   return invoke(p,'device_action',{action:{op,...fields},generation:(await snap(p)).vaultGeneration});
 }
-async function start(name,resume=false) {
+async function start(name,resume=false,peer=process.env.ACCOUNT_DESK_SMOKE_PEER) {
   const data=join(dir,name);
   const debugPort = await port();
   const endpoint = 'http://127.0.0.1:'+debugPort;
@@ -213,7 +213,7 @@ async function start(name,resume=false) {
     await copyFile(join(dir,'A','accounts.vault'),join(data,'accounts.vault'));
   }
   // Allow a released or earlier build as the second peer, always on synthetic data.
-  const client=name==='B'&&process.env.ACCOUNT_DESK_SMOKE_PEER?resolve(process.env.ACCOUNT_DESK_SMOKE_PEER):desktop;
+  const client=name==='B'&&peer?resolve(peer):desktop;
   if (fixtureDesktop) {
     launch(fixtureDesktop,['--ignored','--exact','pair_fixture_desktop','--nocapture'],
       {...env,ACCOUNT_DESK_PAIR_FIXTURE:'1'});
@@ -354,6 +354,10 @@ exercise: try{
     const post=(device,apply=true)=>promisify(execFile)(desktop,
       ['--announce-team',note,'--data-dir',join(dir,device),...(apply?['--apply']:[])],
       {windowsHide:true,encoding:'utf8',timeout:30000,env:{...process.env,NO_PROXY:'127.0.0.1,localhost'}});
+    const md=join(dir,'notice.md');
+    const postMarkdown=({device='A',apply=true,images=[]}={})=>promisify(execFile)(desktop,
+      ['--announce-team',md,'--data-dir',join(dir,device),...images.flatMap(file=>['--image',file]),...(apply?['--apply']:[])],
+      {windowsHide:true,encoding:'utf8',timeout:30000,env:{...process.env,NO_PROXY:'127.0.0.1,localhost'}});
     for(const p of [a,b])await invoke(p,'trust_device',{trusted:true});
     const initial=(await snap(a)).devices.version;
     const first='周五维护提醒\n请提前保存进度。<b>纯文本</b>';
@@ -363,6 +367,39 @@ exercise: try{
     await pull(b);
     for(const p of [a,b])assert(await p.getByRole('button',{name:'查看公告'}).isDisabled());
     assert.match((await post('A')).stdout,/团队公告已发布/);
+    if(process.env.ACCOUNT_DESK_SMOKE_PEER){
+      const device=(await snap(b)).devices.device;
+      const noAnnouncement=async()=>{
+        const space=(await snap(b)).devices;
+        assert.equal(space.device,device);
+        assert.equal(space.version,initial);
+        assert.equal(space.announcements,false);
+        assert.equal(space.announcement,null);
+        assert.equal(await dialog(b).count(),0);
+        assert(await b.getByRole('button',{name:'查看公告'}).isDisabled());
+      };
+      await pull(b);
+      await noAnnouncement();
+      await writeFile(md,'# 使用指南\n\n请先**同步**，再查看[说明](https://example.test)。');
+      await postMarkdown();
+      await command(b,'heartbeat');
+      await noAnnouncement();
+      await pull(b);
+      await noAnnouncement();
+      console.log('PASS: older client sync and heartbeat have no text, Markdown summary or popup');
+      // Launch the new executable against the same paired synthetic vault.
+      await stop(children.pop());
+      b=await start('B',true,desktop);
+      await b.evaluate(()=>window.dispatchEvent(new Event('online')));
+      await dialog(b).locator('.ann-rich strong').filter({hasText:'同步'}).waitFor();
+      assert.equal(await dialog(b).locator('.ann-row').count(),2);
+      const upgraded=(await snap(b)).devices;
+      assert.equal(upgraded.device,device);
+      assert.equal(upgraded.version,initial);
+      assert.equal(upgraded.announcementEpoch,2);
+      console.log('PASS: upgraded peer receives latest rich post and both history entries without re-pairing');
+      break exercise;
+    }
     for(const p of [b,a]){
       await click(p,'立即同步');
       await dialog(p).waitFor();
@@ -399,10 +436,6 @@ exercise: try{
     assert.equal((await snap(b)).devices.version,initial);
     assert(!(await readFile(join(dir,'pair.sqlite'))).includes(Buffer.from(latest)));
     console.log('PASS: K8-only CLI, literal legacy text, local dismissal, single popup after reconnect');
-    const md=join(dir,'notice.md');
-    const postMarkdown=({device='A',apply=true,images=[]}={})=>promisify(execFile)(desktop,
-      ['--announce-team',md,'--data-dir',join(dir,device),...images.flatMap(file=>['--image',file]),...(apply?['--apply']:[])],
-      {windowsHide:true,encoding:'utf8',timeout:30000,env:{...process.env,NO_PROXY:'127.0.0.1,localhost'}});
     if((await snap(a)).devices.announcementEpoch==null){
       await writeFile(md,'# 测试\n\n**正文**');
       await assert.rejects(postMarkdown,err=>err.stderr.includes('0.3.0-dev.25'));
@@ -430,16 +463,6 @@ exercise: try{
         assert.equal((await snap(b)).devices.version,initial);
         console.log('PASS: in-place upgrade keeps the last legacy item and read state, then appends Markdown without re-pairing');
       }
-      break exercise;
-    }
-    if((await snap(b)).devices.announcementEpoch==null){
-      await click(dialog(b),'知道了');
-      await writeFile(md,'# 使用指南\n\n请先**同步**，再查看[说明](https://example.test)。');
-      await postMarkdown();
-      await click(b,'立即同步');
-      await dialog(b).locator('.announcement-text').filter({hasText:'使用指南'}).waitFor();
-      assert.equal(await dialog(b).locator('.announcement-text').textContent(),'使用指南\n请先同步，再查看说明。');
-      console.log('PASS: older client receives a readable text summary of a new Markdown announcement');
       break exercise;
     }
     const reader=p=>dialog(p).locator('.ann-reader');

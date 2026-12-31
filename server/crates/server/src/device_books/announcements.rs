@@ -1,9 +1,23 @@
 //! Team-scoped, opaque messages. Never attach history or media to a sync response.
 use super::{envelope, ApiError, Uuid};
+use axum::http::{header::USER_AGENT, HeaderMap};
+use semver::Version;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
+
+// The 2.5.0 desktop already sends its version on every team request. Check
+// each request, including after an upgrade or downgrade on the same device.
+// This selects the response format, never the device's access rights.
+pub(super) fn supported(headers: &HeaderMap) -> bool {
+    headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("AccountDesk/"))
+        .and_then(|version| Version::parse(version).ok())
+        .is_some_and(|version| version >= Version::new(2, 5, 0))
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -70,7 +84,7 @@ async fn current(
         .ok_or_else(stale)
 }
 
-// Legacy posts and rich posts update the old envelope and history in the same transaction.
+// Text and rich posts update the notification and history in the same transaction.
 pub(super) async fn append(
     db: &mut SqliteConnection,
     book: &str,

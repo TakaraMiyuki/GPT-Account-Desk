@@ -275,6 +275,8 @@ The server returns `leases` keyed by tag with the assigned `device` and remainin
 
 ### Device book announcements
 
+Starting with dev.26, the server checks the desktop's existing `User-Agent: AccountDesk/<version>` on every request. Announcements require a valid semantic version of at least 2.5.0. Older, missing and unrecognized versions receive `announcements: false`, `announcement: null` and `announcementEpoch: null` during enrollment, sync and heartbeats. This applies to both text and rich posts. The server rejects `publishAnnouncement` and all `bulletin` operations from these clients with HTTP 400. Account synchronization continues. Upgrading a paired device restores access to the retained history. The version is self-reported and only selects feature compatibility. Device authentication, suspension, expiry and K8 permissions are checked separately.
+
 Protocol 2 clients check `announcements: true`. Only an active K8 can submit `{"op":"publishAnnouncement","ciphertext":"…"}` to `/v1/device-books`. The server checks the current role inside its write transaction. The latest announcement updates the compatibility envelope without changing the encrypted account payload or revision. Before schema 24 it replaced the previous announcement. Regular sync and enrollment responses include `announcement` (null or an object with `id`, `publisher`, `at` in Unix seconds and `ciphertext`). The server assigns the identifier, publisher device and timestamp. Clients use the existing team envelope with context `announcement/1/{book}/{publisher}`, up to 8192 bytes of UTF-8 text. The server limits the encoded envelope to 12 KiB. Dismissal is local to each paired device.
 
 #### Announcement history (dev.25, schema 24)
