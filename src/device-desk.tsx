@@ -66,6 +66,12 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const currentSchedule=useRef(schedule);
   currentSchedule.current=schedule;
   const lastContact=useRef(0);
+  const heartbeatAlert=useRef(false);
+  function clearHeartbeatError(){
+    setHeartbeatError('');
+    if(heartbeatAlert.current)recordStatus('后台联机检查','已恢复','recovered');
+    heartbeatAlert.current=false;
+  }
   const epoch=useRef(generation);
   epoch.current=generation;
   function offerAnnouncement(current?:DeviceState|null){
@@ -143,7 +149,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
         setWaiting('');
       }
       if(syncing||action.op==='changeServer') {
-        setSyncError('');setHeartbeatError('');
+        setSyncError('');clearHeartbeatError();
         if(action.op==='changeServer'){setWaiting('');awaitingSync.current=false;}
       } else if(!key)setError('');
       if(action.op==='scanDuplicates')return reply;
@@ -217,27 +223,27 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const announce=useEffectEvent(()=>offerAnnouncement(space));
   useEffect(()=>{
     setError('');setSyncError('');setHeartbeatError('');setWaiting('');awaitingSync.current=false;setAnnouncementId(undefined);
-    setPending({});setFailures({});setEdited(false);lastContact.current=0;
+    setPending({});setFailures({});setEdited(false);lastContact.current=0;heartbeatAlert.current=false;
     if(!enabled)return;
-    let disposed=false,checking=false,checkedEnd=0,missed=false;
+    let disposed=false,checking=false,checkedEnd=0;
     let nextCheck=Date.now()+30_000;
     let cursor:[number,number]|undefined;
     async function heartbeat(){
       checking=true;
       nextCheck=Date.now()+28_000+Math.random()*4_000;
       try{
-        const reply=await invoke<{cursor?:[number,number];resume?:boolean;changed?:boolean}|RetryReply|null>(
+        const reply=await invoke<{cursor?:[number,number];resume?:boolean;changed?:boolean}|(RetryReply & {quiet?:boolean})|null>(
           'device_action',{generation,action:{op:'heartbeat',cursor}});
         if(disposed||!reply)return;
         if('retry' in reply){
-          if(!missed){recordStatus('后台联机检查','等待重试',reply.kind);void refresh();}
-          setHeartbeatError('设备联机检查未完成。'+retryLabel(reply.kind));
-          missed=true;
+          if(reply.quiet||heartbeatAlert.current)return;
+          heartbeatAlert.current=true;
+          recordStatus('后台联机检查','等待重试',reply.kind);
+          setHeartbeatError('设备联机检查连续失败。'+retryLabel(reply.kind));
+          void refresh();
           return;
         }
-        setHeartbeatError('');
-        if(missed)recordStatus('后台联机检查','已恢复','recovered');
-        missed=false;
+        clearHeartbeatError();
         cursor=reply.cursor;
         if(reply.changed)schedule.remoteChanged(Date.now());
         if(reply.resume){schedule.reconnect(Date.now());return;}

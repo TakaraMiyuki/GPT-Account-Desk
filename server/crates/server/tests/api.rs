@@ -1622,6 +1622,24 @@ async fn concurrent_writers_wait_before_upload_and_recheck_access() {
     );
 }
 
+async fn heartbeat(s: &TestServer, key: &str, body: Value) -> Value {
+    client()
+        .post(format!("http://{}/v1/device-books", s.addr))
+        .bearer_auth(key.repeat(64))
+        .header("x-account-desk-distribution", "1")
+        .header("x-account-desk-delta", "1")
+        .header("x-account-desk-heartbeat", "1")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
     let s = spawn().await;
@@ -1651,13 +1669,25 @@ async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
             .unwrap()
     };
     ok(a(json!({"op":"create","name":"A","setup":"a".repeat(64)})).await).await;
-    assert_eq!(ok(a(snapshot(0, 0)).await).await["version"], 1);
+    // Even an accidental opt-in on an upload must return the full receipt.
+    let first_write = heartbeat(&s, "1", snapshot(0, 0)).await;
+    assert_eq!(first_write["version"], 1);
+    assert!(first_write["heartbeat"].is_null());
+    assert_eq!(first_write["registry"], json!({}));
     ok(a(json!({"op":"pair","ticket":"b".repeat(64),"wrapped":"C".repeat(96)})).await).await;
     ok(legacy(json!({"op":"join","ticket":"b".repeat(64),"name":"B"})).await).await;
     assert_eq!(a(patch(1, 0, false)).await.unwrap().status(), 409);
     let receipt = ok(a(patch(1, 0, true)).await).await;
     assert_eq!(receipt["version"], 1);
     assert_eq!(receipt["deltaSync"]["count"], 1);
+    let presence = heartbeat(&s, "1", pull(0)).await;
+    assert_eq!(presence["version"], 1);
+    assert_eq!(presence["heartbeat"]["sampleCursor"], 1);
+    assert_eq!(presence["heartbeat"]["checkpoint"], false);
+    assert_eq!(presence["devices"].as_array().unwrap().len(), 2);
+    for field in ["payload", "registry", "claims", "copyTags", "deltaSync"] {
+        assert!(presence[field].is_null());
+    }
     // Observation patches advance only the count. A stale checkpoint
     // must be refused before the client uploads its snapshot.
     let stale = ok(a(json!({"op":"prepareSync","version":1,"deltaCount":0})).await).await;
@@ -1705,6 +1735,11 @@ async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
     assert_eq!(a(pair.clone()).await.unwrap().status(), 409);
     assert_eq!(legacy(pull(3)).await.unwrap().status(), 409);
     assert_eq!(ok(a(pull(5)).await).await["deltaSync"]["checkpoint"], true);
+    let presence = heartbeat(&s, "1", pull(0)).await;
+    assert_eq!(presence["version"], 5);
+    assert_eq!(presence["heartbeat"]["sampleCursor"], 0);
+    assert_eq!(presence["heartbeat"]["checkpoint"], true);
+    assert!(presence["payload"].is_null() && presence["deltaSync"].is_null());
     ok(a(snapshot(5, 2)).await).await;
     assert_eq!(ok(legacy(pull(3)).await).await["version"], 6);
     ok(b(pull(6)).await).await;
@@ -4330,6 +4365,19 @@ async fn k2_only_receives_granted_rows_and_cannot_write_the_book() {
     assert_eq!(req("2", invalid).await.unwrap().status(), 400);
     let g = ok(req("2", grant(&peers[1])).await).await;
     assert_eq!(g["grants"][peers[1].as_str().unwrap()], json!([id]));
+    let presence = heartbeat(&s, "2", json!({"op":"sync","version":0})).await;
+    assert_eq!(presence["grants"], g["grants"]);
+    assert!(presence["copyTags"].is_null() && presence["claims"].is_null());
+    assert!(!presence.to_string().contains(&hidden));
+    {
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(g["claims"].to_string()));
+        assert_eq!(presence["heartbeat"]["claimsHash"], hash);
+    }
+    let guest = heartbeat(&s, "3", json!({"op":"sync","version":0})).await;
+    assert!(guest["heartbeat"].is_null());
+    assert_eq!(guest["deliveries"], json!({(id.clone()):cipher}));
+    assert!(!guest.to_string().contains(&hidden));
     assert_eq!(req("1", grant(&peers[1])).await.unwrap().status(), 409);
     assert_eq!(
         ok(req("4", pull.clone()).await).await["deliveries"],
