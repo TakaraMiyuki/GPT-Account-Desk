@@ -3,7 +3,7 @@ import {eventTime,fillVerdicts,quotaDetail,quotaLabel,verdictText} from './accou
 import {cleanTokenInput,normalizeServerInput,sanitizeDeviceName} from './server-input';
 import {reasonFor,retryLabel,type RecordStatus,type RetryReply} from './operation-status';
 import {invoke} from '@tauri-apps/api/core';
-import {useEffect,useEffectEvent,useMemo,useRef,useState} from 'react';
+import {lazy,Suspense,useEffect,useEffectEvent,useMemo,useRef,useState} from 'react';
 import {SyncLog} from './sync-log';
 import {DeviceSyncSchedule,quotaSignature} from './device-sync-schedule';
 import {ArrowRight,Check,Cloud,KeyRound,Pencil,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox,Megaphone} from 'lucide-react';
@@ -78,7 +78,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
     const id=current?.announcement?.id;
     if(!current||current.suspended||!id||dismissed.current===id)return;
     try { if(localStorage.getItem(announcementKey(current.device))===id)return; } catch {}
-    setAnnouncementId(id);
+    setAnnouncementId(open=>open??id);
   }
   // Keep transfers in click order, scoped to this unlocked book. Rust rechecks
   // the selected account after pulling the latest revision under its device lock.
@@ -269,8 +269,8 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
     return ()=>{disposed=true;clearInterval(timer);window.removeEventListener('online',online);};
   },[generation,enabled,schedule]);
   const announcement=space?.enabled && !space.suspended ? space.announcement : null;
-  function closeAnnouncement(){
-    if(announcement && space){
+  function closeAnnouncement(seen?:string){
+    if(announcement && space && (seen===announcement.id || space.announcementEpoch==null)){
       dismissed.current=announcement.id;
       try { localStorage.setItem(announcementKey(space.device),announcement.id); } catch {}
     }
@@ -279,14 +279,15 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   function batchFinished(message:string,failed:boolean){
     if(currentSchedule.current===schedule)notify(message,failed);
   }
-  return {publishSession,batchFinished,busy,background,submit,pending,edited,failures,dismiss,error:error||syncError||heartbeatError,syncError:syncError||heartbeatError,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id),closeAnnouncement,
-    announcement:announcement?.id===announcementId ? announcement : null};
+  return {publishSession,batchFinished,busy,background,submit,pending,edited,failures,dismiss,error:error||syncError||heartbeatError,syncError:syncError||heartbeatError,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id??"history"),closeAnnouncement,refreshAnnouncement:refresh,generation,
+    announcement:space?.enabled&&!space.suspended&&announcementId&&(space.announcementEpoch!=null||announcement?.id===announcementId)?{id:announcementId}:null};
 }
 
 const announcementKey=(device:string)=>'account-desk.announcement.seen.'+device;
 
+const AnnouncementCenter=lazy(()=>import("./announcement-center"));
 export function TeamAnnouncement({sync,space}:{sync:Sync;space:DeviceState}){
-  const message=sync.announcement;
+  const message=space.announcement;
   const [blocked,setBlocked]=useState(true);
   // Don't interrupt another dialog. Check after React has mounted all dialogs for this frame.
   useEffect(()=>{
@@ -295,7 +296,9 @@ export function TeamAnnouncement({sync,space}:{sync:Sync;space:DeviceState}){
     document.addEventListener('close',check,true);
     return ()=>document.removeEventListener('close',check,true);
   },[]);
-  if(!message || blocked)return null;
+  if(blocked||sync.generation===undefined)return null;
+  if(space.announcementEpoch!=null)return <Suspense fallback={null}><AnnouncementCenter generation={sync.generation} space={space} refresh={sync.refreshAnnouncement} close={sync.closeAnnouncement}/></Suspense>;
+  if(!message)return null;
   const publisher=space.devices.find(item=>item.id===message.publisher);
   return <Modal title="团队公告" variant="team-announcement" close={sync.closeAnnouncement}>
     <div className="modal-body">
@@ -307,7 +310,7 @@ export function TeamAnnouncement({sync,space}:{sync:Sync;space:DeviceState}){
     </div>
     <div className="modal-footer">
       <small>可在「同步管理」中再次查看</small>
-      <Button kind="primary" onClick={sync.closeAnnouncement}>知道了</Button>
+      <Button kind="primary" onClick={()=>sync.closeAnnouncement()}>知道了</Button>
     </div>
   </Modal>;
 }
@@ -976,8 +979,8 @@ export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:De
     <header className="page-header k-heading"><h1>{settings?'同步管理':'成员工牌'}</h1>
       {settings&&ready&&local&&<div className="wb-identity">
         <div><b>{local.name} · K{grade(local)}</b><small className="wb-presence" data-online={!sync.syncError&&!sync.waiting&&!!space.last} data-hint={formatDate(space.last,true)}>{space.suspended?'访问已暂停':sync.syncError?'同步异常':busy?'同步中…':sync.edited?'本机已保存，等待同步':sync.background?'后台同步中':sync.waiting?'等待自动同步':space.last?'上次同步 '+shortDate(space.last):'等待首次同步'}</small></div>
-        {!space.suspended && <Button className="announcement-link" disabled={!space.announcement}
-          title={space.announcement?'查看最新团队公告':space.announcements?'暂无团队公告':'当前服务端暂不支持公告'}
+        {!space.suspended && <Button className="announcement-link" disabled={!space.announcement&&!(space.announcementEpoch!=null&&(space.primary||space.announcementEpoch>0))}
+          title={space.announcementEpoch!=null?'查看团队公告和历史记录':space.announcement?'查看最新团队公告':space.announcements?'暂无团队公告':'当前服务端暂不支持公告'}
           onClick={sync.showAnnouncement}><Megaphone size={16}/>查看公告</Button>}
         <Button aria-label="立即同步" title="立即同步" disabled={busy||sync.background} onClick={()=>void run({op:'sync'})}><RefreshCw size={16} className={busy||sync.background?'spin':''}/></Button>
       </div>}

@@ -56,6 +56,20 @@ git diff --cached --stat
 
 在包含本轮全部功能的候选分支上运行 `node tools/change-checklist.mjs --check --details`，记录需要复核的文件和有意暂缓的项目。按下文执行行为测试和共享客户端验收。工作树清理前先核对独有提交和未提交文件的保留位置。
 
+## 团队公告回归
+
+`node tools/announcement-test.mjs` 在 Edge 中使用模拟数据检查只读视图、最小窗口、中文排版、图文预览、合成粘贴和拖放、外部图片拦截，以及跨批次搜索第 161 条公告。准备好本机调试服务端和桌面候选版后，用以下命令验证 5 MiB 图片分块上传与读取、旧版纯文本、Markdown 命令、修改版本、置顶、撤回和重连。全部使用回环地址和隔离模拟账号。
+
+```powershell
+. ./tools/rust-env.ps1
+cargo build --manifest-path server/Cargo.toml --locked
+./tools/dev.ps1 -Task Build -SkipDeploy
+$env:QA_ANNOUNCEMENT_ONLY='1'
+try { node tools/team-pair-smoke.mjs } finally { Remove-Item Env:QA_ANNOUNCEMENT_ONLY }
+```
+
+在同一个场景中另设 `ACCOUNT_DESK_SMOKE_PEER` 指向旧客户端，可核对图文公告的纯文本摘要。另一次只设 `ACCOUNT_DESK_SMOKE_SERVER` 指向旧服务端，核对纯文本发布与图文升级提示。若同时将 `ACCOUNT_DESK_SMOKE_UPGRADE_SERVER` 指向新版服务端，脚本将在同一个模拟库中升级，核对最后一条公告、已读状态和新公告发布。每次均使用独立模拟库，运行后清除环境变量。
+
 ## 同名账号回归
 
 `node tools/device-workbench-test.mjs` 覆盖 112 组模拟账号的筛选、勾选、人工核对和确认。运行 `node tools/observation-test.mjs` 检查本机登录标记。Rust 测试 `device_book::duplicates` 验证原始标识、加密账本、过期清单、并发任务和重新配对。

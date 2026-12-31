@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 const COMMAND: &str = "--renumber-team";
 const ANNOUNCE: &str = "--announce-team";
-const USAGE: &str = "Account Desk.exe --renumber-team [--apply] [--data-dir <绝对路径>]\nAccount Desk.exe --announce-team <UTF-8 文本文件> [--apply] [--data-dir <绝对路径>]";
+const USAGE: &str = "Account Desk.exe --renumber-team [--apply] [--data-dir <绝对路径>]\nAccount Desk.exe --announce-team <UTF-8 文本或 Markdown 文件> [--apply] [--data-dir <绝对路径>]";
 
 type Handle = *mut c_void;
 #[link(name = "kernel32")]
@@ -97,11 +97,15 @@ fn execute(options: Options, announcement: Option<PathBuf>) -> Result<(), String
     if let Some(file) = announcement {
         use std::io::Read;
         let mut bytes = Vec::new();
+        let markdown = file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        let limit = if markdown { 32768 } else { 8192 };
         std::fs::File::open(file)
-            .and_then(|file| file.take(8196).read_to_end(&mut bytes))
+            .and_then(|file| file.take(limit + 4).read_to_end(&mut bytes))
             .map_err(|_| "无法读取公告，请检查文件路径及 UTF-8 编码。")?;
-        if bytes.len() >= 8196 {
-            return Err("公告文件过大，纯文本正文最多 8192 字节。".into());
+        if bytes.len() >= limit as usize + 4 {
+            return Err(format!("公告文件过大，正文最多 {limit} 字节。"));
         }
         let text =
             String::from_utf8(bytes).map_err(|_| "无法读取公告，请检查文件路径及 UTF-8 编码。")?;
@@ -113,6 +117,7 @@ fn execute(options: Options, announcement: Option<PathBuf>) -> Result<(), String
             &vault,
             &path,
             text,
+            markdown,
             options.apply,
         ));
     }

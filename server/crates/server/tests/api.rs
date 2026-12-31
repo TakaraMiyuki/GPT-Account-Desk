@@ -2063,6 +2063,157 @@ async fn cluster_layout_is_optional_and_only_replaces_the_calling_devices_snapsh
 }
 
 #[tokio::test]
+async fn bulletin_revisions_images_and_legacy_clients_share_one_authorized_history() {
+    async fn ok(result: reqwest::Result<reqwest::Response>) -> Value {
+        result
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let req = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .header("x-account-desk-distribution", "1")
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let call = |d: &str, action: Value| req(d, json!({"op":"bulletin","action":action}));
+    let created = ok(req(
+        "1",
+        json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+    )
+    .await)
+    .await;
+    assert_eq!(created["announcementEpoch"], 0);
+    let ticket = "b".repeat(64);
+    ok(req(
+        "1",
+        json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)}),
+    )
+    .await)
+    .await;
+    let peer = ok(req("2", json!({"op":"join","name":"Peer","ticket":ticket})).await).await;
+    let legacy = ok(req(
+        "1",
+        json!({"op":"publishAnnouncement","ciphertext":"A".repeat(96)}),
+    )
+    .await)
+    .await;
+    let id = remote_id();
+    let image = remote_id();
+    let part =
+        |n: u8| json!({"kind":"upload","id":image,"part":n,"parts":2,"ciphertext":"B".repeat(96)});
+    let read = json!({"kind":"image","id":image,"root":id,"part":0});
+    let post = |revision: &str, old: Option<&str>| json!({"kind":"post","id":revision,"replace":old,"images":[image],"document":"C".repeat(96),"ciphertext":"D".repeat(96)});
+    assert_eq!(call("2", part(0)).await.unwrap().status(), 403);
+    ok(call("1", part(0)).await).await;
+    assert_eq!(call("2", read.clone()).await.unwrap().status(), 404);
+    assert_eq!(call("1", post(&id, None)).await.unwrap().status(), 400);
+    ok(call("1", part(1)).await).await;
+    assert_eq!(call("2", post(&id, None)).await.unwrap().status(), 403);
+    let sent = ok(call("1", post(&id, None)).await).await;
+    assert_eq!(sent["latest"]["id"], id);
+    assert_eq!(ok(call("2", read.clone()).await).await["parts"], 2);
+    let end = account_desk_protocol::now_seconds() + 3600;
+    let guest_ticket = "e".repeat(64);
+    ok(req(
+        "1",
+        json!({"op":"pair","external":true,"end":end,"ticket":guest_ticket,"wrapped":"W".repeat(96)}),
+    )
+    .await)
+    .await;
+    let guest = ok(req(
+        "3",
+        json!({"op":"join","ticket":guest_ticket,"name":"Guest"}),
+    )
+    .await)
+    .await;
+    let mut cached = read.clone();
+    cached["cached"] = json!(true);
+    assert_eq!(ok(call("3", cached.clone()).await).await["ciphertext"], "");
+    assert_eq!(
+        ok(call("3", json!({"kind":"list"})).await).await["latest"]["id"],
+        id
+    );
+    assert_eq!(call("3", part(1)).await.unwrap().status(), 403);
+    ok(req(
+        "1",
+        json!({"op":"suspend","id":guest["device"],"suspended":true}),
+    )
+    .await)
+    .await;
+    assert_eq!(call("3", cached.clone()).await.unwrap().status(), 423);
+    assert_eq!(call("1", part(0)).await.unwrap().status(), 409);
+    assert_eq!(
+        call("1", post(&remote_id(), None)).await.unwrap().status(),
+        400
+    );
+    let pin = json!({"kind":"pin","id":id,"pinned":true});
+    assert_eq!(call("2", pin.clone()).await.unwrap().status(), 403);
+    ok(call("1", pin).await).await;
+    let edit = remote_id();
+    ok(call("1", post(&edit, Some(&id))).await).await;
+    assert_eq!(
+        call("1", post(&remote_id(), Some(&id)))
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let list = json!({"kind":"list"});
+    let page = ok(call("2", list.clone()).await).await;
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["pinned"], true);
+    assert_eq!(entries[0]["root"], id);
+    assert_eq!(entries[1]["current"], false);
+    assert_eq!(entries[2]["message"], legacy["announcement"]);
+    let sync = ok(req("2", json!({"op":"sync","version":0})).await).await;
+    assert_eq!(sync["announcement"], page["latest"]);
+    assert_eq!(sync["version"], 0);
+    assert!(sync.get("entries").is_none() && !sync.to_string().contains(&"C".repeat(96)));
+    let withdraw = json!({"kind":"withdraw","id":edit});
+    assert_eq!(call("2", withdraw.clone()).await.unwrap().status(), 403);
+    ok(call("1", withdraw).await).await;
+    assert_eq!(call("2", read).await.unwrap().status(), 404);
+    assert_eq!(call("2", cached).await.unwrap().status(), 404);
+    let left = ok(call("1", list.clone()).await).await;
+    assert!(left["latest"].is_null());
+    assert_eq!(left["entries"].as_array().unwrap().len(), 1);
+    for _ in 0..16 {
+        ok(req(
+            "1",
+            json!({"op":"publishAnnouncement","ciphertext":"A".repeat(96)}),
+        )
+        .await)
+        .await;
+    }
+    let first = ok(call("2", list.clone()).await).await;
+    let last = ok(call("2", json!({"kind":"list","before":first["before"]})).await).await;
+    assert_eq!(last["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(last["entries"][0]["message"], legacy["announcement"]);
+    ok(req(
+        "1",
+        json!({"op":"access","id":peer["device"],"end":end,"external":false}),
+    )
+    .await)
+    .await;
+    ok(req(
+        "1",
+        json!({"op":"suspend","id":peer["device"],"suspended":true}),
+    )
+    .await)
+    .await;
+    assert_eq!(call("2", list).await.unwrap().status(), 423);
+}
+
+#[tokio::test]
 async fn only_current_k8_can_replace_the_latest_announcement_without_changing_book_revision() {
     let s = spawn().await;
     let url = format!("http://{}/v1/device-books", s.addr);
@@ -3187,7 +3338,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 23);
+            assert_eq!(body["databaseVersion"], 24);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }

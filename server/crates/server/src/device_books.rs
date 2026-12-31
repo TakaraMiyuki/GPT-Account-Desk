@@ -1,3 +1,4 @@
+mod announcements;
 mod deltas;
 mod distribution;
 mod monitors;
@@ -154,6 +155,9 @@ pub enum Request {
         #[serde(default)]
         color: Option<String>,
     },
+    Bulletin {
+        action: announcements::Action,
+    },
     PublishAnnouncement {
         ciphertext: String,
     },
@@ -305,7 +309,11 @@ pub async fn handle(
         }
     }
     let now = now_seconds();
-    let mut tx = crate::db::begin_immediate(&state.pool).await?;
+    let mut tx = if matches!(&action,Request::Bulletin{action} if action.read_only()) {
+        state.pool.begin().await?
+    } else {
+        crate::db::begin_immediate(&state.pool).await?
+    };
     let current: Option<(String, String, bool)> =
         sqlx::query_as("SELECT id,book,principal FROM book_devices WHERE auth=?")
             .bind(&digest)
@@ -434,6 +442,22 @@ pub async fn handle(
             "团队库访问已冻结。",
         ));
     }
+    if let Request::Bulletin { action } = action {
+        if !state.rate_limit.allow(&device) {
+            return Err(ApiError::rate_limited());
+        }
+        let reply = announcements::handle(
+            &mut tx,
+            &book,
+            &device,
+            principal && deadline.is_none() && !restricted,
+            now,
+            action,
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(Json(reply));
+    }
     // Authorization follows the authenticated membership on every operation,
     // including join retries, heartbeats, and requests with a forged cursor.
     // dev.19 used a deadline alone to create restricted invitations.
@@ -530,11 +554,13 @@ pub async fn handle(
         tx.commit().await?;
         return Err(deltas::conflict());
     }
-    let (index, raw, message): (Option<String>, String, Option<String>) =
-        sqlx::query_as("SELECT registry,claims,announcement FROM device_books WHERE id=?")
-            .bind(&book)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (index, raw, message, mut epoch): (Option<String>, String, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT registry,claims,announcement,announcement_epoch FROM device_books WHERE id=?",
+        )
+        .bind(&book)
+        .fetch_one(&mut *tx)
+        .await?;
     let mut registry: Option<Registry> = index
         .map(|s| serde_json::from_str(&s))
         .transpose()
@@ -585,11 +611,7 @@ pub async fn handle(
                 "id": Uuid::new_v4().to_string(), "publisher": device,
                 "at": now, "ciphertext": ciphertext
             });
-            sqlx::query("UPDATE device_books SET announcement=? WHERE id=?")
-                .bind(latest.to_string())
-                .bind(&book)
-                .execute(&mut *tx)
-                .await?;
+            epoch = announcements::append(&mut tx, &book, &latest, None, None, &[]).await?;
             announcement = Some(latest);
         }
         Request::Create { .. } if principal => {}
@@ -1246,7 +1268,7 @@ pub async fn handle(
         (Some(claims), None)
     };
     let mut reply = json!({"externalDevices":true,"distribution":true,"deliveryCursor":delivery_cursor,"grants":grants,"copyTags":tags,"deliveries":deliveries,
-        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"canRenameDevices":principal && deadline.is_none() && !restricted,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcementEpoch":epoch,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"canRenameDevices":principal && deadline.is_none() && !restricted,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
         "writeTurns":capable && !restricted,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)});
     if let Some(hint) = hint {
         reply["heartbeat"] = hint;

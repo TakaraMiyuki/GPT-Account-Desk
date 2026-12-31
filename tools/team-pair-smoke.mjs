@@ -142,8 +142,8 @@ async function until(check,description) {
   } while (Date.now()<limit);
   throw new Error('Timed out: '+description);
 }
-async function serve(path = config) {
-  const child = launch(server,['--config',path,'serve']);
+async function serve(path = config, program = server) {
+  const child = launch(program,['--config',path,'serve']);
   await until(async()=> (await fetch(origin+'/readyz').catch(()=>null))?.ok,'server');
   return child;
 }
@@ -260,7 +260,7 @@ console.log(dir);
 exercise: try{
   await writeFile(config,'bind = "'+address+'"\ndatabase = '+JSON.stringify(join(dir,'pair.sqlite'))+
     '\ntoken_pepper = "'+randomBytes(32).toString('hex')+'"\ndevice_setup_hash = "'+hash+'"\n');
-  await serve();
+  const firstServer=await serve();
   if(lostReplies||legacyClaims||deltaOnly||stabilityOnly||process.env.QA_QUEUE_ONLY==='1'){
     fixture.listen(0,'127.0.0.1');
     await once(fixture,'listening');
@@ -381,7 +381,7 @@ exercise: try{
     assert.equal(await dialog(b).count(),0);
     await b.screenshot({path:join(dir,'announcement-entry.png'),animations:'disabled'});
     await click(b,'查看公告');
-    await dialog(b).getByText('周五维护提醒',{exact:false}).waitFor();
+    await dialog(b).locator('.announcement-text').filter({hasText:'周五维护提醒'}).waitFor();
     await b.keyboard.press('Escape');
     await dialog(b).waitFor({state:'hidden'});
     await nav(b,'账号枢纽');
@@ -391,14 +391,144 @@ exercise: try{
     await writeFile(note,latest);
     await post('A');
     await b.evaluate(()=>window.dispatchEvent(new Event('online')));
-    await dialog(b).getByText(latest,{exact:true}).waitFor();
+    await dialog(b).locator('.announcement-text').filter({hasText:latest}).waitFor();
     await click(dialog(b),'知道了');
     await desk(b);
     await click(b,'查看公告');
     assert.equal(await dialog(b).locator('.announcement-text').textContent(),latest);
     assert.equal((await snap(b)).devices.version,initial);
     assert(!(await readFile(join(dir,'pair.sqlite'))).includes(Buffer.from(latest)));
-    console.log('PASS: K8-only CLI preview and publish with running desktop, both popups, dismissal across reload, latest only and reconnect');
+    console.log('PASS: K8-only CLI, literal legacy text, local dismissal, single popup after reconnect');
+    const md=join(dir,'notice.md');
+    const postMarkdown=()=>promisify(execFile)(desktop,['--announce-team',md,'--data-dir',join(dir,'A'),'--apply'],
+      {windowsHide:true,encoding:'utf8',timeout:30000,env:{...process.env,NO_PROXY:'127.0.0.1,localhost'}});
+    if((await snap(a)).devices.announcementEpoch==null){
+      await writeFile(md,'# 测试\n\n**正文**');
+      await assert.rejects(postMarkdown,err=>err.stderr.includes('0.3.0-dev.25'));
+      assert.equal((await snap(b)).devices.announcement.text,latest);
+      console.log('PASS: older server keeps latest text, Markdown requires upgrade');
+      if(process.env.ACCOUNT_DESK_SMOKE_UPGRADE_SERVER){
+        const originalId=(await snap(b)).devices.announcement.id;
+        await click(dialog(b),'知道了');
+        await stop(firstServer);
+        await serve(config,resolve(process.env.ACCOUNT_DESK_SMOKE_UPGRADE_SERVER));
+        await pull(b);
+        assert.equal(await dialog(b).count(),0,'migration does not remind again');
+        const migrated=(await snap(b)).devices;
+        assert.equal(migrated.announcementEpoch,1);
+        assert.equal(migrated.announcement.id,originalId);
+        await click(b,'查看公告');
+        await dialog(b).locator('.ann-row').waitFor();
+        assert.equal(await dialog(b).locator('.announcement-text').textContent(),latest);
+        await click(dialog(b),'知道了');
+        await pull(a);
+        await postMarkdown();
+        await pull(b);
+        await dialog(b).locator('.ann-rich strong').filter({hasText:'正文'}).waitFor();
+        assert.equal(await dialog(b).locator('.ann-row').count(),2);
+        assert.equal((await snap(b)).devices.version,initial);
+        console.log('PASS: in-place upgrade keeps the last legacy item and read state, then appends Markdown without re-pairing');
+      }
+      break exercise;
+    }
+    if((await snap(b)).devices.announcementEpoch==null){
+      await click(dialog(b),'知道了');
+      await writeFile(md,'# 使用指南\n\n请先**同步**，再查看[说明](https://example.test)。');
+      await postMarkdown();
+      await click(b,'立即同步');
+      await dialog(b).locator('.announcement-text').filter({hasText:'使用指南'}).waitFor();
+      assert.equal(await dialog(b).locator('.announcement-text').textContent(),'使用指南\n请先同步，再查看说明。');
+      console.log('PASS: older client receives a readable text summary of a new Markdown announcement');
+      break exercise;
+    }
+    const reader=p=>dialog(p).locator('.ann-reader');
+    const rows=p=>dialog(p).locator('.ann-row');
+    const byTitle=(p,title)=>rows(p).filter({hasText:title});
+    const confirmVisible=async(p,title)=>reader(p).getByRole('heading',{name:title,exact:true}).waitFor();
+    assert.equal(await rows(b).count(),3);
+    assert.equal(await dialog(b).getByRole('button',{name:'发布公告'}).count(),0);
+    await dialog(b).getByLabel('搜索公告').fill('第二条');
+    assert.equal(await rows(b).count(),1);
+    await byTitle(b,'第二条').click();
+    assert.equal(await reader(b).locator('.announcement-text').textContent(),'第二条公告');
+    await dialog(b).getByLabel('搜索公告').fill('');
+    await click(dialog(b),'知道了');
+    await pull(a);
+    await dialog(a).locator('.announcement-text').filter({hasText:latest}).waitFor();
+    await click(dialog(a),'发布公告');
+    const title='维护与同步指引';
+    const source='## 设备安排\n\n请 **完成同步** 后再退出。\n\n> 如果邮箱不一致，请先核对本机和团队资料。\n\n';
+    const field=dialog(a).getByLabel('公告正文');
+    await dialog(a).getByLabel('公告标题').fill(title);
+    await dialog(a).getByLabel('公告类型').selectOption('wrench');
+    await field.fill(source+'[不安全](javascript:alert(1)) <script>window.bad=1</script>');
+    assert.equal(await dialog(a).locator('.ann-rich script,.ann-rich a,.ann-rich .ann-url').count(),0);
+    await field.fill(source);
+    await field.press('Control+End');
+    // Pad the synthetic fixture to exercise both full-sized encrypted parts.
+    const picture=Buffer.alloc(5*1024*1024);
+    (await readFile('docs/screenshots/team-email-review.png')).copy(picture);
+    await dialog(a).locator('input[type="file"]').setInputFiles({name:'sample.png',mimeType:'image/png',buffer:picture});
+    const waitForImage=p=>until(()=>dialog(p).locator('.ann-picture img').first().evaluate(im=>im.complete&&im.naturalWidth>0),'inline picture');
+    await waitForImage(a);
+    assert.equal(await dialog(a).locator('.ann-rich strong').textContent(),'完成同步');
+    await a.screenshot({path:join(dir,'announcement-editor.png'),animations:'disabled'});
+    await click(dialog(a),'预览公告');
+    await click(dialog(a),'确认发布');
+    await confirmVisible(a,title);
+    await click(dialog(a),'置顶');
+    await dialog(a).getByRole('button',{name:'取消置顶'}).waitFor();
+    await click(dialog(a),'知道了');
+    await pull(b);
+    await confirmVisible(b,title);
+    await waitForImage(b);
+    assert.equal(await dialog(b).locator('.ann-picture img').evaluate(im=>atob(im.src.split(',')[1]).length),picture.length);
+    assert.equal(await rows(b).count(),4);
+    assert.equal(await dialog(b).getByRole('button',{name:'撤回'}).count(),0);
+    await b.screenshot({path:join(dir,'announcement-rich.png'),animations:'disabled'});
+    await dialog(b).locator('.ann-picture').click();
+    await dialog(b).getByRole('group',{name:'图片预览'}).waitFor();
+    await b.keyboard.press('Escape');
+    await dialog(b).locator('.ann-lightbox').waitFor({state:'hidden'});
+    await click(dialog(b),'知道了');
+    await click(a,'查看公告');
+    await click(dialog(a),'修改');
+    const updated=title+'（修订）';
+    await dialog(a).getByLabel('公告标题').fill(updated);
+    await click(dialog(a),'预览公告');
+    await click(dialog(a),'确认发布');
+    await confirmVisible(a,updated);
+    await pull(b);
+    await confirmVisible(b,updated);
+    const history=dialog(b).getByLabel('查看历史版本');
+    await history.selectOption({index:1});
+    await confirmVisible(b,title);
+    await waitForImage(b);
+    await history.selectOption({index:0});
+    await waitForImage(b);
+    await click(dialog(b),'知道了');
+    await click(dialog(a),'撤回');
+    await click(dialog(a),'确认撤回');
+    await until(async()=>await rows(a).count()===3,'withdraw both revisions');
+    await click(dialog(a),'知道了');
+    await pull(b);
+    assert.equal(await dialog(b).count(),0);
+    await click(b,'查看公告');
+    await until(async()=>await rows(b).count()===3,'withdrawal propagated');
+    assert.equal(await byTitle(b,title).count(),0);
+    await click(dialog(b),'知道了');
+    await writeFile(md,'# 周报\n\n**进度**\n\n|设备|状态|\n|---|---|\n|甲|完成|');
+    await postMarkdown();
+    await pull(b);
+    await reader(b).locator('.ann-rich table').waitFor();
+    assert.equal(await reader(b).locator('.ann-rich strong').textContent(),'进度');
+    assert.equal((await snap(b)).devices.version,initial);
+    for(const file of ['pair.sqlite','pair.sqlite-wal']){
+      const bytes=await readFile(join(dir,file)).catch(()=>Buffer.alloc(0));
+      assert(!bytes.includes(Buffer.from(title)));
+      assert(!bytes.includes(Buffer.from('完成同步')));
+    }
+    console.log('PASS: history search, K8 editor, image encryption and zoom, pin, edit history, withdrawal, Markdown CLI and unchanged book revision');
     break exercise;
   }
   if(issuesOnly){

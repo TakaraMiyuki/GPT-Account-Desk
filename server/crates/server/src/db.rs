@@ -92,6 +92,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0021_device_distribution.sql"),
     include_str!("../../../migrations/0022_external_devices.sql"),
     include_str!("../../../migrations/0023_reuse_team_numbers.sql"),
+    include_str!("../../../migrations/0024_announcement_history.sql"),
 ];
 
 pub async fn migrate(pool: &SqlitePool) -> Result<(), String> {
@@ -1375,6 +1376,20 @@ mod upgrade_tests {
     }
 
     #[tokio::test]
+    async fn announcement_upgrade_preserves_the_last_ciphertext_and_book_revision() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for sql in &MIGRATIONS[..23] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        let text = r#"{"id":"test","publisher":"owner","at":42,"ciphertext":"opaque"}"#;
+        sqlx::query("INSERT INTO device_books(id,enrollment,changed,version,announcement) VALUES('book','qa',0,17,?)")
+            .bind(text).execute(&pool).await.unwrap();
+        sqlx::raw_sql(MIGRATIONS[23]).execute(&pool).await.unwrap();
+        let row:(String,String,i64,i64)=sqlx::query_as("SELECT a.root,a.envelope,b.announcement_epoch,b.version FROM book_announcements a JOIN device_books b ON b.id=a.book").fetch_one(&pool).await.unwrap();
+        assert_eq!(row, ("test".into(), text.into(), 1, 17));
+    }
+
+    #[tokio::test]
     async fn both_v14_layouts_upgrade_without_losing_their_data() {
         for upstream in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -1408,7 +1423,7 @@ mod upgrade_tests {
             }
             migrate(&pool).await.unwrap();
             migrate(&pool).await.unwrap();
-            assert_eq!(schema_version(&pool).await.unwrap(), 23);
+            assert_eq!(schema_version(&pool).await.unwrap(), 24);
             let (name, color): (String, Option<String>) =
                 sqlx::query_as("SELECT label,color FROM book_devices")
                     .fetch_one(&pool)
@@ -1448,7 +1463,7 @@ mod upgrade_tests {
             .unwrap();
         migrate(&pool).await.unwrap();
         migrate(&pool).await.unwrap();
-        assert_eq!(schema_version(&pool).await.unwrap(), 23);
+        assert_eq!(schema_version(&pool).await.unwrap(), 24);
         let copies: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -1456,7 +1471,7 @@ mod upgrade_tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("pre-v8-to-v23-")
+                    .starts_with("pre-v8-to-v24-")
             })
             .collect();
         assert_eq!(copies.len(), 1);
@@ -1474,7 +1489,7 @@ mod upgrade_tests {
             team.id
         );
         migrate(&restored).await.unwrap();
-        assert_eq!(schema_version(&restored).await.unwrap(), 23);
+        assert_eq!(schema_version(&restored).await.unwrap(), 24);
         assert!(!crate::grades::enabled(&restored, &team.id).await.unwrap());
     }
 }

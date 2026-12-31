@@ -1,6 +1,6 @@
 //! A personal book is enrolled explicitly. Neither this file nor its pairing
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
-mod announcement;
+pub(crate) mod announcement;
 mod delta;
 pub(crate) mod diagnostics;
 mod distribution;
@@ -340,6 +340,8 @@ struct Local {
     monitor_leases: bool,
     #[serde(default)]
     announcements: bool,
+    #[serde(default, rename = "announcementEpoch")]
+    announcement_epoch: Option<u64>,
     #[serde(default)]
     announcement: Option<announcement::Envelope>,
     #[serde(default, rename = "clearClaims")]
@@ -839,7 +841,7 @@ impl Local {
             .collect();
         json!({"external":self.external(),"externalDevices":self.external_devices,"distribution":self.distribution,"grants":distribution::view(self),"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"canRenameDevices":self.can_rename_devices && self.primary,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
         "clusterLayouts":self.cluster_layouts, "layouts":layout::views(self),
-        "announcements": self.announcements, "announcement":self.announcement.as_ref().and_then(|a| a.view(self)),
+        "announcements": self.announcements, "announcementEpoch":self.announcement_epoch, "announcement":self.announcement.as_ref().and_then(|a| a.view(self)),
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
     fn validate_identity(&self, res: &Response) -> Result<()> {
@@ -898,7 +900,10 @@ impl Local {
         self.can_rename_devices = res.can_rename_devices;
         self.monitor_leases = res.monitor_leases;
         self.announcements = res.announcements;
-        self.announcement = res.announcement.clone();
+        if res.announcement_epoch.is_none() || res.announcement_epoch >= self.announcement_epoch {
+            self.announcement_epoch = res.announcement_epoch;
+            self.announcement = res.announcement.clone();
+        }
         self.device_pass = res.device_pass;
         self.primary_account_control = self.primary && res.primary_account_control;
         self.devices = res.devices.clone();
@@ -1355,6 +1360,8 @@ struct Response {
     monitor_leases: bool,
     #[serde(default)]
     announcements: bool,
+    #[serde(default, rename = "announcementEpoch")]
+    announcement_epoch: Option<u64>,
     #[serde(default)]
     announcement: Option<announcement::Envelope>,
     #[serde(default, rename = "clearClaims")]
@@ -1581,7 +1588,7 @@ async fn exchange<T: serde::de::DeserializeOwned>(
     });
     // Even a small pull can receive an entire encrypted snapshot. Keep the
     // normal connection deadline and the shorter limits on control operations.
-    if is_sync {
+    if is_sync || body["op"] == "bulletin" {
         req = req.timeout(std::time::Duration::from_secs(180));
     }
     let req = req
@@ -1615,6 +1622,14 @@ async fn exchange<T: serde::de::DeserializeOwned>(
     diagnostics::stage("httpResponse");
     match res.status().as_u16() {
         200 => {}
+        409 if body["op"] == "bulletin" => {
+            return Err("公告已变更或已经提交，请刷新后核对。".into())
+        }
+        403 if body["op"] == "bulletin" => return Err("只有当前 K8 主设备可管理团队公告。".into()),
+        404 if body["op"] == "bulletin" => return Err("公告图片已不可用。".into()),
+        400 | 422 if body["op"] == "bulletin" => {
+            return Err("公告或图片无效，请检查内容及服务端版本。".into())
+        }
         410 => return Err(EXPIRED.into()),
         423 => {
             if let Some(reply) = control_reply(res)
@@ -4561,6 +4576,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 can_rename_devices: res.can_rename_devices,
                 monitor_leases: res.monitor_leases,
                 announcements: res.announcements,
+                announcement_epoch: res.announcement_epoch,
                 announcement: res.announcement,
                 clear_claims: res.clear_claims,
                 idle_manager: res.idle_manager,
@@ -7061,6 +7077,7 @@ pub(crate) mod tests {
             can_rename_devices: false,
             monitor_leases: false,
             announcements: false,
+            announcement_epoch: None,
             announcement: None,
             clear_claims: false,
             idle_manager: false,

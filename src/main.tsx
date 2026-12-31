@@ -75,6 +75,11 @@ import './identity-panel.css';
 import './global-fresh.css';
 import { ArchivePrompt, ArchivedAccounts } from './archived-accounts';
 
+// Native drag interception is off so the announcement editor can receive File
+// objects. A file dropped elsewhere must never navigate the account window.
+for(const event of ['dragover','drop'] as const){
+  window.addEventListener(event,e=>{if(e.dataTransfer?.types.includes('Files'))e.preventDefault()});
+}
 const desktop = isTauri();
 const defaultQuickFilters = {query: '', plan: '', availability: ''};
 const defaultSavedFilters = {accounts: defaultDetailedFilters, review: defaultDetailedFilters};
@@ -1900,7 +1905,7 @@ function App() {
       }}/>}
     {restoreModal}{alert}{fingerprintToastNode}{update.installing && <UpdateInProgress/>}
     {current.devices && deviceSync.announcement && !update.installing &&
-      <TeamAnnouncement key={deviceSync.announcement.id} sync={deviceSync} space={current.devices}/>}
+      <TeamAnnouncement key={current.devices.device} sync={deviceSync} space={current.devices}/>}
     {!deviceSync.announcement && !update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
       <UpdateReminder update={update} view={() => go('settings')}/>}
   </div></NoticeContext.Provider></LocalAccount.Provider>;
