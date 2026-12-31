@@ -1659,6 +1659,7 @@ fn main() {
             credential_window::pin_credential,
             desktop_switch::switch_desktop_account,
             quick_switch::desktop_authorization,
+            quick_switch::clear_temporary_desktops,
             quick_switch::quick_desktop,
             quick_switch::fresh_default,
             quick_switch::refresh_saved_desktop,

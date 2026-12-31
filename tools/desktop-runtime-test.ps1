@@ -24,6 +24,15 @@ function Assert-Selection([string]$line,[string]$data,[bool]$expected) {
     $script:selections++
 }
 
+$tempProfile=$isolated.Replace('instances','temporary')
+Assert-Selection "ChatGPT.exe --user-data-dir=$tempProfile" '' $false
+Assert-Selection "ChatGPT.exe --user-data-dir=$tempProfile" $tempProfile $true
+Assert-Selection "ChatGPT.exe --user-data-dir=$tempProfile" $isolated $false
+$scanRoot='D:\mock\desktop-local\temporary'
+$scanProfile=@{native=$native}
+if ((& $profileCheck "ChatGPT.exe --user-data-dir=$tempProfile" $scanProfile $scanRoot) -ne '00000000-0000-0000-0000-000000000001') {throw 'temporary owner missed'}
+if ((& $profileCheck "ChatGPT.exe --user-data-dir=$isolated" $scanProfile $scanRoot) -ne 'other') {throw 'ordinary instance misidentified'}
+if ((& $profileCheck "ChatGPT.exe --type=renderer --user-data-dir=$tempProfile" $scanProfile $scanRoot)) {throw 'child process misidentified'}
 Assert-Selection 'ChatGPT.exe' '' $true
 Assert-Selection '"C:\Store Apps\ChatGPT.exe" type=click&tag=37' '' $true
 Assert-Selection 'ChatGPT.exe type=click&tag=37' $isolated $false

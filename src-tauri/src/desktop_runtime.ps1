@@ -85,10 +85,23 @@ function Find-DesktopRuntime {
         }
         $line = [DeskRuntime]::Args($proc.Id)
         if (!$line) { if ($proc.HasExited) {continue}; throw 'unknown profile' }
+        if ($target.operation -in @('scan-temporary','scan-exclusive')) {
+            $kind = Test-DesktopProfile $line $target.profile $target.home
+            if ($kind -eq 'other' -and $target.operation -eq 'scan-exclusive') {
+                Send-Step 'other-running'; exit
+            }
+            if ($kind -is [string] -and $kind -ne 'other') { $kind }
+            continue
+        }
         if (Test-DesktopProfile $line $target.profile) { $proc }
+        elseif ($target.operation -in @('launch','ready') -and
+            $target.profile.isolated -match '\\desktop-local\\temporary\\' -and
+            !([DeskRuntime]::Split($line) -like '--type=*')) {
+            Send-Step 'other-running'; exit
+        }
     }
 }
-function Test-DesktopProfile([string]$line,$profile) {
+function Test-DesktopProfile([string]$line,$profile,[string]$temporaryRoot) {
     if (!$line -or [bool]$profile.native -eq [bool]$profile.isolated) {throw 'unknown profile'}
     $argv = [DeskRuntime]::Split($line)
     if ($argv -like '--type=*') {return $false}
@@ -107,9 +120,15 @@ function Test-DesktopProfile([string]$line,$profile) {
     # Native Windows activations (including notification clicks) have no flag.
     if (!$dir) {return [bool]$profile.native}
     $compare = [StringComparer]::OrdinalIgnoreCase
+    if ($temporaryRoot) {
+        if ($compare.Equals($dir,$profile.native)) {return $false}
+        $pattern = '^' + [regex]::Escape($temporaryRoot) + '\\([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\\window$'
+        if ($dir -match $pattern) { return $Matches[1] }
+        return 'other'
+    }
     if ($profile.isolated) {return $compare.Equals($dir,$profile.isolated)}
     if ($compare.Equals($dir,$profile.native)) {return $true}
-    if ($dir -notmatch '\\desktop-local\\instances\\[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\window$') {throw 'unknown profile'}
+    if ($dir -notmatch '\\desktop-local\\(?:instances|temporary)\\[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\window$') {throw 'unknown profile'}
     return $false
 }
 function Restore-DesktopWindow($proc) {
@@ -154,6 +173,11 @@ function Get-SelectedRuntime {
     }
     if ($found.Count -gt 1) { Send-Step 'ambiguous'; exit }
     if ($found.Count -eq 1) { $found[0] }
+}
+if ($target.operation -in @('scan-temporary','scan-exclusive')) {
+    $live = @(Find-DesktopRuntime)
+    Send-Step ('temporary:' + ($live -join ','))
+    exit
 }
 $desktop = Get-SelectedRuntime
 if (!$target.operation) {
