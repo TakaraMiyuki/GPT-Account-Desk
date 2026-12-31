@@ -1,4 +1,5 @@
 import {invoke} from '@tauri-apps/api/core';
+import {listen} from '@tauri-apps/api/event';
 import {useEffect, useState} from 'react';
 
 export type EventRow = {
@@ -7,27 +8,45 @@ export type EventRow = {
   kind: string; delay: number | null; short: number | null; week: number | null; outcome: string;
 };
 export type SwitchRow = {
+  mode?: 'temporary' | 'independent';
   manual?: string;
   id: string; at: number; end: number | null; target: string | null;
   team: boolean; teamNumber: number | null; result: string;
 };
+export function loginLabel(row:SwitchRow) {
+  const mode=row.mode==='temporary'?'临时登录':row.mode==='independent'?'独立实例':'';
+  if(row.result==='recovered')return '已补录';
+  if(row.result==='success')return mode||'邮箱已确认';
+  if(row.result==='failed')return mode?mode+'未完成':'未完成';
+  if(mode)return mode+'待核验';
+}
+export function useHistoryRevision(){
+  const [version,bump]=useState(0);
+  useEffect(()=>{
+    const stop=listen('history-changed',()=>bump(v=>v+1));
+    return ()=>{void stop.then(off=>off());};
+  },[]);
+  return version;
+}
 type History = {
+  requests?: Record<string,number[]>;
   at: number; warnings: string[]; switches: SwitchRow[]; events: EventRow[]; oldest: number | null;
 };
 
 // Mounted on the history page only. The initial request reads the local switch journal.
 export function useHistory(generation: number) {
+  const version=useHistoryRevision();
   const [logs, setLogs] = useState(false);
   const [revision, setRevision] = useState(0);
   const [data, setData] = useState<History>();
   const [error, setError] = useState('');
   useEffect(() => {
     let active = true;
-    invoke<History>('read_history', {generation, includeLogs: logs})
+    invoke<History>('read_history', {generation, includeLogs: logs,includeUsage:!logs})
       .then(result => { if (active) setData(result); })
       .catch(reason => { if (active) setError(String(reason)); });
     return () => { active = false; };
-  }, [generation, logs, revision]);
+  }, [generation, logs, revision, version]);
 
   function read(includeLogs: boolean) {
     setData(undefined);

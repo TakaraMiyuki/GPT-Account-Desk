@@ -40,15 +40,23 @@ export async function seedHistory(data, key, salt, accounts, now) {
     {id:randomUUID(),at:now-97000,end:now-97000,target:accounts[1].id,team:false,teamNumber:null,result:'verified'},
     {id:randomUUID(),at:now-4100,end:now-4000,target:null,team:true,teamNumber:33,result:'success'},
     {id:randomUUID(),at:now-2700,end:now-2600,target:accounts[0].id,team:false,teamNumber:null,result:'success'},
+    {id:randomUUID(),at:now-1500,end:now-1500,target:accounts[2].id,mode:'temporary',team:false,teamNumber:null,result:'recovered'},
+    {id:randomUUID(),at:now-900,end:now-895,target:accounts[2].id,mode:'independent',team:false,teamNumber:null,result:'success'},
     {id:randomUUID(),at:now-300,end:now-280,target:accounts[1].id,team:false,teamNumber:null,result:'failed'},
   ];
+  function encode(switches){
   const bytes=Buffer.from(JSON.stringify({switches,events:{},paused:{}}));
   const subkey=hkdfSync('sha256',key,Buffer.from('account-desk-team'),Buffer.from('account-desk-health-v1'),32);
   const nonce=randomBytes(12);
   const header=Buffer.concat([Buffer.from('ACCOUNT-DESK-USAGE\x01'),nonce]);
   const cipher=createCipheriv('aes-256-gcm',subkey,nonce);
   cipher.setAAD(header);
-  const journal=Buffer.concat([header,cipher.update(bytes),cipher.final(),cipher.getAuthTag()]);
+  return Buffer.concat([header,cipher.update(bytes),cipher.final(),cipher.getAuthTag()]);
+  }
+  const journal=encode(switches);
+  await writeFile(join(data,'verified-fixture.bin'),encode([...switches,
+    {id:randomUUID(),at:now,end:now,target:accounts[0].id,team:false,teamNumber:null,result:'verified'}
+  ]));
   const file='health-'+salt.toString('hex')+'.cache';
   await writeFile(join(data,file),journal);
   await writeFile(join(data,'initial-history.json'),JSON.stringify({
@@ -65,6 +73,15 @@ export async function verify(page, screenshot, data){
   assert.equal(await journalHash(),initial.hash);
   const history=nav.getByRole('group',{name:'账号管理'}).getByRole('button',{name:'历史记录',exact:true});
   await history.click();
+  await page.locator('.hd-summary').waitFor();
+  assert.equal(await page.getByLabel('时间范围').inputValue(),'0');
+  await page.getByLabel('时间范围').selectOption('30');
+  await page.getByLabel('搜索账号编号').fill('001');
+  assert.equal(await page.locator('.hd-switch strong').count(),1);
+  await page.getByLabel('搜索账号编号').fill('');
+  await page.locator('.hd-summary [data-kind=issue]').click();
+  assert.equal(await page.locator('.hd-switch strong').count(),1);
+  await page.locator('.hd-summary [data-kind=all]').click();
   await page.locator('.hd-switch').getByText('未完成',{exact:true}).waitFor();
   assert.equal(await journalHash(),initial.hash,'switch history must not import Codex logs');
   const switched=page.locator('.hd-switch').filter({has:page.locator('strong',{hasText:'GPT-001'})});
@@ -77,8 +94,16 @@ export async function verify(page, screenshot, data){
   assert.equal(await page.locator('.hd-head button').count(),0);
   assert.equal(await page.locator('.hd-switch strong').first().innerText(),'GPT-002');
   await page.getByLabel('时间范围').selectOption('1');
-  assert.equal(await page.locator('.hd-switch strong').count(),3);
+  assert.equal(await page.locator('.hd-switch strong').count(),5);
+  await page.getByText('已补录',{exact:true}).waitFor();
+  const unused = await page.locator('.hd-switch:has(.hd-no-use) strong').allInnerTexts();
+  assert.deepEqual(unused.filter(n=>n==='GPT-003'),['GPT-003','GPT-003']);
+  assert.ok(!unused.includes('GPT-002'));
+  await page.locator('.hd-summary [data-kind=idle]').click();
+  await page.locator('.hd-summary [data-kind=idle][aria-pressed=true]').waitFor();
+  assert.deepEqual(await page.locator('.hd-switch strong').allInnerTexts(),unused);
   await button('重置筛选').click();
+  await page.getByLabel('时间范围').selectOption('30');
   await screenshot('history-switches.png');
   const verifyWidth=async()=>assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth &&
     document.querySelector('.hd-time-heading').clientHeight < 35 &&
@@ -206,9 +231,13 @@ export async function verify(page, screenshot, data){
   await page.setViewportSize({width:1280,height:890});
   await button('切换历史').click();
   await page.locator('.local-login-status').click();
-  await page.locator('.local-login-status',{hasText:'GPT-001'}).waitFor();
+  // The packaged monitor reads auth.json, so an isolated fixture without
+  // a session must stay signed out. Simulate the journal update separately.
+  await page.locator('.local-login-status',{hasText:'未登录 ChatGPT'}).waitFor();
+  assert.match(initial.file,/^health-[0-9a-f]{32}\.cache$/);
+  await writeFile(join(data,initial.file),await readFile(join(data,'verified-fixture.bin')));
   await button('刷新记录').click();
-  await page.locator('.hd-switch:not(.hd-head)').first().getByText('手动核验',{exact:true}).waitFor();
+  await page.locator('.hd-switch:not(.hd-head)').first().getByText('核验通过',{exact:true}).waitFor();
   assert.equal(await page.locator('.hd-switch strong').first().innerText(),'GPT-001');
   await button('设置').click();
   await button('预览夜间').click();

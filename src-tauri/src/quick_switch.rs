@@ -1456,7 +1456,7 @@ impl<D: Desktop> Job<'_, D> {
         }
         self.guard(Some(&id))?;
         self.step("清理上次的临时数据，创建全新实例");
-        clear_temporary(self.state, account)?;
+        clear_temporary(self.state, account, self.req.vault_generation)?;
         let base = temporary_base(self.state, account);
         fs::create_dir_all(base.parent().ok_or(STORE)?).map_err(|_| STORE)?;
         fs::create_dir(&base).map_err(|_| "无法创建临时实例。")?;
@@ -2259,6 +2259,34 @@ pub(crate) enum ConfirmedCleanup {
 }
 
 const TEMP_MARKER: &str = ".account-desk-temporary-v1";
+pub(crate) fn temporary_stamps(state: &AppState) -> Result<Vec<(Uuid, u64)>, String> {
+    let mut entries = vec![];
+    for id in managed_ids(&root(state).join("temporary"), "")? {
+        if let Some(at) = temporary_stamp(state, id) {
+            entries.push((id, at));
+        }
+    }
+    Ok(entries)
+}
+pub(crate) fn temporary_stamp(state: &AppState, id: Uuid) -> Option<u64> {
+    let marker = temporary_base(state, id).join(TEMP_MARKER);
+    crate::identity::check_profile_path(&marker).ok()?;
+    if fs::read_to_string(&marker).ok()? != id.to_string() {
+        return None;
+    }
+    Some(
+        fs::metadata(marker)
+            .ok()?
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+}
+pub(crate) fn temporary_home(state: &AppState, id: Uuid) -> PathBuf {
+    temporary(state, id).home
+}
 fn temporary_base(state: &AppState, id: Uuid) -> PathBuf {
     root(state).join("temporary").join(id.to_string())
 }
@@ -2272,7 +2300,7 @@ fn temporary(state: &AppState, id: Uuid) -> Runtime {
 
 // Never accept a path from the webview. Only remove our two dedicated folders.
 // Keep the marker until both are gone, so a locked file can be retried safely.
-fn clear_temporary(state: &AppState, id: Uuid) -> Result<(), String> {
+fn clear_temporary(state: &AppState, id: Uuid, generation: u64) -> Result<(), String> {
     let base = temporary_base(state, id);
     let marker = base.join(TEMP_MARKER);
     crate::identity::check_profile_path(&marker)?;
@@ -2286,6 +2314,7 @@ fn clear_temporary(state: &AppState, id: Uuid) -> Result<(), String> {
     for path in &dirs {
         crate::identity::check_profile_path(path)?;
     }
+    crate::usage_commands::preserve_temporary(state, generation, id)?;
     for path in dirs {
         if path.try_exists().map_err(|_| STORE)? {
             fs::remove_dir_all(path).map_err(|_| "部分临时文件仍在使用，退出后请重试。")?;
@@ -2335,7 +2364,7 @@ async fn clean_closed(
         {
             Ok("closed") => {
                 check()?;
-                if clear_temporary(state, id).is_ok() {
+                if clear_temporary(state, id, generation).is_ok() {
                     cleared += 1;
                 } else {
                     failed += 1;
@@ -2582,11 +2611,22 @@ pub async fn quick_desktop(
         sample: Default::default(),
         attempt,
     };
-    let record = (request.action == Action::Switch)
-        .then(|| {
-            crate::health::start_switch(&state, request.vault_generation, Some(request.id), None)
-        })
-        .flatten();
+    let record = match request.action {
+        Action::Switch | Action::FreshInstance | Action::Instance => {
+            Some(crate::health::start_login(
+                &state,
+                request.vault_generation,
+                Some(request.id),
+                None,
+                match request.action {
+                    Action::FreshInstance => Some("temporary"),
+                    Action::Instance => Some("independent"),
+                    _ => None,
+                },
+            ))
+        }
+        _ => None,
+    };
     let mut phase = SwitchPhase::default();
     let result = job.run_tracked(&mut phase).await;
     if let Err(reason) = &result {
@@ -2600,7 +2640,7 @@ pub async fn quick_desktop(
     let outcome = phase.outcome(&result);
     use device_book::timeline::Kind as Activity;
     let signal = match request.action {
-        Action::Switch => Some(match outcome {
+        Action::Switch | Action::FreshInstance | Action::Instance => Some(match outcome {
             "success" => Activity::Switch,
             "cleanup" => Activity::Cleanup,
             "restored" => Activity::Reverted,
@@ -2625,8 +2665,16 @@ pub async fn quick_desktop(
             }
         }
     }
-    if record.is_some() {
-        crate::health::finish_switch_as(&state, request.vault_generation, record, outcome)
+    if let Some(record) = record {
+        if record
+            .and_then(|id| {
+                crate::health::finish_login(&state, request.vault_generation, id, outcome)
+            })
+            .is_err()
+        {
+            let _ = window.emit("history-save-failed", ());
+        }
+        let _ = window.emit("history-changed", ());
     }
     match result {
         Ok(message) => Ok(json!(message)),

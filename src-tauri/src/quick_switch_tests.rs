@@ -1788,3 +1788,37 @@ async fn confirmed_cleanup_is_local_cumulative_and_atomic() {
         }
     }
 }
+
+#[tokio::test]
+async fn old_temporary_usage_is_recovered_once_and_survives_cleanup() {
+    let f = Fixture::new("ok");
+    let mut req = f.request(1);
+    req.action = Action::FreshInstance;
+    f.job(&req).run().await.unwrap();
+    let id = req.id;
+    let at = temporary_stamp(&f.state, id).unwrap();
+    let dir = temporary_home(&f.state, id).join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    crate::usage_commands::recover_temporary(&f.state, 0).unwrap();
+    assert!(!crate::health::temporary_known(&f.state, 0, id, at).unwrap());
+    let row = json!({"timestamp":chrono::Utc::now().to_rfc3339(),"type":"token_usage_record","payload":{"response_id":"r_test","model":"gpt-6.1-terra","usage":{"input_tokens":400,"output_tokens":40}}});
+    fs::write(dir.join("rollout-fixture.jsonl"), format!("{row}\n")).unwrap();
+    crate::usage_commands::recover_temporary(&f.state, 0).unwrap();
+    assert!(crate::health::temporary_known(&f.state, 0, id, at).unwrap());
+    clear_temporary(&f.state, id, 0).unwrap();
+    let (key, path) = f
+        .state
+        .guard()
+        .unwrap()
+        .vault()
+        .unwrap()
+        .ledger_store(&f.state.path)
+        .unwrap();
+    assert_eq!(
+        crate::usage::Ledger::load(&key, &path)
+            .unwrap()
+            .request_times(at)[&id]
+            .len(),
+        1
+    );
+}
