@@ -117,23 +117,37 @@ pub(super) async fn manager_view(
     db: &mut SqliteConnection,
     book: &str,
     now: i64,
+    include_tags: bool,
 ) -> Result<(Value, Value), ApiError> {
     let mut grants = BTreeMap::<String, Vec<String>>::new();
     let mut tags = BTreeMap::new();
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+    let query = if include_tags {
         "SELECT g.device,g.account,c.tag FROM book_grants g JOIN book_devices d ON d.id=g.device
          LEFT JOIN book_copies c ON c.book=d.book AND c.account=g.account
-         WHERE d.book=? AND d.external=1 AND d.deadline>? ORDER BY g.account",
-    )
-    .bind(book)
-    .bind(now)
-    .fetch_all(db)
-    .await?;
+         WHERE d.book=? AND d.external=1 AND d.deadline>? ORDER BY g.account"
+    } else {
+        "SELECT g.device,g.account,NULL FROM book_grants g JOIN book_devices d ON d.id=g.device
+         WHERE d.book=? AND d.external=1 AND d.deadline>? ORDER BY g.account"
+    };
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(query)
+        .bind(book)
+        .bind(now)
+        .fetch_all(db)
+        .await?;
     for (device, id, tag) in rows {
-        grants.entry(device).or_default().push(id.clone());
-        tags.insert(id, tag);
+        if include_tags {
+            tags.insert(id.clone(), tag);
+        }
+        grants.entry(device).or_default().push(id);
     }
-    Ok((json!(grants), json!(tags)))
+    Ok((
+        json!(grants),
+        if include_tags {
+            json!(tags)
+        } else {
+            Value::Null
+        },
+    ))
 }
 
 pub(super) async fn receive(

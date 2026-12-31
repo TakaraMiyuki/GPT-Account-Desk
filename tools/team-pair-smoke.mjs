@@ -74,7 +74,7 @@ const fixture=createTestServer(async(req,res)=>{
     const parts=[];
     for await(const chunk of req)parts.push(chunk);
     const body=Buffer.concat(parts);
-    const {op,payload,delta}=JSON.parse(body);
+    const {op,payload,delta,version,layout}=JSON.parse(body);
     if(holdNext && op==='sync'){
       holdNext=false;
       await new Promise(done=>{release=done;});
@@ -89,7 +89,7 @@ const fixture=createTestServer(async(req,res)=>{
       await new Promise(done=>{resumePrepare=done;});
     }
     const extra={};
-    for(const key of ['x-account-desk-delta','x-account-desk-samples','x-account-desk-turns','x-account-desk-turn']){
+    for(const key of ['x-account-desk-delta','x-account-desk-samples','x-account-desk-turns','x-account-desk-turn','x-account-desk-heartbeat']){
       if(req.headers[key])extra[key]=req.headers[key];
     }
     const result=await fetch(origin+'/v1/device-books',{method:'POST',body,
@@ -100,6 +100,8 @@ const fixture=createTestServer(async(req,res)=>{
     if((deltaOnly||stabilityOnly)&&result.ok&&op==='sync'){
       const reply=JSON.parse(answer);
       transfers.push({snapshot:payload?.length,delta:delta?.length,download:reply.payload?.length,
+        known:version,queued:!!layout&&!req.headers['x-account-desk-turns'],
+        compact:!!reply.heartbeat,registry:!!reply.registry,claims:!!reply.claims,
         received:reply.deltaSync?.entries?.length,version:reply.version});
     }
     if(legacyClaims&&result.ok){
@@ -940,6 +942,19 @@ exercise: try{
     assert.equal(transfers.filter(t=>t.delta).length,2);
     assert(!transfers.some(t=>t.snapshot||t.download));
     console.log('PASS: concurrent edits converged with two deltas, one preflight rebase and no 409');
+    if(!process.env.ACCOUNT_DESK_SMOKE_PEER && !process.env.ACCOUNT_DESK_SMOKE_SERVER){
+      assert.equal((await command(b,'heartbeat')).changed,false,'unchanged claims digest');
+      unavailable=true;
+      try{
+        for(const quiet of [true,true,false]){
+          const missed=await command(b,'heartbeat');
+          assert.equal(missed.kind,'network');
+          assert.equal(missed.quiet,quiet);
+        }
+      }finally{unavailable=false;}
+      assert.equal((await command(b,'heartbeat')).changed,false);
+      console.log('PASS: quiet retries for two missed heartbeats, third warns, connection recovers');
+    }
     transfers.length=0;
     const beforeEdit=await snap(b);
     await command(a,'renumber',{account:id,number:'GPT-918'});
@@ -947,6 +962,10 @@ exercise: try{
     const afterPulse=await snap(b);
     assert(pulse.cursor[0]>beforeEdit.devices.version);
     if(!process.env.ACCOUNT_DESK_SMOKE_PEER)assert.equal(pulse.changed,true);
+    if(!process.env.ACCOUNT_DESK_SMOKE_PEER && !process.env.ACCOUNT_DESK_SMOKE_SERVER){
+      const heartbeat=transfers.find(t=>t.compact&&t.version===pulse.cursor[0]);
+      assert(heartbeat&&!heartbeat.registry&&!heartbeat.claims&&!heartbeat.download&&heartbeat.received===undefined);
+    }
     assert.equal(afterPulse.devices.version,beforeEdit.devices.version);
     assert.equal(afterPulse.accounts.find(r=>r.id===id).number,beforeEdit.accounts.find(r=>r.id===id).number);
     await command(b,'sync');
@@ -971,6 +990,37 @@ exercise: try{
     assert(!(await snap(b)).devices.accounts[id]);
     assert.equal((await snap(a)).devices.version,(await snap(b)).devices.version);
     console.log('PASS: issuing a new invitation checkpoints the withdrawal before pairing');
+    if(!process.env.ACCOUNT_DESK_SMOKE_PEER && !process.env.ACCOUNT_DESK_SMOKE_SERVER){
+      // A one-row book is smaller than a patch. Exercise a new snapshot
+      // first, then a two-row book where a retry only needs the last delta.
+      for(const [name,first,last] of [['atlas','GPT-919','GPT-920'],['lumen','GPT-921','GPT-922']]){
+        const local=(await snap(b)).accounts.find(row=>row.email==='second-'+name+'@example.com');
+        const baseline=await command(a,'renumber',{account:other,number:first});
+        transfers.length=0;
+        const missed=staleTurns;
+        resumePrepare=undefined;
+        pausePrepare=true;
+        const publishing=command(b,'publish',{partial:true,versions:{[local.id]:local.editVersion}});
+        await until(()=>!!resumePrepare,'publish preflight');
+        try{
+          await command(a,'renumber',{account:other,number:last});
+        }finally{resumePrepare();}
+        const published=await publishing;
+        assert.equal(published.decisions[local.id],'published');
+        assert.equal(staleTurns,missed+1);
+        assert.equal(transfers.filter(t=>t.delta||t.snapshot).length,2,'one renumber and one publication');
+        const resumed=transfers.find(t=>t.queued&&t.known===baseline.version);
+        assert(resumed,JSON.stringify({baseline:baseline.version,transfers}));
+        if(name==='atlas')assert(resumed.download&&resumed.received===0);
+        else assert(resumed.received===1&&!resumed.download);
+        await command(a,'sync');
+        for(const book of await Promise.all([snap(a),snap(b)])){
+          assert.equal(book.accounts.find(row=>row.id===other).number,last);
+          assert.equal(book.accounts.filter(row=>row.email===local.email&&book.devices.accounts[row.id]).length,1);
+        }
+      }
+      console.log('PASS: one publication per selection despite competing edits, both checkpoint and delta recovery');
+    }
     break exercise;
   }
   assert.equal(before.accounts.filter(r=>r.email==='haven@example.com').length,2);

@@ -3,11 +3,63 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::Instant;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 pub(super) fn stage(name: &'static str) {
     let _ = ROUND.try_with(|r| r.borrow_mut().stage = name);
+}
+
+// These measurements describe the same request as lastHttpStatus, even
+// when one sync makes several attempts. Never retain a header or body.
+#[derive(Default)]
+pub(super) struct Transfer {
+    pub headers_ms: Option<u64>,
+    pub first_byte_ms: Option<u64>,
+    pub content_length: Option<u64>,
+    pub bytes: usize,
+    pub download_ms: Option<u64>,
+    sent: Option<Instant>,
+}
+
+pub(super) struct Download(Instant);
+impl Download {
+    pub fn start(sent: Instant, res: &reqwest::Response) -> Self {
+        let headers = Instant::now();
+        let _ = ROUND.try_with(|r| {
+            let mut stats = r.borrow_mut();
+            stats.http = Some(res.status().as_u16());
+            stats.transfer.sent = Some(sent);
+            stats.transfer.headers_ms = Some(headers.duration_since(sent).as_millis() as u64);
+            stats.transfer.content_length = res.content_length();
+        });
+        Self(headers)
+    }
+}
+
+pub(super) fn received(len: usize) {
+    let _ = ROUND.try_with(|r| {
+        let transfer = &mut r.borrow_mut().transfer;
+        if let Some(sent) = transfer.sent {
+            if transfer.bytes == 0 && len > 0 {
+                transfer.first_byte_ms = Some(sent.elapsed().as_millis() as u64);
+            }
+            transfer.bytes += len;
+        }
+    });
+}
+
+// The heartbeat deadline drops the future while chunk() is pending. Record
+// the entire wait, including time since the last byte, on this path too.
+impl Drop for Download {
+    fn drop(&mut self) {
+        let _ = ROUND.try_with(|r| {
+            let transfer = &mut r.borrow_mut().transfer;
+            transfer.download_ms = Some(self.0.elapsed().as_millis() as u64);
+            transfer.sent = None;
+        });
+    }
 }
 
 // Keep only known outcome counts, never the account keys or arbitrary values.

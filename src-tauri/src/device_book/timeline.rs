@@ -102,6 +102,8 @@ impl Signal {
 struct Session {
     key: Option<(u64, Uuid)>,
     connected: Option<bool>,
+    last_contact: Option<std::time::Instant>,
+    missed_heartbeats: u8,
     signals: Vec<Signal>,
 }
 #[derive(Default)]
@@ -128,17 +130,44 @@ impl Journal {
             edit(&mut session)
         }
     }
+    // Return whether to suppress a transient heartbeat warning. Both the
+    // shared timeline and the UI use this decision, never the raw log.
     pub(super) fn observe(
         &self,
         g: u64,
         device: Uuid,
         signal: Option<Signal>,
         failure: Option<Signal>,
-        network: bool,
-    ) {
+        network_started: Option<std::time::Instant>,
+    ) -> bool {
+        let mut quiet = false;
         self.update(g, device, |session| {
-            if network {
+            if let Some(started) = network_started {
                 let ok = failure.is_none();
+                let transient = failure
+                    .as_ref()
+                    .and_then(|row| row.diagnosis.as_ref())
+                    .is_some_and(|d| d.operation == "heartbeat" && d.retry.is_some());
+                if ok {
+                    session.last_contact = Some(std::time::Instant::now());
+                    session.missed_heartbeats = 0;
+                } else if transient {
+                    // A sync can finish while an older heartbeat is still waiting.
+                    if session
+                        .last_contact
+                        .is_some_and(|contact| contact > started)
+                    {
+                        quiet = true;
+                        return;
+                    }
+                    session.missed_heartbeats = session.missed_heartbeats.saturating_add(1);
+                    if session.missed_heartbeats < 3 {
+                        quiet = true;
+                        return;
+                    }
+                } else {
+                    session.missed_heartbeats = 0;
+                }
                 if session.connected != Some(ok) {
                     let row = failure.unwrap_or_else(|| {
                         Signal::new(if session.connected.is_some() {
@@ -156,6 +185,7 @@ impl Journal {
                 session.push(signal);
             }
         });
+        quiet
     }
     pub(super) fn read(&self, g: u64, id: Uuid) -> Vec<Signal> {
         self.0
@@ -667,14 +697,62 @@ mod tests {
         assert_eq!(read(&machine, &report)["signals"], peer["signals"]);
     }
     #[test]
+    fn heartbeat_noise_stays_local_until_three_consecutive_retries() {
+        use std::time::{Duration, Instant};
+        let journal = Journal::default();
+        let id = Uuid::new_v4();
+        let timeout = |started| {
+            let failure = Signal::failure(
+                PULL_TIMEOUT,
+                &RoundStats::default(),
+                "heartbeat",
+                20_000,
+                Some("network"),
+            );
+            journal.observe(2, id, None, Some(failure), Some(started))
+        };
+        let contact = || journal.observe(2, id, None, None, Some(Instant::now()));
+        assert!(timeout(Instant::now()));
+        assert!(timeout(Instant::now()));
+        assert!(journal.read(2, id).is_empty());
+        let stale = Instant::now() - Duration::from_millis(1);
+        contact();
+        assert!(timeout(stale));
+        assert!(timeout(Instant::now()));
+        assert!(timeout(Instant::now()));
+        assert_eq!(journal.read(2, id)[0].kind, Kind::Connected);
+        assert!(!timeout(Instant::now()));
+        assert!(!timeout(Instant::now()));
+        assert_eq!(journal.read(2, id).len(), 2);
+        assert_eq!(journal.read(2, id)[0].kind, Kind::SyncError);
+        contact();
+        assert_eq!(journal.read(2, id)[0].kind, Kind::Recovered);
+        assert!(timeout(Instant::now()));
+        let denied = Signal::failure(SUSPENDED, &RoundStats::default(), "heartbeat", 10, None);
+        assert!(!journal.observe(2, id, None, Some(denied), Some(Instant::now())));
+        assert_eq!(journal.read(2, id)[0].kind, Kind::SyncError);
+        // A new unlock has its own streak.
+        assert!(timeout(Instant::now()));
+        assert!(timeout(Instant::now()));
+        let failure = Signal::failure(
+            PULL_TIMEOUT,
+            &RoundStats::default(),
+            "heartbeat",
+            20_000,
+            Some("network"),
+        );
+        assert!(journal.observe(3, id, None, Some(failure), Some(Instant::now())));
+        assert!(journal.read(3, id).is_empty());
+    }
+    #[test]
     fn session_scopes_failures_and_never_records_raw_error() {
         let journal = Journal::default();
         let id = Uuid::new_v4();
         for _ in 0..3 {
             let failure = Signal::failure("secret", &RoundStats::default(), "sync", 250, None);
-            journal.observe(2, id, None, Some(failure), true);
+            journal.observe(2, id, None, Some(failure), Some(std::time::Instant::now()));
         }
-        journal.observe(2, id, None, None, true);
+        journal.observe(2, id, None, None, Some(std::time::Instant::now()));
         let rows = journal.read(2, id);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].kind, Kind::Recovered);

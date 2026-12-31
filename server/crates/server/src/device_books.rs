@@ -550,6 +550,7 @@ pub async fn handle(
         .map_err(ApiError::internal)?;
     let mut monitor = None;
     let mut read_layouts = false;
+    let mut heartbeat = false;
     let sample_cursor = if head.has_rows() { 0 } else { head.count };
     match action {
         Request::Distribute {
@@ -818,6 +819,19 @@ pub async fn handle(
         } => {
             if !restricted {
                 monitor = offer;
+                // Opt in only for a presence pull. Old servers ignore the header.
+                // K2 must still receive any changed or revoked deliveries.
+                heartbeat = capable
+                    && headers
+                        .get("x-account-desk-heartbeat")
+                        .is_some_and(|v| v == "1")
+                    && payload.is_none()
+                    && delta.is_none()
+                    && delta_count.is_none()
+                    && proposed.is_none()
+                    && legacy_managers.is_none()
+                    && resolve.is_none()
+                    && layout.is_none();
             }
             known = version;
             if samples && delta.is_none()
@@ -1087,8 +1101,8 @@ pub async fn handle(
         .execute(&mut *tx)
         .await?;
     let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN ? AND version>0 THEN payload END,changed,(SELECT expires FROM book_invitations WHERE issuer=?) FROM device_books WHERE id=?")
-        .bind(!restricted && (known < head.snapshot() || known > head.version) && (!head.has_rows() || capable)).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
-    let delta_sync = if capable && !restricted {
+        .bind(!heartbeat && !restricted && (known < head.snapshot() || known > head.version) && (!head.has_rows() || capable)).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
+    let delta_sync = if capable && !restricted && !heartbeat {
         let cursor = headers
             .get("x-account-desk-samples")
             .and_then(|v| v.to_str().ok())
@@ -1135,6 +1149,11 @@ pub async fn handle(
             }
         }
     }
+    // Avoid scanning the whole registry once per claim on every heartbeat.
+    let valid_tags: BTreeSet<_> = registry
+        .iter()
+        .flat_map(|r| r.values().map(|[_, tag]| tag))
+        .collect();
     claims.retain(|tag, c| {
         c.pending.retain(|id| eligible(id));
         c.approved.retain(|id| c.pending.contains(id));
@@ -1155,7 +1174,7 @@ pub async fn handle(
             };
             c.return_to(now, target);
         }
-        registry.as_ref().is_some_and(|r| contains(r, tag))
+        valid_tags.contains(tag)
     });
     save_claims(&mut tx, &book, &raw, &claims).await?;
     let leases = if let Some(offer) = monitor {
@@ -1205,13 +1224,32 @@ pub async fn handle(
         // K6 participates in full book sync but cannot inspect or edit K2 grants.
         (Value::Null, Value::Null, Value::Null)
     } else {
-        let (grants, tags) = distribution::manager_view(&mut tx, &book, now).await?;
+        let (grants, tags) = distribution::manager_view(&mut tx, &book, now, !heartbeat).await?;
         (grants, tags, Value::Null)
     };
     tx.commit().await?;
-    Ok(Json(
-        json!({"externalDevices":true,"distribution":true,"deliveryCursor":delivery_cursor,"grants":grants,"copyTags":tags,"deliveries":deliveries,
+    // Claims may change without a book revision. Compare a canonical digest
+    // after releasing the write lock, without sending the entire history.
+    let (claims, hint) = if heartbeat {
+        let mut canonical = json!(claims);
+        canonical.sort_all_objects();
+        let bytes = serde_json::to_vec(&canonical).map_err(ApiError::internal)?;
+        registry = None;
+        (
+            None,
+            Some(
+                json!({"sampleCursor":sample_cursor,"checkpoint":head.checkpoint(),
+                    "claimsHash":hex::encode(Sha256::digest(bytes))}),
+            ),
+        )
+    } else {
+        (Some(claims), None)
+    };
+    let mut reply = json!({"externalDevices":true,"distribution":true,"deliveryCursor":delivery_cursor,"grants":grants,"copyTags":tags,"deliveries":deliveries,
         "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"canRenameDevices":principal && deadline.is_none() && !restricted,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
-        "writeTurns":capable && !restricted,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
-    ))
+        "writeTurns":capable && !restricted,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)});
+    if let Some(hint) = hint {
+        reply["heartbeat"] = hint;
+    }
+    Ok(Json(reply))
 }

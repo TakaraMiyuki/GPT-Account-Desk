@@ -103,7 +103,7 @@ pub(super) async fn refresh(
         &s.token,
         json!({"op":"refreshCopies","version":res.version,
         "sampleCount":res.delta_sync.as_ref().map_or(0,delta::Head::cursor),"copies":copies}),
-        None,
+        RequestMode::Normal,
     )
     .await?;
     if reply["refreshed"] != true {

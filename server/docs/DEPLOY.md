@@ -4,6 +4,8 @@ Run build and installation commands from `server/`. The systemd example uses `/e
 
 ## Upgrade and local administration
 
+Version 0.3.0-dev.24 retains protocol 2 and schema 23. Back up the executable, configuration and database before upgrading. Forward `X-Account-Desk-Heartbeat` along with the delta and distribution headers. Check `/readyz` for dev.24 and schema 23. In an isolated space, confirm that a K7 receives an announcement on a compact heartbeat and that a K2 still receives grant changes. An older proxy that strips the new header or a rollback to the dev.23 executable restores ordinary pull responses. No database conversion or re-pairing is required.
+
 Version 0.3.0-dev.23 retains protocol 2 and schema 23. Back up the executable, configuration and database before upgrading. Verify that `/readyz` reports dev.23 and schema 23. In an isolated space, rename a K7 from a K8 and check that the new name appears on the K7 after its next heartbeat. Older servers omit `canRenameDevices`, so clients hide the action. To roll back, restore the dev.22 executable and retain the current schema 23 database.
 
 Version 0.3.0-dev.22 retains protocol 2 and schema 23. Back up the dev.21 executable, configuration and database. After deployment verify that `/readyz` reports dev.22 and database version 23. In an isolated space, transfer two accounts to a second device, let it leave and sync twice. Both accounts should be idle with one return event each. Accounts previously reassigned to a primary stay there. To roll back to dev.21 on a healthy schema 23 database, restore the previous executable and retain the current database.

@@ -253,15 +253,23 @@ impl Head {
             0
         }
     }
-    pub fn restore(&self, s: &Local, reply: &Response) -> Result<Rows> {
+    pub fn restore(
+        &self,
+        s: &Local,
+        reply: &Response,
+        previous: Option<VerifiedPull>,
+    ) -> Result<Rows> {
         let version = reply.version;
+        let (known, samples) = previous
+            .as_ref()
+            .map_or((s.version, s.sample_count), |p| (p.version, p.samples));
         if !(0..=64).contains(&self.count)
             || self.snapshot < 0
             || self
                 .snapshot
                 .checked_add(if self.samples { 0 } else { self.count })
                 != Some(version)
-            || version < s.version
+            || version < known
             || self.remaining > 512 * 1024
         {
             return Err(BAD.into());
@@ -274,15 +282,19 @@ impl Head {
             )?;
             (serde_json::from_slice(&plain).map_err(|_| BAD)?, 0)
         } else {
-            if s.version < self.snapshot {
+            if known < self.snapshot {
                 return Err(BAD.into());
             }
             let cursor = if self.samples {
-                s.sample_count
+                samples
             } else {
-                s.version - self.snapshot
+                known - self.snapshot
             };
-            (s.on_wire(&s.base)?, cursor)
+            let rows = match previous {
+                Some(p) => p.rows,
+                None => s.on_wire(&s.base)?,
+            };
+            (rows, cursor)
         };
         if !(0..=self.count).contains(&cursor) || self.entries.len() as i64 != self.count - cursor {
             return Err(BAD.into());
