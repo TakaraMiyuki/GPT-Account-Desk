@@ -6,14 +6,14 @@ import { clusterModel, type Dispatch as ClusterDispatch, type TaskResult } from 
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck, FolderOpen,
+  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, FolderOpen,
   ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
 import { Fragment, FormEvent, lazy, startTransition, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   Account, AccountFilters, AccountInput, compareAccountNumbers, Availability, Changed, Code, desktopSwitchBlock, DetailedFilters, effectiveStatus, FingerprintJob, FingerprintRecord, formatDate, ImportOptions, ImportResult, isManuallyUnavailable,
-  manualStatusSummary, needsAttention, type Plan, planGroup, planOrder, plans, reuseSnapshotAccounts, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
+  manualStatusSummary, type Plan, planGroup, planOrder, plans, reuseSnapshotAccounts, Saved, SavedDetailedFilters, seconds, Snapshot, statusFilterLabels, Unlocked,
 } from './domain';
 import { QuickImport } from './quick-import';
 import { InboxButton, RebindEmail } from './rebind';
@@ -66,7 +66,6 @@ import './night.css';
 import './page-layout.css';
 import './owner-colors.css';
 import './account-editor.css';
-import { ReviewDesk, reviewLane, type ReviewLane } from './identity-desk';
 import { QuickPreferences, fingerprintBlock, needsFingerprintEgress, readQuickDefaults } from './quick-fingerprint';
 import './account-actions.css';
 import './owner-groups.css';
@@ -105,7 +104,7 @@ function restoredFilters(filters: AccountFilters) {
 const HistoryView = lazy(() => import('./health-view'));
 
 const ClusterPage = lazy(()=>import('./cluster/ClusterPage'));
-type Page = 'accounts' | 'cluster' | 'archive' | 'pool' | 'health' | 'value' | 'review' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
+type Page = 'accounts' | 'cluster' | 'archive' | 'pool' | 'health' | 'value' | 'usage' | 'prices' | 'team' | 'teamSettings' | 'settings';
 type ExportView = {
   id: string; step: number; visited: number[];
   error?: string; path?: string; source?: string;
@@ -121,7 +120,6 @@ const strings: Record<Page, {title: string; subtitle: string}> = {
   pool: {title: '仪表盘', subtitle: '查看额度余量、下一批重置和扩容建议。'},
   health: {title: '历史记录', subtitle: '按时间查看账号切换和本机 Codex 记录。'},
   value: {title: '使用价值', subtitle: '优先消耗快重置的额度，并考虑自然重置前能否用卡多跑一轮。'},
-  review: {title: '待复核', subtitle: '处理待人工确认、未授权或需要重新登录的账号。'},
   usage: {title: '用量统计', subtitle: '按时间、账号和模型查看 Codex 用量。'},
   prices: {title: '价格监控', subtitle: '追踪 PriceAI 的 ChatGPT Plus 报价和库存。'},
   team: {title: '设备', subtitle: ''},
@@ -131,7 +129,7 @@ const strings: Record<Page, {title: string; subtitle: string}> = {
 const sections = [
   {page: 'pool', icon: LayoutDashboard}, {page: 'accounts', icon: BookOpen},
   {page: 'archive', icon: Archive},
-  {page: 'value', icon: ListOrdered}, {page: 'review', icon: ClipboardCheck},
+  {page: 'value', icon: ListOrdered},
   {page: 'health', icon: History},
   {page: 'usage', icon: ChartNoAxesCombined}, {page: 'prices', icon: ChartCandlestick},
   {page: 'team', icon: Monitor}, {page: 'teamSettings', icon: SlidersHorizontal}, {page: 'settings', icon: Settings2},
@@ -154,7 +152,6 @@ function App() {
   const [theme, setTheme] = useTheme();
   const update = useAppUpdates(desktop && book?.phase === 'unlocked');
   const [importOpen, setImportOpen] = useState(false);
-  const [lane, setLane] = useState<ReviewLane>('all');
   const [cardView, setCardView] = useState(() => {
     try {
       return localStorage.getItem('accountdesk.accountCardView') !== 'false';
@@ -194,7 +191,7 @@ function App() {
   const {query, plan, availability} = quickFilters;
   const [savedFilters, setSavedFilters] = useState(defaultSavedFilters);
   const [accountPreset, setAccountPreset] = useState(false);
-  const filterPage = page === 'review' ? 'review' : 'accounts';
+  const filterPage = 'accounts';
   const detailed = accountPreset ? defaultDetailedFilters : savedFilters[filterPage];
   const [collapsedOwners, setCollapsedOwners] = useState<Set<string>>(() => new Set(readStoredStringArray('accountdesk.collapsedOwners.v1')));
   const [ownerOrder, setOwnerOrder] = useState<string[]>(() => readStoredStringArray('accountdesk.ownerOrder.v1'));
@@ -367,7 +364,7 @@ function App() {
     setShowReminders(false); setFreezeIds([]); setReport(null); setShowReport(false);
     setExportView(null);
     setPassId('');
-    setQuickSwitchId(null); setLane('all'); setPage('pool'); setAccountPreset(false); setQuickFilters(defaultQuickFilters); setSelected(new Set()); setActiveId(null);
+    setQuickSwitchId(null); setPage('pool'); setAccountPreset(false); setQuickFilters(defaultQuickFilters); setSelected(new Set()); setActiveId(null);
     setCollapsedPlans(new Set());
     setReceiptId(null);
     setSavedFilters(defaultSavedFilters); pendingFilters.current = null;
@@ -477,7 +474,7 @@ function App() {
   function go(next: Page, preset?: typeof defaultQuickFilters) {
     window.scrollTo(0, 0);
     setPublishLocal(undefined);setOrigin('all'); setPassId(''); setPage(next); setSelected(new Set()); setActiveId(null); setReceiptId(null); setEditing(null);
-    setLane('all'); setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
+    setQuickFilters(preset ?? defaultQuickFilters); setAccountPreset(!!preset);
   }
 
   function jumpToFingerprintAccount(item: FingerprintToastItem) {
@@ -676,7 +673,6 @@ function App() {
   const active = allAccounts.find(account => account.id === activeId) ?? null;
   const [editorRevision,reviseEditor]=useState(0);
   const editingAccount = allAccounts.find(account => account.id === editing) ?? null;
-  const attention = useMemo(() => accounts.filter(needsAttention), [accounts]);
   const [report,setReport] = useState<RefreshReport|null>(null);
   const [showReport,setShowReport] = useState(false);
   const logins = useMemo(() => loginMarks(current?.devices, localLogin.accountId, quotaNow, ownerColor),
@@ -809,9 +805,9 @@ function App() {
   }
 
   const matchingRows = useMemo(() => {
-    if (!current || (page !== 'accounts' && page !== 'review')) return [];
+    if (!current || page !== 'accounts') return [];
     const needle = query.trim().toLocaleLowerCase();
-    const rows = (page === 'review' ? attention : accounts).filter(row => {
+    const rows = accounts.filter(row => {
       if(page==='accounts'&&origin!=='all'&&(origin==='team'?originOf(row)==='personal':origin!==originOf(row)))return false;
       if (!matchesAccountFilters(row,detailed,quotaNow,plan,availability)) return false;
       return !needle || [labelOf(row)+' '+row.number, row.email, row.previousEmail, row.notes, ...row.tags]
@@ -819,11 +815,9 @@ function App() {
     });
     if (current.manualOrder) return rows;
     return rows.sort((a, b) => compareAccountNumbers(a.number, b.number) * (descending ? -1 : 1));
-  }, [current, accounts, attention, page, query, plan, availability, detailed, descending, quotaNow, origin]);
+  }, [current, accounts, page, query, plan, availability, detailed, descending, quotaNow, origin]);
 
-  const displayRows = useMemo(() => page === 'review' && lane !== 'all'
-    ? matchingRows.filter(row => reviewLane(row) === lane)
-    : matchingRows, [page, lane, matchingRows]);
+  const displayRows = matchingRows;
   const ownerGroups = useMemo(() => {
     if (page !== 'accounts' || groupMode !== 'owner') return [];
     const buckets = new Map<string, Account[]>();
@@ -943,7 +937,7 @@ function App() {
   }
 
   const hasDetailedFilters = Object.values(detailed).some(values => values !== null);
-  const hasFilters = !!(query.trim() || plan || availability || hasDetailedFilters || (page === 'review' && lane !== 'all') || (page === 'accounts' && origin!=='all'));
+  const hasFilters = !!(query.trim() || plan || availability || hasDetailedFilters || (page === 'accounts' && origin!=='all'));
   const canReorder = page === 'accounts' && !busy;
   function reorder(id: string, target: {id: string; after: boolean}) {
     if (!canReorder || id === target.id) return;
@@ -1395,7 +1389,7 @@ function App() {
     return 'GPT-' + String(nextNumber).padStart(3, '0');
   }, [accounts, current?.devices, editing]);
   const rowActions = useRowActions({
-    hold, toggle, reorder, mark, open:setActiveId,
+    hold, toggle, reorder, open:setActiveId,
     receipt: id => { if (!blocksClick(id)) setReceiptId(id); },
     fingerprint: row => void startFingerprint(row, quickDefaults.model, quickDefaults.effort),
     subscription: row => void checkSubscription(row, true),
@@ -1416,7 +1410,7 @@ function App() {
     {label: '全部账号', count: hubCount, icon: Users, tone: 'green', action: () => go('accounts', defaultQuickFilters)},
     {label: '可用账号', count: countAvailable, icon: ShieldCheck, tone: 'green', action: () => go('accounts', {...defaultQuickFilters, availability: 'available'})},
     {label: '付费套餐', count: countPaid, icon: KeyRound, tone: 'blue'},
-    {label: '待复核', count: attention.length, icon: Hourglass, tone: 'gold', action: () => go('review')},
+    {label:'冻结账号',count:accounts.filter(a=>a.availability==='frozen').length, icon:Hourglass,tone:'gold',action:()=>go('accounts',{...defaultQuickFilters,availability:'frozen'})},
   ];
   const fingerprintBlocked = busy==='restore'||update.installing?'正在恢复或安装更新':'';
   const batchDisabled = !!fingerprintBatch || !!fingerprintBlocked || !accounts.some(row=>canBatchTest(row,selected.has(row.id)));
@@ -1492,12 +1486,11 @@ function App() {
     <header className="studio-bar">
       <Brand/>
       <nav aria-label="主要导航" className="studio-tabs">
-        {Object.entries({监控:['pool'],账号管理:['accounts','archive','review','value','health'],团队空间:['team','teamSettings'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
+        {Object.entries({监控:['pool'],账号管理:['accounts','archive','value','health'],团队空间:['team','teamSettings'],数据分析:['usage','prices'],系统:['settings']}).map(([group,pages])=><div className="rail-group" role="group" aria-label={group} key={group}>
           <span className="rail-label">{group}</span>{pages.map(key=>sections.find(item=>item.page===key)!).map(({page: destination, icon: Icon}) => <button key={destination} type="button"
           aria-current={page === destination ? 'page' : undefined} onClick={() => go(destination)}>
           <Icon size={16}/><span>{strings[destination].title}</span>
           {destination==='teamSettings'&&(deviceSync.error||deviceSync.waiting||Object.keys(deviceSync.failures).length>0)&&<small aria-hidden="true">!</small>}
-          {destination === 'review' && attention.length > 0 && <small>{attention.length}</small>}
         </button>)}</div>)}
       </nav>
       {dueFreezes.length>0 && <div role="status" className="freeze-alert">
@@ -1537,8 +1530,6 @@ function App() {
           })}
           </section>
         </header>}
-        {page === 'review' && <ReviewDesk rows={displayRows} candidates={matchingRows} lane={lane}
-          change={next => {setLane(next); setSelected(new Set());}} open={setActiveId}/>}
         {page === 'cluster' ? <Suspense fallback={<p>正在加载账号集群…</p>}><ClusterPage key={current.vaultGeneration}
           generation={current.vaultGeneration} accounts={accounts} space={current.devices} now={quotaNow} currentId={localLogin.accountId}
           tasks={clusterTasks} syncing={deviceSync.busy} syncError={deviceSync.error}
@@ -1583,7 +1574,7 @@ function App() {
           const headingCount = displayRows.length;
           const showCards = page === 'accounts' && cardView;
           const renderAccountRow = (row: Account, siblings: Account[], index: number) =>
-            <AccountRow key={row.id} row={row} actions={rowActions} cardView={showCards} review={page === 'review'}
+            <AccountRow key={row.id} row={row} actions={rowActions} cardView={showCards}
               previous={siblings[index - 1]?.id} next={siblings[index + 1]?.id}
               selected={selected.has(row.id)} busy={!!busy} now={quotaNow}
               dragClass={drag?.from === row.id ? 'dragging-row' : drag?.target?.id === row.id
@@ -1591,8 +1582,8 @@ function App() {
               local={localLogin.accountId === row.id} login={logins.get(row.id)}
               owner={labelOf(row)} color={numberColor(row)} defaults={quickDefaults}
               blocked={fingerprintBlocked} running={!!fingerprintJobs[row.id]} queryingId={subscriptionIds.has(row.id)?row.id:null}/>;
-          return <section className="table-card account-hub" aria-label={page === 'review' ? '待复核列表' : '账号列表'}>
-          <header className="table-heading"><div><h2>{page === 'review' ? '待处理账号' : '账号列表'} <span>{headingCount}</span></h2>
+          return <section className="table-card account-hub" aria-label="账号列表">
+          <header className="table-heading"><div><h2>账号列表 <span>{headingCount}</span></h2>
             {page === 'accounts' && <p>{report ? <>{report.summary}<button type="button" className="report-link" onClick={()=>{setNotice(null);setShowReport(true);}}>查看结果<ChevronRight size={13}/></button></>
               : refreshing ? '正在核对已授权账号的额度…' : '拖动可在当前分组内调整顺序，筛选外的账号保持原位。'}</p>}</div>
             <Button onClick={refreshManual} disabled={manualDisabled}><RefreshCw size={16} className={manualRefreshing ? 'spin' : ''}/>
@@ -1634,7 +1625,6 @@ function App() {
                 </select><ChevronDown size={13}/></label>}
           </div>
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
-            {page==='review'&&<Button disabled={batchDisabled} onClick={previewFingerprintBatch}><Fingerprint size={15}/>测试已选</Button>}
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'frozen')}>冻结账号</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
@@ -1644,7 +1634,7 @@ function App() {
             <thead><tr><th className="check-col"><input ref={selectAll} type="checkbox" aria-label="选择当前列表所有账号" checked={allChecked} disabled={!visibleRows.length} onChange={toggleAll}/></th>
               <th><button type="button" className="sort-button" aria-label="按账号编号排序" onClick={() => current.manualOrder ? setOrder(false) : setDescending(!descending)}>账号 {!current.manualOrder && (descending ? <ArrowDown size={13}/> : <ArrowUp size={13}/>)}</button></th>
               <th>套餐</th><th>状态</th><th>邮箱改绑</th><th>Codex 授权</th><th className="fingerprint-column">模型指纹</th><th className="subscription-column">订阅</th>
-              {page === 'review' ? <th>人工确认</th> : <th className="quota-column">额度监控</th>}
+              <th className="quota-column">额度监控</th>
               <th className="detail-col"><span className="sr-only">详情</span></th></tr></thead>
             {page === 'accounts' && groupMode === 'owner' && ownerGroups.map(owner => {
               const ownerExpanded = showOwner(owner.key);
@@ -1725,12 +1715,12 @@ function App() {
               </tbody>
             )}          </table></div>
           {!headingCount && <div className="empty"><div className="section-icon">{hasFilters ? <Search size={22}/> : <BookOpen size={22}/>}</div>
-            <h3>{hasFilters ? '没有符合筛选的账号' : page === 'review' ? '目前没有待复核的账号' : '还没有账号记录'}</h3>
+            <h3>{hasFilters ? '没有符合筛选的账号' : '还没有账号记录'}</h3>
             {!hasFilters && (page === 'accounts'
               ? <Button kind="primary" onClick={() => setEditing('new')}><Plus size={17}/> 新增账号</Button>
               : <Button onClick={() => go('accounts', defaultQuickFilters)}>查看全部账号</Button>)}</div>}
           <footer className="table-footer">
-            <span>显示 {visibleRows.length} / {page === 'review' ? attention.length : hubCount} 条</span><span><ShieldCheck size={14}/> {current.devices?.enabled?'加密同步':'本地存储'}</span>
+            <span>显示 {visibleRows.length} / {hubCount} 条</span><span><ShieldCheck size={14}/> {current.devices?.enabled?'加密同步':'本地存储'}</span>
           </footer>
         </section>; })()}
       </main>

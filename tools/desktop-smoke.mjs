@@ -1338,7 +1338,7 @@ if (mode === 'team') {
     return [rect.left, rect.top, frame.left, frame.width, css.fontFamily, css.fontSize, css.fontWeight, css.lineHeight];
   });
   const frames = {};
-  for (const name of ['仪表盘','账号枢纽','待复核','使用价值','同步管理','用量统计','价格监控','设置','设备']) {
+  for (const name of ['仪表盘','账号枢纽','使用价值','同步管理','用量统计','价格监控','设置','设备']) {
     if(name!=='仪表盘')await navigation.getByRole('button',{name:new RegExp('^'+name)}).click();
     await page.waitForTimeout(620);
     frames[name] = await geometry();
@@ -2684,7 +2684,6 @@ const detailedPanel = page.getByRole('region',{name:'详细筛选',exact:true});
 const detailChoice = (group,name) => detailedPanel.getByRole('group',{name:group,exact:true}).getByRole('checkbox',{name,exact:true});
 const statusChoice = name => detailChoice('状态',name);
 const resetDetailed = detailedPanel.getByRole('button',{name:'恢复默认',exact:true});
-const goReview = () => page.getByRole('navigation').getByRole('button',{name:/^待复核/}).click();
 const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr[data-row]');
 const accountRow = email => accountRows.filter({hasText:email});
 const accountLayout = page.getByRole('group',{name:'账号布局'});
@@ -2954,32 +2953,12 @@ const warning = page.locator('tbody tr').filter({hasText:'poppy@example.com'}).g
 await warning.waitFor();
 assert(await warning.evaluate(el => el.classList.contains('tone-warm')));
 assert.equal(await accountRow('poppy@example.com').locator('.avatar').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
-await goReview();
-assert.equal(await button('新增账号').count(),0);
-const review = page.getByRole('region',{name:'待复核列表'});
-const reviewRow = email => review.locator('tbody tr').filter({hasText:email});
-await review.getByRole('columnheader',{name:'人工确认',exact:true}).waitFor();
-assert.equal(await review.getByRole('columnheader',{name:'额度监控',exact:true}).count(),0);
-assert.equal(await review.getByRole('progressbar').count(),0);
-assert.equal(await reviewRow('atlas@example.com').count(),0);
-assert.equal(await reviewRow('lumen@example.com').count(),0);
-const lanes = page.getByRole('group',{name:'选择复核队列'});
-await lanes.getByRole('button',{name:/^重新登录/}).click();
-assert.equal(await reviewRow('haven@example.com').count(),0);
-await reviewRow('mira@example.com').waitFor();
-await lanes.getByRole('button',{name:/^全部队列/}).click();
-const reauthRow = reviewRow('mira@example.com');
-await reauthRow.getByText('需重新登录',{exact:true}).first().waitFor();
-const unlinkedRow = reviewRow('haven@example.com');
-await unlinkedRow.getByText('未连接',{exact:true}).waitFor();
-for (const row of [reviewRow('poppy@example.com'),reauthRow]) {
-  await row.getByRole('button',{name:'确认可用',exact:true}).click();
-  await row.waitFor({state:'hidden'});
+assert.equal(await page.getByRole('navigation').getByRole('button',{name:/^待复核/}).count(),0);
+for (const [email,label] of [['poppy@example.com','确认可用'],['mira@example.com','确认可用'],['haven@example.com','标记不可用']]){
+  await accountRow(email).locator('input[type=checkbox]').check();
+  await button(label).click();
+  await accountRow(email).locator('input[type=checkbox]:not(:checked)').waitFor();
 }
-await unlinkedRow.getByRole('button',{name:'标记不可用',exact:true}).click();
-await unlinkedRow.waitFor({state:'hidden'});
-await review.getByRole('heading',{name:'目前没有待复核的账号',exact:true}).waitFor();
-await button('账号枢纽').click();
 const needsLogin = accountRow('mira@example.com');
 const exhausted = accountRow('lumen@example.com');
 const manuallyUnavailable = accountRow('haven@example.com');
@@ -3522,12 +3501,7 @@ for (const [name,value] of quickChoices) await quickFilter(name).selectOption(va
 await accountSearch.fill('atlas@example.com');
 await accountRow('atlas@example.com').waitFor();
 assert.equal(await accountRows.count(),1);
-await goReview();
-assert.equal(await accountSearch.inputValue(),'');
-await panelToggle.click();
-assert(await statusChoice('不可用').isChecked());
-await detailedPanel.getByRole('heading',{name:'详细筛选',exact:true}).waitFor();
-await reviewRow('haven@example.com').waitFor();
+await button('使用价值').click();
 await button('账号枢纽').click();
 assert.equal(await accountSearch.inputValue(),'');
 for (const [name] of quickChoices) assert.equal(await quickFilter(name).inputValue(),'');
