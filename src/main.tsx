@@ -798,15 +798,27 @@ function App() {
     const timer=setInterval(()=>checkSaved.current(),5000);
     return ()=>clearInterval(timer);
   },[current?.vaultGeneration,current?.settings.desktopMonitor]);
-  const [selectedOwner,setSelectedOwner]=useState(defaultValueScope);
+  const [valueScope,setValueScope]=useState<string[]|null>(defaultValueScope);
+  const [valuePlans,setValuePlans]=useState<Plan[]|null>(null);
+  const availablePlans=useMemo(()=>{
+    if(page!=='value')return [];
+    const present=new Set(accounts.filter(a=>valueOwner(a,current?.devices,null)).map(planGroup));
+    return planOrder.filter(plan=>present.has(plan));
+  },[page,accounts,current?.devices]);
   const ownerScopes=useMemo(()=>valueScopes(current?.devices),[current?.devices]);
-  const valueScope=ownerScopes.has(selectedOwner)?selectedOwner:defaultValueScope;
-  useEffect(()=>setSelectedOwner(defaultValueScope),[current?.vaultGeneration,current?.devices?.device]);
-  const valueAccounts=useMemo(()=>page==='value'?accounts.filter(a=>valueOwner(a,current?.devices,valueScope)):accounts,[page,accounts,current?.devices,valueScope]);
+  useEffect(()=>{
+    setValueScope(defaultValueScope);
+    setValuePlans(null);
+  },[current?.vaultGeneration,current?.devices?.device]);
+  const valueAccounts=useMemo(()=>page==='value'?accounts.filter(a=>
+    valueOwner(a,current?.devices,valueScope) && (!valuePlans || valuePlans.includes(planGroup(a)))
+  ):accounts,[page,accounts,current?.devices,valueScope,valuePlans]);
   const manualRows=useMemo(()=>{
     const rows=activeRow&&refreshDesktop?[activeRow,...savedRows]:savedRows;
-    return page==='value'?rows.filter(a=>valueOwner(a,current?.devices,valueScope)):rows;
-  },[activeRow,refreshDesktop,savedRows,page,current?.devices,valueScope]);
+    if(page!=='value')return rows;
+    const included=new Set(valueAccounts.map(a=>a.id));
+    return rows.filter(a=>included.has(a.id));
+  },[activeRow,refreshDesktop,savedRows,page,valueAccounts]);
   const manualDisabled=refreshing||!manualRows.length;
   async function refreshManual(){
     if(manualDisabled||!current)return;
@@ -819,7 +831,7 @@ function App() {
       const snapshot=await invoke<Snapshot>('snapshot');
       if(start!==epoch.current||snapshot.phase!=='unlocked'||snapshot.vaultGeneration!==current.vaultGeneration)return;
       applySnapshot(snapshot);
-      const scope=snapshot.accounts.filter(row=>!row.archivedAt&&(page!=='value'||valueOwner(row,snapshot.devices,valueScope)));
+      const scope=snapshot.accounts.filter(row=>!row.archivedAt&&(page!=='value'||(valueOwner(row,snapshot.devices,valueScope)&&(!valuePlans || valuePlans.includes(planGroup(row))))));
       const now=seconds();
       setQuotaNow(now);
       setReport(makeReport(valueAccounts,scope,scope.filter(row=>checked.has(row.id)),now));
@@ -1571,7 +1583,7 @@ function App() {
           blocked={clusterBlocked} dispatch={clusterDispatch}/></Suspense>
         : page === 'archive' ? <ArchivedAccounts logins={logins} accounts={allAccounts} color={numberColor} label={labelOf} open={setActiveId}/>
         : page === 'health' ? <Suspense fallback={<p>正在载入历史记录…</p>}><HistoryView key={current.vaultGeneration} accounts={allAccounts} generation={current.vaultGeneration}/></Suspense>
-        : page === 'value' ? <AccountValueView scope={valueScope} scopes={ownerScopes} changeScope={setSelectedOwner} accounts={valueAccounts} space={current.devices} now={quotaNow} refreshing={manualRefreshing}
+        : page === 'value' ? <AccountValueView scope={valueScope} scopes={ownerScopes} changeScope={setValueScope} selectedPlans={valuePlans} changePlans={setValuePlans} availablePlans={availablePlans} accounts={valueAccounts} space={current.devices} now={quotaNow} refreshing={manualRefreshing}
           refreshDisabled={manualDisabled} onRefresh={refreshManual} onOpen={setActiveId}/>
         : page === 'pool' ? <PoolView passId={passId} onCompact={desktop ? id=>void changeMode(true,id) : undefined} accounts={accounts} now={quotaNow} refreshing={manualRefreshing} feed={priceFeed}
           refreshDisabled={manualDisabled} onRefresh={refreshManual} switchAccount={id=>{if(backgroundAuth)return;const row=accountById.get(id);setDirectDesktop(row?.desktopSaved||row?.instanceReady||localLogin.accountId===id?'switch':false);setQuickSwitchId(id);setConfirmation('switch-desktop');}} switchBusy={!!busy || backgroundAuth} openPrices={() => go('prices')} openAccount={(id, origin) => {passOrigin.current = origin; setActiveId(id);}} openAccounts={() => go('accounts')}/>

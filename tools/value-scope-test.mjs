@@ -18,19 +18,19 @@ try {
   assert.equal(valueScopes(team).get('device:elsewhere'),'成员甲');
   const ids=['mine','idle','other','unknown','personal'];
   const selected=scope=>ids.filter(id=>valueOwner({id},team,scope));
-  assert.deepEqual(selected('all'),ids);
-  assert.deepEqual(selected('mine'),['mine','personal']);
-  assert.deepEqual(selected('idle'),['idle']);
-  assert.deepEqual(selected('others'),['other']);
-  assert.deepEqual(selected('device:elsewhere'),['other']);
-  assert.deepEqual(selected('device:another'),[]);
-  assert.equal(valueOwner({id:'other'},team,'all'),'成员甲');
-  for(const scope of valueScopes(team).keys()){
+  assert.deepEqual(selected(null),ids);
+  assert.deepEqual(selected(['mine']),['mine','personal']);
+  assert.deepEqual(selected(['idle']),['idle']);
+  assert.deepEqual(selected(['mine','device:elsewhere']),['mine','other','personal']);
+  assert.deepEqual(selected(['device:elsewhere']),['other']);
+  assert.deepEqual(selected(['device:another']),[]);
+  assert.equal(valueOwner({id:'other'},team,null),'成员甲');
+  for(const scope of [null,...Array.from(valueScopes(team).keys(),id=>[id])]){
     assert.equal(valueOwner({id:'other',plan:'free'},team,scope),null);
     assert.equal(valueOwner({id:'other',teamArchived:true},team,scope),null);
   }
   team.accounts.mine.manager='elsewhere';
-  assert.deepEqual(selected('device:elsewhere'),['mine','other']);
+  assert.deepEqual(selected(['device:elsewhere']),['mine','other']);
   assert.equal(valueOwner({id:'mine'},team),null);
   const now=1800000000;
   const rate=(plan,period,used=14,reset=3600,extra={})=>accountValue({

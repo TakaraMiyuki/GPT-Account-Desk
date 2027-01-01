@@ -2,31 +2,34 @@ import { planGroup, displayObservation, cardsStale, connectionState, connectionL
 
 import { IDLE_OWNER } from './owner-colors';
 
-export const defaultValueScope = 'available';
+export const defaultValueScope: string[] = ['mine','idle'];
 export function valueScopes(space?:DeviceState|null) {
-  const choices = new Map([
-    ['all','全部归属'], [defaultValueScope,'空闲和我的'], ['mine','我的'], ['idle','空闲'], ['others','其他成员'],
-  ]);
+  const choices = new Map([['mine','我的'], ['idle','空闲']]);
   for (const device of space?.devices ?? []) {
     if (device.id !== space?.device && device.id !== IDLE_OWNER) choices.set('device:'+device.id,device.name);
+  }
+  for (const entry of Object.values(space?.accounts ?? {})) {
+    if (!entry.manager || (entry.manager!==space?.device && entry.manager!==IDLE_OWNER && !choices.has('device:'+entry.manager))) {
+      choices.set('unknown','归属未知');
+      break;
+    }
   }
   return choices;
 }
 
-export function valueOwner(row:Account,space?:DeviceState|null,scope=defaultValueScope){
+export function valueOwner(row:Account,space?:DeviceState|null,scope:string[]|null=defaultValueScope){
   if(row.archivedAt||row.teamArchived||planGroup(row)==='free')return null;
   const entry=space?.accounts?.[row.id];
   if(!entry && row.distributedReadOnly)return null;
   const manager=entry?.manager;
-  if(entry && !manager)return scope==='all'?'归属未知':null;
-  const kind=!entry || manager===space?.device?'mine':manager===IDLE_OWNER?'idle':'others';
-  if(scope!=='all' && scope!==kind &&
-      !(scope===defaultValueScope && kind!=='others') &&
-      !(kind==='others' && scope==='device:'+manager))return null;
+  const device=manager && space?.devices?.find(d=>d.id===manager);
+  const key=!entry || (manager && manager===space?.device)?'mine':
+    manager===IDLE_OWNER?'idle':device?'device:'+manager:'unknown';
+  if(scope && !scope.includes(key))return null;
   if(!entry)return '本地';
-  if(kind==='idle')return '空闲';
-  if(kind==='mine')return '本机管理';
-  return space?.devices?.find(d=>d.id===manager)?.name || '其他成员';
+  if(key==='idle')return '空闲';
+  if(key==='mine')return '本机管理';
+  return device ? device.name : '归属未知';
 }
 
 const daySeconds = 86_400;
