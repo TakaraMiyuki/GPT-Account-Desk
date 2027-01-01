@@ -94,6 +94,11 @@ struct Request {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     effort: String,
     account_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    weekly_inferred: bool,
+    // Only a fresh scan can post a tentative match. Never expose reset times in logs.
+    #[serde(skip)]
+    inferred_reset: Option<u64>,
     input: u64,
     cached_input: u64,
     cache_write: u64,
@@ -142,6 +147,8 @@ impl Request {
             ledger_id: [0; 16],
             estimated_cost: estimate(&model, tokens),
             effort: String::new(),
+            weekly_inferred: false,
+            inferred_reset: None,
             model,
             account_id,
             input: tokens.input,
@@ -1228,12 +1235,22 @@ fn read_rollout_stream(
                 } else {
                     identities.window_owner_raw(limits, time)
                 };
+                let week = if folder_account.is_none() && owner.is_none() {
+                    identities
+                        .single_week(limits, time)
+                        .filter(|(candidate, _)| state.account.is_none_or(|id| id == *candidate))
+                } else {
+                    None
+                };
+                let mut conflicting_record = false;
                 let mut paired = false;
                 if let Some((key, mut request, usage)) = state.pending.take() {
                     if time.abs_diff(request.time) <= 60_000 && last == Some(usage) {
                         paired = true;
                         request.account_id = owner;
+                        request.infer(week);
                     } else if folder_account.is_none() && !limits.is_null() {
+                        conflicting_record = true;
                         request.account_id = None;
                     }
                     insert_request(requests, key, request);
@@ -1277,12 +1294,12 @@ fn read_rollout_stream(
                 if total.is_none() && !requests.contains_key(&key) {
                     state.counted_since_total = state.counted_since_total.sum(tokens);
                 }
-                insert_request(
-                    requests,
-                    key,
-                    Request::new(time, state.model.clone(), owner, tokens)
-                        .with_effort(&state.effort),
-                );
+                let mut request = Request::new(time, state.model.clone(), owner, tokens)
+                    .with_effort(&state.effort);
+                if !conflicting_record && !paired {
+                    request.infer(week);
+                }
+                insert_request(requests, key, request);
             }
             _ => {}
         }
@@ -1427,8 +1444,17 @@ fn insert_request<K: std::hash::Hash + Eq>(
     requests
         .entry(key)
         .and_modify(|previous| {
-            if previous.account_id != request.account_id {
+            if previous.account_id != request.account_id
+                || (previous.weekly_inferred
+                    && request.weekly_inferred
+                    && previous.inferred_reset != request.inferred_reset)
+            {
                 previous.account_id = None;
+                previous.weekly_inferred = false;
+                previous.inferred_reset = None;
+            } else if !request.weekly_inferred {
+                previous.weekly_inferred = false;
+                previous.inferred_reset = None;
             }
         })
         .or_insert(request);
@@ -1438,6 +1464,8 @@ fn insert_request<K: std::hash::Hash + Eq>(
 pub struct Identities {
     pub(crate) users: BTreeMap<String, Option<(Uuid, Option<String>)>>,
     windows: BTreeMap<String, Option<Uuid>>,
+    #[serde(default)]
+    weeks: BTreeMap<u64, Option<Uuid>>,
 }
 
 fn remember(map: &mut BTreeMap<String, Option<Uuid>>, key: String, id: Uuid) {
@@ -1458,7 +1486,74 @@ pub fn reset_pair(observation: &crate::model::Observation) -> Option<(u64, u64)>
     Some((sample.2?, sample.4?))
 }
 
+pub(crate) fn weekly_reading(obs: &crate::model::Observation) -> Option<u64> {
+    if obs.identity_unverified
+        || matches!(obs.state, crate::model::ConnectionState::IdentityMismatch)
+    {
+        return None;
+    }
+    let sample = crate::quota::usage_sample(obs)?;
+    let windows = &obs.quota.as_ref()?.windows;
+    if windows.len() != 1 || windows[0].duration_minutes != Some(10080) {
+        return None;
+    }
+    let reset = sample.4?;
+    (reset > sample.0 && reset - sample.0 <= 604860).then_some(reset)
+}
+
+impl Request {
+    fn infer(&mut self, candidate: Option<(Uuid, u64)>) {
+        if let Some((id, reset)) = candidate.filter(|(_, reset)| {
+            let time = self.time.div_euclid(1000);
+            time >= 0 && *reset > time as u64 && reset.saturating_sub(time as u64) <= 604860
+        }) {
+            self.account_id = Some(id);
+            self.weekly_inferred = true;
+            self.inferred_reset = Some(reset);
+        }
+    }
+}
+
 impl Identities {
+    pub(crate) fn add_week(&mut self, reset: u64, id: Uuid) {
+        self.weeks
+            .entry(reset)
+            .and_modify(|old| {
+                if *old != Some(id) {
+                    *old = None
+                }
+            })
+            .or_insert(Some(id));
+    }
+    pub(crate) fn block_week(&mut self, reset: u64) {
+        self.weeks.insert(reset, None);
+    }
+    fn week_owner(&self, reset: u64) -> Option<Uuid> {
+        let candidate = self.weeks.get(&reset).copied().flatten()?;
+        // An exact match is mandatory. Nearby conflicting owners only veto it.
+        self.weeks
+            .range(reset.saturating_sub(15)..=reset.saturating_add(15))
+            .all(|(_, owner)| *owner == Some(candidate))
+            .then_some(candidate)
+    }
+    fn single_week(&self, limits: &RateLimitsField, at_ms: i64) -> Option<(Uuid, u64)> {
+        let RateLimitsField::NonNull(Some(x)) = limits else {
+            return None;
+        };
+        if x.limit_id.as_deref() != Some("codex") {
+            return None;
+        }
+        let window = match (&x.primary, &x.secondary) {
+            (Some(w), None) | (None, Some(w)) if w.window_minutes == Some(10080) => w,
+            _ => return None,
+        };
+        let reset = window.resets_at?;
+        let at = u64::try_from(at_ms).ok()? / 1000;
+        if reset <= at || reset - at > 604860 {
+            return None;
+        }
+        Some((self.week_owner(reset)?, reset))
+    }
     fn scoped_owner(&self, data: &RawPayload) -> Option<Uuid> {
         let user_id = valid_id_str(data.creator_user_id.as_deref())?;
         let (owner, workspace) = self.users.get(user_id)?.as_ref()?;
@@ -1481,6 +1576,8 @@ impl Identities {
             .or_insert(Some((id, None)));
     }
     pub fn add_window(&mut self, (short, week): (u64, u64), id: Uuid) {
+        // A dual-window observation cannot be treated as a single-window identity.
+        self.weeks.insert(week, None);
         remember(&mut self.windows, format!("{short}/{week}"), id);
     }
 
@@ -1512,6 +1609,11 @@ impl Identities {
             } else {
                 hasher.update([0u8]);
             }
+        }
+        hasher.update(b"weekly-v1");
+        for (week, owner) in &self.weeks {
+            hasher.update(week.to_le_bytes());
+            hasher.update(owner.unwrap_or_default().as_bytes());
         }
         data_encoding::HEXLOWER.encode(&hasher.finalize())
     }
@@ -2417,6 +2519,7 @@ pub struct ReceiptSummary {
 #[serde(rename_all = "camelCase")]
 pub struct Totals {
     requests: u64,
+    weekly_inferred: u64,
     tokens: u64,
     input: u64,
     cached_input: u64,
@@ -2433,6 +2536,7 @@ fn serialize_cost<S: Serializer>(nanos: &u128, serializer: S) -> Result<S::Ok, S
 impl Totals {
     fn add(&mut self, request: &Request) {
         self.requests += 1;
+        self.weekly_inferred += u64::from(request.weekly_inferred);
         self.tokens = self
             .tokens
             .saturating_add(request.input)
@@ -2449,6 +2553,7 @@ impl Totals {
 
     fn merge(&mut self, other: &Totals) {
         self.requests = self.requests.saturating_add(other.requests);
+        self.weekly_inferred = self.weekly_inferred.saturating_add(other.weekly_inferred);
         self.tokens = self.tokens.saturating_add(other.tokens);
         self.input = self.input.saturating_add(other.input);
         self.cached_input = self.cached_input.saturating_add(other.cached_input);
@@ -2479,6 +2584,107 @@ mod regressions;
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn weekly_only_needs_a_unique_exact_verified_reset() {
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut ids = Identities::default();
+        let reset = 604800;
+        let week = || {
+            Some(RawWindow {
+                window_minutes: Some(10080),
+                resets_at: Some(reset),
+            })
+        };
+        let raw = |label: &str, second| {
+            RateLimitsField::NonNull(Some(RawRateLimits {
+                limit_id: Some(label.into()),
+                primary: week(),
+                secondary: second,
+            }))
+        };
+        let limits = raw("codex", None);
+        assert_eq!(ids.single_week(&limits, 1000), None);
+        ids.add_week(reset, owner);
+        ids.add_week(reset, owner);
+        assert_eq!(ids.single_week(&limits, 1000), Some((owner, reset)));
+        assert_eq!(ids.single_week(&limits, reset as i64 * 1000), None);
+        assert_eq!(ids.single_week(&raw("other", None), 1000), None);
+        assert_eq!(
+            ids.single_week(
+                &raw(
+                    "codex",
+                    Some(RawWindow {
+                        window_minutes: Some(300),
+                        resets_at: None
+                    })
+                ),
+                1000
+            ),
+            None
+        );
+        ids.add_week(reset - 1, other);
+        assert_eq!(ids.single_week(&limits, 1000), None);
+        let mut dual = Identities::default();
+        dual.add_week(reset, owner);
+        dual.add_window((17000, reset), owner);
+        assert_eq!(dual.single_week(&limits, 1000), None);
+    }
+
+    #[test]
+    fn weekly_scan_does_not_assign_conflicting_or_unpaired_responses() {
+        use serde_json::json;
+        let mut ids = Identities::default();
+        let owner = Uuid::new_v4();
+        let reset = 1700001000;
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source {
+            id: Uuid::nil(),
+            folder: dir.path().to_owned(),
+            account_id: None,
+        };
+        let record = |at: &str, id: &str| json!({"type":"token_usage_record","timestamp":at,"payload":{"response_id":id,"model":"gpt-5.6","usage":{"input_tokens":8,"output_tokens":2}}});
+        let count = |at: &str, n: u64| json!({"type":"event_msg","timestamp":at,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":n,"output_tokens":2},"total_token_usage":{"input_tokens":n,"output_tokens":2}},"rate_limits":{"limit_id":"codex","secondary":{"window_minutes":10080,"resets_at":reset}}}});
+        let first = "2023-11-14T22:13:20Z";
+        let second = "2023-11-14T22:13:21Z";
+        let third = "2023-11-14T22:13:22Z";
+        let events = [
+            record(first, "t001"),
+            count(first, 8),
+            record(second, "t002"),
+            count(second, 7),
+            record(third, "t003"),
+        ];
+        std::fs::write(
+            dir.path().join("rollout-week.jsonl"),
+            events.iter().map(|e| format!("{e}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let scan = |ids: &Identities, previous| {
+            Index::try_scan_with_cache(previous, std::slice::from_ref(&source), &[], ids).unwrap()
+        };
+        let old = scan(&ids, None);
+        assert!(old.requests.iter().all(|r| r.account_id.is_none()));
+        ids.add_week(reset, owner);
+        let current = scan(&ids, Some(&old));
+        assert_eq!(current.requests.len(), old.requests.len());
+        assert_eq!(
+            current
+                .requests
+                .iter()
+                .filter(|r| r.account_id.is_some())
+                .count(),
+            1
+        );
+        assert!(current
+            .requests
+            .iter()
+            .any(|r| r.time == 1700000000000 && r.account_id == Some(owner) && r.weekly_inferred));
+        ids.add_week(reset, Uuid::new_v4());
+        let after = scan(&ids, Some(&current));
+        assert!(after.requests.iter().all(|r| r.account_id.is_none()));
+    }
 
     #[test]
     fn quota_windows_require_two_unique_unexpired_matches() {

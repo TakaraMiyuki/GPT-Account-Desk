@@ -525,6 +525,13 @@ pub(super) fn attach(
                     pulse.trimmed = false;
                 }
                 if let Some(mut day) = cache.closed_day(g, &eligible, now()) {
+                    if !day.partial {
+                        if let (Some(me), Some(ledger)) =
+                            (s.devices.iter().find(|m| m.id == s.device), cache.ledger(g))
+                        {
+                            day.device_usage = Some(ledger.device_period(day.end, me.joined));
+                        }
+                    }
                     day.partial |= missing_scope;
                     pulse.daily = Some(day);
                 }

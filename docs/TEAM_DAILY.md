@@ -25,6 +25,10 @@
 
 `--team-daily-check` 为本机核对专用。它读取与仪表盘一致的加密账本并和用量索引分别汇总，输出主设备登记名、工牌版本、同步和扫描时间、最近结算期与今天的分项，数值对依次为请求次数、Token。用量按已匹配、未归属、团队外、待核实、入队前和共享前划分。今天零时起与当期 05:00 起有重叠。核对数据包含非团队用量，不进入工牌、团队导出或 QQ 群消息。
 
+手动运行 `--team-daily-reconcile` 可以重新扫描已接入的用量来源，在内存中对账。分项 `weeklyInferred` 表示通过唯一周窗口推定的团队请求和 Token。已确认的归属不会被覆盖，重复请求按原账本规则去重。命令不会写入账号库、账本或索引。
+
+`--team-daily-trial` 使用相同的只读重扫，额外返回设备登记名和设备绩效。工牌可选字段 `device_usage` 延续工牌的本机总量口径，取设备入队后落在本期的所有请求、Token、费用与未计价数，含未归属和非团队用量，不携带这些请求的具体模型或账号。试发图用 `devices[].deviceUsage` 和 `deviceScannedAt` 展示这组总量。模型、曲线和 `usage` 仍只统计已匹配的团队账号。团队匹配不完整时，设备本身的总量仍可用。两个范围相互重叠，不能相加。旧客户端缺少设备字段时，不能用已有部分数据代替设备总量。
+
 第二版字段如下。
 
 | 字段 | 含义 |
@@ -34,7 +38,7 @@
 | generatedAt | 生成时间，区别于用量截止和设备扫描时间 |
 | coveredDevices / expectedDevices | 计入台数、当前应报台数 |
 | usage | requests、tokens、costMicrosUsd、unpriced。总 Token 为输入加输出，缓存命中不重复累加。费用为美元乘一百万的整数 |
-| devices | 代号和状态。ok 带 scannedAt 和 usage。missing、outOfPeriod、partial、invalid 均不计入合计 |
+| devices | 代号和状态。ok 带 scannedAt、usage，含周窗口推定时带 weeklyInferred 次数。missing、outOfPeriod、partial、invalid 均不计入团队合计 |
 | models / modelsFolded | 模型名、每模型 usage 及是否因容量合并。按 Token 降序 |
 | hourlyTokens | 从 05:00 起的 24 个小时增量。缺少完整读数时为 null |
 | pool | at 为 Unix 秒，groups 中 reported × 100 为额度分母，remaining 为账面余量，usable 为核验可用，ready 为核验可用账号数 |

@@ -69,6 +69,14 @@ pub(crate) struct ClosedDay {
     pub hours: Option<[u64; 24]>,
     #[serde(default)]
     pub folded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_usage: Option<Counts>,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub weekly_inferred: u64,
+}
+
+fn zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl ClosedDay {
@@ -117,6 +125,7 @@ impl Index {
                     None => "unconfirmed",
                     Some(_) if (at as u64) < joined => "beforeJoin",
                     Some((_, since)) if (at as u64) < *since => "beforeShare",
+                    Some(_) if r.weekly_inferred => "weeklyInferred",
                     Some(_) => "included",
                 },
             };
@@ -167,6 +176,7 @@ impl Index {
                 continue;
             }
             let tokens = r.input.saturating_add(r.output);
+            result.weekly_inferred += u64::from(r.weekly_inferred);
             let hour = &mut hours[((at - start) / 3600) as usize];
             *hour = hour.saturating_add(tokens);
             let amount = Counts(

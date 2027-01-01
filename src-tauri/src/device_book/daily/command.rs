@@ -26,13 +26,57 @@ pub(crate) fn report(mode: &str) -> Result<Value> {
     build(&s, &input, at)?;
     input.pool = inventory(&s, &vault.book.accounts, at);
     let (eligible, incomplete) = timeline::eligible_accounts(&s);
-    let index = crate::usage_commands::daily_index(&vault, &path);
-    let mut local = index.as_ref().and_then(|i| i.closed_day(&eligible, at));
+    let refresh = matches!(mode, "--team-daily-reconcile" | "--team-daily-trial");
+    let index = crate::usage_commands::daily_index(&vault, &path, refresh);
+    if refresh && index.is_none() {
+        return Err("日志来源或索引已变化，请在账号簿刷新用量。".into());
+    }
+    let at = now();
+    let mut local = index
+        .as_ref()
+        .and_then(|(i, _)| i.closed_day(&eligible, at));
     let unreadable = local.as_ref().is_some_and(|d| d.partial);
     if let Some(d) = &mut local {
         d.partial |= incomplete;
     }
+    let mut ledger = None;
+    if refresh {
+        let (live, _) = index.as_ref().ok_or(CHANGED)?;
+        let (key, file) = vault.ledger_store(&path)?;
+        let mut book = crate::usage::Ledger::load(&key, &file)?;
+        book.ingest(live);
+        let joined = s
+            .devices
+            .iter()
+            .find(|d| d.id == s.device)
+            .ok_or(CHANGED)?
+            .joined;
+        if let Some(day) = local.as_mut().filter(|_| !unreadable) {
+            day.device_usage = Some(book.device_period(day.end, joined));
+        }
+        ledger = Some(book);
+    }
     let mut result = with_local(&s, &input, at, local.clone())?;
+    if mode == "--team-daily-trial" {
+        for (row, d) in result["devices"]
+            .as_array_mut()
+            .ok_or(CHANGED)?
+            .iter_mut()
+            .zip(report_devices(&s, at))
+        {
+            let day = if d.id == s.device {
+                local.clone()
+            } else {
+                s.performance(d).and_then(|p| timeline::daily(&p))
+            };
+            if let Some(day) = day.filter(|x| valid_day(x, end_at(at), at)) {
+                if let Some(amount) = day.device_usage {
+                    row["deviceUsage"] = metrics(amount);
+                    row["deviceScannedAt"] = json!(stamp(day.scanned));
+                }
+            }
+        }
+    }
     // Keep a partial primary-device observation separate from the complete totals.
     // Only a labelled local trial may display it if nobody has a full report.
     if let Some(d) = local.filter(|d| d.partial && valid_day(d, end_at(at), at)) {
@@ -40,9 +84,9 @@ pub(crate) fn report(mode: &str) -> Result<Value> {
             result["localEvidence"] = detail;
         }
     }
-    if mode == "--team-daily-named" {
+    if matches!(mode, "--team-daily-named" | "--team-daily-trial") {
         name_devices(&mut result, &s, at)?;
-    } else if mode == "--team-daily-check" {
+    } else if matches!(mode, "--team-daily-check" | "--team-daily-reconcile") {
         let me = s.devices.iter().find(|d| d.id == s.device).ok_or(CHANGED)?;
         let shared = s
             .base
@@ -50,9 +94,13 @@ pub(crate) fn report(mode: &str) -> Result<Value> {
             .filter(|k| s.shared(k))
             .copied()
             .collect::<HashSet<_>>();
-        let live = index.as_ref().ok_or("用量索引已失效或来源不符。")?;
+        let (live, ids) = index.as_ref().ok_or("用量索引已失效或来源不符。")?;
         let (key, file) = vault.ledger_store(&path)?;
-        let ledger = crate::usage::Ledger::load(&key, &file)?.report_index(live);
+        let book = match ledger {
+            Some(book) => book,
+            None => crate::usage::Ledger::load(&key, &file)?,
+        };
+        let ledger = book.report_index_for(live, ids);
         let end = end_at(at);
         let ranges = |idx: &crate::usage::Index| {
             let check = |a, b| idx.check_period(a, b, &eligible, &shared, me.joined);
@@ -113,7 +161,7 @@ fn partial_evidence(d: &ClosedDay, unreadable: bool, incomplete: bool) -> Option
         .map(|(name, c)| json!({"model":name,"usage":metrics(c)}))
         .collect();
     Some(
-        json!({"scannedAt":stamp(d.scanned),"incompleteScope":incomplete,"incompleteScan":unreadable,
+        json!({"scannedAt":stamp(d.scanned),"incompleteScope":incomplete,"incompleteScan":unreadable,"weeklyInferred":d.weekly_inferred,
         "usage":(totals.0>0).then(||metrics(totals)),"models":models,"hourlyTokens":d.hours,"modelsFolded":d.folded}),
     )
 }

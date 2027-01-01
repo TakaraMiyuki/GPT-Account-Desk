@@ -1613,6 +1613,7 @@ fn update_book(book: &mut Book, id: Uuid, email: String) -> Result<(), String> {
     row.info.tracked_quota = None;
     row.desktop = None;
     row.desktop_windows.clear();
+    row.desktop_weeks.clear();
     if let Some(hash) = retired {
         book.retired_email_hashes.insert(hash);
     }

@@ -10,15 +10,31 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
-// Read an existing, correctly attributed index only. Never start a scan from the CLI.
-pub(crate) fn daily_index(vault: &crate::Vault, path: &Path) -> Option<usage::Index> {
+// Only explicit reconciliation may rescan the configured sources. Never persist
+// from a second process alongside the running desktop.
+pub(crate) fn daily_index(
+    vault: &crate::Vault,
+    path: &Path,
+    refresh: bool,
+) -> Option<(usage::Index, usage::Identities)> {
     let cache = vault
         .usage_cache_key()
         .read::<StoredUsage>(&path.with_file_name("usage-index.cache"))?;
-    if cache.sources != Sources::for_book(&vault.book) {
+    let sources = Sources::for_book(&vault.book);
+    if !refresh {
+        return (cache.sources == sources).then_some((cache.index, sources.identities));
+    }
+    if cache.sources.selected != sources.selected || cache.sources.profiles != sources.profiles {
         return None;
     }
-    Some(cache.index)
+    let index = usage::Index::try_scan_with_cache(
+        None,
+        &sources.selected,
+        &cache.managed,
+        &sources.identities,
+    )
+    .ok()?;
+    Some((index, sources.identities))
 }
 
 impl Cache {
@@ -82,7 +98,7 @@ impl Sources {
         profiles.sort_unstable();
         Self {
             // Cached indexes from before v5 omit compressed rollouts.
-            ownership_version: 6,
+            ownership_version: 7,
             selected: scan_sources(book, crate::codex::local_home().as_deref()),
             profiles,
             identities: known_identities(&book.accounts),
@@ -344,6 +360,9 @@ fn known_identities(accounts: &[Account]) -> usage::Identities {
         for &pair in &row.desktop_windows {
             result.add_window(pair, id);
         }
+        for &week in &row.desktop_weeks {
+            result.add_week(week, id);
+        }
         for obs in row
             .desktop
             .iter()
@@ -351,6 +370,19 @@ fn known_identities(accounts: &[Account]) -> usage::Identities {
         {
             if let Some(pair) = usage::reset_pair(obs) {
                 result.add_window(pair, id);
+            } else if let Some(week) = usage::weekly_reading(obs) {
+                if row.owner.as_ref().is_some_and(|anchor| {
+                    obs.user_id.as_ref() == Some(&anchor.user_id)
+                        && obs.workspace_id == anchor.workspace_id
+                }) && obs
+                    .email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(&row.info.email))
+                {
+                    result.add_week(week, id);
+                } else {
+                    result.block_week(week);
+                }
             }
         }
         if let Some(link) = &row.link {
@@ -433,6 +465,66 @@ fn encrypted_owner_survives_quarantine_and_duplicate_owners_are_ambiguous() {
     );
     rows[1].owner = rows[0].owner.clone();
     assert_eq!(known_identities(&rows).users["first"], None);
+}
+
+#[test]
+fn single_week_survives_rollover_and_never_replaces_a_verified_pair() {
+    let (mut rows, _) = crate::import::plan(
+        "one@example.com----example----\ntwo@example.com----example----",
+        &[],
+        &Default::default(),
+    )
+    .unwrap();
+    let obs = |at: u64, week: u64| {
+        serde_json::from_value::<crate::model::Observation>(serde_json::json!({
+        "state":"connected","email":"one@example.com","userId":"qa","workspaceId":"scope","checkedAt":at,"onlineVerifiedAt":at,
+        "quota":{"status":"available","windows":[{"durationMinutes":10080,"resetsAt":week,"usedPercent":10}]}
+    })).unwrap()
+    };
+    let row = &mut rows[0];
+    let at = 1700000000;
+    let week = at + 3600;
+    let mut untrusted = obs(at, week);
+    untrusted.identity_unverified = true;
+    crate::ownership::pin(row, &untrusted);
+    assert!(row.desktop_weeks.is_empty());
+    crate::ownership::pin(row, &obs(at, week));
+    crate::ownership::pin(row, &obs(at + 1, week));
+    crate::ownership::pin(row, &obs(week + 1, week + 604800));
+    assert_eq!(row.desktop_weeks, vec![week, week + 604800]);
+    assert!(row.desktop_windows.is_empty());
+    let id = row.info.id;
+    let data = serde_json::to_value(&rows).unwrap();
+    let mut previous = data.clone();
+    previous[0].as_object_mut().unwrap().remove("desktopWeeks");
+    assert!(serde_json::from_value::<Vec<Account>>(previous).unwrap()[0]
+        .desktop_weeks
+        .is_empty());
+    let mut restored = serde_json::from_value::<Vec<Account>>(data).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = usage::Source {
+        id: Uuid::nil(),
+        folder: dir.path().to_owned(),
+        account_id: None,
+    };
+    let msg = serde_json::json!({"type":"event_msg","timestamp":"2023-11-14T22:13:20Z","payload":{
+        "type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":5}},
+        "rate_limits":{"limit_id":"codex","primary":{"window_minutes":10080,"resets_at":week}}
+    }});
+    std::fs::write(dir.path().join("rollout-usage.jsonl"), format!("{msg}\n")).unwrap();
+    let scan = |rows: &[Account]| {
+        let ids = known_identities(rows);
+        let index = usage::Index::scan(std::slice::from_ref(&source), &[], &ids);
+        let mut ledger = usage::Ledger::default();
+        ledger.ingest(&index);
+        serde_json::to_value(ledger.receipt_summary_for(&ids)).unwrap()
+    };
+    assert_eq!(
+        scan(&restored)["accounts"][id.to_string()]["weeklyInferred"],
+        1
+    );
+    restored[1].desktop_windows.push((at + 600, week));
+    assert_eq!(scan(&restored)["unassigned"], 1);
 }
 
 #[test]
@@ -536,7 +628,7 @@ pub async fn local_usage(
         let ledger = ledger?;
         Ok(stored.map(|s| {
             s.report
-                .get_or_init(|| ledger.report_index(&s.index))
+                .get_or_init(|| ledger.report_index_for(&s.index, &s.sources.identities))
                 .query(&query)
         }))
     })
@@ -548,7 +640,13 @@ pub async fn account_usage_totals(
     app: AppHandle,
     mode: UsageRead,
 ) -> Result<Option<usage::ReceiptSummary>, String> {
-    read_usage(app, mode, |_, ledger| Ok(Some(ledger?.receipt_summary()))).await
+    read_usage(app, mode, |stored, ledger| {
+        let ids = stored.map(|s| &s.sources.identities);
+        Ok(Some(ledger?.receipt_summary_for(
+            ids.unwrap_or(&usage::Identities::default()),
+        )))
+    })
+    .await
 }
 
 pub(crate) async fn team_total(app: AppHandle, joined: i64) -> Result<Option<u64>, String> {

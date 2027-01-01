@@ -152,6 +152,14 @@ fn valid_day(day: &ClosedDay, end: u64, at: u64) -> bool {
         && day.scanned >= end
         && day.scanned <= at
         && day.models.len() <= 8
+        && day.weekly_inferred as u128 <= day.models.values().map(|c| c.0 as u128).sum::<u128>()
+        && day.device_usage.is_none_or(|c| {
+            c.0 <= 1_000_000_000
+                && c.1 <= 1_000_000_000_000_000
+                && c.2 <= 1_000_000_000_000_000
+                && c.3 <= c.0
+                && (c.0 > 0 || c == Counts::default())
+        })
         && day.models.values().all(|c| {
             c.0 > 0
                 && c.3 <= c.0
@@ -279,7 +287,11 @@ fn with_local(
         folded |= day.folded;
         total.merge(subtotal);
         covered += 1;
-        devices.push(json!({"alias":alias,"status":"ok","scannedAt":stamp(day.scanned),"usage":metrics(subtotal)}));
+        let mut row = json!({"alias":alias,"status":"ok","scannedAt":stamp(day.scanned),"usage":metrics(subtotal)});
+        if day.weekly_inferred > 0 {
+            row["weeklyInferred"] = json!(day.weekly_inferred);
+        }
+        devices.push(row);
     }
     let mut ranked: Vec<_> = models.into_iter().collect();
     ranked.sort_by_key(|(_, c)| std::cmp::Reverse(c.1));
