@@ -211,6 +211,11 @@ if (!$target.operation) {
     }
     return $desktop
 }
+# Passive lookup only. Never restore a hidden window while observing exit.
+if ($target.operation -eq 'watch') {
+    if ($desktop) { Send-Step "open:$($desktop.Id)" } else { Send-Step 'closed' }
+    exit
+}
 if ($target.operation -eq 'status') {
     if ($desktop) { Send-Step 'running' } else { Send-Step 'closed' }
     exit

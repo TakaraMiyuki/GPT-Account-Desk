@@ -1828,3 +1828,33 @@ async fn old_temporary_usage_is_recovered_once_and_survives_cleanup() {
         1
     );
 }
+
+#[tokio::test]
+async fn exit_cleanup_rechecks_owner_ticket_and_lock() {
+    let f = Fixture::new("ok");
+    let mut req = f.request(1);
+    req.action = Action::FreshInstance;
+    f.job(&req).run().await.unwrap();
+    let id = req.id;
+    let ticket = exit_ticket(&f.state, id).unwrap();
+    let base = temporary_base(&f.state, id);
+    let other = temporary_base(&f.state, f.ids[0]);
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join(TEMP_MARKER), f.ids[0].to_string()).unwrap();
+    assert!(exit_ticket(&f.state, f.ids[0]).is_none());
+    let running = Fixture::new("isolated-open");
+    assert!(!cleanup_exited(&f.state, &running.mock, id, ticket)
+        .await
+        .unwrap());
+    let lock = f.state.desktop_job.lock().await;
+    assert!(!cleanup_exited(&f.state, &f.mock, id, ticket).await.unwrap());
+    drop(lock);
+    let next = Uuid::new_v4();
+    fs::write(base.join(EXIT_TICKET), next.to_string()).unwrap();
+    assert!(cleanup_exited(&f.state, &f.mock, id, ticket).await.unwrap());
+    assert!(base.join("home").exists());
+    assert!(cleanup_exited(&f.state, &f.mock, id, next).await.unwrap());
+    assert!(!base.exists());
+    assert!(other.exists());
+    assert_eq!(f.current(), session("alice", "w1"));
+}

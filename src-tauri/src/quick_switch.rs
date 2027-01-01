@@ -22,7 +22,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tauri::{Emitter, State, WebviewWindow};
+use tauri::{Emitter, Manager, State, WebviewWindow};
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -1368,11 +1368,11 @@ impl<D: Desktop> Job<'_, D> {
                         .strip_prefix("open:")
                         .and_then(|s| s.parse::<u32>().ok())
                         .ok_or(CHANGED)?;
-                    open.push((runtime, pid));
+                    open.push((key, runtime, pid));
                 }
             }
         }
-        for (runtime, pid) in open {
+        for (key, runtime, pid) in open {
             self.commit(id)?;
             self.step("退出上次的临时窗口并复查后台");
             if self
@@ -1387,6 +1387,10 @@ impl<D: Desktop> Job<'_, D> {
                     != "closed"
             {
                 return Err("临时窗口仍在后台运行，已停止切换。".into());
+            }
+            if temporary_stamp(self.state, key).is_some() {
+                self.step("保存用量并清理已退出的临时实例");
+                clear_temporary(self.state, key, self.req.vault_generation)?;
             }
         }
         Ok(())
@@ -1461,6 +1465,7 @@ impl<D: Desktop> Job<'_, D> {
         fs::create_dir_all(base.parent().ok_or(STORE)?).map_err(|_| STORE)?;
         fs::create_dir(&base).map_err(|_| "无法创建临时实例。")?;
         fs::write(base.join(TEMP_MARKER), account.to_string()).map_err(|_| STORE)?;
+        fs::write(base.join(EXIT_TICKET), Uuid::new_v4().to_string()).map_err(|_| STORE)?;
         fs::create_dir(&runtime.home).map_err(|_| STORE)?;
         fs::create_dir(runtime.profile.directory()).map_err(|_| STORE)?;
         crate::identity::ensure_installation_id(&runtime.home)?;
@@ -1473,7 +1478,7 @@ impl<D: Desktop> Job<'_, D> {
         self.guard(Some(&id))?;
         persist_if_unchanged(&runtime.auth(), None, &raw)?;
         self.launch(&runtime, &id).await?;
-        Ok("已用目标账号打开临时实例。退出后可在设置中清理，或下次打开时自动清理。".into())
+        Ok("已用目标账号打开临时实例。完全退出临时窗口后自动清理本次数据。".into())
     }
 
     async fn independent(&self) -> Result<String, String> {
@@ -2264,6 +2269,120 @@ pub(crate) enum ConfirmedCleanup {
     EraseHistory,
 }
 
+// A new ticket for every launch prevents a late exit event from removing a
+// replacement profile for the same account. Older untagged folders stay manual.
+const EXIT_TICKET: &str = ".cleanup-on-exit";
+fn exit_ticket(state: &AppState, id: Uuid) -> Option<Uuid> {
+    temporary_stamp(state, id)?;
+    let path = temporary_base(state, id).join(EXIT_TICKET);
+    crate::identity::check_profile_path(&path).ok()?;
+    fs::read_to_string(path).ok()?.parse().ok()
+}
+
+pub(crate) fn resume_exit_cleanup(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    if let Ok(ids) = managed_ids(&root(&state).join("temporary"), "") {
+        for id in ids {
+            watch_temporary_exit(app, id);
+        }
+    }
+}
+
+async fn cleanup_exited(
+    state: &AppState,
+    desktop: &impl Desktop,
+    id: Uuid,
+    ticket: Uuid,
+) -> Result<bool, String> {
+    let Ok(_lock) = state.desktop_job.try_lock() else {
+        return Ok(false);
+    };
+    if exit_ticket(state, id) != Some(ticket) {
+        return Ok(true);
+    }
+    let generation = {
+        let mut inner = state.guard()?;
+        inner.vault()?;
+        inner.generation
+    };
+    if desktop
+        .window(&temporary(state, id), "status", None, "", None)
+        .await?
+        != "closed"
+    {
+        return Ok(false);
+    }
+    let _job = state.codex_jobs.start(crate::CodexJob::Cleanup(id))?;
+    if exit_ticket(state, id) == Some(ticket) {
+        clear_temporary(state, id, generation)?;
+    }
+    Ok(true)
+}
+
+fn watch_temporary_exit(app: &tauri::AppHandle, id: Uuid) {
+    let Some(ticket) = exit_ticket(&app.state::<AppState>(), id) else {
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if exit_ticket(&state, id) != Some(ticket) {
+                return;
+            }
+            if !state.guard().is_ok_and(|mut s| s.vault().is_ok()) {
+                continue;
+            }
+            let runtime = temporary(&state, id);
+            match runtime.inspect("watch", None, "").await {
+                Ok(status) if status == "closed" => {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let Some(window) = app.get_webview_window("main") else {
+                        return;
+                    };
+                    if matches!(cleanup_exited(&state, &window, id, ticket).await, Ok(true)) {
+                        let _ = app.emit("history-changed", ());
+                        return;
+                    }
+                }
+                Ok(status) => {
+                    if let Some(pid) = status
+                        .strip_prefix("open:")
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        // Use the actual profile owner, not the short-lived Store launcher.
+                        // The handle only wakes us up. Always recheck profile ownership.
+                        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+                        use windows_sys::Win32::{
+                            Foundation::WAIT_TIMEOUT,
+                            System::Threading::{
+                                OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+                            },
+                        };
+                        // SAFETY: take ownership only of a valid wait-only process handle.
+                        let process = unsafe {
+                            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+                            (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))
+                        };
+                        if let Some(process) = process {
+                            // SAFETY: the handle stays owned until this task exits the loop.
+                            while unsafe { WaitForSingleObject(process.as_raw_handle(), 0) }
+                                == WAIT_TIMEOUT
+                            {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_secs(12)).await;
+        }
+    });
+}
+
 const TEMP_MARKER: &str = ".account-desk-temporary-v1";
 pub(crate) fn temporary_stamps(state: &AppState) -> Result<Vec<(Uuid, u64)>, String> {
     let mut entries = vec![];
@@ -2325,6 +2444,10 @@ fn clear_temporary(state: &AppState, id: Uuid, generation: u64) -> Result<(), St
         if path.try_exists().map_err(|_| STORE)? {
             fs::remove_dir_all(path).map_err(|_| "部分临时文件仍在使用，退出后请重试。")?;
         }
+    }
+    let ticket = base.join(EXIT_TICKET);
+    if ticket.try_exists().map_err(|_| STORE)? {
+        fs::remove_file(ticket).map_err(|_| STORE)?;
     }
     fs::remove_file(marker).map_err(|_| STORE)?;
     fs::remove_dir(base).map_err(|_| "临时目录有其他文件，已保留。".into())
@@ -2635,6 +2758,9 @@ pub async fn quick_desktop(
     };
     let mut phase = SwitchPhase::default();
     let result = job.run_tracked(&mut phase).await;
+    if request.action == Action::FreshInstance {
+        watch_temporary_exit(window.app_handle(), request.id);
+    }
     if let Err(reason) = &result {
         if reason == crate::desktop_monitor::FORBIDDEN {
             device_book::monitor::on_error(&state, request.vault_generation, request.id, reason);
