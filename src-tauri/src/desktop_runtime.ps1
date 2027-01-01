@@ -158,6 +158,29 @@ function Test-DesktopPackage($proc) {
     # Check the actual profile owner. An activation process may hand off and exit.
     return [DeskRuntime]::PackageName($proc.Id) -eq $package.PackageFullName
 }
+# Capture only this owner's Electron and Codex workers before the tree detaches.
+# Retain process handles so a recycled PID cannot count as the old worker.
+function Get-DesktopWorkers($owner) {
+    $rows = @(Get-CimInstance Win32_Process -Filter "SessionId=$session AND (Name='ChatGPT.exe' OR Name='codex.exe')" -Property ProcessId,ParentProcessId,ExecutablePath -ErrorAction Stop)
+    $seen = @{}
+    $seen[[int]$owner.Id] = $true
+    $appDir = (Split-Path -Parent $image) + '\'
+    do {
+        $added = $false
+        foreach ($row in $rows) {
+            $childId = [int]$row.ProcessId
+            if ($seen[$childId] -or !$seen[[int]$row.ParentProcessId]) {continue}
+            if (!$row.ExecutablePath -or !$row.ExecutablePath.StartsWith($appDir,[StringComparison]::OrdinalIgnoreCase)) {continue}
+            $seen[$childId] = $true
+            $added = $true
+            try {
+                $child = [Diagnostics.Process]::GetProcessById($childId)
+                $null = $child.Handle
+                if (!$child.HasExited) { $child }
+            } catch [ArgumentException] { continue }
+        }
+    } while ($added)
+}
 function Get-SelectedRuntime {
     try {
         $found = @(Find-DesktopRuntime)
@@ -205,28 +228,22 @@ if ($target.operation -eq 'stop') {
     if ($desktop.Id -ne $target.pid) { Send-Step 'changed'; exit }
     Assert-NoVisibleTask
     # A window can disappear between Restore, WM_CLOSE and WaitForExit.
-    # Request exit only once. Trust two clean scans, never a return code.
+    # Require a quiet interval after both owner and workers have exited.
+    try { $workers = @(Get-DesktopWorkers $desktop) } catch { Send-Step 'unknown'; exit }
     try { [void](Request-DesktopExit $desktop) } catch { }
     $empty = 0
     for ($poll=0; $poll -le 36; $poll++) {
         if ($poll) { Start-Sleep -Milliseconds 150 }
         try { $owner = Get-SelectedRuntime } catch { Send-Step 'unknown'; exit }
-        if (!$owner) {
+        if (!$owner -and !($workers | Where-Object { !$_.HasExited })) {
             $empty++
-            if ($empty -ge 2) { Send-Step 'closed'; exit }
+            if ($empty -ge 11) { Send-Step 'closed'; exit }
         } else {
-            if ($owner.Id -ne $target.pid) { Send-Step 'changed'; exit }
+            if ($owner -and $owner.Id -ne $target.pid) { Send-Step 'changed'; exit }
             $empty = 0
         }
     }
-    if ($empty -eq 1) {
-        Start-Sleep -Milliseconds 150
-        try {
-            $owner = Get-SelectedRuntime
-            if (!$owner) { Send-Step 'closed'; exit }
-        } catch { Send-Step 'unknown'; exit }
-    }
-    if ($owner) { Send-Step 'still-running' } else { Send-Step 'unknown' }
+    Send-Step 'still-running'
     exit
 }
 if ($target.operation -eq 'launch' -or $target.operation -eq 'ready') {

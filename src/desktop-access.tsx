@@ -25,6 +25,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
   exportAuthFile?:()=>void;
   direct:'switch'|'authorize'|'revoke'|false; updated:()=>void; switched: (message:string,changed:boolean)=>void;
 }) {
+  const [temporary,setTemporary] = useState(false);
   const [fresh,setFresh] = useState(freshPlan.mode !== 'off');
   const [access,setAccess] = useState<Access>();
   const [checked,setChecked] = useState(false);
@@ -51,6 +52,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
       .catch(e => { if (mounted.current) setError(String(e)); });
   };
   useEffect(()=>{
+    setTemporary(false);
     mounted.current = true;
     void reload();
     return ()=>{mounted.current=false; if(attempt.current) void invoke('cancel_codex_login',{attempt:attempt.current}).catch(()=>{});};
@@ -135,6 +137,8 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
   const source=access?.outgoing;
   const sourceIssue=!revoking&&!needsAuth&&source?.issue;
   const switching=!!(access?.supported && !needsAuth);
+  const canTemporary = switching && !sourceIssue && !blocked && !forget && direct!=='authorize' && !!(access?.current || access?.saved);
+  const useTemporary = temporary && canTemporary;
   if(hidden)return null;
   return <Modal title={submitted?'切换结果待核对':revoking||revoked?'解除本机授权':switching?'确认切换 Codex 账号':'自动切换 Codex 账号'} variant="desktop-access" close={()=>void cancel()}
     onPresent={dialog=>{dialog.querySelector<HTMLButtonElement>('[data-cancel]')?.focus(); return undefined;}}>
@@ -157,7 +161,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         <div className="da-title"><ShieldCheck size={16}/> 本机桌面授权 <span>{!access?'读取中…':ready?state:canRevoke?'待核对':state}</span></div>
         {incompatible && <p>当前存储方式不支持快速切换。如使用系统钥匙串，请在 Codex 客户端退出登录。</p>}
         {!revoking && !incompatible && !sourceIssue && <p>{needsAuth?'可通过浏览器登录或导入授权文件。当前桌面登录不变。':
-          access?.current?(fresh?'将正常退出并重启当前窗口，保留本机登录。':'已在默认客户端登录。可直接打开并核对账号。'):
+          useTemporary?'将退出主窗口和旧临时窗口。请先保存任务并退出普通多开。':access?.current?(fresh?'将正常退出并重启当前窗口，保留本机登录。':'已在默认客户端登录。可直接打开并核对账号。'):
           '切换会重启默认客户端。请先确认其他窗口和后台任务可以中断。'}</p>}
         {!revoking && access?.instance && !access.saved && !access.current && <p>切换会关闭此独立实例，并将其授权转到默认窗口。</p>}
         {access?.supported && !forget && !blocked && <div className="da-file">
@@ -172,20 +176,19 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         {target.subscriptionUntil && <p>订阅有效至 {formatDate(target.subscriptionUntil,true)}</p>}
       </section>
       {switching && !sourceIssue && !revoking && <label className="da-fresh">
-        <input type="checkbox" checked={fresh} onChange={event=>setFresh(event.target.checked)}/>
-        <span><strong>本次按新设备切换</strong>{freshPlan.mode==='always' && ' · 每次换号'}
-          <small>{fresh ? freshSummary(freshPlan.options) : '使用原有账号设置'}{fresh && freshPlan.options.storage && '，网页草稿可能丢失'}</small>
+        <input type="checkbox" disabled={useTemporary} checked={useTemporary || fresh} onChange={event=>setFresh(event.target.checked)}/>
+        <span><strong>本次按新设备切换</strong>{!useTemporary && freshPlan.mode==='always' && ' · 每次换号'}
+          <small>{useTemporary ? '临时实例自带新设备标识，保留主窗口数据' : fresh ? freshSummary(freshPlan.options) : '使用原有账号设置'}{!useTemporary && fresh && freshPlan.options.storage && '，网页草稿可能丢失'}</small>
         </span>
       </label>}
-      {!revoking && direct!=='authorize' && <section className="da-row">
-        <div><strong><PanelsTopLeft size={15}/> 临时实例</strong>
-          <p>先退出主窗口和旧临时窗口，再登录目标账号。请先保存任务。</p>
-          <p>保留主窗口数据，清除该账号上次的临时数据。请先退出普通多开。</p>
-          {access && !access.current && !access.saved && <p>请先保存此账号的本机授权。</p>}
-        </div>
-        <Button disabled={!!forget || !!blocked || !ready || !(access?.current || access?.saved)}
-          onClick={()=>start('freshInstance')}>临时登录此账号</Button>
-      </section>}
+      {!revoking && direct!=='authorize' && <label className="da-fresh">
+        <input type="checkbox" disabled={!canTemporary} checked={useTemporary}
+          onChange={event=>setTemporary(event.target.checked)}/>
+        <span><strong>本次使用临时空白实例</strong>
+          <small>{!access?.current && !access?.saved ? '请先保存此账号的本机授权。' :
+            '退出主窗口，清除该账号上次的临时数据，再用目标账号登录全新窗口。'}</small>
+        </span>
+      </label>}
       {revoking && canRevoke && <div role="alert" className="da-card">
         <strong>解除该账号的本机桌面授权？</strong>
         <p>请先保存任务。将尝试退出该账号的默认窗口和独立实例，删除对应登录文件和换号缓存。保留会话记录和其他设备的登录。</p>
@@ -242,8 +245,8 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
     <div className="modal-footer">
       {working && authorizing && <Button onClick={minimize}>转到后台</Button>}
       <Button data-cancel="true" onClick={()=>void cancel()}>{working?'取消操作':revoked||submitted?'关闭':'取消'}</Button>
-      {!working && !revoked && !revoking && !submitted && <Button kind="primary" disabled={!!blocked||!access?.supported||!!forget||!!sourceIssue} onClick={()=>start(needsAuth?'authorize':'switch')}>
-        {!access?'读取中…':needsAuth?(access.saved||access.current||access.instance?'重新授权':'授权 Codex'):access.current?(fresh?'换新并重启':'打开 Codex'):'确认切换'}
+      {!working && !revoked && !revoking && !submitted && <Button kind="primary" disabled={!!blocked||!access?.supported||!!forget||!!sourceIssue} onClick={()=>start(needsAuth?'authorize':useTemporary?'freshInstance':'switch')}>
+        {!access?'读取中…':needsAuth?(access.saved||access.current||access.instance?'重新授权':'授权 Codex'):useTemporary?'确认切换':access.current?(fresh?'换新并重启':'打开 Codex'):'确认切换'}
       </Button>}
     </div>
   </Modal>;
