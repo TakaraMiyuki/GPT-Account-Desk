@@ -231,6 +231,8 @@ Pushes supply `deltaCount` and either a complete `payload` or one encrypted `del
 
 Mixed spaces and unexpired invitations permit only `samples: true` patches for mergeable activity, quota and subscription observations. These advance the sequence without changing the snapshot version. A legacy snapshot write preserves the samples for upgraded readers, who merge them by identity and freshness. After five minutes a capable reader requests compaction. New pairings require an exact record chain to be compacted first. A downgraded reader receives a conflict until an upgraded peer compacts the chain. Both modes are bounded by 64 patches and 512 KiB of encoded ciphertext.
 
+New device pairing codes are valid for 600 seconds from issuance or until the device contract ends, whichever comes first. The server returns the absolute Unix timestamp in `expires`. A successful join consumes the code. Cancelling or replacing it invalidates the previous code immediately. Existing invitations retain their original expiry.
+
 The `pair` and `cancel` responses give the issuer the invitation expiry, device metadata, registry and claims. Both `payload` and `deltaSync` are null. Older servers may include the full snapshot. In either case the issuer keeps its committed account version until the next sync. The `join` response still includes the account data permitted for the joining device.
 
 `POST /v1/device-books` returns `protocol: 2` alongside the existing versioned encrypted payload, registry and claim directory. This is separate from the legacy team API. Deploy the server first and upgrade paired clients together. Schema 0011 stores the extended claims as JSON. Back up before rollout. Older readers may reject the new encrypted activity field.

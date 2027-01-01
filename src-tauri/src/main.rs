@@ -1648,6 +1648,7 @@ fn main() {
             reveal_password,
             read_totp,
             copy_credential,
+            device_book::copy_pair_code,
             copy_mail_code,
             copy_receipt_image,
             autostart::get_autostart,

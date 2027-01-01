@@ -4175,6 +4175,29 @@ pub enum Action {
     Detach,
 }
 #[tauri::command]
+pub fn copy_pair_code(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    generation: u64,
+    code: String,
+    expires: u64,
+) -> Result<()> {
+    let code = Zeroizing::new(code);
+    if window.label() != "main" || code.len() != 43 || B64.decode(code.as_bytes()).is_err() {
+        return Err("请在账号簿主窗口复制有效的配对码。".into());
+    }
+    unlocked(&state, generation, |vault| {
+        let local = load(vault, &state.path)?.ok_or(CHANGED)?;
+        if !local.primary || local.expires != Some(expires) || expires <= now() {
+            return Err("配对码已失效，请重新生成。".into());
+        }
+        vault.activity();
+        crate::copy_and_clear(app, &code)
+    })
+}
+
+#[tauri::command]
 pub async fn device_action(
     app: tauri::AppHandle,
     state: State<'_, AppState>,

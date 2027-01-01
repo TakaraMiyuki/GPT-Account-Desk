@@ -2399,6 +2399,47 @@ async fn only_current_k8_can_replace_the_latest_announcement_without_changing_bo
 }
 
 #[tokio::test]
+async fn device_pair_codes_last_ten_minutes_unless_the_contract_ends_first() {
+    use account_desk_protocol::now_seconds;
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |token: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(token.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let create = json!({"op":"create","name":"Desk","setup":"a".repeat(64)});
+    assert_eq!(request("1", create).await.unwrap().status(), 200);
+    let issue = |end: Option<i64>| {
+        request(
+            "1",
+            json!({"op":"pair","ticket":"e".repeat(64),
+            "wrapped":"A".repeat(96),"end":end,"external":false}),
+        )
+    };
+    let deadline = now_seconds() + 120;
+    let short: Value = issue(Some(deadline)).await.unwrap().json().await.unwrap();
+    assert_eq!(short["expires"], deadline);
+    let join = json!({"op":"join","name":"Notebook","ticket":"e".repeat(64)});
+    // Advance only this test database's invitation, without sleeping or changing the clock.
+    for (age, status) in [(600, 403), (360, 200)] {
+        let before = now_seconds();
+        let issued: Value = issue(None).await.unwrap().json().await.unwrap();
+        let expires = issued["expires"].as_i64().unwrap();
+        assert!((before + 600..=now_seconds() + 600).contains(&expires));
+        sqlx::query("UPDATE book_invitations SET expires=expires-?")
+            .bind(age)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(request("2", join.clone()).await.unwrap().status(), status);
+    }
+    assert_eq!(request("3", join).await.unwrap().status(), 403);
+}
+
+#[tokio::test]
 async fn device_books_pair_once_sync_equally_and_remove_only_from_primary() {
     let s = spawn().await;
     let url = format!("http://{}/v1/device-books", s.addr);

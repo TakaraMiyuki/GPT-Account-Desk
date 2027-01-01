@@ -3,10 +3,11 @@ import {eventTime,fillVerdicts,quotaDetail,quotaLabel,verdictText} from './accou
 import {cleanTokenInput,normalizeServerInput,sanitizeDeviceName} from './server-input';
 import {reasonFor,retryLabel,type RecordStatus,type RetryReply} from './operation-status';
 import {invoke} from '@tauri-apps/api/core';
+import {pinyin} from 'pinyin-pro';
 import {lazy,Suspense,useEffect,useEffectEvent,useMemo,useRef,useState} from 'react';
 import {SyncLog} from './sync-log';
 import {DeviceSyncSchedule,quotaSignature} from './device-sync-schedule';
-import {ArrowRight,Check,Cloud,KeyRound,Pencil,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox,Megaphone} from 'lucide-react';
+import {ArrowRight,Check,Clipboard,Cloud,KeyRound,Pencil,Laptop,LockKeyhole,Monitor,Activity,CloudUpload,GitMerge,ArrowRightLeft,History,RefreshCw,ShieldCheck,Unplug,Database,Settings2,ChevronLeft,ChevronRight,Clock3,Search,Inbox,Megaphone} from 'lucide-react';
 import {plans,formatDate,type SpaceEvent,type Account,type Machine,type DeviceState,type Unlocked} from './domain';
 import {Button,Modal} from './ui';
 import {MemberPass} from './member-pass';
@@ -326,7 +327,14 @@ function Scope(){
 
 export type Sync=ReturnType<typeof useDeviceSync>;
 const grade=(d:Machine)=>d.external?2:d.primary?8:d.end?6:7;
-const byGrade=(a:Machine,b:Machine)=>grade(b)-grade(a)||a.badge-b.badge;
+const nameOrder=new Intl.Collator('en',{numeric:true,sensitivity:'base'});
+function orderedDevices(devices:readonly Machine[]){
+  // Sort Latin and Chinese names together. Transliterate each name once per list.
+  return devices.map(device=>({device,key:pinyin(device.name.trim().normalize('NFKC'),{toneType:'none',separator:''})}))
+    .sort((a,b)=>grade(b.device)-grade(a.device)||nameOrder.compare(a.key,b.key)||
+      teamOrder.compare(a.device.name,b.device.name)||a.device.badge-b.device.badge)
+    .map(row=>row.device);
+}
 const rank=(d:Machine)=>d.external?'K2 外部设备':d.primary?'K8 主设备':d.end?'K6 临时设备':'K7 辅助设备';
 const localDate=(seconds:number)=>{
   const d=new Date(seconds*1000);
@@ -338,6 +346,33 @@ function Duration({value,onChange}:{value:string;onChange:(v:string)=>void}){
 }
 type DeskActions={publishLocal?:PublishStart;openAccount?:(id:string)=>void};
 type Ticket={code:string;expires:number};
+function PairCode({ticket,generation,busy}:{ticket:Ticket;generation:number;busy:boolean}){
+  const [status,setStatus]=useState<'ready'|'copying'|'copied'|'failed'>('ready');
+  useEffect(()=>{
+    if(status!=='copied')return;
+    const timer=setTimeout(()=>setStatus('ready'),2500);
+    return ()=>clearTimeout(timer);
+  },[status]);
+  async function copy(){
+    if(Date.now()/1000>=ticket.expires)return;
+    setStatus('copying');
+    try{
+      await invoke('copy_pair_code',{generation,code:ticket.code,expires:ticket.expires});
+      setStatus('copied');
+    }catch{
+      setStatus('failed');
+    }
+  }
+  const copied=status==='copied';
+  return <div className="device-pair-code">
+    <input aria-label="配对码" readOnly onFocus={e=>e.currentTarget.select()} value={ticket.code}/>
+    <Button aria-label="复制配对码" disabled={busy||status==='copying'} onClick={copy}>
+      {copied?<Check size={15}/>:<Clipboard size={15}/>}<span aria-live="polite">{copied?'已复制':'复制'}</span>
+    </Button>
+    {status==='failed'?<small role="alert">复制失败，请选中配对码后按 Ctrl+C。</small>
+      :<small>配对码复制到剪贴板后保留 25 秒。</small>}
+  </div>;
+}
 function Access({d,sync,close,issue,replace,advanced,rolesV2,distribution,externalDevices}:{externalDevices?:boolean;distribution?:boolean;rolesV2?:boolean;advanced?:boolean;d?:Machine;sync:Sync;close:()=>void;issue?:(ticket:Ticket)=>void;replace?:boolean}){
   const [role,setRole]=useState(d?grade(d):7);
   const temporary=role===6||role===2;
@@ -592,7 +627,7 @@ function Workbench({book,space,sync,deviceAction,publishLocal,openAccount,pair}:
   const me=space.device;
   // Invalidate on a new book snapshot even if its nested collections are reused.
   const {devices,deviceById,name}=useMemo(()=>{
-    const devices=[...space.devices].sort(byGrade);
+    const devices=orderedDevices(space.devices);
     const deviceById=new Map(devices.map(d=>[d.id,d]));
     const name=(id:string)=>id===IDLE_OWNER?'空闲':deviceById.get(id)?.name??'—';
     return {devices,deviceById,name};
@@ -902,7 +937,8 @@ export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:De
     target?.name!==renameFrom||name.trim()===renameFrom;
   const d=target??local;
   const expiry=issued?.expires??space?.expires;
-  const active=!!expiry&&expiry>now;
+  const remaining=Math.max(0,Math.ceil((expiry??0)-now));
+  const active=remaining>0;
   useEffect(()=>{
     if(!expiry)return;
     setNow(Date.now()/1000);
@@ -954,7 +990,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:De
         {ready&&local?<><section className="k-panel member-status">
           <h3><Monitor size={18}/>设备工牌 <span className="k-indicator">{space.devices.length} 台</span></h3>
           {space.devices.length>5&&<input type="search" aria-label="搜索工牌" placeholder="设备名称、编号或身份" value={rosterQuery} onChange={e=>setRosterQuery(e.target.value)}/>}
-          <div className="device-roster">{[...space.devices].sort(byGrade).filter(item=>[item.name,rank(item),badgeNo(item.badge)].join(' ').toLowerCase().includes(rosterQuery.trim().toLowerCase())).map(item=><button key={item.id} type="button" aria-pressed={item.id===d?.id} onClick={()=>choose(item.id)}>
+          <div className="device-roster">{orderedDevices(space.devices).filter(item=>[item.name,rank(item),badgeNo(item.badge)].join(' ').toLowerCase().includes(rosterQuery.trim().toLowerCase())).map(item=><button key={item.id} type="button" aria-pressed={item.id===d?.id} onClick={()=>choose(item.id)}>
             <span>{item.name}{item.id===local.id?' · 本机':''}</span><b>{item.suspended?'访问已冻结':rank(item)}</b>
           </button>)}</div>
           {!space.devicePass&&<p>升级同步服务后可查看设备绩效。</p>}
@@ -1024,8 +1060,8 @@ export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:De
           setNow(Date.now()/1000);setIssued(ticket);setModal('ticket');
         }}/>}
         {modal==='ticket'&&space.primary&&<div className="wb-form device-ticket">
-          {active?<><p>在另一台设备的「同步管理」选择「加入已有空间」，填写相同的服务地址。剩余 {Math.ceil(expiry-now)} 秒。</p>
-            {issued?<input aria-label="配对码" readOnly onFocus={e=>e.currentTarget.select()} value={issued.code}/>:<p>已有有效配对码，原码仅在生成的页面可见。</p>}
+          {active?<><p>另一台设备请选择「加入已有空间」，填写相同的服务地址。<strong>剩余 {Math.floor(remaining/60)} 分 {String(remaining%60).padStart(2,'0')} 秒</strong></p>
+            {issued?<PairCode ticket={issued} generation={book.vaultGeneration} busy={busy}/>:<p>已有有效配对码，原码仅在生成的页面可见。</p>}
             <Button disabled={busy} onClick={async()=>{if(await run({op:'cancel'})){setIssued(undefined);close()}}}>取消配对码</Button></>:<p>配对码已失效或已使用。</p>}
           <Button disabled={busy} onClick={()=>setModal('pair')}>重新生成配对码</Button>
         </div>}
@@ -1081,7 +1117,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:De
           if(reply){setCode('');setConsent(false);setConnection(false);}
         }}>
           <div className="device-tabs">{['设为主设备','加入已有空间'].map((label,i)=><button key={i} type="button" aria-pressed={join===!!i} onClick={()=>{setJoin(!!i);setCode('');setConsent(false);}}>{label}</button>)}</div>
-          <p>{join?'输入主设备显示的配对码，有效期为 5 分钟。':'首次创建需要服务端开通码。请在常用、可信的电脑上进行。'}</p>
+          <p>{join?'输入主设备显示的一次性配对码，最长有效期为 10 分钟。':'首次创建需要服务端开通码。请在常用、可信的电脑上进行。'}</p>
           <label>服务地址<input type="text" inputMode="url" spellCheck={false} autoCapitalize="off" placeholder="https://sync.example.com" required value={server} onChange={e=>setServer(e.target.value)} onBlur={()=>setServer(v=>normalizeServerInput(v,{allowLoopbackHttp:true}))}/></label>
           {nameField}
           <label>{join?'一次性配对码':'服务端开通码'}<input type="password" autoComplete="new-password" required value={code} onChange={e=>setCode(e.target.value)}/></label>

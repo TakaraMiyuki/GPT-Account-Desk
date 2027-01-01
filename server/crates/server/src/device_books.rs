@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 type Registry = BTreeMap<String, [String; 2]>;
 const IDLE_MANAGER: &str = "idle";
+const PAIR_CODE_LIFETIME_SECS: i64 = 10 * 60;
 #[derive(Default, serde::Serialize, Deserialize)]
 struct Claim {
     steward: Option<String>,
@@ -642,8 +643,9 @@ pub async fn handle(
             if !external && head.has_rows() {
                 return Err(ApiError::conflict("配对前需要合并增量记录。"));
             }
+            let expires = (now + PAIR_CODE_LIFETIME_SECS).min(end.unwrap_or(i64::MAX));
             sqlx::query("INSERT INTO book_invitations(issuer,ticket,wrapped,expires,deadline,principal,external) VALUES(?,?,?,?,?,?,?) ON CONFLICT(issuer) DO UPDATE SET ticket=excluded.ticket,wrapped=excluded.wrapped,expires=excluded.expires,deadline=excluded.deadline,principal=excluded.principal,external=excluded.external")
-                .bind(&device).bind(hash_token(&state.pepper,&ticket)).bind(wrapped).bind(now+300).bind(end).bind(primary).bind(external)
+                .bind(&device).bind(hash_token(&state.pepper,&ticket)).bind(wrapped).bind(expires).bind(end).bind(primary).bind(external)
                 .execute(&mut *tx).await?;
         }
         Request::Cancel if principal => {

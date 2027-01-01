@@ -132,7 +132,7 @@ const sync={busy:false,error:'',pending:{},failures:{},batchFinished(){},submit(
     delete space.accounts[action.decision.account].candidate;
     delete space.accounts[action.decision.account].localClaim;
   }
-  if(action.op==='pair')return {code:'qa-only',expires:now+300};
+  if(action.op==='pair')return {code:'qa-only-'.padEnd(43,'A'),expires:Math.floor(Date.now()/1000)+600};
   if(action.op==='rename')local.name=action.name;
   if(action.op==='renumber')accounts.find(a=>a.id===action.account).number=action.number;
   render();
@@ -180,8 +180,14 @@ window.largeUsage=()=>{
   render();
 };
 window.openBadges=()=>{settings=false;render()};
+window.orderFixture=enable=>{
+  space.devices=enable?[...devices,...['Zebra','成都','Cobra','北京','A10','a2','安安','Alice','alpha'].map((name,i)=>({
+    id:'order-'+i,badge:i+10,name,primary:i===6,end:i>=7?now+3600:null,external:i===8,seen:now,joined:now
+  }))]:devices.slice();
+  render();
+};
 function render(){root.render(<div className="shell"><header className="studio-bar"/><div className="workspace"><main className="main-content" data-page={settings?'teamSettings':'team'}>
-<DeviceDesk key={String(settings)} settings={settings} book={{devices:space,accounts}} sync={sync} open={page=>{settings=page==='teamSettings';render()}}/>
+<DeviceDesk key={String(settings)} settings={settings} book={{vaultGeneration:11,devices:space,accounts}} sync={sync} open={page=>{settings=page==='teamSettings';render()}}/>
 </main></div></div>)}
 render();
 `,loader:'tsx',resolveDir:process.cwd()},bundle:true,jsx:'automatic',define:{'process.env.NODE_ENV':'"production"'},loader:{'.png':'dataurl','.svg':'dataurl'},write:false,outdir:dir});
@@ -203,6 +209,7 @@ for(const grade of [8,7,6,2]){
  await btn('设备工作台').waitFor();
  assert.deepEqual(await page.locator('.wb-modes button').allTextContents(),['设备工作台','服务器连接']);
  const machine=text=>page.locator('.wb-machine').filter({hasText:text});
+ const sortedNames=['安安','主机','a2','A10','办公本','北京','成都','Cobra','Zebra','Alice','alpha','随身电脑'];
  const all=()=>machine('全部设备').click();
  const indicators=page.locator('.wb-machine .wb-connection');
  assert.equal(await indicators.count(),3);
@@ -511,9 +518,33 @@ for(const grade of [8,7,6,2]){
    assert.deepEqual(await call(),{op:'remove',id:'d1'});
    await btn('配对新设备').click();await page.getByRole('dialog').getByRole('button',{name:/K8 主设备/}).click();await btn('生成配对码').click();
    assert.deepEqual(await call(),{op:'pair',primary:true,end:null});
+   await page.evaluate(()=>{
+     window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
+       if(cmd!=='copy_pair_code'||window.clipboardUnavailable)throw Error('unavailable');
+       window.copiedPair=args;
+     }};
+   });
+   const pairField=page.getByLabel('配对码',{exact:true});
+   const copyPair=btn('复制配对码');
+   await copyPair.click();
+   await copyPair.filter({hasText:'已复制'}).waitFor();
+   const copied=await page.evaluate(()=>window.copiedPair);
+   assert.equal(copied.generation,11);
+   assert.equal(copied.code,await pairField.inputValue());
+   assert.equal(copied.code.length,43);
+   assert(Math.abs(copied.expires-Date.now()/1000-600)<10);
+   await shot('pair-copy');
+   assert(await pairField.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'whole pairing code should fit');
+   await page.evaluate(()=>{window.clipboardUnavailable=true});
+   await copyPair.click();
+   await page.getByRole('alert').filter({hasText:'复制失败'}).waitFor();
+   await pairField.focus();
+   assert.equal(await pairField.evaluate(el=>el.selectionEnd-el.selectionStart),43);
    await btn('取消配对码').click();
+   assert.equal(await copyPair.count(),0);
    await btn('配对新设备').click();await page.getByRole('dialog').getByRole('button',{name:/K6 临时设备/}).click();await btn('生成配对码').click();
-   assert.equal(await page.getByLabel('配对码',{exact:true}).inputValue(),'qa-only');
+   assert.equal(await pairField.inputValue(),'qa-only-'.padEnd(43,'A'));
+   assert.equal(await copyPair.innerText(),'复制');
    await btn('取消配对码').click();assert.equal((await call()).op,'cancel');
    await page.evaluate(()=>window.setPeer(true,false));
    await machine('办公本').click();
@@ -528,6 +559,11 @@ for(const grade of [8,7,6,2]){
    await page.evaluate(()=>window.setPeer(false,true));
    await machine('办公本').filter({hasText:'K7'}).waitFor();
    assert.deepEqual(await page.locator('.wb-machine').filter({hasText:/K[2678]/}).evaluateAll(rows=>rows.map(r=>r.textContent.match(/K[2678]/)[0])),['K8','K7','K2']);
+   await page.evaluate(()=>window.orderFixture(true));
+   await machine('Cobra').waitFor();
+   assert.deepEqual(await page.locator('.wb-machine[data-hint] .wb-copy b').allTextContents(),sortedNames);
+   await page.evaluate(()=>window.orderFixture(false));
+   await machine('Cobra').waitFor({state:'hidden'});
  }
  await btn('服务器连接').click();
  assert.equal(await btn('配对新设备').count(),0);
@@ -578,6 +614,11 @@ for(const grade of [8,7,6,2]){
    assert(await page.locator('.pass-score, .pass-total, .pass-usd, .k-face').evaluateAll(nodes=>nodes.every(el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1)));
  }
  if(grade===8){
+   await page.evaluate(()=>window.orderFixture(true));
+   await page.locator('.device-roster button').filter({hasText:'Cobra'}).waitFor();
+   assert.deepEqual(await page.locator('.device-roster button span').evaluateAll(rows=>rows.map(r=>r.textContent.replace(' · 本机',''))),sortedNames);
+   await page.evaluate(()=>window.orderFixture(false));
+   console.log('PASS: pairing copy, clipboard failure and role-first pinyin device lists');
    // Keep the unlock pull and both unrelated administration requests open.
    await page.evaluate(()=>window.delayServer());
    await page.waitForFunction(()=>window.replies.sync&&window.session.background);
