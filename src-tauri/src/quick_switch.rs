@@ -1464,6 +1464,12 @@ impl<D: Desktop> Job<'_, D> {
         fs::create_dir(&runtime.home).map_err(|_| STORE)?;
         fs::create_dir(runtime.profile.directory()).map_err(|_| STORE)?;
         crate::identity::ensure_installation_id(&runtime.home)?;
+        // Windows routes completion toast clicks to the package default profile.
+        // Seed only the newly-created temporary home before its first startup.
+        vault::write_atomic(
+            &runtime.home.join(".codex-global-state.json"),
+            br#"{"notifications-turn-mode":"off"}"#,
+        )?;
         self.guard(Some(&id))?;
         persist_if_unchanged(&runtime.auth(), None, &raw)?;
         self.launch(&runtime, &id).await?;
