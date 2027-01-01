@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 const COMMAND: &str = "--renumber-team";
 const ANNOUNCE: &str = "--announce-team";
-const USAGE: &str = "Account Desk.exe --renumber-team [--apply] [--data-dir <绝对路径>]\nAccount Desk.exe --announce-team <UTF-8 文本文件> [--apply] [--data-dir <绝对路径>]";
+const USAGE: &str = "Account Desk.exe --renumber-team [--apply] [--data-dir <绝对路径>]\nAccount Desk.exe --announce-team <UTF-8 文本或 Markdown 文件> [--image <图片文件>]... [--apply] [--data-dir <绝对路径>]";
 
 type Handle = *mut c_void;
 #[link(name = "kernel32")]
@@ -59,16 +59,28 @@ fn read_password() -> Result<Zeroizing<String>, String> {
 #[derive(Default)]
 struct Options {
     directory: Option<PathBuf>,
+    pictures: Vec<PathBuf>,
     apply: bool,
 }
 
-fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, String> {
+fn parse(
+    args: impl IntoIterator<Item = OsString>,
+    markdown: bool,
+) -> Result<Option<Options>, String> {
     let mut options = Options::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help") => return Ok(None),
             Some("--apply") if !options.apply => options.apply = true,
+            Some("--image") if markdown && options.pictures.len() < 9 => {
+                let file = args
+                    .next()
+                    .filter(|p| !p.is_empty() && !p.to_string_lossy().starts_with("--"))
+                    .ok_or("--image 需要图片文件路径。")?;
+                options.pictures.push(PathBuf::from(file));
+            }
+            Some("--image") => return Err("仅 Markdown 公告可用 --image，最多 9 张图片。".into()),
             Some("--data-dir") if options.directory.is_none() => {
                 options.directory = Some(
                     args.next()
@@ -81,6 +93,11 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, St
         }
     }
     Ok(Some(options))
+}
+
+fn is_markdown(file: &std::path::Path) -> bool {
+    file.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
 fn execute(options: Options, announcement: Option<PathBuf>) -> Result<(), String> {
@@ -97,11 +114,13 @@ fn execute(options: Options, announcement: Option<PathBuf>) -> Result<(), String
     if let Some(file) = announcement {
         use std::io::Read;
         let mut bytes = Vec::new();
+        let markdown = is_markdown(&file);
+        let limit = if markdown { 32768 } else { 8192 };
         std::fs::File::open(file)
-            .and_then(|file| file.take(8196).read_to_end(&mut bytes))
+            .and_then(|file| file.take(limit + 4).read_to_end(&mut bytes))
             .map_err(|_| "无法读取公告，请检查文件路径及 UTF-8 编码。")?;
-        if bytes.len() >= 8196 {
-            return Err("公告文件过大，纯文本正文最多 8192 字节。".into());
+        if bytes.len() >= limit as usize + 4 {
+            return Err(format!("公告文件过大，正文最多 {limit} 字节。"));
         }
         let text =
             String::from_utf8(bytes).map_err(|_| "无法读取公告，请检查文件路径及 UTF-8 编码。")?;
@@ -113,6 +132,8 @@ fn execute(options: Options, announcement: Option<PathBuf>) -> Result<(), String
             &vault,
             &path,
             text,
+            markdown,
+            &options.pictures,
             options.apply,
         ));
     }
@@ -163,7 +184,7 @@ pub(crate) fn run() -> Option<i32> {
     } else {
         None
     };
-    let result = match parse(args) {
+    let result = match parse(args, file.as_deref().is_some_and(is_markdown)) {
         Ok(Some(_)) if announce && file.is_none() => Err(format!("用法：{USAGE}")),
         Ok(Some(options)) => execute(options, file),
         Ok(None) => {

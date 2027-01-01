@@ -231,6 +231,10 @@ Pushes supply `deltaCount` and either a complete `payload` or one encrypted `del
 
 Mixed spaces and unexpired invitations permit only `samples: true` patches for mergeable activity, quota and subscription observations. These advance the sequence without changing the snapshot version. A legacy snapshot write preserves the samples for upgraded readers, who merge them by identity and freshness. After five minutes a capable reader requests compaction. New pairings require an exact record chain to be compacted first. A downgraded reader receives a conflict until an upgraded peer compacts the chain. Both modes are bounded by 64 patches and 512 KiB of encoded ciphertext.
 
+New device pairing codes are valid for 600 seconds from issuance or until the device contract ends, whichever comes first. The server returns the absolute Unix timestamp in `expires`. A successful join consumes the code. Cancelling or replacing it invalidates the previous code immediately. Existing invitations retain their original expiry.
+
+The `pair` and `cancel` responses give the issuer the invitation expiry, device metadata, registry and claims. Both `payload` and `deltaSync` are null. Older servers may include the full snapshot. In either case the issuer keeps its committed account version until the next sync. The `join` response still includes the account data permitted for the joining device.
+
 `POST /v1/device-books` returns `protocol: 2` alongside the existing versioned encrypted payload, registry and claim directory. This is separate from the legacy team API. Deploy the server first and upgrade paired clients together. Schema 0011 stores the extended claims as JSON. Back up before rollout. Older readers may reject the new encrypted activity field.
 
 From 0.3.0-dev.11, `clearClaims: true` tells clients that permanent devices may clear pending applications and approvals using `clearClaims`. The schema remains 0016.
@@ -275,7 +279,21 @@ The server returns `leases` keyed by tag with the assigned `device` and remainin
 
 ### Device book announcements
 
-Protocol 2 clients check `announcements: true`. Only an active K8 can submit `{"op":"publishAnnouncement","ciphertext":"…"}` to `/v1/device-books`. The server checks the current role inside its write transaction. The latest announcement replaces the previous one without changing the encrypted account payload or revision. Regular sync and enrollment responses include `announcement` (null or an object with `id`, `publisher`, `at` in Unix seconds and `ciphertext`). The server assigns the identifier, publisher device and timestamp. Clients use the existing team envelope with context `announcement/1/{book}/{publisher}`, up to 8192 bytes of UTF-8 text. The server limits the encoded envelope to 12 KiB. Dismissal is local to each paired device.
+Starting with dev.26, the server checks the desktop's existing `User-Agent: AccountDesk/<version>` on every request. Announcements require a valid semantic version of at least 2.5.0. Older, missing and unrecognized versions receive `announcements: false`, `announcement: null` and `announcementEpoch: null` during enrollment, sync and heartbeats. This applies to both text and rich posts. The server rejects `publishAnnouncement` and all `bulletin` operations from these clients with HTTP 400. Account synchronization continues. Upgrading a paired device restores access to the retained history. The version is self-reported and only selects feature compatibility. Device authentication, suspension, expiry and K8 permissions are checked separately.
+
+Protocol 2 clients check `announcements: true`. Only an active K8 can submit `{"op":"publishAnnouncement","ciphertext":"…"}` to `/v1/device-books`. The server checks the current role inside its write transaction. The latest announcement updates the compatibility envelope without changing the encrypted account payload or revision. Before schema 24 it replaced the previous announcement. Regular sync and enrollment responses include `announcement` (null or an object with `id`, `publisher`, `at` in Unix seconds and `ciphertext`). The server assigns the identifier, publisher device and timestamp. Clients use the existing team envelope with context `announcement/1/{book}/{publisher}`, up to 8192 bytes of UTF-8 text. The server limits the encoded envelope to 12 KiB. Dismissal is local to each paired device.
+
+#### Announcement history (dev.25, schema 24)
+
+A numeric `announcementEpoch` on enrollment, sync and heartbeat advertises history support. The counter changes on publish, edit, pin and withdrawal. Only the latest compatibility envelope travels with sync. Each legacy publish also appends one immutable history entry. Migration imports the last existing envelope once.
+
+Send `{"op":"bulletin","action":{"kind":"list"}}` to the same authenticated endpoint. The current device and book are derived from the token on every request. An active member, including K2, may list and fetch images. All mutations require the current K8. Responses identify the book and device. List and mutation receipts include `epoch` and `latest`.
+
+- `list` returns up to 16 entries in descending sequence order with `root`, `message`, optional encrypted `document`, `current` and `pinned`. Pass the returned `before` as the next cursor. Do not combine pages from different epochs.
+- `upload` stages an encrypted image part with random UUID `id`, zero-based `part`, `parts` (1 or 2) and `ciphertext`. Each plaintext part is at most 2.5 MiB. The context is `announcement/image/1/{book}/{id}/{part}/{parts}`. The next upload in a book removes abandoned parts older than 24 hours. A book can stage 72 parts at a time.
+- `post` sends a fresh revision UUID `id`, optional current revision `replace`, legacy `ciphertext`, encrypted `document` (96 KiB encoded maximum) and up to nine distinct image IDs in `images`. The document context is `announcement/2/{book}/{publisher}/{id}`. A revision can retain images belonging to the same root. Only complete uploads from the same publisher are newly attached. Access, version, media binding, history and latest envelope are committed together. Conflicts return 409. Check the list before retrying an uncertain write.
+- `image` takes `root`, image `id` and `part`. With `cached:true` only the count is needed after authorization. Staged or withdrawn attachments are unavailable.
+- `pin` uses the current revision `id` and a boolean `pinned`. `withdraw` takes that revision ID and removes all versions and their media. Withdrawing the latest message clears the compatibility envelope without notifying old clients of an older post.
 
 ### Subordinate device names
 

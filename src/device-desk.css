@@ -29,7 +29,11 @@
 .device-summary dd {text-align:right;margin:0;user-select:text}
 .device-confirm {width:100%;text-align:right}
 .device-confirm p {margin:0 0 12px}
-.device-ticket input {margin-bottom:12px;font-family:Consolas,monospace}
+.device-ticket strong {display:block;white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--accent)}
+.device-pair-code {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px}
+.device-pair-code input {min-width:0;width:100%;font:13px Consolas,monospace;user-select:text}
+.device-pair-code .button {min-width:90px;justify-content:center}
+.device-pair-code small {grid-column:1/-1}
 .device-alert {padding:14px 18px;color:var(--ink);border-left:4px solid #d58838}
 .table-id .account-number[data-hint] {max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media(max-width:940px){.device-grid{grid-template-columns:minmax(0,1fr)}}

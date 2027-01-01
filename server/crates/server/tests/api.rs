@@ -1674,8 +1674,12 @@ async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
     assert_eq!(first_write["version"], 1);
     assert!(first_write["heartbeat"].is_null());
     assert_eq!(first_write["registry"], json!({}));
-    ok(a(json!({"op":"pair","ticket":"b".repeat(64),"wrapped":"C".repeat(96)})).await).await;
-    ok(legacy(json!({"op":"join","ticket":"b".repeat(64),"name":"B"})).await).await;
+    let invitation =
+        ok(a(json!({"op":"pair","ticket":"b".repeat(64),"wrapped":"C".repeat(96)})).await).await;
+    assert!(invitation["expires"].is_number());
+    assert!(invitation["payload"].is_null() && invitation["deltaSync"].is_null());
+    let joined = ok(legacy(json!({"op":"join","ticket":"b".repeat(64),"name":"B"})).await).await;
+    assert_eq!(joined["payload"], "A".repeat(160));
     assert_eq!(a(patch(1, 0, false)).await.unwrap().status(), 409);
     let receipt = ok(a(patch(1, 0, true)).await).await;
     assert_eq!(receipt["version"], 1);
@@ -1745,7 +1749,9 @@ async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
     ok(b(pull(6)).await).await;
     ok(a(pair).await).await;
     assert_eq!(a(patch(6, 0, false)).await.unwrap().status(), 409);
-    ok(a(json!({"op":"cancel"})).await).await;
+    let cancelled = ok(a(json!({"op":"cancel"})).await).await;
+    assert!(cancelled["expires"].is_null());
+    assert!(cancelled["payload"].is_null() && cancelled["deltaSync"].is_null());
     assert_eq!(ok(a(patch(6, 0, false)).await).await["version"], 7);
 }
 
@@ -2063,12 +2069,262 @@ async fn cluster_layout_is_optional_and_only_replaces_the_calling_devices_snapsh
 }
 
 #[tokio::test]
+async fn announcement_delivery_follows_the_requesting_client_without_changing_membership() {
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let http = client();
+    let current = "AccountDesk/2.5.0";
+    let old = "AccountDesk/2.4.4";
+    let request = |device: &str, ua: &str, body: Value| {
+        let req = http
+            .post(&url)
+            .bearer_auth(device.repeat(64))
+            .json(&body)
+            .header("x-account-desk-delta", "1")
+            .header("x-account-desk-distribution", "1");
+        if ua.is_empty() {
+            req
+        } else {
+            req.header("user-agent", ua)
+        }
+    };
+    async fn ok(req: reqwest::RequestBuilder) -> Value {
+        req.send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    let hidden = |reply: &Value| {
+        assert_eq!(reply["announcements"], false);
+        assert!(reply["announcement"].is_null());
+        assert!(reply["announcementEpoch"].is_null());
+        assert!(reply.get("entries").is_none());
+        assert!(!reply.to_string().contains(&"B".repeat(96)));
+        assert_eq!(reply["version"], 0);
+    };
+    let create = json!({"op":"create","name":"Desk","setup":"a".repeat(64)});
+    ok(request("1", current, create)).await;
+    let text = json!({"op":"publishAnnouncement","ciphertext":"B".repeat(96)});
+    let first = ok(request("1", current, text.clone())).await;
+    assert_eq!(first["announcementEpoch"], 1);
+    let ticket = "b".repeat(64);
+    ok(request(
+        "1",
+        current,
+        json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)}),
+    ))
+    .await;
+    let joined = ok(request(
+        "2",
+        old,
+        json!({"op":"join","ticket":ticket,"name":"Peer"}),
+    ))
+    .await;
+    hidden(&joined);
+    let sync = json!({"op":"sync","version":0});
+    let id = remote_id();
+    let post = json!({"op":"bulletin","action":{"kind":"post","id":id,"images":[],
+        "ciphertext":"B".repeat(96),"document":"C".repeat(96)}});
+    let rich = ok(request("1", current, post)).await;
+    assert_eq!(rich["latest"]["id"], id);
+    for ua in [
+        old,
+        "",
+        "AccountDesk/2.5.0-beta.1",
+        "AccountDesk/2.5",
+        "Other/3.0.0",
+    ] {
+        let pull = ok(request("2", ua, sync.clone())).await;
+        hidden(&pull);
+        assert_eq!(pull["device"], joined["device"]);
+        let pulse =
+            ok(request("2", ua, sync.clone()).header("x-account-desk-heartbeat", "1")).await;
+        assert!(pulse["heartbeat"].is_object());
+        hidden(&pulse);
+    }
+    let list = json!({"op":"bulletin","action":{"kind":"list"}});
+    let image =
+        json!({"op":"bulletin","action":{"kind":"image","root":id,"id":remote_id(),"part":0}});
+    for op in [list.clone(), image, text] {
+        assert_eq!(request("1", old, op).send().await.unwrap().status(), 400);
+    }
+    for ua in [current, "AccountDesk/2.10.0", "AccountDesk/3.0.0"] {
+        let upgraded =
+            ok(request("2", ua, sync.clone()).header("x-account-desk-heartbeat", "1")).await;
+        assert_eq!(upgraded["device"], joined["device"]);
+        assert_eq!(upgraded["announcements"], true);
+        assert_eq!(upgraded["announcement"], rich["latest"]);
+        assert_eq!(upgraded["announcementEpoch"], 2);
+    }
+    let history = ok(request("2", current, list)).await;
+    assert_eq!(history["entries"].as_array().unwrap().len(), 2);
+    hidden(&ok(request("2", old, sync)).await);
+}
+
+#[tokio::test]
+async fn bulletin_revisions_images_and_text_share_one_authorized_history() {
+    async fn ok(result: reqwest::Result<reqwest::Response>) -> Value {
+        result
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let req = |d: &str, body: Value| {
+        client()
+            .post(&url)
+            .header("user-agent", "AccountDesk/2.5.0")
+            .header("x-account-desk-distribution", "1")
+            .bearer_auth(d.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let call = |d: &str, action: Value| req(d, json!({"op":"bulletin","action":action}));
+    let created = ok(req(
+        "1",
+        json!({"op":"create","name":"Desk","setup":"a".repeat(64)}),
+    )
+    .await)
+    .await;
+    assert_eq!(created["announcementEpoch"], 0);
+    let ticket = "b".repeat(64);
+    ok(req(
+        "1",
+        json!({"op":"pair","ticket":ticket,"wrapped":"A".repeat(96)}),
+    )
+    .await)
+    .await;
+    let peer = ok(req("2", json!({"op":"join","name":"Peer","ticket":ticket})).await).await;
+    let legacy = ok(req(
+        "1",
+        json!({"op":"publishAnnouncement","ciphertext":"A".repeat(96)}),
+    )
+    .await)
+    .await;
+    let id = remote_id();
+    let image = remote_id();
+    let part =
+        |n: u8| json!({"kind":"upload","id":image,"part":n,"parts":2,"ciphertext":"B".repeat(96)});
+    let read = json!({"kind":"image","id":image,"root":id,"part":0});
+    let post = |revision: &str, old: Option<&str>| json!({"kind":"post","id":revision,"replace":old,"images":[image],"document":"C".repeat(96),"ciphertext":"D".repeat(96)});
+    assert_eq!(call("2", part(0)).await.unwrap().status(), 403);
+    ok(call("1", part(0)).await).await;
+    assert_eq!(call("2", read.clone()).await.unwrap().status(), 404);
+    assert_eq!(call("1", post(&id, None)).await.unwrap().status(), 400);
+    ok(call("1", part(1)).await).await;
+    assert_eq!(call("2", post(&id, None)).await.unwrap().status(), 403);
+    let sent = ok(call("1", post(&id, None)).await).await;
+    assert_eq!(sent["latest"]["id"], id);
+    assert_eq!(ok(call("2", read.clone()).await).await["parts"], 2);
+    let end = account_desk_protocol::now_seconds() + 3600;
+    let guest_ticket = "e".repeat(64);
+    ok(req(
+        "1",
+        json!({"op":"pair","external":true,"end":end,"ticket":guest_ticket,"wrapped":"W".repeat(96)}),
+    )
+    .await)
+    .await;
+    let guest = ok(req(
+        "3",
+        json!({"op":"join","ticket":guest_ticket,"name":"Guest"}),
+    )
+    .await)
+    .await;
+    let mut cached = read.clone();
+    cached["cached"] = json!(true);
+    assert_eq!(ok(call("3", cached.clone()).await).await["ciphertext"], "");
+    assert_eq!(
+        ok(call("3", json!({"kind":"list"})).await).await["latest"]["id"],
+        id
+    );
+    assert_eq!(call("3", part(1)).await.unwrap().status(), 403);
+    ok(req(
+        "1",
+        json!({"op":"suspend","id":guest["device"],"suspended":true}),
+    )
+    .await)
+    .await;
+    assert_eq!(call("3", cached.clone()).await.unwrap().status(), 423);
+    assert_eq!(call("1", part(0)).await.unwrap().status(), 409);
+    assert_eq!(
+        call("1", post(&remote_id(), None)).await.unwrap().status(),
+        400
+    );
+    let pin = json!({"kind":"pin","id":id,"pinned":true});
+    assert_eq!(call("2", pin.clone()).await.unwrap().status(), 403);
+    ok(call("1", pin).await).await;
+    let edit = remote_id();
+    ok(call("1", post(&edit, Some(&id))).await).await;
+    assert_eq!(
+        call("1", post(&remote_id(), Some(&id)))
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let list = json!({"kind":"list"});
+    let page = ok(call("2", list.clone()).await).await;
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["pinned"], true);
+    assert_eq!(entries[0]["root"], id);
+    assert_eq!(entries[1]["current"], false);
+    assert_eq!(entries[2]["message"], legacy["announcement"]);
+    let sync = ok(req("2", json!({"op":"sync","version":0})).await).await;
+    assert_eq!(sync["announcement"], page["latest"]);
+    assert_eq!(sync["version"], 0);
+    assert!(sync.get("entries").is_none() && !sync.to_string().contains(&"C".repeat(96)));
+    let withdraw = json!({"kind":"withdraw","id":edit});
+    assert_eq!(call("2", withdraw.clone()).await.unwrap().status(), 403);
+    ok(call("1", withdraw).await).await;
+    assert_eq!(call("2", read).await.unwrap().status(), 404);
+    assert_eq!(call("2", cached).await.unwrap().status(), 404);
+    let left = ok(call("1", list.clone()).await).await;
+    assert!(left["latest"].is_null());
+    assert_eq!(left["entries"].as_array().unwrap().len(), 1);
+    for _ in 0..16 {
+        ok(req(
+            "1",
+            json!({"op":"publishAnnouncement","ciphertext":"A".repeat(96)}),
+        )
+        .await)
+        .await;
+    }
+    let first = ok(call("2", list.clone()).await).await;
+    let last = ok(call("2", json!({"kind":"list","before":first["before"]})).await).await;
+    assert_eq!(last["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(last["entries"][0]["message"], legacy["announcement"]);
+    ok(req(
+        "1",
+        json!({"op":"access","id":peer["device"],"end":end,"external":false}),
+    )
+    .await)
+    .await;
+    ok(req(
+        "1",
+        json!({"op":"suspend","id":peer["device"],"suspended":true}),
+    )
+    .await)
+    .await;
+    assert_eq!(call("2", list).await.unwrap().status(), 423);
+}
+
+#[tokio::test]
 async fn only_current_k8_can_replace_the_latest_announcement_without_changing_book_revision() {
     let s = spawn().await;
     let url = format!("http://{}/v1/device-books", s.addr);
     let request = |d: &str, body: Value| {
         client()
             .post(&url)
+            .header("user-agent", "AccountDesk/2.5.0")
             .bearer_auth(d.repeat(64))
             .json(&body)
             .send()
@@ -2140,6 +2396,47 @@ async fn only_current_k8_can_replace_the_latest_announcement_without_changing_bo
         assert_eq!(sync["version"], 0);
         assert!(sync["payload"].is_null());
     }
+}
+
+#[tokio::test]
+async fn device_pair_codes_last_ten_minutes_unless_the_contract_ends_first() {
+    use account_desk_protocol::now_seconds;
+    let s = spawn().await;
+    let url = format!("http://{}/v1/device-books", s.addr);
+    let request = |token: &str, body: Value| {
+        client()
+            .post(&url)
+            .bearer_auth(token.repeat(64))
+            .json(&body)
+            .send()
+    };
+    let create = json!({"op":"create","name":"Desk","setup":"a".repeat(64)});
+    assert_eq!(request("1", create).await.unwrap().status(), 200);
+    let issue = |end: Option<i64>| {
+        request(
+            "1",
+            json!({"op":"pair","ticket":"e".repeat(64),
+            "wrapped":"A".repeat(96),"end":end,"external":false}),
+        )
+    };
+    let deadline = now_seconds() + 120;
+    let short: Value = issue(Some(deadline)).await.unwrap().json().await.unwrap();
+    assert_eq!(short["expires"], deadline);
+    let join = json!({"op":"join","name":"Notebook","ticket":"e".repeat(64)});
+    // Advance only this test database's invitation, without sleeping or changing the clock.
+    for (age, status) in [(600, 403), (360, 200)] {
+        let before = now_seconds();
+        let issued: Value = issue(None).await.unwrap().json().await.unwrap();
+        let expires = issued["expires"].as_i64().unwrap();
+        assert!((before + 600..=now_seconds() + 600).contains(&expires));
+        sqlx::query("UPDATE book_invitations SET expires=expires-?")
+            .bind(age)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(request("2", join.clone()).await.unwrap().status(), status);
+    }
+    assert_eq!(request("3", join).await.unwrap().status(), 403);
 }
 
 #[tokio::test]
@@ -3187,7 +3484,7 @@ async fn health_is_static_and_ready_checks_the_database() {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
         if path == "/readyz" {
-            assert_eq!(body["databaseVersion"], 23);
+            assert_eq!(body["databaseVersion"], 24);
         } else {
             assert!(body.get("databaseVersion").is_none());
         }
@@ -4560,6 +4857,7 @@ async fn device_retries_and_external_pairing() {
     .await)
     .await;
     assert!(paired["expires"].is_number());
+    assert!(paired["payload"].is_null() && paired["deltaSync"].is_null());
     let k2 = ok(req(
         "2",
         json!({"op":"join","ticket":"2".repeat(64),"name":"guest-k2"}),
