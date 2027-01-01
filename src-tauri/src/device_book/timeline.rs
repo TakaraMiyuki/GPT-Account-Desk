@@ -254,12 +254,31 @@ pub(crate) fn desktop(state: &AppState, g: u64, id: Uuid, kind: Kind) {
 struct Pulse {
     version: String,
     day: Option<Day>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daily: Option<crate::usage::report_day::ClosedDay>,
     signals: Vec<Signal>,
     // External members cannot write shared account rows. Their own recent
     // results travel with the pass and never grant write access to the book.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tests: Vec<(Uuid, Event)>,
     trimmed: bool,
+}
+
+pub(super) fn daily(report: &DeviceReport) -> Option<crate::usage::report_day::ClosedDay> {
+    decode(report)?.daily
+}
+
+#[cfg(test)]
+pub(super) fn report_fixture(day: crate::usage::report_day::ClosedDay) -> DeviceReport {
+    let mut report = DeviceReport::default();
+    fit(
+        Pulse {
+            daily: Some(day),
+            ..Default::default()
+        },
+        &mut report,
+    );
+    report
 }
 
 fn decode(report: &DeviceReport) -> Option<Pulse> {
@@ -295,8 +314,25 @@ fn fit(mut data: Pulse, report: &mut DeviceReport) {
             }
         }
         let rows = data.day.as_ref().map_or(0, |d| d.rows.len());
+        // Retain the chart while dropping old detail. Under pressure give it up
+        // before dropping the latest activity or folding small model totals.
+        if rows <= 4 && data.signals.len() <= 6 && data.tests.len() <= 2 {
+            if let Some(day) = &mut data.daily {
+                if day.hours.take().is_some() || (day.models.len() > 3 && day.fold()) {
+                    continue;
+                }
+            }
+        }
         if data.tests.len() > rows.max(data.signals.len()).max(1) {
             data.tests.pop();
+        } else if rows <= 1
+            && data.signals.len() <= 2
+            && data.tests.len() <= 1
+            && data.daily.is_some()
+        {
+            if !data.daily.as_mut().unwrap().fold() {
+                data.daily = None;
+            }
         } else if data.signals.len() > rows.max(2) || rows == 0 && !data.signals.is_empty() {
             data.signals.pop();
         } else if let Some(day) = data.day.as_mut().filter(|_| rows > 0) {
@@ -372,6 +408,8 @@ pub(super) fn view(
         }
         true
     });
+    // The daily aggregate has its own access-checked command, not a UI timeline row.
+    data.daily = None;
     json!(data)
 }
 
@@ -463,19 +501,34 @@ pub(super) fn attach(
                 let since = s.claims[&s.group(row)]["introduced"].as_u64()?.max(joined);
                 Some((*id, (*s.wire.get(id).unwrap_or(id), since)))
             })
-            .collect();
-        if let Some(day) = state
-            .usage_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cache.as_ref()?.team_day(g, &eligible))
-        {
-            pulse.day = Some(day);
-            pulse.trimmed = false;
+            .collect::<BTreeMap<_, _>>();
+        let missing_scope = !s.receiving.is_empty()
+            || s.base
+                .keys()
+                .any(|id| s.shared(id) && !eligible.contains_key(id));
+        if let Ok(cache) = state.usage_cache.lock() {
+            if let Some(cache) = cache.as_ref() {
+                if let Some(day) = cache.team_day(g, &eligible) {
+                    pulse.day = Some(day);
+                    pulse.trimmed = false;
+                }
+                if let Some(mut day) = cache.closed_day(g, &eligible, now()) {
+                    day.partial |= missing_scope;
+                    pulse.daily = Some(day);
+                }
+            }
         }
     }
     if let Some(day) = &mut pulse.day {
         day.rows.retain(|row| local_id(s, row.account).is_some());
+    }
+    // Never forward an old period indefinitely on heartbeat-only clients.
+    if pulse
+        .daily
+        .as_ref()
+        .is_some_and(|d| d.end != crate::usage::report_day::end_at(now()))
+    {
+        pulse.daily = None;
     }
     fit(pulse, report);
 }
@@ -574,6 +627,7 @@ mod tests {
             Pulse {
                 version: env!("CARGO_PKG_VERSION").into(),
                 day: Some(serde_json::from_value(day).unwrap()),
+                daily: None,
                 signals: vec![switch, Signal::new(Kind::Connected)],
                 tests: vec![],
                 trimmed: false,
@@ -629,6 +683,20 @@ mod tests {
         assert!(decode(&report).is_none());
         let data = Pulse {
             version: "fixture".into(),
+            daily: Some(crate::usage::report_day::ClosedDay {
+                end: 1798837200,
+                scanned: 1798837220,
+                models: (0..8)
+                    .map(|i| {
+                        (
+                            format!("gpt-5.{i}"),
+                            crate::usage::report_day::Counts(1, 100 + i, 1, 0),
+                        )
+                    })
+                    .collect(),
+                hours: Some([0; 24]),
+                ..Default::default()
+            }),
             signals: (0..24)
                 .map(|_| {
                     let mut s = Signal::new(Kind::Switch);
@@ -646,6 +714,17 @@ mod tests {
             usage
         );
         let decoded = decode(&serde_json::from_slice(&bytes).unwrap()).unwrap();
+        assert_eq!(
+            decoded
+                .daily
+                .as_ref()
+                .unwrap()
+                .models
+                .values()
+                .map(|c| c.1)
+                .sum::<u64>(),
+            828
+        );
         assert!(!decoded.signals.is_empty());
         assert!(decoded.trimmed);
         report.timeline = Some("not-a-frame".into());

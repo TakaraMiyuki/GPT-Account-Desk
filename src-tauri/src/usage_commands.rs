@@ -11,6 +11,18 @@ use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 impl Cache {
+    pub(crate) fn closed_day(
+        &self,
+        generation: u64,
+        eligible: &std::collections::BTreeMap<Uuid, (Uuid, u64)>,
+        now: u64,
+    ) -> Option<usage::report_day::ClosedDay> {
+        if self.generation != generation {
+            return None;
+        }
+        self.stored.index.closed_day(eligible, now)
+    }
+
     pub(crate) fn team_day(
         &self,
         generation: u64,

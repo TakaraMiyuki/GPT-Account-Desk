@@ -1,4 +1,5 @@
 mod ledger;
+pub(crate) mod report_day;
 pub(crate) mod team_day;
 pub(crate) use ledger::{BadgeUsage, Ledger};
 

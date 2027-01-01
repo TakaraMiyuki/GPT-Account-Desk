@@ -1688,6 +1688,7 @@ fn main() {
             usage_commands::account_usage_totals,
             disconnect::disconnect_codex,
             device_book::diagnostics::export_sync_log,
+            device_book::daily::team_daily,
             device_book::announcement::bulletin,
             device_book::device_action
         ]))

@@ -1,6 +1,7 @@
 //! A personal book is enrolled explicitly. Neither this file nor its pairing
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
 pub(crate) mod announcement;
+pub(crate) mod daily;
 mod delta;
 pub(crate) mod diagnostics;
 mod distribution;

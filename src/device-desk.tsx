@@ -1,4 +1,5 @@
 import {DeviceTimelinePanel} from './device-timeline';
+import {TeamDaily} from './team-daily';
 import {eventTime,fillVerdicts,quotaDetail,quotaLabel,verdictText} from './account-event-labels';
 import {cleanTokenInput,normalizeServerInput,sanitizeDeviceName} from './server-input';
 import {reasonFor,retryLabel,type RecordStatus,type RetryReply} from './operation-status';
@@ -1024,6 +1025,7 @@ export function DeviceDesk({book,settings,sync,open,publishLocal,openAccount}:De
     {settings&&ready&&<div className="wb-modes" role="group" aria-label="同步管理">
       <button type="button" aria-pressed={!connection} onClick={()=>{setConnection(false);ask(false)}}><Monitor/>设备工作台</button>
       <button type="button" aria-pressed={connection} onClick={()=>setConnection(true)}><Cloud/>服务器连接</button>
+      <TeamDaily key={space.device} book={book} disabled={busy||!!sync.syncError||!!sync.edited}/>
     </div>}
     {Object.entries(sync.failures).map(([key,message])=><div className="device-alert" role="alert" key={key}>
       {message} <SyncLog/> <Button kind="ghost" onClick={()=>sync.dismiss(key)}>知道了</Button>
