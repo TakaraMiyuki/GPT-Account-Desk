@@ -3,7 +3,7 @@ import {createServer} from 'vite';
 
 const vite=await createServer({configFile:false,server:{middlewareMode:true,hmr:false,watch:null},optimizeDeps:{noDiscovery:true}});
 try {
-  const {valueOwner,accountValue}=await vite.ssrLoadModule('/src/account-value.ts');
+  const {valueOwner,valueScopes,accountValue}=await vite.ssrLoadModule('/src/account-value.ts');
   const team={device:'self',accounts:{
     mine:{manager:'self'},idle:{manager:'idle'},other:{manager:'elsewhere',canManage:true},unknown:{}
   }};
@@ -14,7 +14,23 @@ try {
   assert.equal(valueOwner({id:'idle',plan:'free'},team),null);
   assert.equal(valueOwner({id:'mine',plan:'plus',observed:{state:'connected',plan:'free'}},team),null);
   assert.equal(valueOwner({id:'mine',plan:'free',observed:{state:'connected',plan:'plus'}},team),'本机管理');
+  team.devices=[{id:'self',name:'本机'},{id:'elsewhere',name:'成员甲'},{id:'another',name:'成员乙'}];
+  assert.equal(valueScopes(team).get('device:elsewhere'),'成员甲');
+  const ids=['mine','idle','other','unknown','personal'];
+  const selected=scope=>ids.filter(id=>valueOwner({id},team,scope));
+  assert.deepEqual(selected('all'),ids);
+  assert.deepEqual(selected('mine'),['mine','personal']);
+  assert.deepEqual(selected('idle'),['idle']);
+  assert.deepEqual(selected('others'),['other']);
+  assert.deepEqual(selected('device:elsewhere'),['other']);
+  assert.deepEqual(selected('device:another'),[]);
+  assert.equal(valueOwner({id:'other'},team,'all'),'成员甲');
+  for(const scope of valueScopes(team).keys()){
+    assert.equal(valueOwner({id:'other',plan:'free'},team,scope),null);
+    assert.equal(valueOwner({id:'other',teamArchived:true},team,scope),null);
+  }
   team.accounts.mine.manager='elsewhere';
+  assert.deepEqual(selected('device:elsewhere'),['mine','other']);
   assert.equal(valueOwner({id:'mine'},team),null);
   const now=1800000000;
   const rate=(plan,period,used=14,reset=3600,extra={})=>accountValue({

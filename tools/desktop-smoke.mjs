@@ -2565,6 +2565,13 @@ if (mode === 'ranking') {
   await button('使用价值').click();
   const plus = page.getByRole('table',{name:'Plus 账号得分',exact:true}).locator('tbody tr');
   await plus.nth(1).waitFor();
+  const ownerFilter=page.getByLabel('筛选账号归属');
+  assert.equal(await ownerFilter.inputValue(),'available');
+  await ownerFilter.selectOption('idle');
+  await page.getByText('可评分 0 个',{exact:true}).waitFor();
+  assert.equal(await plus.count(),0);
+  await ownerFilter.selectOption('all');
+  await plus.nth(1).waitFor();
   await page.getByRole('table',{name:'Pro 200 账号得分'}).getByRole('row').filter({hasText:'GPT-004'}).getByText('GPT-004',{exact:true}).click();
   await dialog.getByText('GPT-004',{exact:true}).first().waitFor();
   await dialog.getByRole('button',{name:'关闭',exact:true}).click();

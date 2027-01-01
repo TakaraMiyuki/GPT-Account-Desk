@@ -2,12 +2,31 @@ import { planGroup, displayObservation, cardsStale, connectionState, connectionL
 
 import { IDLE_OWNER } from './owner-colors';
 
-export function valueOwner(row:Account,space?:DeviceState|null){
+export const defaultValueScope = 'available';
+export function valueScopes(space?:DeviceState|null) {
+  const choices = new Map([
+    ['all','全部归属'], [defaultValueScope,'空闲和我的'], ['mine','我的'], ['idle','空闲'], ['others','其他成员'],
+  ]);
+  for (const device of space?.devices ?? []) {
+    if (device.id !== space?.device && device.id !== IDLE_OWNER) choices.set('device:'+device.id,device.name);
+  }
+  return choices;
+}
+
+export function valueOwner(row:Account,space?:DeviceState|null,scope=defaultValueScope){
   if(row.archivedAt||row.teamArchived||planGroup(row)==='free')return null;
   const entry=space?.accounts?.[row.id];
-  if(!entry)return row.distributedReadOnly?null:'本地';
-  if(entry.manager===IDLE_OWNER)return '空闲';
-  return entry.manager && entry.manager===space?.device?'本机管理':null;
+  if(!entry && row.distributedReadOnly)return null;
+  const manager=entry?.manager;
+  if(entry && !manager)return scope==='all'?'归属未知':null;
+  const kind=!entry || manager===space?.device?'mine':manager===IDLE_OWNER?'idle':'others';
+  if(scope!=='all' && scope!==kind &&
+      !(scope===defaultValueScope && kind!=='others') &&
+      !(kind==='others' && scope==='device:'+manager))return null;
+  if(!entry)return '本地';
+  if(kind==='idle')return '空闲';
+  if(kind==='mine')return '本机管理';
+  return space?.devices?.find(d=>d.id===manager)?.name || '其他成员';
 }
 
 const daySeconds = 86_400;
