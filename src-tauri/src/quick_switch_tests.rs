@@ -652,6 +652,12 @@ async fn fresh_instance_is_signed_in_without_inheriting_sessions_or_touching_def
             .unwrap()
     );
     assert!(!runtime.home.join("history").exists());
+    let settings = runtime.home.join(".codex-global-state.json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(settings).unwrap()).unwrap(),
+        json!({"notifications-turn-mode": "off"})
+    );
+    assert!(!normal.home.join(".codex-global-state.json").exists());
     assert!(!runtime.profile.directory().join("cookies").exists());
     assert_eq!(fs::read(runtime.auth()).unwrap(), session("bob", "w2"));
     assert_eq!(f.current(), session("alice", "w1"));
