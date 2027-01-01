@@ -10,6 +10,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($env:ACCOUNT_DESK_QA_DESKTOP -notmatch '^DeskQA-[a-f0-9]{32}$') {
+    & (Join-Path $PSScriptRoot 'qa-desktop.ps1') -Entry $PSCommandPath -Options $PSBoundParameters
+    return
+}
 $root = Split-Path -Parent $PSScriptRoot
 $program = (Resolve-Path -LiteralPath $Executable).Path
 $run = Join-Path $root ('.qa\desktop-' + (New-Guid).ToString('N'))

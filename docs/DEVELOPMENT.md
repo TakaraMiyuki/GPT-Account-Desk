@@ -87,6 +87,8 @@ try { node tools/team-pair-smoke.mjs } finally { Remove-Item Env:QA_DUPLICATES_O
 
 ## 运行验证
 
+Windows 桌面回归需要 PowerShell 7（`pwsh.exe`）。桌面验收、更新、双设备配对和旧版客户端烟雾脚本默认通过 `tools/qa-desktop.ps1` 在独立的 Windows 桌面运行。测试程序和重启后的窗口都留在该桌面，不切换当前桌面。隔离失败会终止测试。运行日志保存在 `.qa/DeskQA-*/output.log`，截图和模拟库仍在原测试目录。可用 `./tools/qa-desktop-test.ps1` 核对隔离与错误回传。
+
 ```powershell
 ./tools/dev.ps1 -Task Check
 ./tools/dev.ps1 -Task Build
