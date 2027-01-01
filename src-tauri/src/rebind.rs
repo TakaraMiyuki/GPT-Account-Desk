@@ -1799,6 +1799,39 @@ pub async fn export_codex_auth(
     Ok(out)
 }
 
+fn write_new_json(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let folder = path.parent().ok_or("目录无效")?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(|_| "无法创建文件")?;
+    temp.write_all(bytes).map_err(|_| "写入失败")?;
+    temp.persist_noclobber(path).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            "同名文件已存在"
+        } else {
+            "无法保存文件"
+        }
+    })?;
+    Ok(())
+}
+
+#[test]
+fn batch_json_never_overwrites_an_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("example_auth.json");
+    write_new_json(&path, b"{}").unwrap();
+    assert!(write_new_json(&path, b"[]").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"{}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExport {
+    vault_generation: u64,
+    edit_version: String,
+    directory: PathBuf,
+}
+
 /// Export a portable Codex `auth.json` from the account's already-saved
 /// per-account desktop authorization. Other Codex clients can use the file
 /// directly by placing it in their own `CODEX_HOME`.
@@ -1807,23 +1840,48 @@ pub async fn export_codex_auth_file(
     window: WebviewWindow,
     state: State<'_, AppState>,
     id: Uuid,
+    batch: Option<BatchExport>,
 ) -> Result<String, String> {
     if window.label() != "main" {
         return Err("请在主窗口导出通用 Codex auth.json。".into());
     }
-    let Some(output_dir) = ensure_json_dir(&window, &state.path, false)? else {
+    let output_dir = if let Some(request) = &batch {
+        saved_json_dir(&state.path)?
+            .filter(|dir| dir == &request.directory)
+            .ok_or("导出目录已变更，请重新确认。")?
+    } else if let Some(dir) = ensure_json_dir(&window, &state.path, false)? {
+        dir
+    } else {
         return Ok(String::new());
     };
-    let number = {
-        let mut inner = state.guard()?;
-        let vault = inner.vault()?;
-        get_account(&vault.book.accounts, id)?.info.number.clone()
-    };
-    let bytes = crate::quick_switch::read_cached_auth(&state, id).map_err(|_| {
-        "该账号尚无已保存的 Codex 授权，请先点「导出 Codex JSON」完成协议导出或浏览器授权。"
-            .to_string()
-    })?;
-
+    let _job = state.codex_jobs.start(crate::CodexJob::Desktop(id))?;
+    let mut inner = state.guard()?;
+    inner.expire();
+    if batch.as_ref().is_some_and(|b| b.vault_generation != inner.generation) {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    let row = get_account(&vault.book.accounts, id)?;
+    let number = &row.info.number;
+    if let Some(request) = &batch {
+        vault.check_edit_version(row, Some(&request.edit_version))?;
+        if row.archived_at.is_some() || row.is_manually_unavailable() {
+            return Err("账号已归档、冻结或停用".into());
+        }
+        row.require_stable_link()?;
+        crate::device_book::guard_desktop(vault, &state.path, id)?;
+    }
+    let bytes = Zeroizing::new(crate::quick_switch::read_cached_auth(&state, id)
+        .map_err(|_| "没有可读取的本机授权")?);
+    if batch.is_some() {
+        let identity = crate::desktop_monitor::file_identity(&bytes).ok_or("授权格式异常")?;
+        if !identity.email.eq_ignore_ascii_case(&row.info.email) {
+            return Err("授权邮箱不匹配".into());
+        }
+        crate::ownership::validate(&vault.book.accounts, id, identity.user_id.as_deref(), identity.workspace_id.as_deref())?;
+    }
+    let number = number.clone();
+    drop(inner);
     let stem: String = number
         .chars()
         .map(|c| {
@@ -1840,8 +1898,12 @@ pub async fn export_codex_auth_file(
         stem
     };
     let output_path = output_dir.join(format!("{stem}_auth.json"));
-    std::fs::write(&output_path, &bytes)
+    if batch.is_some() {
+        write_new_json(&output_path, &bytes)?;
+    } else {
+        std::fs::write(&output_path, &bytes)
         .map_err(|_| "写入通用 Codex auth.json 失败。".to_string())?;
+    }
     Ok(output_path.to_string_lossy().into_owned())
 }
 

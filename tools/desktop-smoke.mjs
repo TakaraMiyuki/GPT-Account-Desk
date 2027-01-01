@@ -919,10 +919,16 @@ if (mode === 'fingerprint') {
     const fetch = window.fetch.bind(window);
     window.fingerprintRequests = [];
     window.subscriptionRequests = [];
+    window.jsonExports=[];
     window.switchRequests=[];
     window.fetch = async (url, options) => {
       const reply=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
       if(String(url).endsWith('/desktop_authorization'))return reply({supported:true,saved:true,valid:true,current:false,instance:false,outgoing:window.qaOutgoing??{email:'ol***@example.com',number:'GPT-009',staleEmail:true}});
+      if(String(url).endsWith('/export_codex_auth_file')){
+        const n=window.jsonExports.push(JSON.parse(options.body));
+        if(n===1)return reply('mock-result.json');
+        return new Response(JSON.stringify('同名文件已存在'),{headers:{'Content-Type':'application/json','Tauri-Response':'error'}});
+      }
       if(String(url).endsWith('/refresh_subscription')){
         window.subscriptionRequests.push(JSON.parse(options.body));
         await new Promise(resolve=>{window.releaseSubscription=resolve;});
@@ -966,6 +972,24 @@ if (mode === 'fingerprint') {
   const saved=(await snapshot()).accounts.find(row=>row.number==='GPT-005');
   assert.equal(await page.getByLabel('分组方式',{exact:true}).inputValue(),'owner');
   assert(!saved.linkProfile && saved.desktopSaved);
+  await writeFile(join(data,'codex-json-dir.txt'),data);
+  const selectBatch=page.getByRole('checkbox',{name:'选择当前列表所有账号'});
+  await selectBatch.check();
+  await page.locator('.bulk-bar').screenshot({path:join(output,'json-bar.png'),animations:'disabled'});
+  await button('批量导出 JSON').click();
+  const jsonDialog=page.getByRole('dialog',{name:'批量导出 JSON'});
+  await jsonDialog.screenshot({path:join(output,'json-preview.png'),animations:'disabled',mask:[jsonDialog.locator('p').first()]});
+  await jsonDialog.getByRole('button',{name:'确认导出'}).click();
+  await jsonDialog.getByText(/已导出 1 个，跳过或失败/).waitFor();
+  await jsonDialog.getByText('同名文件已存在').first().waitFor();
+  const exports=await page.evaluate(()=>window.jsonExports);
+  assert(exports.length>=2 && exports.every(r=>r.batch.directory===data && r.batch.editVersion));
+  assert.equal(new Set(exports.map(r=>r.id)).size,exports.length);
+  assert.equal(await page.evaluate(()=>window.switchRequests.length),0);
+  await jsonDialog.getByRole('button',{name:'完成',exact:true}).click();
+  await selectBatch.uncheck();
+  console.log('PASS: batch JSON export reports partial failure and never switches accounts');
+
   const calendar=button('刷新订阅 GPT-005');
   const tones=['warning','warning','critical','expired','healthy'];
   for(const [i,tone] of tones.entries()){
@@ -1158,6 +1182,13 @@ if (mode === 'rebind') {
   const bulkBar = page.locator('.bulk-bar');
   await bulkBar.getByRole('button',{name:'冻结账号',exact:true}).waitFor();
   assert.equal(await button('批量换绑导出').count(),0);
+  await writeFile(join(data,'codex-json-dir.txt'),data);
+  await bulkBar.getByRole('button',{name:'批量导出 JSON'}).click();
+  const exportDialog=page.getByRole('dialog',{name:'批量导出 JSON'});
+  await exportDialog.getByText(/文件含可直接登录的明文凭据/).waitFor();
+  assert(await exportDialog.getByRole('listitem').count()>0);
+  await exportDialog.getByRole('button',{name:'取消',exact:true}).click();
+  assert.equal((await readdir(data)).filter(f=>f.endsWith('_auth.json')).length,0);
   await selectVisible.uncheck();
   await bulkBar.waitFor({state:'detached'});
   await button('收件箱').click();
