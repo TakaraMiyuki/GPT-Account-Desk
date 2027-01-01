@@ -3084,38 +3084,64 @@ async fn sync(state: &AppState, g: u64, s: &mut Local) -> Result<()> {
     sync_round(state, g, s, false).await
 }
 async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -> Result<()> {
-    sync_with_retries(state, g, s, background, &BTreeMap::new(), None).await
+    sync_with_retries(state, g, s, SyncPlan::Regular { background }).await
+}
+
+enum SyncPlan<'a> {
+    Regular {
+        background: bool,
+    },
+    Publish {
+        selected: &'a BTreeMap<Uuid, String>,
+        batch: Option<&'a mut publish::Batch>,
+    },
+    PairCheckpoint,
 }
 
 struct RetryState {
     background: bool,
     previous: Option<VerifiedPull>,
+    checkpoint_guard: Option<[u8; 32]>,
 }
 
 async fn sync_with_retries(
     state: &AppState,
     g: u64,
     s: &mut Local,
-    background: bool,
-    selected: &BTreeMap<Uuid, String>,
-    mut batch: Option<&mut publish::Batch>,
+    mut plan: SyncPlan<'_>,
 ) -> Result<()> {
-    let publishing = !selected.is_empty();
+    let background = matches!(plan, SyncPlan::Regular { background: true });
+    let publishing = matches!(plan, SyncPlan::Publish { .. });
+    let checkpoint = matches!(plan, SyncPlan::PairCheckpoint);
+    let empty = BTreeMap::new();
     let mut round = RetryState {
         background,
         previous: None,
+        checkpoint_guard: None,
     };
     let mut retries = 0;
     let mut reconnected = false;
     let started = std::time::Instant::now();
     loop {
-        let edit = batch.as_deref_mut().map(|batch| {
-            batch.decisions.clear();
-            IndexEdit::PublishBatch(batch)
-        });
+        let (selected, edit) = match &mut plan {
+            SyncPlan::Regular { .. } => (&empty, None),
+            SyncPlan::PairCheckpoint => (&empty, Some(IndexEdit::Checkpoint)),
+            SyncPlan::Publish { selected, batch } => {
+                let edit = batch.as_deref_mut().map(|batch| {
+                    batch.decisions.clear();
+                    IndexEdit::PublishBatch(batch)
+                });
+                (*selected, edit)
+            }
+        };
         let result = sync_selection(state, g, s, selected, edit, Some(&mut round)).await;
         let local_edit = matches!(&result, Err(reason) if reason == LOCAL_EDIT);
         let stale = matches!(&result, Err(reason) if reason == PREPARE_STALE);
+        // Only a refused write turn proves that no checkpoint was uploaded.
+        // Never replay an uncertain upload or issue an invitation in this loop.
+        if checkpoint && !stale {
+            return result;
+        }
         // A publication is an explicit selection. Retry only a confirmed
         // preflight miss, never an interrupted upload or a changed selection.
         if publishing
@@ -3750,6 +3776,14 @@ async fn sync_inner(
             merged.entry(*id).or_insert_with(|| r.clone()).info.number = r.info.number.clone();
         }
         number(&mut merged, &remote);
+    }
+    if checkpoint {
+        // A re-pull must not silently adopt a profile edit made in the queue.
+        if let Some(retry) = round.as_deref_mut() {
+            if *retry.checkpoint_guard.get_or_insert(initial) != initial {
+                return Err(CHANGED.into());
+            }
+        }
     }
     let check = |v: &Vault, s: &Local| -> Result<()> {
         if sync_guard(s, &v.book.accounts, allow_refresh, &reviewed)? != initial {
@@ -4829,9 +4863,10 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         state,
                         generation,
                         &mut s,
-                        false,
-                        &versions,
-                        partial.then_some(&mut batch),
+                        SyncPlan::Publish {
+                            selected: &versions,
+                            batch: partial.then_some(&mut batch),
+                        },
                     )
                     .await?;
                     let mut reply = s.view();
@@ -5091,18 +5126,16 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
             };
             if let Some(body) = body {
                 let mut response = request(&s.server, &s.token, body.clone()).await;
-                if issued.is_some() && matches!(&response,Err(reason) if reason == PAIR_CHECKPOINT)
-                {
-                    sync_selection(
-                        state,
-                        generation,
-                        &mut s,
-                        &BTreeMap::new(),
-                        Some(IndexEdit::Checkpoint),
-                        None,
-                    )
-                    .await?;
-                    response = request(&s.server, &s.token, body).await;
+                // Another desktop may append a row between the checkpoint and
+                // the invitation. Only an explicit refusal permits resubmission.
+                for _ in 0..2 {
+                    if issued.is_none()
+                        || !matches!(&response, Err(reason) if reason == PAIR_CHECKPOINT)
+                    {
+                        break;
+                    }
+                    sync_with_retries(state, generation, &mut s, SyncPlan::PairCheckpoint).await?;
+                    response = request(&s.server, &s.token, body.clone()).await;
                 }
                 let res = expire_on_error(state, generation, &mut s, response)?;
                 let was_guest = s.external();
@@ -5553,10 +5586,17 @@ pub(crate) mod tests {
             let mut batch = publish::Batch::default();
             let (reason, stats) = ROUND
                 .scope(Default::default(), async {
-                    let error =
-                        sync_with_retries(&state, g, &mut s, false, &selected, Some(&mut batch))
-                            .await
-                            .unwrap_err();
+                    let error = sync_with_retries(
+                        &state,
+                        g,
+                        &mut s,
+                        SyncPlan::Publish {
+                            selected: &selected,
+                            batch: Some(&mut batch),
+                        },
+                    )
+                    .await
+                    .unwrap_err();
                     (error, ROUND.with(|r| r.take()))
                 })
                 .await;
@@ -6051,7 +6091,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn pairing_checkpoint_keeps_refresh_but_stops_on_profile_edit() {
-        for edit in [false, true] {
+        for (edit, stale) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let state = std::sync::Arc::new(AppState::new(dir.path()).unwrap());
             let mut s = test_local();
@@ -6084,7 +6124,28 @@ pub(crate) mod tests {
             let grant = json!({"book":s.book,"device":s.device,"version":2,
                 "deltaCount":1,"writeTurn":Uuid::new_v4()});
             let conflict = json!({"error":{"code":"conflict","message":PAIR_CHECKPOINT}});
-            let mut replies = vec![(409, conflict), (200, pull), (200, grant), (200, reply(3))];
+            let mut replies = vec![(409, conflict), (200, pull)];
+            if stale {
+                // The other writer already compacted the book. Reuse its
+                // verified snapshot rather than sending our stale proposal.
+                let mut newer = reply(3);
+                newer["writeTurns"] = json!(true);
+                newer["deltaSync"] = json!({"snapshot":3,"count":0,"mixed":false,"samples":false});
+                newer["payload"] = json!(seal(
+                    &s.key,
+                    &format!("book/1/{}/3", s.book),
+                    &serde_json::to_vec(&s.base).unwrap()
+                )
+                .unwrap());
+                replies.push((
+                    200,
+                    json!({"book":s.book,"device":s.device,"version":3,
+                    "deltaCount":0,"writeTurn":null}),
+                ));
+                replies.push((200, newer));
+            } else {
+                replies.extend([(200, grant), (200, reply(3))]);
+            }
             let expiry = now() + 300;
             if !edit {
                 let mut invitation = reply(3);
@@ -6093,7 +6154,7 @@ pub(crate) mod tests {
             }
             let background = state.clone();
             let (url, worker) = retry_fixture(replies, move |n| {
-                if n == 4 {
+                if n == (if stale { 3 } else { 4 }) {
                     unlocked(&background, g, |v| {
                         let mut book = v.book.clone();
                         book.accounts[0]
@@ -6128,7 +6189,8 @@ pub(crate) mod tests {
             assert_eq!(requests[0]["op"], "pair");
             assert_eq!(requests[1]["op"], "sync");
             assert_eq!(requests[2]["op"], "prepareSync");
-            assert!(requests[3]["payload"].is_string());
+            assert_eq!(requests[3]["op"], "sync");
+            assert_eq!(requests[3]["payload"].is_string(), !stale);
             if !edit {
                 assert_eq!(requests[0], requests[4]);
             }
@@ -6259,6 +6321,92 @@ pub(crate) mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_bounds_stale_turns_and_never_replays_a_lost_upload() {
+        for lost in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = AppState::new(dir.path()).unwrap();
+            let mut s = test_local();
+            s.protocol = 2;
+            s.version = 2;
+            let mut vault = Vault::new("qa-pair-retry").unwrap();
+            vault
+                .commit(&state.path, crate::model::Book::default())
+                .unwrap();
+            let mut replies = vec![(
+                409,
+                json!({"error":{"code":"conflict","message":PAIR_CHECKPOINT}}),
+            )];
+            for attempt in 0..=SYNC_RETRY_LIMIT {
+                let version = 2 + attempt;
+                let count = version - 1;
+                let mut head = json!({"snapshot":1,"count":count,"samples":false,"mixed":false});
+                if attempt > 0 {
+                    let prev: delta::Head = serde_json::from_value(json!({"snapshot":1,
+                        "count":count-1,"samples":false,"mixed":false,"remaining":524288}))
+                    .unwrap();
+                    let change = prev
+                        .encode(&s, (version - 1) as i64, &s.base, &s.base, 4096)
+                        .unwrap()
+                        .unwrap();
+                    head["entries"] = json!([[count, version - 1, change]]);
+                }
+                replies.push((
+                    200,
+                    json!({
+                        "book":s.book,"device":s.device,"primary":true,"protocol":2,"claims":{},
+                        "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+                        "version":version,"registry":{},"writeTurns":true,"deltaSync":head
+                    }),
+                ));
+                if lost && attempt == 1 {
+                    replies.push((
+                        200,
+                        json!({"book":s.book,"device":s.device,"version":version,
+                        "deltaCount":count,"writeTurn":Uuid::new_v4()}),
+                    ));
+                    replies.push((0, Value::Null));
+                    break;
+                }
+                replies.push((
+                    200,
+                    json!({"book":s.book,"device":s.device,"version":version+1,
+                    "deltaCount":count+1,"writeTurn":null}),
+                ));
+            }
+            let (url, worker) = retry_fixture(replies, |_| {});
+            s.server = url;
+            store(&vault, &state.path, &s).unwrap();
+            let g = {
+                let mut inner = state.guard().unwrap();
+                inner.current = Some(vault);
+                inner.generation
+            };
+            let action = Action::Pair {
+                end: None,
+                primary: true,
+                external: false,
+            };
+            let err = process(&state, action, g).await.unwrap_err();
+            if lost {
+                assert!(transport_error(&err), "{err}");
+            } else {
+                assert_eq!(err, CONFLICT_LIMIT);
+            }
+            let requests = worker.join().unwrap();
+            assert_eq!(requests.iter().filter(|r| r["op"] == "pair").count(), 1);
+            assert_eq!(
+                requests.iter().filter(|r| r["payload"].is_string()).count(),
+                usize::from(lost)
+            );
+            let saved = unlocked(&state, g, |v| load(v, &state.path))
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.version, 2);
+            assert_eq!(saved.expires, None);
+        }
     }
 
     #[test]

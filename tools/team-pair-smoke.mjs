@@ -66,7 +66,7 @@ const deltaOnly=process.env.QA_DELTA_ONLY==='1';
 const stabilityOnly=process.env.QA_STABILITY_ONLY==='1';
 let unavailable=false,failedPulls=0,holdNext=false,release;
 const transfers=[];
-let pausePrepare=false,resumePrepare,staleTurns=0,conflictReplies=0;
+let pausePrepare=false,resumePrepare,staleTurns=0,conflictReplies=0,issuedInvitations=0;
 let url=origin,drop='';
 const fixture=createTestServer(async(req,res)=>{
   try{
@@ -96,6 +96,7 @@ const fixture=createTestServer(async(req,res)=>{
       headers:{...extra,'content-type':'application/json',authorization:req.headers.authorization},redirect:'error'});
     let answer=Buffer.from(await result.arrayBuffer());
     if(result.status===409)conflictReplies++;
+    if(op==='pair'&&result.ok)issuedInvitations++;
     if(op==='prepareSync'&&result.ok&&!JSON.parse(answer).writeTurn)staleTurns++;
     if((deltaOnly||stabilityOnly)&&result.ok&&op==='sync'){
       const reply=JSON.parse(answer);
@@ -1092,6 +1093,28 @@ exercise: try{
     assert(!transfers.some(t=>t.snapshot||t.download));
     console.log('PASS: concurrent edits converged with two deltas, one preflight rebase and no 409');
     if(!process.env.ACCOUNT_DESK_SMOKE_PEER && !process.env.ACCOUNT_DESK_SMOKE_SERVER){
+      // A K8 invitation must compact existing rows. Let B commit another
+      // delta while A is waiting for its turn to write that snapshot.
+      transfers.length=0;
+      const issued=issuedInvitations, missed=staleTurns;
+      resumePrepare=undefined;
+      pausePrepare=true;
+      const pairing=command(a,'pair',{primary:true,end:null});
+      await until(()=>!!resumePrepare,'pairing preflight');
+      try{
+        await command(b,'renumber',{account:other,number:'GPT-916'});
+      }finally{resumePrepare();}
+      assert.equal((await pairing).code.length,43);
+      assert.equal(staleTurns,missed+1);
+      assert.equal(issuedInvitations,issued+1);
+      assert.equal(transfers.filter(t=>t.snapshot).length,1);
+      assert(transfers.some(t=>t.queued&&t.received===1&&!t.download));
+      await command(a,'cancel');
+      await command(b,'sync');
+      for(const book of await Promise.all([snap(a),snap(b)])){
+        assert.equal(book.accounts.find(r=>r.id===other).number,'GPT-916');
+      }
+      console.log('PASS: K8 pairing recovered after a competing write, one snapshot and one invitation');
       assert.equal((await command(b,'heartbeat')).changed,false,'unchanged claims digest');
       unavailable=true;
       try{
