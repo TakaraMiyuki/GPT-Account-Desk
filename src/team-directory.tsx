@@ -1,3 +1,4 @@
+import {estimateReset, teamVerifiedAt, estimateNote} from './quota-estimate';
 import { useState } from 'react';
 import {
   ArrowRight,
@@ -56,7 +57,7 @@ export function planBadgeClass(plan: string): string {
   return 'crew-plan';
 }
 
-export function QuotaBarsMini({ quota, now }: { quota: TeamQuota | null | undefined; now: number }) {
+export function QuotaBarsMini({ quota, now, verifiedAt }: { verifiedAt?: number | null; quota: TeamQuota | null | undefined; now: number }) {
   const { short, week } = quotaWindowMetrics(quota, now);
   if (!short && !week) {
     return <span className="crew-qbar-empty">暂无额度观测</span>;
@@ -69,18 +70,19 @@ export function QuotaBarsMini({ quota, now }: { quota: TeamQuota | null | undefi
   return (
     <span className="crew-qbars">
       {items.map(({ label, m }) => {
-        const tone = quotaBarTone(m.remaining, m.expired);
+        const estimated = estimateReset(m,quota?.status ?? 'unknown',verifiedAt,now);
+        const tone = estimated ? 'estimated' : quotaBarTone(m.remaining, m.expired);
         return (
-          <span key={label} className="crew-qbar-row">
+          <span key={label} className="crew-qbar-row" data-hint={estimated ? estimateNote : undefined}>
             <span>{label}</span>
             <span className="crew-qbar-track">
               <span
                 className={`crew-qbar-fill ${tone}`}
-                style={{ width: `${m.expired ? 0 : m.remaining}%` }}
+                style={{ width: `${estimated ? 100 : m.expired ? 0 : m.remaining}%` }}
               />
             </span>
             <span className={`crew-qbar-val ${m.expired ? 'stale' : ''}`}>
-              {m.expired ? '待核验' : `${m.remaining}%`}
+              {estimated ? '预估 100%' : m.expired ? '待核验' : `${m.remaining}%`}
             </span>
           </span>
         );
@@ -730,7 +732,7 @@ export function TeamDirectory({
                             )}
                           </span>
 
-                          <QuotaBarsMini quota={row.latest?.quota} now={now} />
+                          <QuotaBarsMini verifiedAt={teamVerifiedAt(row.latest)} quota={row.latest?.quota} now={now} />
 
                           <span className="crew-meta">
                             <span data-hint={meta}>

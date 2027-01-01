@@ -32,7 +32,7 @@ const domain = load('domain.ts');
   assert.equal(lookup(local,{...book,devices:{...book.devices,suspended:true}}),null);
   console.log('PASS: legacy conflict hints include archived peers, exclude ambiguous or unrelated rows');
 }
-const deps = {'./domain':domain};
+const deps = {'./domain':domain,'./owner-colors':load('owner-colors.ts'),'./quota-estimate':load('quota-estimate.ts')};
 const {accountPool} = load('pool-health.ts',deps);
 const {accountValue} = load('account-value.ts',deps);
 const now = Math.floor(Date.now()/1000);

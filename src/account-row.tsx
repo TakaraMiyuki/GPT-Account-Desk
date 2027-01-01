@@ -125,7 +125,7 @@ export const AccountRow = memo(function AccountRow({
       <Button disabled={busy} onClick={() => actions.current.mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
       <Button disabled={busy} onClick={() => actions.current.mark([row.id], 'frozen')}>冻结账号</Button>
       <Button disabled={busy} onClick={() => actions.current.mark([row.id], 'unavailable')}>标记不可用</Button>
-    </div></td> : <td className="quota-column"><RowQuota account={row} now={now} compact dials={cardView}/></td>}
+    </div></td> : <td className="quota-column"><RowQuota account={row} now={now} compact dials={cardView} skyOnHover={!cardView}/></td>}
     <td className="detail-col"><button type="button" data-hint="查看账号详情" aria-label={'查看 ' + row.number + ' 详情'}
       onClick={() => actions.current.open(row.id)}><ChevronRight size={17}/></button></td>
   </tr>;

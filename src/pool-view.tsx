@@ -37,6 +37,8 @@ function QuotaCard({title, window, usable, count, preview, weekly = false}: {
     {total > 0 && <div className="pool-gauge" style={{'--fill': `${remaining / total * 100}%`, '--usable': `${(usable ?? 0) / total * 100}%`} as CSSProperties}>
       <meter className="sr-only" aria-label={title + '余量'} min={0} max={total} value={remaining}/>
       <span aria-hidden="true"/><i aria-hidden="true"/>
+      {estimated>0 && <b className="pool-estimate" aria-hidden="true"
+        style={{left:(remaining-estimated*100)/total*100+'%',width:estimated*100/total*100+'%'}}/>}
     </div>}
     <footer>{preview ? <span>按已知重置时间推演</span> : estimated
       ? <><span>已核验 {percent(remaining-estimated*100)}</span><span>估算 {percent(estimated*100)} · {estimated} 个已重置</span></>

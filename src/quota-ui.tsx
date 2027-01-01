@@ -1,3 +1,4 @@
+import {canEstimate, estimateReset, estimateNote} from './quota-estimate';
 import type { ReactNode } from 'react';
 import { HintTarget } from './hints';
 import { Hourglass, Ticket } from 'lucide-react';
@@ -44,14 +45,14 @@ function ResetTime({reset, expiry}: {reset: string; expiry?: boolean}) {
 // Same semicircle and rounded stroke as the account cluster card.
 const arc = 'M6 42 A36 36 0 0 1 78 42';
 
-function QuotaDial({label, used, index, reset, expiry, ended, tone}: {
+function QuotaDial({label, used, index, reset, expiry, ended, estimated, tone}: {
   label: string; used?: number; index: number; reset: string;
-  expiry?: boolean; ended?: boolean; tone: 'short' | 'week' | 'skydive';
+  expiry?: boolean; ended?: boolean; estimated?: boolean; tone: 'short' | 'week' | 'skydive';
 }) {
   const remaining = used === undefined ? undefined : Math.max(0, Math.min(100, 100-used));
   const shared = remaining === undefined;
-  const value = used === undefined ? '共享' : remainingPercent(used) + '%';
-  return <span className="quota-dial" data-index={index} data-tone={tone} data-ended={ended}
+  const value = estimated ? '≈100%' : used === undefined ? '共享' : remainingPercent(used) + '%';
+  return <span className="quota-dial" data-index={index} data-tone={tone} data-estimated={estimated || undefined} data-ended={ended}
     data-level={shared ? 'shared' : remaining <= 10 ? 'low' : remaining <= 25 ? 'warm' : undefined}
     role={shared ? 'img' : 'progressbar'} aria-label={shared ? label : label + '剩余 ' + value}
     aria-valuenow={remaining} aria-valuetext={shared ? undefined : value + ' · ' + reset + (expiry ? ' 到期' : '')}>
@@ -68,10 +69,10 @@ function QuotaDial({label, used, index, reset, expiry, ended, tone}: {
 
 const sharedTitle = 'Skydive 与 Codex 共享额度和重置时间';
 
-export function QuotaReadings({quota, now, stale, compact = false, dashboard = false, dials = false, showShort = true,
-  number, source, verifiedAt, monitorStatus, nextCheck, missing, children}: {
+export function QuotaReadings({quota, now, stale, compact = false, dashboard = false, dials = false, showShort = true, skyOnHover = false,
+  number, source, verifiedAt, allowEstimate = false, monitorStatus, nextCheck, missing, children}: {
   quota: Quota; now: number; stale: boolean; compact?: boolean; dashboard?: boolean; dials?: boolean;
-  showShort?: boolean; number?: string; source?: string; verifiedAt?: number | null; monitorStatus?: string; nextCheck?: string;
+  skyOnHover?: boolean; showShort?: boolean; number?: string; source?: string; verifiedAt?: number | null; allowEstimate?: boolean; monitorStatus?: string; nextCheck?: string;
   missing?: string; children?: ReactNode;
 }) {
   const sky = quota.skydive;
@@ -86,30 +87,34 @@ export function QuotaReadings({quota, now, stale, compact = false, dashboard = f
     const label = skydive ? product + (w.durationMinutes ? ' · ' + period : '') : period;
     const ended = windowEnded(w.resetsAt,now);
     const action = lastPeriod ? '到期' : '重置';
-    const full = !w.resetsAt ? (lastPeriod ? '不再重置' : '时间未知')
+    const estimated = allowEstimate && (!skydive || (sky?.kind === 'separate' && sky.willReset === true))
+      && estimateReset(w,quota.status,verifiedAt,now);
+    const full = estimated ? '预估 · 待核验' : !w.resetsAt ? (lastPeriod ? '不再重置' : '时间未知')
       : ended ? (lastPeriod ? '已到期' : '周期已结束') : until(w.resetsAt,now,false) + '后' + action;
     const short = until(w.resetsAt,now,true);
     const expiry = compact && lastPeriod && !ended && short.includes(' ');
-    const reset = !compact ? full : !lastPeriod ? short : !w.resetsAt ? '不重置'
+    const reset = estimated ? (compact ? '预估' : full) : !compact ? full : !lastPeriod ? short : !w.resetsAt ? '不重置'
       : ended ? '已到期' : expiry ? short : short + ' 到期';
-    const display = remainingPercent(w.usedPercent) + '%';
-    const remaining = Math.max(0,Math.min(100,100-w.usedPercent));
+    const previous = remainingPercent(w.usedPercent) + '%';
+    const display = estimated ? '≈100%' : previous;
+    const remaining = estimated ? 100 : Math.max(0,Math.min(100,100-w.usedPercent));
     const caption = skydive ? (compact ? 'Skydive' : product) : duration(w.durationMinutes,slot,compact);
-    return {w,index,skydive,period,product,label,ended,lastPeriod,full,reset,expiry,display,remaining,caption};
+    return {estimated,previous,w,index,skydive,period,product,label,ended,lastPeriod,full,reset,expiry,display,remaining,caption};
   });
   const summary = (active: number) => <>
     <span className="qs-head"><b>额度概览</b><span>{stale ? '上次记录' : number}</span></span>
     <span className="qs-grid qs-labels"><span>额度项目</span><span>剩余</span><span>重置或到期时间</span></span>
-    {rows.map(({w,index,skydive,period,product,ended,lastPeriod,full,display,remaining}) =>
+    {rows.map(({estimated,previous,w,index,skydive,period,product,ended,lastPeriod,full,display,remaining}) =>
       <span key={index} className="qs-grid qs-row" data-active={active === index} data-ended={ended}>
         <span>{skydive ? product : period}
           <span className="qs-note">{skydive ? (lastPeriod ? '到期不再重置' : w.durationMinutes ? period : '独立额度') : 'Codex'}</span>
         </span>
-        <span><b data-low={remaining <= 10 && !ended}>{ended ? '—' : display}</b>
-          <span className="qs-note">{ended ? '上次 ' + display : '已用 ' + percent(w.usedPercent) + '%'}</span>
+        <span><b data-low={remaining <= 10 && !ended}>{estimated ? '预估 100%' : ended ? '—' : display}</b>
+          <span className="qs-note">{ended ? '上次 ' + previous : '已用 ' + percent(w.usedPercent) + '%'}</span>
         </span>
         <span>{full}<span className="qs-note">{formatDate(w.resetsAt,true)}</span></span>
       </span>)}
+    {rows.some(row=>row.estimated) && <span className="qs-info">{estimateNote}</span>}
     {(shared || missing) && <span className="qs-info" data-active={shared && active === rows.length}>{shared ? sharedTitle : missing}</span>}
     <span className="qs-foot">
       {!!quota.resetCards && <span>重置卡<span>{quota.resetCards} 张{quota.nextCardExpiry ? (quota.nextCardExpiry <= now ? ' · 待核验' : ' · 最早 ' + formatDate(quota.nextCardExpiry,true) + ' 到期') : ''}</span></span>}
@@ -119,17 +124,18 @@ export function QuotaReadings({quota, now, stale, compact = false, dashboard = f
       {nextCheck && <span>预计下次检查<span>{nextCheck}</span></span>}
     </span>
   </>;
-  const readings = rows.map(({w,index,skydive,label,ended,lastPeriod,full,reset,expiry,display,remaining,caption}) => {
+  const readings = rows.map(({estimated,w,index,skydive,label,ended,lastPeriod,full,reset,expiry,display,remaining,caption}) => {
+    if (skyOnHover && skydive) return null;
     if (dashboard && !skydive && w.durationMinutes !== 10080 && !showShort) return null;
     if (dials) return <QuotaDial key={index} index={index} label={label} reset={reset} expiry={expiry} ended={ended}
-      used={w.usedPercent} tone={skydive ? 'skydive' : w.durationMinutes===10080 ? 'week' : 'short'}/>;
+      estimated={estimated} used={estimated ? 0 : w.usedPercent} tone={skydive ? 'skydive' : w.durationMinutes===10080 ? 'week' : 'short'}/>;
     return <span className="quota-line" key={index} data-index={index} data-skydive={skydive || undefined}
-      data-ended={ended} data-final={lastPeriod || undefined}>
+      data-ended={ended} data-final={lastPeriod || undefined} data-estimated={estimated || undefined}>
       <span className="quota-duration">{skydive && compact ? <>
         <span className="quota-caption">{caption}</span><span className="quota-abbr">Sky</span>
       </> : caption}</span>
       <progress className={remaining <= 10 ? 'quota-low' : remaining <= 25 ? 'quota-warm' : ''}
-        aria-label={label + '剩余 ' + display} aria-valuetext={display + ' · ' + full} max={100} value={remaining}/>
+        aria-label={label + (estimated ? '预估剩余 ' : '剩余 ') + display} aria-valuetext={display + ' · ' + full} max={100} value={remaining}/>
       <strong>{display}</strong>
       <span className="quota-reset" data-expiry={expiry || undefined}><ResetTime reset={reset} expiry={expiry}/></span>
     </span>;
@@ -141,16 +147,17 @@ export function QuotaReadings({quota, now, stale, compact = false, dashboard = f
       {shared && <QuotaDial index={rows.length} label={sharedTitle} tone="skydive" reset="Codex"/>}
     </span> : <>
       {readings}
-      {shared && <span className="skydive-shared" data-index={rows.length}>Skydive 与 Codex 共享</span>}
-      {!compact && missing && <span className="skydive-shared">{missing}</span>}
+      {skyOnHover && !quota.windows.length && <span className="quota-empty">查看额度</span>}
+      {!skyOnHover && shared && <span className="skydive-shared" data-index={rows.length}>Skydive 与 Codex 共享</span>}
+      {!skyOnHover && !compact && missing && <span className="skydive-shared">{missing}</span>}
     </>}
     {children}
     {stale && <small className="quota-history">上次记录</small>}
   </HintTarget>;
 }
 
-export function QuotaMeter({account, now, compact = false, dashboard = false, dials = false}: {
-  account: Account; now: number; compact?: boolean; dashboard?: boolean; dials?: boolean;
+export function QuotaMeter({account, now, compact = false, dashboard = false, dials = false, skyOnHover = false}: {
+  account: Account; now: number; skyOnHover?: boolean; compact?: boolean; dashboard?: boolean; dials?: boolean;
 }) {
   if (isManuallyUnavailable(account)) return <span className="quota-empty">—</span>;
   const observation = displayObservation(account,now);
@@ -166,10 +173,10 @@ export function QuotaMeter({account, now, compact = false, dashboard = false, di
     ? !account.desktopSaved && !account.instanceReady && !account.desktopCurrent
       ? 'Skydive 暂无读数，可通过桌面授权查询试用额度' : 'Skydive 暂未返回独立额度'
     : undefined;
-  return <QuotaReadings quota={quota} now={now} compact={compact} dashboard={dashboard} showShort={showShort} dials={dials}
+  return <QuotaReadings quota={quota} now={now} compact={compact} dashboard={dashboard} showShort={showShort} dials={dials} skyOnHover={skyOnHover}
     stale={observation?.state !== 'connected' || !observation.onlineVerifiedAt} number={account.number}
     source={observation?.verifiedBy || (account.observedOnDesktop ? '本机 Codex' : '旧版记录')}
-    verifiedAt={observation?.onlineVerifiedAt} monitorStatus={account.monitorStatus} nextCheck={account.nextCheck} missing={missing}/>;
+    verifiedAt={observation?.onlineVerifiedAt} allowEstimate={canEstimate(account,observation)} monitorStatus={account.monitorStatus} nextCheck={account.nextCheck} missing={missing}/>;
 }
 
 export function ResetCard({account, now}: {account: Account; now: number}) {

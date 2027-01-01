@@ -1,5 +1,6 @@
 import { planGroup, displayObservation, cardsStale, connectionState, connectionLabels, quotaStale, subscriptionExpiryDate, subscriptionObservationProgress, type Account, type DeviceState } from './domain';
 
+import { projectedQuota } from './quota-estimate';
 import { IDLE_OWNER } from './owner-colors';
 
 export const defaultValueScope: string[] = ['mine','idle'];
@@ -48,7 +49,7 @@ function daysUntil(date: string, now: number) {
   return Number.isFinite(target) ? (target - todayStart) / (daySeconds * 1000) : null;
 }
 
-export function accountValue(account: Account, now: number) {
+export function accountValue(account: Account, now: number, {includeEstimates = false} = {}) {
   if(account.archivedAt||account.teamArchived||account.availability==='frozen'||account.availability==='unavailable'){
     return {kind:'blocked',reason:'已归档、冻结或停用'} as const;
   }
@@ -57,18 +58,21 @@ export function accountValue(account: Account, now: number) {
   }
   const observation = displayObservation(account,now);
   const status = observation?.state ?? connectionState(account);
-  if (status !== 'connected' || !observation) {
+  const projected = includeEstimates && observation ? projectedQuota(account, observation, now) : null;
+  if (!observation || (status !== 'connected' && !projected)) {
     return {kind: 'pending', reason: status ? connectionLabels[status] : '未授权'} as const;
   }
-  const quota = observation.quota;
+  const quota = projected ?? observation.quota;
   if (observation.identityUnverified) return {kind: 'pending', reason: '仅匹配邮箱，身份待核对'} as const;
   if (!quota || !observation.onlineVerifiedAt) return {kind: 'pending', reason: '缺少已核验的额度'} as const;
   if (quota.status === 'workspaceLimited') return {kind: 'blocked', reason: '工作区受限'} as const;
 
-  if (quotaStale(observation, now)) return {kind: 'pending', reason: '部分额度周期已结束'} as const;
+  if (!projected && quotaStale(observation, now)) return {kind: 'pending', reason: '部分额度周期已结束'} as const;
   const shortWindow = quota.windows.find(window => window.durationMinutes === 300);
   const weeklyWindow = quota.windows.find(window => window.durationMinutes === 10_080);
-  const rawPlan=observation.plan?.trim().toLowerCase();
+  const reportedPlan=observation.plan?.trim().toLowerCase();
+  const rawPlan=includeEstimates && (!reportedPlan || reportedPlan==='unknown')
+    ? account.plan : reportedPlan;
   const plan=rawPlan==='pro'?'pro200':rawPlan==='prolite'?'pro100':rawPlan==='promax'?'pro500':rawPlan;
   const single=quota.windows.length===1 ? quota.windows[0] : null;
   const dual=!!shortWindow&&!!weeklyWindow&&quota.windows.length===2;
@@ -133,6 +137,6 @@ export function accountValue(account: Account, now: number) {
     : breakdown.expiry >= 1 ? (shortExpiry >= weeklyExpiry ? '优先消耗即将重置的短窗' : '优先消耗即将重置的周额度')
     : single ? '周额度剩余 '+Math.round(usable)+'%'
     : short === weeklyAsShort ? '两窗可用量接近' : short < weeklyAsShort ? '5 小时额度较紧' : '周额度较紧';
-  return {kind: 'ranked', plan,score, breakdown, cards, nextExpiry, usable, reason,
+  return {kind: 'ranked', estimated: !!projected, plan,score, breakdown, cards, nextExpiry, usable, reason,
     expiryOrder: days !== null && days >= 0 && days <= 7 ? days : Infinity} as const;
 }
