@@ -4,6 +4,8 @@
 
 ## 在本机开始
 
+客户端图标源文件是 `src-tauri/icons/icon.svg`。安装前端依赖后，在仓库根目录运行 `node tools/icon.mjs`，重新生成界面使用的 PNG 和 Windows 各缩放比例使用的 ICO。卡片上的单色标志在 `src/product-mark.tsx`。
+
 本机主工作目录为 `F:\GPT-Account-Desk`。开始前用 `git worktree list` 核对任务所在目录和分支。项目用 React、TypeScript 和 Vite 构建界面，通过 Tauri 2 调用 Rust 后端。
 
 Windows x64 验证环境为 Node.js 24.20.0、Rust 1.100.0、MinGW-w64 与 Edge WebView2 Runtime。Node 的 `argon2Sync` 用于生成测试库。主工作目录已有独立的 `.toolchain`，同一 Git 仓库的 worktree 会自动找到它。在另一台机器上可安装 Rust、rustfmt、Windows C++ 构建工具和 WebView2 Runtime，或者将 `ACCOUNT_DESK_TOOLCHAIN` 指向已有的便携工具链。这个目录应包含 `cargo\bin`、`rustup`、`mingw64\bin`。Node、Git 和 PowerShell 需可在终端中调用。
