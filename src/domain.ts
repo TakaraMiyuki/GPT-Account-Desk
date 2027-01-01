@@ -228,6 +228,7 @@ export interface DeviceState {
   canRenameDevices?: boolean;
   monitorLeases?: boolean;
   announcements?: boolean;
+  announcementEpoch?: number | null;
   announcement?: {id:string; publisher:string; at:number; text:string} | null;
   clearClaims?: boolean;
   idleManager?: boolean;

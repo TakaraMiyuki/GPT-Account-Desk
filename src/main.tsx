@@ -1884,7 +1884,7 @@ function App() {
       }}/>}
     {restoreModal}{alert}{fingerprintToastNode}{update.installing && <UpdateInProgress/>}
     {current.devices && deviceSync.announcement && !update.installing &&
-      <TeamAnnouncement key={deviceSync.announcement.id} sync={deviceSync} space={current.devices}/>}
+      <TeamAnnouncement key={current.devices.device} sync={deviceSync} space={current.devices}/>}
     {!deviceSync.announcement && !update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
       <UpdateReminder update={update} view={() => go('settings')}/>}
   </div></NoticeContext.Provider></LocalAccount.Provider>;
