@@ -425,6 +425,30 @@ impl Pulse {
     }
 }
 
+pub(super) fn eligible_accounts(s: &Local) -> (BTreeMap<Uuid, (Uuid, u64)>, bool) {
+    let joined = s
+        .devices
+        .iter()
+        .find(|d| d.id == s.device)
+        .map_or(0, |d| d.joined);
+    let eligible = s
+        .base
+        .iter()
+        .filter_map(|(id, row)| {
+            if !s.shared(id) || s.held.contains(id) {
+                return None;
+            }
+            let since = s.claims[&s.group(row)]["introduced"].as_u64()?.max(joined);
+            Some((*id, (*s.wire.get(id).unwrap_or(id), since)))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let missing_scope = !s.receiving.is_empty()
+        || s.base
+            .keys()
+            .any(|id| s.shared(id) && !eligible.contains_key(id));
+    (eligible, missing_scope)
+}
+
 pub(super) fn attach(
     state: &AppState,
     g: u64,
@@ -486,26 +510,7 @@ pub(super) fn attach(
             && now().saturating_sub(item.at) < 7 * 86400
     });
     if !presence_only {
-        let joined = s
-            .devices
-            .iter()
-            .find(|d| d.id == s.device)
-            .map_or(0, |d| d.joined);
-        let eligible = s
-            .base
-            .iter()
-            .filter_map(|(id, row)| {
-                if !s.shared(id) || s.held.contains(id) {
-                    return None;
-                }
-                let since = s.claims[&s.group(row)]["introduced"].as_u64()?.max(joined);
-                Some((*id, (*s.wire.get(id).unwrap_or(id), since)))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let missing_scope = !s.receiving.is_empty()
-            || s.base
-                .keys()
-                .any(|id| s.shared(id) && !eligible.contains_key(id));
+        let (eligible, missing_scope) = eligible_accounts(s);
         if let Ok(cache) = state.usage_cache.lock() {
             if let Some(cache) = cache.as_ref() {
                 if let Some(day) = cache.team_day(g, &eligible) {

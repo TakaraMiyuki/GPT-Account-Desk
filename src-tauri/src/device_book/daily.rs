@@ -4,6 +4,7 @@ use super::*;
 use crate::usage::report_day::{end_at, public_model, ClosedDay, Counts, DAY};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
+pub(crate) mod command;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -161,6 +162,15 @@ fn valid_day(day: &ClosedDay, end: u64, at: u64) -> bool {
 }
 
 fn build(s: &Local, input: &DailyRequest, at: u64) -> Result<Value> {
+    with_local(s, input, at, None)
+}
+
+fn with_local(
+    s: &Local,
+    input: &DailyRequest,
+    at: u64,
+    mut local: Option<ClosedDay>,
+) -> Result<Value> {
     let end = end_at(at);
     if !s.primary
         || s.external()
@@ -213,7 +223,22 @@ fn build(s: &Local, input: &DailyRequest, at: u64) -> Result<Value> {
             continue;
         }
         let alias = format!("D-{:02}", devices.len() + 1);
-        let Some(day) = s.performance(d).and_then(|r| timeline::daily(&r)) else {
+        let synced = s.performance(d).and_then(|r| timeline::daily(&r));
+        let source = if d.id == s.device {
+            local
+                .take()
+                .filter(|current| {
+                    !synced.as_ref().is_some_and(|old| {
+                        old.end == end
+                            && !old.partial
+                            && (current.partial || old.scanned > current.scanned)
+                    })
+                })
+                .or(synced)
+        } else {
+            synced
+        };
+        let Some(day) = source else {
             devices.push(json!({"alias":alias,"status":"missing"}));
             continue;
         };
