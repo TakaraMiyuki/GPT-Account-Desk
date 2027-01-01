@@ -94,6 +94,44 @@ impl ClosedDay {
 }
 
 impl Index {
+    // Local-only reconciliation. No request or account identifiers leave this function.
+    pub(crate) fn check_period(
+        &self,
+        start: u64,
+        end: u64,
+        eligible: &BTreeMap<Uuid, (Uuid, u64)>,
+        shared: &HashSet<Uuid>,
+        joined: u64,
+    ) -> Value {
+        let mut totals = BTreeMap::<&str, (u64, u64)>::new();
+        let mut models = BTreeMap::<&str, (u64, u64)>::new();
+        for r in self.requests.iter() {
+            let at = r.time.div_euclid(1000);
+            if at < start as i64 || at >= end as i64 {
+                continue;
+            }
+            let key = match r.account_id {
+                None => "unassigned",
+                Some(id) if !shared.contains(&id) => "outsideTeam",
+                Some(id) => match eligible.get(&id) {
+                    None => "unconfirmed",
+                    Some(_) if (at as u64) < joined => "beforeJoin",
+                    Some((_, since)) if (at as u64) < *since => "beforeShare",
+                    Some(_) => "included",
+                },
+            };
+            let amount = r.input.saturating_add(r.output);
+            for row in [
+                totals.entry(key).or_default(),
+                models.entry(public_model(&r.model)).or_default(),
+            ] {
+                row.0 += 1;
+                row.1 = row.1.saturating_add(amount);
+            }
+        }
+        serde_json::json!({"counts":totals,"models":models,"scanned":self.scanned_at / 1000,"inaccessible":self.inaccessible})
+    }
+
     pub(crate) fn closed_day(
         &self,
         eligible: &BTreeMap<Uuid, (Uuid, u64)>,
@@ -201,6 +239,18 @@ mod tests {
         assert!(idx.closed_day(&eligible, end).is_none());
         idx.scanned_at = last;
         let mut d = idx.closed_day(&eligible, end).unwrap();
+        let summary = idx.check_period(start, end, &eligible, &HashSet::from([id, later]), start);
+        assert_eq!(summary["counts"]["included"], serde_json::json!([19, 1900]));
+        assert_eq!(
+            summary["counts"]["beforeShare"],
+            serde_json::json!([1, 100])
+        );
+        assert_eq!(summary["counts"]["unassigned"], serde_json::json!([1, 100]));
+        assert_eq!(
+            summary["counts"]["outsideTeam"],
+            serde_json::json!([1, 100])
+        );
+        assert!(!summary.to_string().contains("private"));
         assert_eq!(d.models["gpt-5.6"].0, 17);
         assert_eq!(d.models["gpt-6.2-sol"].1, 100);
         assert_eq!(d.models["other"], Counts(1, 100, 0, 1));

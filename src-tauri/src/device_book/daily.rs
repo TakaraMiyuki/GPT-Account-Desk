@@ -165,6 +165,14 @@ fn build(s: &Local, input: &DailyRequest, at: u64) -> Result<Value> {
     with_local(s, input, at, None)
 }
 
+fn report_devices(s: &Local, at: u64) -> impl Iterator<Item = &Machine> {
+    let end = end_at(at);
+    let mut seen = HashSet::new();
+    s.devices.iter().filter(move |d| {
+        !d.suspended && d.joined < end && d.end.is_none_or(|t| t > at) && seen.insert(d.id)
+    })
+}
+
 fn with_local(
     s: &Local,
     input: &DailyRequest,
@@ -212,16 +220,12 @@ fn with_local(
     }
 
     let mut devices = vec![];
-    let mut seen = HashSet::new();
     let mut models = BTreeMap::<String, Counts>::new();
     let mut total = Counts::default();
     let mut hours = Some([0u64; 24]);
     let mut covered = 0;
     let mut folded = false;
-    for d in &s.devices {
-        if d.suspended || d.joined >= end || d.end.is_some_and(|t| t <= at) || !seen.insert(d.id) {
-            continue;
-        }
+    for d in report_devices(s, at) {
         let alias = format!("D-{:02}", devices.len() + 1);
         let synced = s.performance(d).and_then(|r| timeline::daily(&r));
         let source = if d.id == s.device {

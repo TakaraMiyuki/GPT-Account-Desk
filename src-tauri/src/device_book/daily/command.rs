@@ -4,7 +4,7 @@ use super::*;
 use crate::model::{Availability, ConnectionState};
 use crate::quota::{Quota, QuotaStatus};
 
-pub(crate) fn report() -> Result<Value> {
+pub(crate) fn report(mode: &str) -> Result<Value> {
     let directory = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .ok_or("账号簿数据目录不可用。")?
@@ -26,7 +26,8 @@ pub(crate) fn report() -> Result<Value> {
     build(&s, &input, at)?;
     input.pool = inventory(&s, &vault.book.accounts, at);
     let (eligible, incomplete) = timeline::eligible_accounts(&s);
-    let mut local = crate::usage_commands::daily_snapshot(&vault, &path, &eligible, at);
+    let index = crate::usage_commands::daily_index(&vault, &path);
+    let mut local = index.as_ref().and_then(|i| i.closed_day(&eligible, at));
     let unreadable = local.as_ref().is_some_and(|d| d.partial);
     if let Some(d) = &mut local {
         d.partial |= incomplete;
@@ -38,6 +39,32 @@ pub(crate) fn report() -> Result<Value> {
         if let Some(detail) = partial_evidence(&d, unreadable, incomplete) {
             result["localEvidence"] = detail;
         }
+    }
+    if mode == "--team-daily-named" {
+        name_devices(&mut result, &s, at)?;
+    } else if mode == "--team-daily-check" {
+        let me = s.devices.iter().find(|d| d.id == s.device).ok_or(CHANGED)?;
+        let shared = s
+            .base
+            .keys()
+            .filter(|k| s.shared(k))
+            .copied()
+            .collect::<HashSet<_>>();
+        let live = index.as_ref().ok_or("用量索引已失效或来源不符。")?;
+        let (key, file) = vault.ledger_store(&path)?;
+        let ledger = crate::usage::Ledger::load(&key, &file)?.report_index(live);
+        let end = end_at(at);
+        let ranges = |idx: &crate::usage::Index| {
+            let check = |a, b| idx.check_period(a, b, &eligible, &shared, me.joined);
+            let today = (at + 28800) / DAY * DAY - 28800;
+            json!({"closed":check(end-DAY,end),"current":check(end,at+1),"today":check(today,at+1)})
+        };
+        let pass = s.performance(me);
+        result = json!({"name":device_name(&me.name)?,"joined":stamp(me.joined),
+            "synced":stamp(s.last),"end":stamp(end),"version":pass.as_ref().and_then(timeline::client_version),
+            "hasDaily":pass.as_ref().and_then(timeline::daily).is_some(),
+            "receiving":s.receiving.len(),"shared":shared.len(),"eligible":eligible.len(),
+            "held":s.held.intersection(&shared).count(),"index":ranges(live),"ledger":ranges(&ledger)});
     }
     // Recheck membership and the period if a concurrent desktop sync occurred.
     let check = load(&vault, &path)?.ok_or(CHANGED)?;
@@ -55,6 +82,18 @@ pub(crate) fn report() -> Result<Value> {
         return Err(CHANGED.into());
     }
     Ok(result)
+}
+
+fn name_devices(result: &mut Value, s: &Local, at: u64) -> Result<()> {
+    let rows = result["devices"].as_array_mut().ok_or(CHANGED)?;
+    if rows.len() != report_devices(s, at).count() {
+        return Err(CHANGED.into());
+    }
+    for (row, d) in rows.iter_mut().zip(report_devices(s, at)) {
+        row["displayName"] = json!(device_name(&d.name)?);
+        row["primary"] = json!(d.id == s.device);
+    }
+    Ok(())
 }
 
 fn partial_evidence(d: &ClosedDay, unreadable: bool, incomplete: bool) -> Option<Value> {
@@ -303,6 +342,38 @@ fn inventory(s: &Local, accounts: &[Account], at: u64) -> Option<Pool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn names_follow_the_report_filter_and_require_explicit_selection() {
+        let mut s = crate::device_book::tests::test_local();
+        let at = 1798837200;
+        s.last = at;
+        s.device_pass = true;
+        let peer = Uuid::new_v4();
+        s.devices = serde_json::from_value(json!([
+            {"id":Uuid::new_v4(),"name":"停用","suspended":true,"primary":false,"seen":at},
+            {"id":peer,"name":"测试乙","primary":false,"seen":at},
+            {"id":peer,"name":"重复","primary":false,"seen":at},
+            {"id":s.device,"name":"测试甲","primary":true,"seen":at},
+            {"id":Uuid::new_v4(),"name":"新加入","joined":end_at(at),"primary":false,"seen":at}
+        ]))
+        .unwrap();
+        let input = DailyRequest {
+            generation: 0,
+            device: s.device,
+            version: s.version,
+            last_sync: at,
+            pool: None,
+            save: false,
+        };
+        let mut out = build(&s, &input, at).unwrap();
+        assert!(!out.to_string().contains("测试"));
+        name_devices(&mut out, &s, at).unwrap();
+        assert_eq!(out["devices"].as_array().unwrap().len(), 2);
+        assert_eq!(out["devices"][0]["displayName"], "测试乙");
+        assert_eq!(out["devices"][1]["displayName"], "测试甲");
+        assert_eq!(out["devices"][1]["primary"], true);
+        assert!(!out.to_string().contains(&s.device.to_string()));
+    }
     #[test]
     fn partial_is_separate_and_never_implies_zero() {
         let mut d = ClosedDay {

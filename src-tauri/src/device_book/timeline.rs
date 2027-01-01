@@ -268,6 +268,13 @@ pub(super) fn daily(report: &DeviceReport) -> Option<crate::usage::report_day::C
     decode(report)?.daily
 }
 
+pub(super) fn client_version(report: &DeviceReport) -> Option<String> {
+    let version = decode(report)?.version;
+    semver::Version::parse(&version)
+        .ok()
+        .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch))
+}
+
 #[cfg(test)]
 pub(super) fn report_fixture(day: crate::usage::report_day::ClosedDay) -> DeviceReport {
     let mut report = DeviceReport::default();

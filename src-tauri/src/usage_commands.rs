@@ -11,19 +11,14 @@ use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 // Read an existing, correctly attributed index only. Never start a scan from the CLI.
-pub(crate) fn daily_snapshot(
-    vault: &crate::Vault,
-    path: &Path,
-    eligible: &std::collections::BTreeMap<Uuid, (Uuid, u64)>,
-    at: u64,
-) -> Option<usage::report_day::ClosedDay> {
+pub(crate) fn daily_index(vault: &crate::Vault, path: &Path) -> Option<usage::Index> {
     let cache = vault
         .usage_cache_key()
         .read::<StoredUsage>(&path.with_file_name("usage-index.cache"))?;
     if cache.sources != Sources::for_book(&vault.book) {
         return None;
     }
-    cache.index.closed_day(eligible, at)
+    Some(cache.index)
 }
 
 impl Cache {
