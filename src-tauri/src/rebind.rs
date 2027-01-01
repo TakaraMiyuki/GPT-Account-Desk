@@ -1857,7 +1857,10 @@ pub async fn export_codex_auth_file(
     let _job = state.codex_jobs.start(crate::CodexJob::Desktop(id))?;
     let mut inner = state.guard()?;
     inner.expire();
-    if batch.as_ref().is_some_and(|b| b.vault_generation != inner.generation) {
+    if batch
+        .as_ref()
+        .is_some_and(|b| b.vault_generation != inner.generation)
+    {
         return Err(LOCKED.into());
     }
     let vault = inner.vault()?;
@@ -1871,14 +1874,20 @@ pub async fn export_codex_auth_file(
         row.require_stable_link()?;
         crate::device_book::guard_desktop(vault, &state.path, id)?;
     }
-    let bytes = Zeroizing::new(crate::quick_switch::read_cached_auth(&state, id)
-        .map_err(|_| "没有可读取的本机授权")?);
+    let bytes = Zeroizing::new(
+        crate::quick_switch::read_cached_auth(&state, id).map_err(|_| "没有可读取的本机授权")?,
+    );
     if batch.is_some() {
         let identity = crate::desktop_monitor::file_identity(&bytes).ok_or("授权格式异常")?;
         if !identity.email.eq_ignore_ascii_case(&row.info.email) {
             return Err("授权邮箱不匹配".into());
         }
-        crate::ownership::validate(&vault.book.accounts, id, identity.user_id.as_deref(), identity.workspace_id.as_deref())?;
+        crate::ownership::validate(
+            &vault.book.accounts,
+            id,
+            identity.user_id.as_deref(),
+            identity.workspace_id.as_deref(),
+        )?;
     }
     let number = number.clone();
     drop(inner);
@@ -1902,7 +1911,7 @@ pub async fn export_codex_auth_file(
         write_new_json(&output_path, &bytes)?;
     } else {
         std::fs::write(&output_path, &bytes)
-        .map_err(|_| "写入通用 Codex auth.json 失败。".to_string())?;
+            .map_err(|_| "写入通用 Codex auth.json 失败。".to_string())?;
     }
     Ok(output_path.to_string_lossy().into_owned())
 }
