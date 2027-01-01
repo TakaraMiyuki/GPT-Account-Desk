@@ -1609,10 +1609,10 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         } else {
             "send"
         });
-        if !is_sync {
-            OFFLINE
-        } else if err.is_connect() {
+        if err.is_connect() && (is_sync || body["op"] == "pair") {
             CONNECT_FAILED
+        } else if !is_sync {
+            OFFLINE
         } else if err.is_timeout() {
             if upload {
                 PUSH_TIMEOUT
@@ -3087,6 +3087,48 @@ async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -
     sync_with_retries(state, g, s, SyncPlan::Regular { background }).await
 }
 
+// One connection pool and one reconnect budget for the whole invitation,
+// including a second checkpoint if another desktop wrote after the first.
+struct PairSession {
+    client: reqwest::Client,
+    reconnects: u8,
+}
+
+impl PairSession {
+    async fn request(
+        &mut self,
+        state: &AppState,
+        generation: u64,
+        s: &Local,
+        body: &Value,
+        mode: RequestMode,
+    ) -> Result<Response> {
+        let pull =
+            body["op"] == "sync" && body.get("payload").is_none() && body.get("delta").is_none();
+        if !pull && body["op"] != "pair" {
+            return Err(BAD.into());
+        }
+        loop {
+            let result = request_with(&self.client, &s.server, &s.token, body.clone(), mode).await;
+            let Err(reason) = &result else { return result };
+            // A failed connect precedes sending the request. Once an invitation
+            // might have reached the server, never submit it again on a timeout,
+            // broken response or gateway error. Only a pull may be reread.
+            if self.reconnects >= 2
+                || !(reason == CONNECT_FAILED
+                    || pull && matches!(reason.as_str(), INTERRUPTED | GATEWAY_FAILED))
+            {
+                return result;
+            }
+            self.reconnects += 1;
+            let _ = ROUND.try_with(|r| r.borrow_mut().reconnects += 1);
+            tokio::time::sleep(std::time::Duration::from_secs(self.reconnects.into())).await;
+            unlocked(state, generation, |_| Ok(()))?;
+            self.client = crate::team::http_client()?;
+        }
+    }
+}
+
 enum SyncPlan<'a> {
     Regular {
         background: bool,
@@ -3095,7 +3137,7 @@ enum SyncPlan<'a> {
         selected: &'a BTreeMap<Uuid, String>,
         batch: Option<&'a mut publish::Batch>,
     },
-    PairCheckpoint,
+    PairCheckpoint(&'a mut PairSession),
 }
 
 struct RetryState {
@@ -3112,7 +3154,7 @@ async fn sync_with_retries(
 ) -> Result<()> {
     let background = matches!(plan, SyncPlan::Regular { background: true });
     let publishing = matches!(plan, SyncPlan::Publish { .. });
-    let checkpoint = matches!(plan, SyncPlan::PairCheckpoint);
+    let checkpoint = matches!(plan, SyncPlan::PairCheckpoint(_));
     let empty = BTreeMap::new();
     let mut round = RetryState {
         background,
@@ -3125,7 +3167,7 @@ async fn sync_with_retries(
     loop {
         let (selected, edit) = match &mut plan {
             SyncPlan::Regular { .. } => (&empty, None),
-            SyncPlan::PairCheckpoint => (&empty, Some(IndexEdit::Checkpoint)),
+            SyncPlan::PairCheckpoint(session) => (&empty, Some(IndexEdit::Checkpoint(session))),
             SyncPlan::Publish { selected, batch } => {
                 let edit = batch.as_deref_mut().map(|batch| {
                     batch.decisions.clear();
@@ -3227,7 +3269,7 @@ enum IndexEdit<'a> {
         version: i64,
         edit: String,
     },
-    Checkpoint,
+    Checkpoint(&'a mut PairSession),
     Withdraw(Uuid),
     Renumber(Uuid, String),
     Compact(BTreeMap<Uuid, String>),
@@ -3452,7 +3494,7 @@ async fn sync_inner(
     g: u64,
     s: &mut Local,
     selected: &BTreeMap<Uuid, String>,
-    edit: Option<IndexEdit<'_>>,
+    mut edit: Option<IndexEdit<'_>>,
     resolve: Option<&Resolve>,
     mut round: Option<&mut RetryState>,
 ) -> Result<()> {
@@ -3462,7 +3504,7 @@ async fn sync_inner(
         .and_then(|r| r.previous.take())
         .filter(|p| !s.external() && s.parked.is_none() && p.version >= s.version);
     let compact = matches!(&edit, Some(IndexEdit::Compact(_)));
-    let checkpoint = matches!(&edit, Some(IndexEdit::Checkpoint));
+    let checkpoint = matches!(&edit, Some(IndexEdit::Checkpoint(_)));
     // A promoted K2 has a subset, never a usable full-book delta baseline.
     let (version, samples) = previous
         .as_ref()
@@ -3478,16 +3520,20 @@ async fn sync_inner(
     if s.monitor_leases {
         pull["monitor"] = monitor::offer(state, g, s)?;
     }
-    // Reuse the verified TLS connection for this pull + push only. A later
-    // attempt starts fresh and observes any system proxy changes.
-    let client = crate::team::http_client()?;
     let mode = if previous.is_some() {
         let _ = ROUND.try_with(|r| r.borrow_mut().resumed_pulls += 1);
         RequestMode::QueuedPull
     } else {
         RequestMode::Normal
     };
-    let mut res = request_with(&client, &s.server, &s.token, pull, mode).await?;
+    let (client, mut res) = if let Some(IndexEdit::Checkpoint(session)) = &mut edit {
+        let res = session.request(state, g, s, &pull, mode).await?;
+        (session.client.clone(), res)
+    } else {
+        let client = crate::team::http_client()?;
+        let res = request_with(&client, &s.server, &s.token, pull, mode).await?;
+        (client, res)
+    };
     s.update(&res)?;
     if s.external() {
         distribution::receive(state, g, s, &res)?;
@@ -3557,7 +3603,6 @@ async fn sync_inner(
     if s.parked.is_some() {
         park(state, g, s, false)?;
     }
-    let mut edit = edit;
     let mut accepted = BTreeMap::new();
     let ordinary = selected.is_empty() && edit.is_none() && resolve.is_none();
     // Pairing forces a snapshot without selecting or editing any profile.
@@ -3746,7 +3791,7 @@ async fn sync_inner(
         // Apply the number to the proposed snapshot only. A rejected write must
         // not leave an unsynced number in the local vault.
         match edit {
-            IndexEdit::PublishBatch(_) | IndexEdit::Checkpoint => {}
+            IndexEdit::PublishBatch(_) | IndexEdit::Checkpoint(_) => {}
             IndexEdit::KeepEmail { account, .. } => {
                 let mine = local.get(&account).ok_or(CHANGED)?;
                 keep_email(s, &remote, &mut merged, mine)?;
@@ -5148,18 +5193,35 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 _ => return Err("当前设备状态不支持此操作，请刷新后重试。".into()),
             };
             if let Some(body) = body {
-                let mut response = request(&s.server, &s.token, body.clone()).await;
-                // Another desktop may append a row between the checkpoint and
-                // the invitation. Only an explicit refusal permits resubmission.
-                for _ in 0..2 {
-                    if issued.is_none()
-                        || !matches!(&response, Err(reason) if reason == PAIR_CHECKPOINT)
-                    {
-                        break;
+                let response = if issued.is_some() {
+                    let mut session = PairSession {
+                        client: crate::team::http_client()?,
+                        reconnects: 0,
+                    };
+                    // Another writer may append a row between checkpoint and issue.
+                    // Only an explicit refusal permits a new checkpoint.
+                    let mut checkpoints = 0;
+                    loop {
+                        let response = session
+                            .request(state, generation, &s, &body, RequestMode::Normal)
+                            .await;
+                        if checkpoints == 2
+                            || !matches!(&response, Err(reason) if reason == PAIR_CHECKPOINT)
+                        {
+                            break response;
+                        }
+                        checkpoints += 1;
+                        sync_with_retries(
+                            state,
+                            generation,
+                            &mut s,
+                            SyncPlan::PairCheckpoint(&mut session),
+                        )
+                        .await?;
                     }
-                    sync_with_retries(state, generation, &mut s, SyncPlan::PairCheckpoint).await?;
-                    response = request(&s.server, &s.token, body.clone()).await;
-                }
+                } else {
+                    request(&s.server, &s.token, body).await
+                };
                 let res = expire_on_error(state, generation, &mut s, response)?;
                 let was_guest = s.external();
                 s.update(&res)?;
@@ -6344,6 +6406,59 @@ pub(crate) mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_reconnects_only_before_send_or_on_a_pull() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(Vault::new("qa-pair-reconnect").unwrap());
+            inner.generation
+        };
+        let mut s = test_local();
+        let mut session = PairSession {
+            client: crate::team::http_client().unwrap(),
+            reconnects: 0,
+        };
+        let pair = json!({"op":"pair"});
+        let pull = json!({"op":"sync","version":1});
+        let ok = json!({"protocol":2,"book":s.book,"device":s.device,"primary":true,
+            "version":1,"registry":{},"claims":{},"devices":[]});
+        let (server, worker) = retry_fixture(
+            vec![
+                (0, Value::Null),
+                (502, Value::Null),
+                (200, ok),
+                (502, Value::Null),
+                (502, Value::Null),
+            ],
+            |_| {},
+        );
+        s.server = server;
+        // The invitation may have reached the server. A lost reply cannot
+        // spend a retry, but a failed pull can. Both pulls share one budget.
+        assert!(session
+            .request(&state, g, &s, &pair, RequestMode::Normal)
+            .await
+            .is_err());
+        assert_eq!(session.reconnects, 0);
+        session
+            .request(&state, g, &s, &pull, RequestMode::Normal)
+            .await
+            .unwrap();
+        assert_eq!(session.reconnects, 1);
+        assert!(session
+            .request(&state, g, &s, &pull, RequestMode::QueuedPull)
+            .await
+            .is_err());
+        assert_eq!(session.reconnects, 2);
+        let requests = worker.join().unwrap();
+        assert_eq!(
+            requests,
+            vec![pair, pull.clone(), pull.clone(), pull.clone(), pull]
+        );
     }
 
     #[tokio::test]
