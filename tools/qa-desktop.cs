@@ -33,6 +33,30 @@ namespace DeskQa {
         [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out int code);
         [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
+        [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr window);
+
+        // Process.MainWindowTitle can be empty on a non-input desktop. Use the
+        // same title lookup as window_behavior::activate_existing, scoped to the fixture PID.
+        public static bool ClientVisible(int processId, string title) {
+            string current = Name();
+            if (!current.StartsWith("DeskQA-") || current != Environment.GetEnvironmentVariable("ACCOUNT_DESK_QA_DESKTOP"))
+                throw new InvalidOperationException("Not on the private test desktop.");
+            IntPtr window = IntPtr.Zero;
+            while ((window = FindWindowEx(IntPtr.Zero, window, null, title)) != IntPtr.Zero) {
+                int pid;
+                GetWindowThreadProcessId(window, out pid);
+                if (pid == processId) {
+                    if (IsHungAppWindow(window)) throw new InvalidOperationException("Test client is not responding.");
+                    return IsWindowVisible(window);
+                }
+            }
+            throw new InvalidOperationException("Test client window not found.");
+        }
+
         public static string Name() {
             var text = new StringBuilder(256);
             int needed;

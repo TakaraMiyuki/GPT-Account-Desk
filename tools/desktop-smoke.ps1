@@ -166,13 +166,15 @@ try {
     if ($Scenario -eq 'Cluster') {
         Start-Sleep -Milliseconds 550
         $app.Refresh()
-        if ($app.HasExited -or $app.MainWindowTitle -eq '账号簿') { throw "Client was not hidden in the tray (exited=$($app.HasExited), title=$($app.MainWindowTitle))." }
+        if ($app.HasExited -or [DeskQa.Desktop]::ClientVisible($app.Id, '账号簿')) { throw 'Client was not hidden in the tray.' }
         $again = Start-Process -FilePath $program -ArgumentList '--data-dir', ('"' + $data + '"') -WindowStyle Hidden -PassThru
         try {
             if (!$again.WaitForExit(8000) -or $again.ExitCode -ne 0) { throw 'Second launch failed.' }
-            Start-Sleep -Milliseconds 500
-            $app.Refresh()
-            if ($app.MainWindowTitle -ne '账号簿' -or !$app.Responding) { throw "First instance remained hidden ($($app.MainWindowTitle))." }
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while (![DeskQa.Desktop]::ClientVisible($app.Id, '账号簿')) {
+                if ($app.HasExited -or $wait.ElapsedMilliseconds -gt 5000) { throw 'First instance remained hidden.' }
+                Start-Sleep -Milliseconds 100
+            }
             Write-Output 'PASS: launching the same isolated vault restores its tray window.'
         } finally {
             if (!$again.HasExited) { [void]$again.CloseMainWindow() }
