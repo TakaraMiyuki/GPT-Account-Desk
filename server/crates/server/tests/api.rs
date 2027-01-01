@@ -1674,8 +1674,12 @@ async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
     assert_eq!(first_write["version"], 1);
     assert!(first_write["heartbeat"].is_null());
     assert_eq!(first_write["registry"], json!({}));
-    ok(a(json!({"op":"pair","ticket":"b".repeat(64),"wrapped":"C".repeat(96)})).await).await;
-    ok(legacy(json!({"op":"join","ticket":"b".repeat(64),"name":"B"})).await).await;
+    let invitation =
+        ok(a(json!({"op":"pair","ticket":"b".repeat(64),"wrapped":"C".repeat(96)})).await).await;
+    assert!(invitation["expires"].is_number());
+    assert!(invitation["payload"].is_null() && invitation["deltaSync"].is_null());
+    let joined = ok(legacy(json!({"op":"join","ticket":"b".repeat(64),"name":"B"})).await).await;
+    assert_eq!(joined["payload"], "A".repeat(160));
     assert_eq!(a(patch(1, 0, false)).await.unwrap().status(), 409);
     let receipt = ok(a(patch(1, 0, true)).await).await;
     assert_eq!(receipt["version"], 1);
@@ -1745,7 +1749,9 @@ async fn encrypted_delta_cursors_legacy_writes_and_checkpoint_races() {
     ok(b(pull(6)).await).await;
     ok(a(pair).await).await;
     assert_eq!(a(patch(6, 0, false)).await.unwrap().status(), 409);
-    ok(a(json!({"op":"cancel"})).await).await;
+    let cancelled = ok(a(json!({"op":"cancel"})).await).await;
+    assert!(cancelled["expires"].is_null());
+    assert!(cancelled["payload"].is_null() && cancelled["deltaSync"].is_null());
     assert_eq!(ok(a(patch(6, 0, false)).await).await["version"], 7);
 }
 
@@ -4810,6 +4816,7 @@ async fn device_retries_and_external_pairing() {
     .await)
     .await;
     assert!(paired["expires"].is_number());
+    assert!(paired["payload"].is_null() && paired["deltaSync"].is_null());
     let k2 = ok(req(
         "2",
         json!({"op":"join","ticket":"2".repeat(64),"name":"guest-k2"}),

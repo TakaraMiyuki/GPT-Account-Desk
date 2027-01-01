@@ -589,6 +589,7 @@ pub async fn handle(
     let mut monitor = None;
     let mut read_layouts = false;
     let mut heartbeat = false;
+    let invitation = matches!(&action, Request::Pair { .. } | Request::Cancel);
     let sample_cursor = if head.has_rows() { 0 } else { head.count };
     match action {
         Request::Distribute {
@@ -1134,9 +1135,12 @@ pub async fn handle(
         .bind(now - 30)
         .execute(&mut *tx)
         .await?;
+    // The issuer only updates invitation and device metadata. A joining
+    // device still needs the account data for its initial sync.
+    let include_book = !heartbeat && !restricted && !invitation;
     let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN ? AND version>0 THEN payload END,changed,(SELECT expires FROM book_invitations WHERE issuer=?) FROM device_books WHERE id=?")
-        .bind(!heartbeat && !restricted && (known < head.snapshot() || known > head.version) && (!head.has_rows() || capable)).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
-    let delta_sync = if capable && !restricted && !heartbeat {
+        .bind(include_book && (known < head.snapshot() || known > head.version) && (!head.has_rows() || capable)).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
+    let delta_sync = if capable && include_book {
         let cursor = headers
             .get("x-account-desk-samples")
             .and_then(|v| v.to_str().ok())

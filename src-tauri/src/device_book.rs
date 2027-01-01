@@ -1586,9 +1586,14 @@ async fn exchange<T: serde::de::DeserializeOwned>(
             }
         };
     });
-    // Even a small pull can receive an entire encrypted snapshot. Keep the
-    // normal connection deadline and the shorter limits on control operations.
-    if is_sync || body["op"] == "bulletin" {
+    // Joining downloads the initial snapshot. Older servers also send it
+    // back to the issuer on pair/cancel. Keep the usual connect timeout.
+    if is_sync
+        || matches!(
+            body["op"].as_str(),
+            Some("bulletin" | "pair" | "cancel" | "join")
+        )
+    {
         req = req.timeout(std::time::Duration::from_secs(180));
     }
     let req = req
@@ -3529,7 +3534,9 @@ async fn sync_inner(
     let mut edit = edit;
     let mut accepted = BTreeMap::new();
     let ordinary = selected.is_empty() && edit.is_none() && resolve.is_none();
-    let allow_refresh = ordinary || resolve.is_some_and(|a| a.transfer_only(&remote));
+    // Pairing forces a snapshot without selecting or editing any profile.
+    // Preserve fresh observations from the live vault just as in a normal sync.
+    let allow_refresh = ordinary || checkpoint || resolve.is_some_and(|a| a.transfer_only(&remote));
     // Recovery may retire an intent during this very pass. Keep the same
     // snapshot rules on both sides of the network request.
     let reviewed = s.intents.values().map(|intent| intent.id).collect();
@@ -5320,6 +5327,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn pairing_accepts_slow_legacy_responses() {
+        use std::time::Duration;
+        // Scale down the normal control deadline. Older servers include the
+        // snapshot even when the issuer only needs the invitation receipt.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        for op in ["pair", "cancel", "join"] {
+            let reply = json!({"payload":"P".repeat(1_277_518)});
+            let (url, worker) = retry_fixture(vec![(200, reply)], |_| {
+                std::thread::sleep(Duration::from_millis(120));
+            });
+            let res: Value = exchange(&client, &url, "qa", json!({"op":op}), RequestMode::Normal)
+                .await
+                .unwrap();
+            assert_eq!(res["payload"].as_str().unwrap().len(), 1_277_518);
+            assert_eq!(worker.join().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn heartbeat_deadline_keeps_partial_response_diagnostics() {
         use std::time::Duration;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -6017,6 +6047,104 @@ pub(crate) mod tests {
             sync_guard(&s, &[a], true, &reviewed).unwrap(),
             sync_guard(&s, &[refreshed], true, &reviewed).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn pairing_checkpoint_keeps_refresh_but_stops_on_profile_edit() {
+        for edit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = std::sync::Arc::new(AppState::new(dir.path()).unwrap());
+            let mut s = test_local();
+            s.protocol = 2;
+            s.version = 2;
+            let a = subscription_account();
+            let id = a.info.id;
+            s.base.insert(id, s.portable(&a, None));
+            let group = s.group(&s.base[&id]);
+            let mut vault = Vault::new("qa-pair-checkpoint").unwrap();
+            let mut book = crate::model::Book::default();
+            book.accounts.push(a);
+            vault.commit(&state.path, book).unwrap();
+            let g = {
+                let mut inner = state.guard().unwrap();
+                inner.current = Some(vault);
+                inner.generation
+            };
+            let reply = |version| {
+                json!({
+                    "protocol":2,"book":s.book,"device":s.device,"primary":true,
+                    "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+                    "claims":{(group.clone()):{"steward":s.device}},
+                    "version":version,"registry":s.registry(&s.base)
+                })
+            };
+            let mut pull = reply(2);
+            pull["writeTurns"] = json!(true);
+            pull["deltaSync"] = json!({"snapshot":1,"count":1,"samples":false,"mixed":false});
+            let grant = json!({"book":s.book,"device":s.device,"version":2,
+                "deltaCount":1,"writeTurn":Uuid::new_v4()});
+            let conflict = json!({"error":{"code":"conflict","message":PAIR_CHECKPOINT}});
+            let mut replies = vec![(409, conflict), (200, pull), (200, grant), (200, reply(3))];
+            let expiry = now() + 300;
+            if !edit {
+                let mut invitation = reply(3);
+                invitation["expires"] = json!(expiry);
+                replies.push((200, invitation));
+            }
+            let background = state.clone();
+            let (url, worker) = retry_fixture(replies, move |n| {
+                if n == 4 {
+                    unlocked(&background, g, |v| {
+                        let mut book = v.book.clone();
+                        book.accounts[0]
+                            .desktop
+                            .as_mut()
+                            .unwrap()
+                            .online_verified_at = Some(200);
+                        if edit {
+                            book.accounts[0].info.notes = "concurrent edit".into();
+                        }
+                        v.commit(&background.path, book)
+                    })
+                    .unwrap();
+                }
+            });
+            s.server = url;
+            unlocked(&state, g, |v| store(v, &state.path, &s)).unwrap();
+            let action = Action::Pair {
+                end: None,
+                primary: false,
+                external: false,
+            };
+            let result = process(&state, action, g).await;
+            if edit {
+                assert_eq!(result.as_ref().err().map(String::as_str), Some(CHANGED));
+            } else {
+                let view = result.unwrap();
+                assert!(view["code"].is_string());
+                assert_eq!(view["expires"], expiry);
+            }
+            let requests = worker.join().unwrap();
+            assert_eq!(requests[0]["op"], "pair");
+            assert_eq!(requests[1]["op"], "sync");
+            assert_eq!(requests[2]["op"], "prepareSync");
+            assert!(requests[3]["payload"].is_string());
+            if !edit {
+                assert_eq!(requests[0], requests[4]);
+            }
+            unlocked(&state, g, |v| {
+                let saved = load(v, &state.path)?.unwrap();
+                assert_eq!(saved.version, if edit { 2 } else { 3 });
+                assert_eq!(saved.expires, (!edit).then_some(expiry));
+                let a = &v.book.accounts[0];
+                assert_eq!(a.desktop.as_ref().unwrap().online_verified_at, Some(200));
+                if edit {
+                    assert_eq!(a.info.notes, "concurrent edit");
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 
     #[tokio::test]
