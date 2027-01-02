@@ -14,6 +14,7 @@ type Access = {
   workspace: string | null; savedAt: number | null; instance: boolean;
 };
 type Action = 'importAuth' | 'authorize' | 'switch' | 'instance' | 'forget' | 'forgetInstance' | 'revoke';
+const autoFindKey = 'account-desk.autoFindJson';
 type Step = {attempt:string; stage:string};
 
 export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed, exportAuthFile}: {
@@ -29,6 +30,13 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
   const [access,setAccess] = useState<Access>();
   const [checked,setChecked] = useState(false);
   const [wait,setWait] = useState(false);
+  const [autoFindJson,setAutoFindJson] = useState(()=>{
+    try { return localStorage.getItem(autoFindKey)==='1'; } catch { return false; }
+  });
+  function rememberAutoFind(enabled:boolean) {
+    setAutoFindJson(enabled);
+    try { localStorage.setItem(autoFindKey,enabled?'1':'0'); } catch { /* Keep the current selection. */ }
+  }
   const [automatic,setAutomatic] = useState(target.hasPassword);
   const [progress,setProgress] = useState('');
   const [message,setMessage] = useState('');
@@ -92,6 +100,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
       if (!mounted.current) return;
       const result=await perform(isAuth?'authorize':'switch-desktop',()=>invoke<DesktopReply>('quick_desktop',{request:{
         action, id:target.id, editVersion:target.editVersion, vaultGeneration:generation,
+        autoFindJson: action==='importAuth' && autoFindJson,
         waitForIdle:wait, automatic, attempt:id, fresh:applyFresh ? freshPlan.options : undefined
       }}));
       if (result && mounted.current) {
@@ -162,9 +171,11 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         {!revoking && access?.instance && !access.saved && !access.current && <p>切换会关闭此独立实例，并将其授权转到默认窗口。</p>}
         {access?.supported && !forget && !blocked && <div className="da-file">
           <div className="da-actions">
-            <Button onClick={()=>void start('importAuth')}><FileUp size={15}/>{access.saved?'用 auth.json 更新授权':'导入 auth.json'}</Button>
+            <Button disabled={working} onClick={()=>void start('importAuth')}><FileUp size={15}/>{access.saved?'用 auth.json 更新授权':'导入 auth.json'}</Button>
+            <label className="checkbox-text"><input type="checkbox" checked={autoFindJson} disabled={working}
+              onChange={e=>rememberAutoFind(e.target.checked)}/>自动查找文件</label>
           </div>
-          <p>仅选择本人的 Codex 授权文件。在线核对邮箱和工作区后，{access.saved?'替换原有本机授权缓存':'在本机加密保存'}。源文件保持不变。</p>
+          <p>{autoFindJson ? `在设置的目录中按 ${target.number} 查找，优先使用团队文件。` : '仅选择本人的 Codex 授权文件。'}在线核对邮箱和工作区后，{access.saved?'替换原有本机授权缓存':'在本机加密保存'}。源文件保持不变。</p>
         </div>}
         {canRevoke && !forget && <div className="da-actions da-revoke">
           <Button onClick={()=>setForget('revoke')}><Unlink size={14}/>解除本机授权</Button>
