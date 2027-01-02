@@ -1586,11 +1586,25 @@ async fn run_codex_export_helper(
     }
 }
 
-/// One-click protocol login + Codex OAuth export for an account.
-///
-/// The exported JSON is saved under `data/codex-auth/<number>_auth.json` and
-/// also imported into the encrypted per-account desktop cache so Account
-/// Desk's existing “一键切换” can use it immediately.
+pub(crate) fn json_stem(number: &str, id: Uuid) -> String {
+    let stem: String = number
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if stem.is_empty() {
+        id.to_string()
+    } else {
+        stem
+    }
+}
+
+/// One explicit local directory per vault. Existing files are never moved.
 fn saved_json_dir(vault: &Path) -> Result<Option<PathBuf>, String> {
     match std::fs::read_to_string(vault.with_file_name("codex-json-dir.txt")) {
         Ok(raw) => {
@@ -1699,21 +1713,7 @@ pub async fn export_codex_auth(
         .unwrap_or_default();
     stage(1);
 
-    let stem: String = number
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let stem = if stem.is_empty() {
-        id.to_string()
-    } else {
-        stem
-    };
+    let stem = json_stem(&number, id);
     let output_path = output_dir.join(format!("{stem}_auth.json"));
     stage(2);
     // Prefer an existing local authorization: exporting should not repeat a
@@ -1815,35 +1815,59 @@ pub async fn export_codex_auth_file(
     let Some(output_dir) = ensure_json_dir(&window, &state.path, false)? else {
         return Ok(String::new());
     };
-    let number = {
-        let mut inner = state.guard()?;
-        let vault = inner.vault()?;
-        get_account(&vault.book.accounts, id)?.info.number.clone()
-    };
-    let bytes = crate::quick_switch::read_cached_auth(&state, id).map_err(|_| {
-        "该账号尚无已保存的 Codex 授权，请先点「导出 Codex JSON」完成协议导出或浏览器授权。"
-            .to_string()
-    })?;
-
-    let stem: String = number
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let stem = if stem.is_empty() {
-        id.to_string()
-    } else {
-        stem
-    };
+    let _job = state.codex_jobs.start(crate::CodexJob::Desktop(id))?;
+    let mut inner = state.guard()?;
+    inner.expire();
+    let vault = inner.vault()?;
+    let row = get_account(&vault.book.accounts, id)?;
+    if row.archived_at.is_some() || row.is_manually_unavailable() {
+        return Err("账号已归档、冻结或停用".into());
+    }
+    row.require_stable_link()?;
+    crate::device_book::guard_desktop(vault, &state.path, id)?;
+    let bytes = Zeroizing::new(
+        crate::quick_switch::read_cached_auth(&state, id).map_err(|_| "没有可读取的本机授权")?,
+    );
+    let identity = crate::desktop_monitor::file_identity(&bytes).ok_or("授权格式异常")?;
+    if !identity.email.eq_ignore_ascii_case(&row.info.email) {
+        return Err("授权邮箱不匹配".into());
+    }
+    crate::ownership::validate(
+        &vault.book.accounts,
+        id,
+        identity.user_id.as_deref(),
+        identity.workspace_id.as_deref(),
+    )?;
+    let stem = json_stem(&row.info.number, id);
+    drop(inner);
     let output_path = output_dir.join(format!("{stem}_auth.json"));
-    std::fs::write(&output_path, &bytes)
-        .map_err(|_| "写入通用 Codex auth.json 失败。".to_string())?;
+    write_new_json(&output_path, &bytes)?;
     Ok(output_path.to_string_lossy().into_owned())
+}
+
+fn write_new_json(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let folder = path.parent().ok_or("目录无效")?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(|_| "无法创建文件")?;
+    temp.write_all(bytes).map_err(|_| "写入失败")?;
+    temp.persist_noclobber(path).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            "同名文件已存在，请先核对并移走原文件"
+        } else {
+            "无法保存文件"
+        }
+    })?;
+    Ok(())
+}
+
+#[test]
+fn single_json_never_overwrites_an_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("example_auth.json");
+    write_new_json(&path, b"{}").unwrap();
+    assert!(write_new_json(&path, b"[]").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"{}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 /// Open the portable Codex auth.json output folder in Windows Explorer.
