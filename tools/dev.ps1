@@ -96,6 +96,8 @@ try {
             Assert-Exit 'Cargo dependency fetch'
         }
         'Check' {
+            node --check ./tools/desktop-smoke.mjs
+            Assert-Exit 'Desktop smoke script syntax'
             npm.cmd run build
             Assert-Exit 'Frontend build'
             cargo fmt --manifest-path src-tauri/Cargo.toml -- --check

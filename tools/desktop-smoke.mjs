@@ -1526,16 +1526,6 @@ if (mode === 'team') {
   assert.equal(await grouping.inputValue(),'owner');
   assert.deepEqual(await grouping.locator('option').allTextContents(),['按归属分组','按套餐分组','按编号排序']);
   const listRows=page.locator('tr[data-row]');
-  assert.equal(await listRows.count(),localRows.length);
-  assert(await page.locator('.account-plan-heading').count()>1);
-  await grouping.selectOption('number');
-  assert.equal(await page.locator('.account-plan-heading').count(),0);
-  assert.equal(await listRows.count(),localRows.length);
-  await grouping.selectOption('plan');
-  const shortcutsFit=()=>listRows.evaluateAll(rows=>{
-    const icons=rows[0].closest('.table-scroller').dataset.cards==='true' && innerWidth>1150;
-    const centers=row=>['.quick-fp','.quick-subscription'].map(selector=>{
-      const rect=row.querySelector(selector).getBoundingClientRect();
   const ownerHeader=page.locator('tbody[data-owner-group="personal"] .account-owner-toggle');
   const checkGroupLayout=async()=>{
     const headers=page.locator('.account-owner-toggle, .account-plan-toggle');
@@ -1578,9 +1568,19 @@ if (mode === 'team') {
   assert.equal(await page.locator('.account-subplan-heading').count(),0);
   console.log('PASS: collapsing an owner clears selection and stays in sync between cards and table');
   await grouping.selectOption('plan');
+  assert.equal(await listRows.count(),localRows.length);
+  assert(await page.locator('.account-plan-heading').count()>1);
+  await checkGroupLayout();
+  await grouping.selectOption('number');
+  assert.equal(await page.locator('.account-plan-heading').count(),0);
+  assert.equal(await listRows.count(),localRows.length);
+  await grouping.selectOption('plan');
+  const shortcutsFit=()=>listRows.evaluateAll(rows=>{
+    const icons=rows[0].closest('.table-scroller').dataset.cards==='true' && innerWidth>1150;
+    const centers=row=>['.quick-fp','.quick-subscription'].map(selector=>{
+      const rect=row.querySelector(selector).getBoundingClientRect();
       return rect.left+rect.width/2;
     });
-  await checkGroupLayout();
     const expected=centers(rows[0]);
     const [width,height]=icons?[66,27]:[48,25];
     const sameSize=rect=>Math.abs(rect.width-width)<1 && Math.abs(rect.height-height)<1;
@@ -1599,16 +1599,6 @@ if (mode === 'team') {
       (!i || (Math.abs(r.y-arcs[i-1].y)<1 && r.left>arcs[i-1].right))) &&
       arcs[2].right<row.querySelector('.detail-col button').getBoundingClientRect().left;
   });
-  for(const width of [1920,1280,960,840]){
-    await page.setViewportSize({width,height:880});
-    // The detail preview scrolls its owner row into view. Restore both scroll roots.
-    await page.evaluate(()=>{
-      window.scrollTo(0,0);
-      document.querySelector('.page-header').closest('.workspace')?.scrollTo(0,0);
-    });
-    await page.waitForTimeout(280);
-    const bounds=()=>page.evaluate(()=>['.page-header','.page-header h1','.table-heading','.account-toolbar','.table-scroller'].map(selector=>{
-      const r=document.querySelector(selector).getBoundingClientRect();
   const dragAccountScrollbar=async()=>{
     const bar=page.locator('.account-scrollbar[data-overflow]');
     const box=await bar.boundingBox();
@@ -1657,6 +1647,16 @@ if (mode === 'team') {
     await waitForOpacity('0');
     assert.equal(await paintedThumbRows(),0,'the thumb should disappear after scrolling stops');
   };
+  for(const width of [1920,1280,960,840]){
+    await page.setViewportSize({width,height:880});
+    // The detail preview scrolls its owner row into view. Restore both scroll roots.
+    await page.evaluate(()=>{
+      window.scrollTo(0,0);
+      document.querySelector('.page-header').closest('.workspace')?.scrollTo(0,0);
+    });
+    await page.waitForTimeout(280);
+    const bounds=()=>page.evaluate(()=>['.page-header','.page-header h1','.table-heading','.account-toolbar','.table-scroller'].map(selector=>{
+      const r=document.querySelector(selector).getBoundingClientRect();
       return [r.left,r.top,r.width];
     }));
     const cards=await bounds();
@@ -1668,6 +1668,7 @@ if (mode === 'team') {
     await button('表格视图').click();
     await page.locator('.table-scroller[data-cards="false"]').waitFor();
     assert.deepEqual(await bounds(),cards,'table frame at '+width);
+    if(width===840)await dragAccountScrollbar();
     const heights=async()=>listRows.evaluateAll(rows=>rows.map(r=>r.getBoundingClientRect().height));
     const tableHeights=await heights();
     assert.equal(await listRows.locator('.quota-dial').count(),0);
@@ -1678,12 +1679,12 @@ if (mode === 'team') {
       await page.evaluate(()=>window.scrollTo(0,0));
     }
     assert(await shortcutsFit(),'table shortcut sizes, alignment or icons at '+width);
-    if(width===840)await dragAccountScrollbar();
     console.log('table heights',width,Math.min(...tableHeights),Math.max(...tableHeights));
     if(width===1280||width===840) await page.screenshot({path:join(output,'account-table-'+width+'.png'),animations:'disabled'});
     await button('卡片视图').click();
     await page.locator('.table-scroller[data-cards="true"]').waitFor();
     assert.deepEqual(await bounds(),cards,'restored card frame at '+width);
+    if(width===840)await dragAccountScrollbar();
     const layout=await page.locator('tr[data-row]').filter({hasText:'lumen@example.com'}).evaluate(row=>{
       const right=el=>Math.round(el.getBoundingClientRect().right);
       const list=row.closest('.table-scroller');
@@ -1694,7 +1695,6 @@ if (mode === 'team') {
     });
     const cardHeights=await heights();
     assert(await dialsFit(),'three separate card dials at '+width);
-    if(width===840)await dragAccountScrollbar();
     const twoDials=listRows.filter({hasText:'poppy@example.com'});
     const sizes=locator=>locator.locator('.quota-arc').evaluateAll(els=>els.map(el=>{
       const r=el.getBoundingClientRect();
@@ -1720,6 +1720,7 @@ if (mode === 'team') {
       const toggles=page.locator('.account-plan-toggle');
       for(const toggle of await toggles.all())await toggle.click();
       assert.equal(await listRows.count(),0);
+      await checkGroupLayout();
       assert(await page.locator('.account-plan-heading').evaluateAll(rows=>rows.every(r=>r.getBoundingClientRect().height<=40)));
       await page.screenshot({path:join(output,'collapsed-'+width+'.png'),animations:'disabled'});
       for(const toggle of await toggles.all())await toggle.click();
@@ -1730,7 +1731,6 @@ if (mode === 'team') {
   const batch=page.getByRole('dialog',{name:'Codex 刷新结果'});
   assert.equal(await batch.locator('.report-row').count(),8);
   assert.match(await batch.innerText(),/100% → 68%/);
-      await checkGroupLayout();
   assert.match(await batch.innerText(),/100% → 93%/);
   await page.waitForTimeout(300);
   await page.screenshot({path:join(output,'refresh-results.png'),animations:'disabled'});
@@ -2661,16 +2661,6 @@ if (mode === 'ranking') {
   await button('使用价值').click();
   const plus = page.getByRole('table',{name:'Plus 账号得分',exact:true}).locator('tbody tr');
   await plus.nth(1).waitFor();
-  await page.getByRole('table',{name:'Pro 200 账号得分'}).getByRole('row').filter({hasText:'GPT-004'}).getByText('GPT-004',{exact:true}).click();
-  await dialog.getByText('GPT-004',{exact:true}).first().waitFor();
-  await dialog.getByRole('button',{name:'关闭',exact:true}).click();
-  const order = name => page.getByRole('table',{name:name + ' 账号得分',exact:true}).locator('tbody td:first-child strong').allTextContents();
-  assert.deepEqual(await order('Plus'),['GPT-001','GPT-002','GPT-009']);
-  await plus.first().locator('summary').click();
-  await plus.first().getByText('优先消耗即将重置的短窗',{exact:true}).waitFor();
-  assert.deepEqual(await order('Pro 200'),['GPT-004','GPT-003']);
-  const pro = page.getByRole('table',{name:'Pro 200 账号得分',exact:true}).locator('tbody tr');
-  await pro.first().getByText('优先清周额度 · 有卡可续',{exact:true}).waitFor();
   const toggle=page.locator('.ranking-layout .detailed-filters summary');
   await toggle.click();
   const filters=page.locator('.ranking-layout .detailed-filter-panel');
@@ -2690,6 +2680,16 @@ if (mode === 'ranking') {
   await page.keyboard.press('Escape');
   await filters.waitFor({state:'hidden'});
   await plus.nth(1).waitFor();
+  await page.getByRole('table',{name:'Pro 200 账号得分'}).getByRole('row').filter({hasText:'GPT-004'}).getByText('GPT-004',{exact:true}).click();
+  await dialog.getByText('GPT-004',{exact:true}).first().waitFor();
+  await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+  const order = name => page.getByRole('table',{name:name + ' 账号得分',exact:true}).locator('tbody td:first-child strong').allTextContents();
+  assert.deepEqual(await order('Plus'),['GPT-001','GPT-002','GPT-009']);
+  await plus.first().locator('summary').click();
+  await plus.first().getByText('优先消耗即将重置的短窗',{exact:true}).waitFor();
+  assert.deepEqual(await order('Pro 200'),['GPT-004','GPT-003']);
+  const pro = page.getByRole('table',{name:'Pro 200 账号得分',exact:true}).locator('tbody tr');
+  await pro.first().getByText('优先清周额度 · 有卡可续',{exact:true}).waitFor();
   await pro.first().locator('summary').click();
   await pro.first().locator('dl').getByText('25 分',{exact:true}).waitFor();
   assert.deepEqual(await order('Pro 500'),['GPT-006','GPT-005']);
