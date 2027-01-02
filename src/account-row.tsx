@@ -1,13 +1,13 @@
-import { Check, ChevronRight, GripVertical } from 'lucide-react';
+import { ChevronRight, GripVertical } from 'lucide-react';
 import { memo, useLayoutEffect, useRef, type PointerEvent, type RefObject } from 'react';
 import { AccountAvatar } from './account-avatar';
 import { AccountLabels } from './account-labels';
-import type { Account, Availability } from './domain';
+import type { Account } from './domain';
 import type { LoginMark } from './local-login';
 import { teamNumberStyle } from './owner-colors';
 import { QuickFingerprint, fingerprintBlock, type QuickDefaults } from './quick-fingerprint';
 import { QuotaMeter } from './quota-ui';
-import { Button, ConnectionPill, FingerprintPill, PlanPill, RebindPill, StatusPill, SubscriptionButton } from './ui';
+import { ConnectionPill, FingerprintPill, PlanPill, RebindPill, StatusPill, SubscriptionButton } from './ui';
 
 type RowActions = {
   hold: (event: PointerEvent, id: string) => void;
@@ -17,7 +17,6 @@ type RowActions = {
   open: (id: string) => void;
   fingerprint: (row: Account) => void;
   subscription: (row: Account) => void;
-  mark: (ids: string[], status: Availability) => void;
 };
 
 // Rows consume callbacks only from event handlers. Keep the last committed
@@ -33,7 +32,6 @@ type Props = {
   actions: RefObject<RowActions>;
   previous?: string;
   next?: string;
-  review: boolean;
   cardView: boolean;
   busy: boolean;
   selected: boolean;
@@ -68,12 +66,12 @@ const RowIdentity = memo(function RowIdentity({
 });
 
 const IdentityCells = memo(function IdentityCells({
-  row, actions, previous, next, review, busy, login, owner, color,
-}: Pick<Props, 'row' | 'actions' | 'previous' | 'next' | 'review' | 'busy' | 'login' | 'owner' | 'color'>) {
+  row, actions, previous, next, busy, login, owner, color,
+}: Pick<Props, 'row' | 'actions' | 'previous' | 'next' | 'busy' | 'login' | 'owner' | 'color'>) {
   const alone = !previous && !next;
   return <>
     <td className="identity-col"><div className="identity-actions">
-      {!review && <button type="button" className="drag-grip" aria-disabled={busy || alone}
+      <button type="button" className="drag-grip" aria-disabled={busy || alone}
         data-hint={alone ? '当前分组只显示一个账号，暂无可交换的位置' : '拖动可在当前分组内排序，也可使用上下方向键'}
         aria-label={'移动 ' + row.number} onKeyDown={event => {
           const id = event.key === 'ArrowUp' ? previous : event.key === 'ArrowDown' ? next : undefined;
@@ -81,7 +79,7 @@ const IdentityCells = memo(function IdentityCells({
             event.preventDefault();
             actions.current.reorder(row.id, {id, after:event.key === 'ArrowDown'});
           }
-        }}><GripVertical size={18} strokeWidth={2.6}/></button>}
+        }}><GripVertical size={18} strokeWidth={2.6}/></button>
       <RowIdentity row={row} actions={actions} login={login} owner={owner} color={color}/>
     </div></td>
     <td data-caption="套餐"><PlanPill account={row}/></td>
@@ -104,7 +102,7 @@ const ConnectionCells = memo(function ConnectionCells({
 });
 
 export const AccountRow = memo(function AccountRow({
-  row, actions, previous, next, review, cardView, busy, selected, dragClass,
+  row, actions, previous, next, cardView, busy, selected, dragClass,
   local, login, owner, color, now, defaults, blocked, running, queryingId,
 }: Props) {
   return <tr data-login-color={login?.color} style={teamNumberStyle(login?.color)} data-row={row.id}
@@ -113,7 +111,7 @@ export const AccountRow = memo(function AccountRow({
     className={(selected ? 'selected-row ' : '') + dragClass}>
     <td className="check-col"><input type="checkbox" aria-label={'选择 ' + row.number}
       checked={selected} onChange={() => actions.current.toggle(row.id)}/></td>
-    <IdentityCells row={row} actions={actions} previous={previous} next={next} review={review}
+    <IdentityCells row={row} actions={actions} previous={previous} next={next}
       busy={busy} login={login} owner={owner} color={color}/>
     <td data-caption="状态"><RowStatus account={row} now={now}/></td>
     <ConnectionCells row={row} actions={actions} defaults={defaults} blocked={blocked} running={running}/>
@@ -121,11 +119,7 @@ export const AccountRow = memo(function AccountRow({
       <SubscriptionButton account={row} now={now} queryingId={queryingId} busy={busy}
         refresh={() => actions.current.subscription(row)}/>
     </td>
-    {review ? <td><div className="review-action">
-      <Button disabled={busy} onClick={() => actions.current.mark([row.id], 'available')}><Check size={14}/> 确认可用</Button>
-      <Button disabled={busy} onClick={() => actions.current.mark([row.id], 'frozen')}>冻结账号</Button>
-      <Button disabled={busy} onClick={() => actions.current.mark([row.id], 'unavailable')}>标记不可用</Button>
-    </div></td> : <td className="quota-column"><RowQuota account={row} now={now} compact dials={cardView}/></td>}
+    <td className="quota-column"><RowQuota account={row} now={now} compact dials={cardView}/></td>
     <td className="detail-col"><button type="button" data-hint="查看账号详情" aria-label={'查看 ' + row.number + ' 详情'}
       onClick={() => actions.current.open(row.id)}><ChevronRight size={17}/></button></td>
   </tr>;

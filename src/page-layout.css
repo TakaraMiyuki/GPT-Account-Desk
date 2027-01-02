@@ -19,6 +19,54 @@
 
 .main-content[data-page="pool"] { --page-top: clamp(12px, 2vh, 24px); }
 
+/* Fade the track and thumb together. WebView2 can cache native scrollbar painting. */
+.account-scrollbar {
+  position: fixed;
+  z-index: 9;
+  top: calc(var(--title-height) + 16px);
+  bottom: 16px;
+  right: 0;
+  width: 22px;
+  visibility: hidden;
+  opacity: 0;
+  user-select: none;
+  touch-action: none;
+}
+.account-scrollbar[data-overflow] { visibility: visible; }
+html:has(dialog[open]) .account-scrollbar { visibility: hidden; }
+.account-scrollbar:is([data-near], [data-dragging], [data-scrolling], :focus-visible) {
+  opacity: 1;
+  --scroll-fade-time: 70ms;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .account-scrollbar { transition: opacity var(--scroll-fade-time, 170ms) ease-out; }
+}
+.account-scrollbar::before, .account-scroll-thumb {
+  position: absolute;
+  top: 0;
+  border-radius: 8px;
+  pointer-events: none;
+}
+.account-scrollbar::before {
+  content: "";
+  bottom: 0;
+  right: 10px;
+  width: 4px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+.account-scroll-thumb {
+  right: 8px;
+  width: 8px;
+  background: color-mix(in srgb, var(--accent) 44%, transparent);
+}
+.account-scrollbar[data-near] .account-scroll-thumb {
+  background: color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.account-scrollbar[data-dragging] { cursor: grabbing; }
+.account-scrollbar[data-dragging] .account-scroll-thumb {
+  background: color-mix(in srgb, var(--accent) 78%, transparent);
+}
+
 .main-content .page-header {
   min-width: 0;
   align-items: start;
@@ -31,7 +79,7 @@
   font: 670 var(--title-size)/1.2 var(--display);
   letter-spacing: -.045em;
 }
-.main-content .page-header :is(.page-actions, .theme-samples, .review-slip, .k-row) {
+.main-content .page-header :is(.page-actions, .theme-samples, .k-row) {
   align-self: center;
 }
 .quota-line[data-ended="true"] :is(progress, strong, .quota-reset) { opacity: .66; }

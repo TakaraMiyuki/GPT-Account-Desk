@@ -1,6 +1,7 @@
 import { ChevronRight, RefreshCw } from 'lucide-react';
-import { accountValue } from './account-value';
-import { compareAccountNumbers, displayObservation, formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account } from './domain';
+import { FilterPopover } from './detailed-filters';
+import { accountValue, defaultValueScope, valueOwner } from './account-value';
+import { compareAccountNumbers, displayObservation, formatDate, isManuallyUnavailable, planName, subscriptionLifetime, subscriptionObservationProgress, type Account, type DeviceState, type Plan, plans } from './domain';
 import { QuotaMeter } from './quota-ui';
 import { Button } from './ui';
 import { useContext, useMemo } from 'react';
@@ -18,11 +19,42 @@ function Lifetime({account, now}: {account: Account; now: number}) {
   return <>观察期 <small className="value-observation-time">{hours < 1 ? '剩不到 1 小时' : `剩 ${points.format(Math.floor(hours * 10) / 10)} 小时`}</small></>;
 }
 
-export function AccountValueView({accounts, now, refreshing, refreshDisabled, onRefresh, onOpen}: {
-  accounts: Account[]; now: number; refreshing: boolean; refreshDisabled: boolean;
+function ChoiceGroup<K extends string>({name,choices,selected,change}:{
+  name:string; choices:ReadonlyMap<K,string>; selected:K[]|null; change:(next:K[]|null)=>void;
+}) {
+  const keys=Array.from(choices.keys());
+  const checked=keys.filter(key=>selected===null || selected.includes(key));
+  return <section className="rank-group" aria-label={name}>
+    <div className="rank-group-head">
+      <strong>{name}</strong><span>{checked.length} / {keys.length}</span>
+      <button type="button" aria-label={'全部'+name} onClick={()=>change(null)}>全选</button>
+      <button type="button" aria-label={'清空'+name} onClick={()=>change([])}>清空</button>
+    </div>
+    <div className="rank-options">
+      {keys.map(key=><label key={key}>
+        <input type="checkbox" checked={checked.includes(key)} onChange={event=>{
+          const next=keys.filter(k=>key===k?event.target.checked:checked.includes(k));
+          change(next.length===keys.length?null:next);
+        }}/>
+        <span title={choices.get(key)}>{choices.get(key)}</span>
+      </label>)}
+      {!keys.length && <small>暂无可选{name}</small>}
+    </div>
+  </section>;
+}
+
+export function AccountValueView({query, setQuery, scope, scopes, changeScope, selectedPlans, changePlans, availablePlans, accounts, space, now, refreshing, refreshDisabled, onRefresh, onOpen}: {
+  query:string; setQuery:(query:string)=>void;
+  scope:string[]|null; scopes:ReadonlyMap<string,string>; changeScope:(scope:string[]|null)=>void;
+  selectedPlans:Plan[]|null; changePlans:(plans:Plan[]|null)=>void; availablePlans:Plan[];
+  accounts: Account[]; space?:DeviceState|null; now: number; refreshing: boolean; refreshDisabled: boolean;
   onRefresh: () => void; onOpen: (id: string) => void;
 }) {
   const local=useContext(LocalAccount);
+  const planOptions=new Map(availablePlans.map(key=>[key,plans[key]] as const));
+  const customScope=scope===null||scope.length!==defaultValueScope.length||defaultValueScope.some(id=>!scope.includes(id));
+  const owners=scope===null?'全部归属':scope.map(id=>scopes.get(id)).filter(Boolean).join('、')||'未选择归属';
+  const planSummary=selectedPlans===null?'全部套餐':selectedPlans.map(id=>plans[id]).join('、')||'未选择套餐';
   const {groups, other} = useMemo(() => {
     const groups = new Map<string, {account: Account; value: Ranked}[]>();
     const other: {account: Account; state: string; reason: string}[] = [];
@@ -45,7 +77,7 @@ export function AccountValueView({accounts, now, refreshing, refreshDisabled, on
   const openButton = (account: Account) => <Button className="icon-button" aria-label={`查看 ${account.number} 详情`} onClick={() => onOpen(account.id)}>
     <ChevronRight size={16}/>
   </Button>;
-  const identity = (account: Account) => <><strong>{account.number}</strong>
+  const identity = (account: Account) => <><strong>{account.number}</strong><span className="rank-owner">{valueOwner(account,space,scope)}</span>
     <small className="value-email" data-hint={account.email}>{account.email}</small></>;
   const states = [
     {key: 'pending', label: '待核验'},
@@ -53,34 +85,32 @@ export function AccountValueView({accounts, now, refreshing, refreshDisabled, on
   ];
 
   return <div className="ranking-layout">
-    <header className="page-header value-podium"><h1>使用价值</h1><p>同套餐按优先使用顺序排列，点账号查看档案。</p></header>
+    <header className="page-header value-podium"><h1>使用价值</h1><p className="rank-summary" title={owners+' · '+planSummary}>{owners} · {planSummary} · 不含 Free</p></header>
     <section className="usage-panel">
       <div className="usage-toolbar">
-        <div className="usage-heading"><h2>按套餐比较</h2></div>
+        <div className="usage-heading"><h2>可评分 {Array.from(groups.values()).reduce((sum,rows)=>sum+rows.length,0)} 个</h2></div>
+        <label className="rank-filter"><input type="search" aria-label="查找排行账号" placeholder="编号或邮箱" value={query} onChange={e=>setQuery(e.target.value)}/></label>
+        <FilterPopover active={customScope||selectedPlans!==null} reset={()=>{changeScope(defaultValueScope);changePlans(null);}}>
+          <ChoiceGroup name="归属" choices={scopes} selected={scope} change={changeScope}/>
+          <ChoiceGroup name="套餐" choices={planOptions} selected={selectedPlans} change={changePlans}/>
+        </FilterPopover>
         <Button onClick={onRefresh} disabled={refreshDisabled}>
           <RefreshCw size={16} className={refreshing ? 'spin' : ''}/> {refreshing ? '检查中…' : '刷新 Codex'}
         </Button>
       </div>
-      <p className="usage-note">同一套餐内按使用顺序排列。展开分数可查看预计能用掉的额度和用卡机会。同分时优先使用即将到期的账号。购买后 48 小时为观察期，额外加分最高 40 分，随时间指数衰减。额度偏低时会下调观察期加分。</p>
-      <details className="usage-note"><summary>估算依据</summary>
-        <p>试算按一个周窗约等于四个 5 小时窗、每小时可消耗一个满短窗、每天可消耗 35% 周额度估算。用卡收益按剩余周额度和自然周重置时间估算，越临近周重置收益越低，3 天内到期且预计来得及使用的卡额外加分。</p>
+      <details className="usage-note"><summary>评分依据 · 同套餐内比较，分数越高越优先</summary>
+        <p>单周期使用实际剩余比例，双周期按一个周窗约等于四个 5 小时窗估算。临近重置、可及时使用的重置卡和购买后 48 小时观察期会加分。额度低时观察期加分减少。冻结、停用和归档账号不参与。</p>
+        <p>重置卡按每天消耗 35% 周额度估算。「我的」包括本机管理和本地个人账号。手动刷新只检查搜索和筛选结果中本机可刷新的账号。团队读数只反映额度，本机授权请在账号详情中核对。Skydive 独立额度不计入 Codex 评分。</p>
       </details>
-      {!groups.size && <p className="usage-empty">暂无已核验的推荐账号。</p>}
+      {!groups.size && <p className="usage-empty">{query||customScope||selectedPlans!==null?'没有符合条件的推荐账号。':'暂无已核验的推荐账号。'}</p>}
     </section>
-    {groups.size > 0 && <nav className="ranking-index" aria-label="套餐排行索引">
-      <h2>套餐索引</h2>
-      {Array.from(groups, ([plan, rows]) => <button type="button" key={plan}
-        onClick={() => document.getElementById('rank-' + plan)?.scrollIntoView({block: 'start'})}>
-        <strong>{planName(plan)}</strong><span>{rows.length} 个账号</span><ChevronRight size={14}/>
-      </button>)}
-    </nav>}
     <div className="ranking-tables">
     {Array.from(groups, ([plan, rows]) => {
       const name = planName(plan);
       return <section key={plan} id={'rank-' + plan} className="usage-panel value-panel" aria-label={`${name} 使用价值排行`}>
-        <div className="usage-heading"><h2>{name}</h2></div>
+        <div className="usage-heading"><h2>{name}</h2><span className="rank-count">{rows.length} 个账号</span></div>
         <div className="usage-table-scroll"><table className="usage-table value-table" aria-label={`${name} 账号得分`}>
-          <thead><tr><th>账号</th><th>使用价值</th><th>剩余寿命</th>
+          <thead><tr><th>账号</th><th>使用价值</th><th>额度监控</th><th>订阅剩余</th>
             <th><span className="sr-only">详情</span></th></tr></thead>
           <tbody>{rows.map(({account, value}, index) => <tr key={account.id} data-local-login={local===account.id||undefined} onClick={event=>{if(!(event.target as Element).closest('button,details')) onOpen(account.id);}} className={index === 0 ? 'value-leading' : undefined}>
             <td>{identity(account)}</td>
@@ -89,10 +119,9 @@ export function AccountValueView({accounts, now, refreshing, refreshDisabled, on
               <dl>{Object.entries(value.breakdown).map(([key, value]) => <div key={key}>
                 <dt>{labels[key as keyof typeof labels]}</dt><dd>{points.format(value)} 分</dd>
               </div>)}</dl>
-              <QuotaMeter account={account} now={now} compact/>
               <small>{value.cards === null ? '重置卡待确认' : value.cards+' 张重置卡'}{value.nextExpiry && ' · 最早到期 '+formatDate(value.nextExpiry,true)}</small>
             </details><small className="value-reason">{value.reason}</small></td>
-            <td><Lifetime account={account} now={now}/></td>
+            <td className="quota-column"><QuotaMeter account={account} now={now} compact/></td><td><Lifetime account={account} now={now}/></td>
             <td>{openButton(account)}</td>
           </tr>)}</tbody>
         </table></div>
@@ -104,7 +133,7 @@ export function AccountValueView({accounts, now, refreshing, refreshDisabled, on
       return <section key={key} className="usage-panel value-panel" aria-label={label}>
         <div className="usage-heading"><h2>{label}</h2></div>
         <div className="usage-table-scroll"><table className="usage-table" aria-label={label + '账号'}>
-          <thead><tr><th>账号</th><th>原因</th><th>上次成功核验</th><th>剩余寿命</th><th><span className="sr-only">详情</span></th></tr></thead>
+          <thead><tr><th>账号</th><th>原因</th><th>上次成功核验</th><th>订阅剩余</th><th><span className="sr-only">详情</span></th></tr></thead>
           <tbody>{rows.map(({account, reason}) => <tr key={account.id} data-local-login={local===account.id||undefined} onClick={event=>{if(!(event.target as Element).closest('button')) onOpen(account.id);}}>
             <td>{identity(account)}</td><td>{reason}</td>
             <td>{formatDate(displayObservation(account,now)?.onlineVerifiedAt, true)}</td><td><Lifetime account={account} now={now}/></td><td>{openButton(account)}</td>

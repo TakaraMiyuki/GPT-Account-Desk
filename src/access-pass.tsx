@@ -109,7 +109,7 @@ export function AccountDeck({accounts = [], now = 0, onOpen, onSwitch, switchBus
   const canTurn = !!account && ordered.length > 1;
   const gesture = useCardGesture(mount,account?.id);
   const [departing, setDeparting] = useState<Draw>();
-  const score = value?.kind==='ranked' ? Number(value.score.toFixed(1))+' 分' : '待评分';
+  const score = value?.kind==='ranked' ? Number(value.score.toFixed(1))+' 分' : value?.kind==='excluded' ? '不参与评分' : '待评分';
   const quick = !!(account && onSwitch);
   const switchReason = account ? desktopAccessBlock(account) : undefined;
   const switchDisabled = switchBusy || !!switchReason;

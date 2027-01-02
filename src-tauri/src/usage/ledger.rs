@@ -50,6 +50,23 @@ impl Ledger {
         }
     }
 
+    pub(crate) fn request_times(&self, since: u64) -> BTreeMap<Uuid, Vec<u64>> {
+        let mut result = BTreeMap::<Uuid, Vec<u64>>::new();
+        for (_, &Charge(owner, ms, ..)) in self.entries() {
+            let Some(id) = owner else {
+                continue;
+            };
+            let at = ms.max(0) as u64 / 1000;
+            if at >= since {
+                result.entry(id).or_default().push(at);
+            }
+        }
+        for times in result.values_mut() {
+            times.sort_unstable();
+        }
+        result
+    }
+
     pub fn ingest(&mut self, index: &Index) -> bool {
         // A persisted analytics index omits deduplication IDs. Only a fresh
         // scan can add charges. Its requests have already been deduplicated.

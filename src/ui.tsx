@@ -34,6 +34,17 @@ export function Button({children, kind = 'secondary', className = '', title, ...
   return <button type="button" {...props} data-hint={title ?? (className.includes('icon-button') ? props['aria-label'] : undefined)} className={`button button-${kind} ${className}`}>{children}</button>;
 }
 
+export function AccountGroupToggle({expanded, onToggle, label, count, pillClass}: {
+  expanded: boolean; onToggle: () => void; label: string; count: number; pillClass?: string;
+}) {
+  return <button type="button" className={pillClass ? 'account-plan-toggle' : 'account-owner-toggle'}
+    aria-expanded={expanded} onClick={onToggle}>
+    <span className="account-group-action"><ChevronDown size={15} aria-hidden="true"/>{expanded ? '收起' : '展开'}</span>
+    {pillClass ? <span className={`pill ${pillClass}`}>{label}</span> : <strong>{label}</strong>}
+    <small className="account-group-count">{count} 个账号</small>
+  </button>;
+}
+
 export function Pill({tone = 'neutral', children, dot = false, title}: {tone?: string; children: ReactNode; dot?: boolean; title?: string}) {
   return <span className={`pill tone-${tone}`} data-hint={title}>{dot && <i />}{children}</span>;
 }

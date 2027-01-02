@@ -70,6 +70,8 @@ async function fixture() {
       short:25, week:35, cards:2, weekDays:5, cardDays:[0.15,2.5]},
     {email:'bay@example.com', manualPlan:'edu', manualStatus:'available', plan:'edu',
       short:25, week:35, cards:0, weekDays:5},
+    {email:'weekly@example.com',manualPlan:'business',manualStatus:'available',plan:'self_serve_business_prolite',week:18,cards:0,period:10080},
+    {email:'daily@example.com',manualPlan:'free',manualStatus:'available',plan:'free',short:22,cards:0,period:1440},
   ] : [
     {email: 'atlas@example.com', manualPlan:'free', manualStatus:'available', plan:'pro',
       short:32, week:53, cards:2, renewal:-27},
@@ -183,6 +185,15 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         Object.assign(link.observation,{state:'connected',plan:settings.plan,userId:'user_fixture_'+index,
           checkedAt:now,lastSuccessAt:now,onlineVerifiedAt:now,detail:null,
           quota:{windows,status:settings.reached?'limitReached':'available',resetCards:settings.cards}});
+      }
+      if(mode==='ranking-fixture'){
+        const windows=settings.period?[{durationMinutes:settings.period,usedPercent:settings.week??settings.short,resetsAt:now+86400}]:
+          [{durationMinutes:300,usedPercent:settings.short,resetsAt:now+(settings.resetMinutes??135)*60},
+           {durationMinutes:10080,usedPercent:settings.week,resetsAt:now+Math.round((settings.weekDays??3)*86400)}];
+        const cardExpiries=settings.cards?(settings.cardDays??[4]).map(days=>now+Math.round(days*86400)):[];
+        Object.assign(link.observation,{state:settings.network?'unreachable':'connected',plan:settings.plan,userId:'user_fixture_'+index,
+          checkedAt:now,lastSuccessAt:now,onlineVerifiedAt:now,quota:{windows,status:settings.reached?'limitReached':'available',
+          resetCards:settings.cards,cardExpiries,nextCardExpiry:cardExpiries[0]??null}});
       }
       if (mode === 'pool-fixture' && index < 3) {
         const shortReset = now + settings.resetMinutes * 60;
@@ -545,7 +556,7 @@ if ([FloatingWindowCheck]::HasTopmost(${appPid}) -ne $${expected}) { exit 1 }
 execFileSync('powershell.exe',['-NoProfile','-OutputFormat','Text','-NonInteractive','-EncodedCommand',Buffer.from(pinCheck,'utf16le').toString('base64')],{windowsHide:true});
 }
 
-if (expectedBuild && ['team','update','safety','fingerprint','cluster','compact','editor'].includes(mode)) {
+if (expectedBuild && ['team','update','safety','fingerprint','cluster','compact','editor','ranking','health','rebind','empty'].includes(mode)) {
   await page.waitForFunction(() => !!window.__TAURI_INTERNALS__?.invoke);
   const running = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('running_build'));
   assert.equal(running, expectedBuild, 'WebView must belong to the tested executable');
@@ -1022,6 +1033,7 @@ if (mode === 'fingerprint') {
   assert.deepEqual(await page.evaluate(()=>window.switchRequests),[]);
   await switchDialog.getByText(/已按原账号的身份 ID 和工作区匹配/).waitFor();
   await switchDialog.getByText('ol***@example.com').waitFor();
+  await page.locator('.toast:visible').first().waitFor({state:'hidden'});
   await switchDialog.screenshot({path:join(output,'confirm-switch.png'),animations:'disabled'});
   await switchDialog.getByRole('button',{name:'取消',exact:true}).click();
   assert.deepEqual(await page.evaluate(()=>window.switchRequests),[]);
@@ -1154,13 +1166,14 @@ if (mode === 'rebind') {
   await page.getByRole('region',{name:'详细筛选',exact:true}).getByRole('button',{name:'恢复默认',exact:true}).click();
   await page.keyboard.press('Escape');
   const selectVisible = page.getByRole('checkbox',{name:'选择当前列表所有账号'});
-  const batchExport = button('批量换绑导出');
-  assert.equal(await batchExport.count(),0);
   await selectVisible.check();
-  await batchExport.waitFor();
-  assert(await batchExport.isEnabled());
+  const bulkBar = page.locator('.bulk-bar');
+  await bulkBar.getByRole('button',{name:'冻结账号',exact:true}).waitFor();
+  assert.equal(await button('批量换绑导出').count(),0);
+  assert.equal(await page.getByRole('navigation').getByRole('button',{name:/^待复核/}).count(),0);
+  await screenshot('account-hub-actions.png');
   await selectVisible.uncheck();
-  await batchExport.waitFor({state:'detached'});
+  await bulkBar.waitFor({state:'detached'});
   await button('收件箱').click();
   const list = page.getByLabel('邮箱地址列表');
   await list.waitFor();
@@ -1336,10 +1349,12 @@ if (mode === 'team') {
   const geometry = () => page.locator('main[data-page] h1').evaluate(title => {
     const css=getComputedStyle(title), rect=title.getBoundingClientRect();
     const frame=title.closest('main').getBoundingClientRect();
-    return [rect.left, rect.top, frame.left, frame.width, css.fontFamily, css.fontSize, css.fontWeight, css.lineHeight];
+    // Viewport and grid widths can differ by one layout unit at fractional Windows scaling.
+    const renderedWidth=Math.round(frame.width*devicePixelRatio)/devicePixelRatio;
+    return [rect.left, rect.top, frame.left, renderedWidth, css.fontFamily, css.fontSize, css.fontWeight, css.lineHeight];
   });
   const frames = {};
-  for (const name of ['仪表盘','账号枢纽','待复核','使用价值','同步管理','用量统计','价格监控','设置','设备']) {
+  for (const name of ['仪表盘','账号枢纽','使用价值','同步管理','用量统计','价格监控','设置','设备']) {
     if(name!=='仪表盘')await navigation.getByRole('button',{name:new RegExp('^'+name)}).click();
     await page.waitForTimeout(620);
     frames[name] = await geometry();
@@ -1509,9 +1524,7 @@ if (mode === 'team') {
   const initialSize=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));
   const grouping=page.getByLabel('分组方式',{exact:true});
   assert.equal(await grouping.inputValue(),'owner');
-  assert(await page.locator('tbody[data-owner-group]').count()>0);
-  await grouping.selectOption('plan');
-  assert.deepEqual(await grouping.locator('option').allTextContents(),['归属 → 套餐','按套餐分组','按编号排序']);
+  assert.deepEqual(await grouping.locator('option').allTextContents(),['按归属分组','按套餐分组','按编号排序']);
   const listRows=page.locator('tr[data-row]');
   assert.equal(await listRows.count(),localRows.length);
   assert(await page.locator('.account-plan-heading').count()>1);
@@ -1523,8 +1536,51 @@ if (mode === 'team') {
     const icons=rows[0].closest('.table-scroller').dataset.cards==='true' && innerWidth>1150;
     const centers=row=>['.quick-fp','.quick-subscription'].map(selector=>{
       const rect=row.querySelector(selector).getBoundingClientRect();
+  const ownerHeader=page.locator('tbody[data-owner-group="personal"] .account-owner-toggle');
+  const checkGroupLayout=async()=>{
+    const headers=page.locator('.account-owner-toggle, .account-plan-toggle');
+    assert(await headers.evaluateAll(buttons=>buttons.length>0 && buttons.every(button=>{
+      const action=button.querySelector('.account-group-action');
+      const label=button.querySelector('strong, .pill');
+      const count=button.querySelector('.account-group-count');
+      const expected=button.getAttribute('aria-expanded')==='true'?'收起':'展开';
+      return action===button.firstElementChild && action.textContent===expected &&
+        action.getBoundingClientRect().left-button.getBoundingClientRect().left<=16 &&
+        action.getBoundingClientRect().right<=label.getBoundingClientRect().left &&
+        label.getBoundingClientRect().right<=count.getBoundingClientRect().left;
+    })),'each group starts with its toggle, followed by the label and account count');
+  };
+  await ownerHeader.getByText('收起',{exact:true}).waitFor();
+  assert.equal(await page.locator('.account-subplan-heading, .owner-drag-grip').count(),0);
+  const firstCheck=listRows.first().getByRole('checkbox');
+  await firstCheck.check();
+  await page.locator('.bulk-bar').waitFor();
+  await ownerHeader.click();
+  assert.equal(await ownerHeader.getAttribute('aria-expanded'),'false');
+  assert.equal(await listRows.count(),0);
+  assert(await page.getByRole('checkbox',{name:'选择当前列表所有账号'}).isDisabled());
+  await page.locator('.bulk-bar').waitFor({state:'detached'});
+  await button('表格视图').click();
+  await ownerHeader.getByText('展开',{exact:true}).waitFor();
+  assert.equal(await listRows.count(),0);
+  await ownerHeader.press('Enter');
+  assert.equal(await listRows.count(),localRows.length);
+  assert(await page.locator('.account-subplan-heading').count()>0);
+  await checkGroupLayout();
+  const firstSubplan=page.locator('.account-subplan-heading .account-plan-toggle').first();
+  await firstSubplan.locator('.account-group-action').click();
+  assert.equal(await firstSubplan.getAttribute('aria-expanded'),'false');
+  assert(await listRows.count()<localRows.length);
+  await firstSubplan.press('Enter');
+  assert.equal(await listRows.count(),localRows.length);
+  await button('卡片视图').click();
+  assert.equal(await firstCheck.isChecked(),false);
+  assert.equal(await page.locator('.account-subplan-heading').count(),0);
+  console.log('PASS: collapsing an owner clears selection and stays in sync between cards and table');
+  await grouping.selectOption('plan');
       return rect.left+rect.width/2;
     });
+  await checkGroupLayout();
     const expected=centers(rows[0]);
     const [width,height]=icons?[66,27]:[48,25];
     const sameSize=rect=>Math.abs(rect.width-width)<1 && Math.abs(rect.height-height)<1;
@@ -1553,6 +1609,54 @@ if (mode === 'team') {
     await page.waitForTimeout(280);
     const bounds=()=>page.evaluate(()=>['.page-header','.page-header h1','.table-heading','.account-toolbar','.table-scroller'].map(selector=>{
       const r=document.querySelector(selector).getBoundingClientRect();
+  const dragAccountScrollbar=async()=>{
+    const bar=page.locator('.account-scrollbar[data-overflow]');
+    const box=await bar.boundingBox();
+    assert(box && box.width>=18,'the account scrollbar needs a wide hit area even while hidden');
+    const x=box.x+box.width/2;
+    const waitForOpacity=value=>page.waitForFunction(expected=>
+      getComputedStyle(document.querySelector('.account-scrollbar')).opacity===expected,value);
+    // WebView2 can report the right opacity while stale scrollbar pixels remain on screen.
+    const paintedThumbRows=async()=>{
+      const png=await page.screenshot({clip:box,scale:'css'});
+      return page.evaluate(async bytes=>{
+        const image=await createImageBitmap(new Blob([new Uint8Array(bytes)],{type:'image/png'}));
+        const {width,height}=image;
+        const canvas=document.createElement('canvas');
+        canvas.width=width;
+        canvas.height=height;
+        const ctx=canvas.getContext('2d');
+        ctx.drawImage(image,0,0);
+        image.close();
+        const pixels=ctx.getImageData(0,0,width,height).data;
+        let rows=0;
+        for(let y=0;y<height;y++){
+          const center=4*(width*y+Math.floor(width/2));
+          const edge=4*(width*y+width-2);
+          if(Math.abs(pixels[center]-pixels[edge])>50)rows++;
+        }
+        return rows;
+      },[...png]);
+    };
+    await page.mouse.move(x/2,box.y+12);
+    await waitForOpacity('0');
+    assert.equal(await paintedThumbRows(),0,'thumb should start hidden');
+    await page.mouse.move(x,box.y+box.height/2);
+    await waitForOpacity('1');
+    assert(await paintedThumbRows()>=36,'hovering the empty track should reveal the thumb');
+    await page.mouse.move(x,box.y+20);
+    await page.mouse.down();
+    try { await page.mouse.move(x-90,box.y+box.height-1,{steps:8}); }
+    finally { await page.mouse.up(); }
+    await page.waitForFunction(()=>scrollY>0 && scrollY+innerHeight>=document.documentElement.scrollHeight-3);
+    await waitForOpacity('0');
+    assert.equal(await paintedThumbRows(),0,'releasing outside the track should hide the thumb');
+    await page.evaluate(()=>window.scrollTo(0,0));
+    await waitForOpacity('1');
+    assert(await paintedThumbRows()>=36,'scrolling should reveal the thumb');
+    await waitForOpacity('0');
+    assert.equal(await paintedThumbRows(),0,'the thumb should disappear after scrolling stops');
+  };
       return [r.left,r.top,r.width];
     }));
     const cards=await bounds();
@@ -1574,6 +1678,7 @@ if (mode === 'team') {
       await page.evaluate(()=>window.scrollTo(0,0));
     }
     assert(await shortcutsFit(),'table shortcut sizes, alignment or icons at '+width);
+    if(width===840)await dragAccountScrollbar();
     console.log('table heights',width,Math.min(...tableHeights),Math.max(...tableHeights));
     if(width===1280||width===840) await page.screenshot({path:join(output,'account-table-'+width+'.png'),animations:'disabled'});
     await button('卡片视图').click();
@@ -1589,6 +1694,7 @@ if (mode === 'team') {
     });
     const cardHeights=await heights();
     assert(await dialsFit(),'three separate card dials at '+width);
+    if(width===840)await dragAccountScrollbar();
     const twoDials=listRows.filter({hasText:'poppy@example.com'});
     const sizes=locator=>locator.locator('.quota-arc').evaluateAll(els=>els.map(el=>{
       const r=el.getBoundingClientRect();
@@ -1624,6 +1730,7 @@ if (mode === 'team') {
   const batch=page.getByRole('dialog',{name:'Codex 刷新结果'});
   assert.equal(await batch.locator('.report-row').count(),8);
   assert.match(await batch.innerText(),/100% → 68%/);
+      await checkGroupLayout();
   assert.match(await batch.innerText(),/100% → 93%/);
   await page.waitForTimeout(300);
   await page.screenshot({path:join(output,'refresh-results.png'),animations:'disabled'});
@@ -2564,6 +2671,25 @@ if (mode === 'ranking') {
   assert.deepEqual(await order('Pro 200'),['GPT-004','GPT-003']);
   const pro = page.getByRole('table',{name:'Pro 200 账号得分',exact:true}).locator('tbody tr');
   await pro.first().getByText('优先清周额度 · 有卡可续',{exact:true}).waitFor();
+  const toggle=page.locator('.ranking-layout .detailed-filters summary');
+  await toggle.click();
+  const filters=page.locator('.ranking-layout .detailed-filter-panel');
+  assert.deepEqual(await filters.locator('.rank-group-head strong').allTextContents(),['归属','套餐']);
+  const mine=filters.getByRole('checkbox',{name:'我的',exact:true});
+  assert(await mine.isChecked());
+  assert.equal(await filters.getByRole('checkbox',{name:'Free',exact:true}).count(),0);
+  await mine.uncheck();
+  await page.getByText('可评分 0 个',{exact:true}).waitFor();
+  assert.equal(await plus.count(),0);
+  await filters.getByRole('button',{name:'全部归属'}).click();
+  await plus.nth(1).waitFor();
+  await filters.getByRole('checkbox',{name:'Plus',exact:true}).uncheck();
+  assert.equal(await plus.count(),0);
+  await filters.getByRole('button',{name:'恢复默认'}).click();
+  await screenshot('value-detailed.png');
+  await page.keyboard.press('Escape');
+  await filters.waitFor({state:'hidden'});
+  await plus.nth(1).waitFor();
   await pro.first().locator('summary').click();
   await pro.first().locator('dl').getByText('25 分',{exact:true}).waitFor();
   assert.deepEqual(await order('Pro 500'),['GPT-006','GPT-005']);
@@ -2581,18 +2707,26 @@ if (mode === 'ranking') {
   assert((await breakdown('GPT-014','用卡续航机会')) > 0);
   assert.equal(await breakdown('GPT-015','用卡续航机会'),0);
   await page.getByRole('region',{name:'待核验',exact:true}).getByText('检查失败',{exact:true}).waitFor();
-  const profiles = join(data,'codex');
-  for (const profile of await readdir(profiles)) {
-    const path = join(profiles,profile,'fixture.json');
-    const sample = JSON.parse(await readFile(path,'utf8'));
-    if (sample.index < 2) {
-      sample.short += 3;
-      if (sample.index === 1) sample.resetsAt += 60;
-      await writeFile(path,JSON.stringify(sample));
-    }
-  }
-  await new Promise(resolve => setTimeout(resolve,1100));
-  await button('刷新 Codex').click();
+  assert.deepEqual(await order('Business Pro Lite'),['GPT-016']);
+  assert.equal(await page.locator('.ranking-index').count(),0);
+  assert.equal(await page.locator('.ranking-layout').getByText('GPT-017',{exact:true}).count(),0);
+  assert.equal(await plus.first().locator('.quota-column progress').count(),2);
+  assert(await page.evaluate(()=>Math.abs(document.querySelector('.ranking-tables').getBoundingClientRect().left-document.querySelector('.value-podium').getBoundingClientRect().left)<2));
+  await page.locator('.value-table details[open] summary').evaluateAll(items=>items.forEach(el=>el.click()));
+  await page.evaluate(()=>document.querySelector('.value-podium').scrollIntoView({block:'start'}));
+  await screenshot('account-value-aligned.png');
+  await page.setViewportSize({width:890,height:800});
+  await screenshot('account-value-narrow.png');
+  await page.setViewportSize({width:1320,height:900});
+  await page.getByLabel('查找排行账号').fill('016');
+  await page.locator('.value-table .quota-column .quota-line').getByText('82%',{exact:true}).waitFor();
+  assert.equal(await plus.count(),0);
+  await page.getByLabel('查找排行账号').fill('');
+  assert.equal(await page.getByLabel('仅看有额度').count(),0);
+  await page.getByLabel('查找排行账号').fill('016');
+  await screenshot('account-value-single.png');
+  await page.getByLabel('查找排行账号').fill('');
+  assert(await button('刷新 Codex').isDisabled(),'fixture has no saved desktop authorization');
   assert.equal(await plus.getByText('最近有消耗',{exact:true}).count(),0);
   await screenshot('account-value-preview.png');
   await button('查看 GPT-001 详情').click();
@@ -2685,7 +2819,6 @@ const detailedPanel = page.getByRole('region',{name:'详细筛选',exact:true});
 const detailChoice = (group,name) => detailedPanel.getByRole('group',{name:group,exact:true}).getByRole('checkbox',{name,exact:true});
 const statusChoice = name => detailChoice('状态',name);
 const resetDetailed = detailedPanel.getByRole('button',{name:'恢复默认',exact:true});
-const goReview = () => page.getByRole('navigation').getByRole('button',{name:/^待复核/}).click();
 const accountRows = page.getByRole('region',{name:'账号列表',exact:true}).locator('tbody tr[data-row]');
 const accountRow = email => accountRows.filter({hasText:email});
 const accountLayout = page.getByRole('group',{name:'账号布局'});
@@ -2699,7 +2832,8 @@ const ownerGrouping = page.locator('select.group-control, .group-control select'
 const previousGrouping = await ownerGrouping.inputValue();
 await ownerGrouping.selectOption('owner');
 await page.locator('tbody[data-owner-group]').first().waitFor();
-const groupButtons = page.locator('.account-owner-toggle, .account-plan-toggle');
+const groupButtons = page.locator('.account-plan-toggle');
+assert(await page.locator('.account-owner-toggle').count()>0);
 assert.equal(await groupButtons.count(), 0);
 await screenshot('owner-cards.png');
 assert.deepEqual((await recordIds()).sort(), [...initialIds].sort());
@@ -2709,7 +2843,7 @@ await screenshot('owner-table.png');
 await asCards.click();
 assert.equal(await groupButtons.count(), 0);
 await ownerGrouping.selectOption(previousGrouping);
-console.log('PASS: flat owner cards preserve all accounts and table-only group toggles');
+console.log('PASS: both owner layouts preserve accounts and only tables expose plan subgroups');
 await asTable.click();
 assert.equal(await accountRows.first().evaluate(row => getComputedStyle(row).display),'table-row');
 assert.deepEqual(await recordIds(),initialIds);
@@ -2955,32 +3089,12 @@ const warning = page.locator('tbody tr').filter({hasText:'poppy@example.com'}).g
 await warning.waitFor();
 assert(await warning.evaluate(el => el.classList.contains('tone-warm')));
 assert.equal(await accountRow('poppy@example.com').locator('.avatar').evaluate(el => getComputedStyle(el).borderTopWidth),'0px');
-await goReview();
-assert.equal(await button('新增账号').count(),0);
-const review = page.getByRole('region',{name:'待复核列表'});
-const reviewRow = email => review.locator('tbody tr').filter({hasText:email});
-await review.getByRole('columnheader',{name:'人工确认',exact:true}).waitFor();
-assert.equal(await review.getByRole('columnheader',{name:'额度监控',exact:true}).count(),0);
-assert.equal(await review.getByRole('progressbar').count(),0);
-assert.equal(await reviewRow('atlas@example.com').count(),0);
-assert.equal(await reviewRow('lumen@example.com').count(),0);
-const lanes = page.getByRole('group',{name:'选择复核队列'});
-await lanes.getByRole('button',{name:/^重新登录/}).click();
-assert.equal(await reviewRow('haven@example.com').count(),0);
-await reviewRow('mira@example.com').waitFor();
-await lanes.getByRole('button',{name:/^全部队列/}).click();
-const reauthRow = reviewRow('mira@example.com');
-await reauthRow.getByText('需重新登录',{exact:true}).first().waitFor();
-const unlinkedRow = reviewRow('haven@example.com');
-await unlinkedRow.getByText('未连接',{exact:true}).waitFor();
-for (const row of [reviewRow('poppy@example.com'),reauthRow]) {
-  await row.getByRole('button',{name:'确认可用',exact:true}).click();
-  await row.waitFor({state:'hidden'});
+assert.equal(await page.getByRole('navigation').getByRole('button',{name:/^待复核/}).count(),0);
+for (const [email,label] of [['poppy@example.com','确认可用'],['mira@example.com','确认可用'],['haven@example.com','标记不可用']]){
+  await accountRow(email).locator('input[type=checkbox]').check();
+  await button(label).click();
+  await accountRow(email).locator('input[type=checkbox]:not(:checked)').waitFor();
 }
-await unlinkedRow.getByRole('button',{name:'标记不可用',exact:true}).click();
-await unlinkedRow.waitFor({state:'hidden'});
-await review.getByRole('heading',{name:'目前没有待复核的账号',exact:true}).waitFor();
-await button('账号枢纽').click();
 const needsLogin = accountRow('mira@example.com');
 const exhausted = accountRow('lumen@example.com');
 const manuallyUnavailable = accountRow('haven@example.com');
@@ -3523,12 +3637,7 @@ for (const [name,value] of quickChoices) await quickFilter(name).selectOption(va
 await accountSearch.fill('atlas@example.com');
 await accountRow('atlas@example.com').waitFor();
 assert.equal(await accountRows.count(),1);
-await goReview();
-assert.equal(await accountSearch.inputValue(),'');
-await panelToggle.click();
-assert(await statusChoice('不可用').isChecked());
-await detailedPanel.getByRole('heading',{name:'详细筛选',exact:true}).waitFor();
-await reviewRow('haven@example.com').waitFor();
+await button('使用价值').click();
 await button('账号枢纽').click();
 assert.equal(await accountSearch.inputValue(),'');
 for (const [name] of quickChoices) assert.equal(await quickFilter(name).inputValue(),'');
