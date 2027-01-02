@@ -15,20 +15,33 @@ import './src/device-desk.css';
 import './src/night.css';
 import './src/page-layout.css';
 import Center from './src/announcement-center';
+import {useAnnouncementReader} from './src/announcement-reader';
 const message={id:'aaa00001',root:'aaa00001',current:true,pinned:false,text:'最新公告',at:1798687800,publisher:'owner',
  document:{title:'如何按设备查看团队账号',icon:'book',images:['b87c2d4f-9cf2-4aac-b681-db34c3206754'],text:window.content}};
-const space={device:'local',devices:[{name:'主设备',id:'owner'}],primary:window.admin,announcementEpoch:4,announcement:message};
+const space={enabled:true,server:'https://example.test',device:'local',devices:[{name:'主设备',id:'owner'}],primary:window.admin,announcementEpoch:4,announcement:message};
 const second={...message,id:'bbb00002',root:'bbb00002',at:1798500000,document:{title:'同步维护时间调整',icon:'wrench',images:[],text:'> 原定 21:00 的维护推迟一小时。'}};
 const third={...message,id:'ccc00003',root:'ccc00003',at:1798128000,document:null,text:'登录邮箱不一致 <b>纯文本</b>'};
 const old={...message,id:'aaa00000',current:false,document:{...message.document,images:[],text:'[旧版说明](https://example.test/) [重点](style:mark) ![外图](https://outside.test/track) [不安全](javascript:alert(1)) <img src="https://outside.test/x">'}};
 const entries=[message,second,third,old];
 window.actions=[];
+window.generation=7;
+window.holdImage=window.admin;
 window.__TAURI_INTERNALS__={invoke:async(cmd,{device,generation,action})=>{
-  if(cmd!=='bulletin'||device!=='local'||generation!==7)throw Error('unexpected IPC');
+  if(cmd!=='bulletin'||device!=='local'||generation!==window.generation)throw Error('unexpected IPC');
   window.actions.push(action.kind);
   if(action.kind==='list'){
-    if(window.empty)return {entries:[],latest:null,epoch:4,damaged:0};
-    const page={entries:[...entries],latest:entries[0].id,epoch:4,damaged:0};
+    if(window.denied)throw Error('团队访问状态已变化');
+    if(window.empty)return {entries:[],latest:null,epoch:space.announcementEpoch,damaged:0};
+    const page={entries:[...entries],latest:entries[0].id,epoch:space.announcementEpoch,damaged:0};
+    if(window.delayHistory){
+      if(action.before){
+        await new Promise(resolve=>window.finishHistory=resolve);
+        page.entries=[third,old];
+      }else{
+        page.entries=[message,second];
+        page.before=2;
+      }
+    }
     if(window.longHistory){
       const end=action.before??161;
       const start=Math.max(end-16,0);
@@ -41,11 +54,24 @@ window.__TAURI_INTERNALS__={invoke:async(cmd,{device,generation,action})=>{
     }
     return page;
   }
-  if(action.kind==='image')return window.photo;
+  if(action.kind==='image'){
+    if(action.root!==message.root||action.id!==message.document.images[0])throw Error('wrong attachment');
+    if(window.holdImage)await new Promise(resolve=>window.finishImage=resolve);
+    if(window.failImage){window.failImage=false;throw Error('simulated network failure');}
+    return window.photo;
+  }
   throw Error('unexpected operation');
 }};
 const root=createRoot(document.getElementById('root'));
-root.render(<Center space={space} generation={7} refresh={()=>{}} close={()=>root.unmount()}/>);
+function App({opened,session,generation}){
+  const reader=useAnnouncementReader(session,generation);
+  return opened&&reader?<Center space={session} reader={reader} refresh={()=>{}} close={()=>window.show(false)}/>:null;
+}
+window.show=(opened,change={})=>{
+  Object.assign(space,change);
+  root.render(<App opened={opened} session={{...space}} generation={window.generation}/>);
+};
+window.show(!window.admin);
 `;
 const bundle=await build({stdin:{contents:source,loader:'tsx',resolveDir:process.cwd()},bundle:true,jsx:'automatic',
   define:{'process.env.NODE_ENV':'"production"'},loader:{'.png':'dataurl','.svg':'dataurl'},write:false,outdir:dir});
@@ -77,6 +103,16 @@ try{
       assert(await page.locator('dialog').evaluate(el=>el.scrollWidth<=el.clientWidth&&el.scrollHeight<=el.clientHeight+1));
       await page.locator('dialog').screenshot({path:dir+'/'+name+'.png',animations:'disabled'});
     };
+    const imageCount=()=>page.evaluate(()=>window.actions.filter(k=>k==='image').length);
+    if(admin){
+      await page.waitForFunction(()=>!!window.finishImage);
+      assert.equal(await page.locator('dialog').count(),0);
+      assert.equal(await page.evaluate(()=>localStorage.length),0,'background read must not mark notices seen');
+      await page.evaluate(()=>window.show(true));
+      await page.locator('.ann-loading').waitFor();
+      assert.equal(await imageCount(),1,'foreground joins the pending background image');
+      await page.evaluate(()=>{window.holdImage=false;window.finishImage()});
+    }
     await page.locator('.ann-picture img').waitFor();
     assert.equal(await page.locator('.ann-rich strong').last().innerText(),'「归属 → 套餐」');
     await readOnly();
@@ -106,6 +142,55 @@ try{
       await page.locator('.ann-lightbox img').waitFor();
       await page.keyboard.press('Escape');
       await page.locator('.ann-lightbox').waitFor({state:'hidden'});
+      assert.equal(await imageCount(),1,'switching, revisions and zoom reuse the same image');
+      const close=async()=>{
+        await button('知道了').click();
+        await page.locator('dialog').waitFor({state:'hidden'});
+      };
+      await close();
+      const lists=()=>page.evaluate(()=>window.actions.filter(k=>k==='list').length);
+      const before=await lists();
+      await page.evaluate(()=>window.show(true));
+      await page.locator('.ann-picture img').waitFor();
+      assert.equal(await lists(),before+1,'reopen must reauthorize');
+      assert.equal(await imageCount(),1,'reopening a dialog reuses the image');
+      await close();
+      await page.evaluate(()=>{window.denied=true;window.show(true)});
+      await page.getByRole('alert').waitFor();
+      assert.equal(await page.locator('img').count(),0,'no cached image on denied access');
+      await close();
+      await page.evaluate(()=>{window.denied=false;window.failImage=true;window.show(true)});
+      await page.getByRole('button',{name:/图片不可用/}).click();
+      await page.locator('.ann-picture img').waitFor();
+      assert.equal(await imageCount(),3,'a failed request can be retried');
+      await close();
+      await page.evaluate(()=>{window.generation++;window.delayHistory=true;window.show(true)});
+      await page.locator('.ann-picture img').waitFor();
+      assert.equal(await imageCount(),4,'new unlock cannot reuse prior session data');
+      await page.waitForFunction(()=>!!window.finishHistory);
+      assert.equal(await page.locator('.ann-row').count(),2,'show first page before history completes');
+      await page.evaluate(()=>window.finishHistory());
+      await page.getByLabel('查看历史版本').waitFor();
+      await close();
+      const loaded=await lists();
+      await page.evaluate(()=>window.show(true));
+      await page.getByLabel('查看历史版本').waitFor();
+      assert.equal(await lists(),loaded+1,'unchanged authorized history pages are reused');
+      await close();
+      await page.evaluate(()=>{window.delayHistory=false;window.show(true,{announcementEpoch:5})});
+      await page.locator('.ann-picture img').waitFor();
+      assert.equal(await imageCount(),5,'new epoch drops cached images');
+      await page.evaluate(()=>window.show(true,{suspended:true}));
+      await page.locator('dialog').waitFor({state:'hidden'});
+      await page.evaluate(()=>window.show(true,{suspended:false}));
+      await page.locator('.ann-picture img').waitFor();
+      assert.equal(await imageCount(),6,'suspension discards all cached data');
+      await close();
+      await page.evaluate(()=>window.show(true,{server:'https://another.example.test'}));
+      await page.locator('.ann-picture img').waitFor();
+      assert.equal(await imageCount(),7,'another server cannot reuse the previous team cache');
+      assert(await page.evaluate(()=>Object.values(localStorage).every(value=>!value.includes('data:image'))));
+      console.log('PASS: warm image, in-flight sharing, zoom, reopen, denial, retry, unlock, epoch, suspension, server isolation and early rendering');
     }else{
       await page.evaluate(()=>{window.longHistory=true});
       await button('刷新公告').click();

@@ -338,8 +338,14 @@ async fn send(local: &Local, action: Value) -> Result<Reply> {
     if local.announcement_epoch.is_none() {
         return Err(UPGRADE.into());
     }
+    // Reuse the connection across list pages and image chunks. Device credentials
+    // are attached to each request by exchange, never stored on the client.
+    static CLIENT: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+    let client = CLIENT
+        .get_or_try_init(|| async { crate::team::http_client() })
+        .await?;
     let reply: Reply = super::exchange(
-        &crate::team::http_client()?,
+        client,
         &local.server,
         &local.token,
         json!({"op":"bulletin","action":action}),

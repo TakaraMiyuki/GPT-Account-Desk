@@ -1,13 +1,12 @@
 import {useCallback,useEffect,useEffectEvent,useMemo,useRef,useState} from 'react';
-import {invoke} from '@tauri-apps/api/core';
 import {CheckCheck,History,Inbox,Pin,RefreshCw,Search} from 'lucide-react';
 import {formatDate,type DeviceState} from './domain';
 import {Modal,Button} from './ui';
-import {Content,kind,type Notice,type Request} from './announcement-content';
+import {Content,kind,type Notice} from './announcement-content';
+import type {AnnouncementReader} from './announcement-reader';
 import './announcement.css';
 
-type Props={space:DeviceState;generation:number;close:(seen?:string)=>void;refresh:()=>void};
-type Page={entries:Notice[];damaged:number;before?:number|null;epoch:number;latest:string|null};
+type Props={space:DeviceState;reader:AnnouncementReader;close:(seen?:string)=>void;refresh:()=>void};
 const titleOf=(row:Notice)=>row.document?.title||row.text.split(/\r?\n/)[0];
 const month=(time:number)=>{const d=new Date(time*1000);return d.getFullYear()+' 年 '+(d.getMonth()+1)+' 月'};
 const day=(time:number)=>{const d=new Date(time*1000);return (d.getMonth()+1)+' 月 '+d.getDate()+' 日'};
@@ -23,9 +22,9 @@ function stored(device:string){
   return read;
 }
 
-export default function AnnouncementCenter({space,generation,close,refresh}:Props){
+export default function AnnouncementCenter({space,reader,close,refresh}:Props){
   const {device,announcementEpoch:epoch}=space;
-  const request=useCallback<Request>(action=>invoke('bulletin',{device,generation,action}),[device,generation]);
+  const {request}=reader;
   const [rows,setRows]=useState<Notice[]>([]);
   const [seen,setSeen]=useState(()=>stored(device));
   const [selected,select]=useState<string>();
@@ -54,12 +53,17 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
         // Load recent notices together. Leave very long archives on demand
         // so opening one announcement cannot exhaust the device request limit.
         do{
-          const page:Page=await request({kind:'list',before});
+          const page=await reader.page(before);
           if(stopped)return;
           if(revision!==undefined&&page.epoch!==revision)throw Error('公告列表已变化，请重新刷新。');
           if(page.before!=null&&(page.before<=0||page.before>=(before??Number.MAX_SAFE_INTEGER)))throw Error('公告分页数据异常。');
           revision=page.epoch;last=page.latest??undefined;
           messages.push(...page.entries);damaged+=page.damaged;before=page.before;
+          // Start rendering and fetching the latest images while older pages load.
+          if(!start&&pages===0&&before!=null&&messages.some(m=>m.id===last)){
+            setRows([...messages]);setLatest(last);setLoaded(true);
+            select(id=>id??page.latest??undefined);
+          }
         }while(before!=null&&++pages<10);
         if(stopped)return;
         setCursor(before!=null?{before,epoch:revision}:undefined);
@@ -76,12 +80,16 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
     }
     void load();
     return ()=>{stopped=true};
-  },[request,epoch,reload]);
+  },[reader,epoch,reload]);
 
   const current=useMemo(()=>rows.filter(row=>row.current),[rows]);
   const fallback=space.announcement;
   const found=rows.find(r=>r.id===selected);
-  const message:Notice|undefined=found??(!loaded&&!loading&&fallback?{...fallback,current:true,root:fallback.id,pinned:false}:undefined);
+  // A failed online check may show only the already-synced plain-text summary.
+  const message:Notice|undefined=found??(!loaded&&!loading&&fallback?{
+    id:fallback.id,at:fallback.at,text:fallback.text,publisher:fallback.publisher,
+    current:true,root:fallback.id,pinned:false,
+  }:undefined);
   const active=current.find(m=>m.root===message?.root);
   const revisions=rows.filter(row=>row.root===message?.root);
   const pending=current.filter(m=>!seen.has(m.id)).length;
@@ -107,10 +115,10 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
     .sort((a,b)=>Number(b.pinned)-Number(a.pinned));
   const group=(m:Notice)=>m.pinned?'置顶':month(m.at);
   const root=message?.root;
-  const loadImage=useCallback(async(id:string)=>{
+  const loadImage=useCallback(async(id:string,retry?:boolean)=>{
     if(!root)throw Error('未选择公告。');
-    return request<string>({kind:'image',id,root});
-  },[request,root]);
+    return reader.picture(root,id,retry);
+  },[reader,root]);
   const [label,Icon]=kind(message?.document?.icon??'megaphone');
   function containFocus(dialog:HTMLDialogElement){
     function cycle(e:KeyboardEvent){
@@ -167,7 +175,7 @@ export default function AnnouncementCenter({space,generation,close,refresh}:Prop
         </section>
       </div>
       <footer className="modal-footer">
-        <Button kind="ghost" className="icon-button" aria-label="刷新公告" disabled={loading} onClick={()=>bump(n=>n+1)}><RefreshCw/></Button>
+        <Button kind="ghost" className="icon-button" aria-label="刷新公告" disabled={loading} onClick={()=>{reader.refreshArchive();bump(n=>n+1)}}><RefreshCw/></Button>
         <Button kind="primary" className="ann-done" onClick={dismiss}>知道了</Button>
       </footer>
   </Modal>;

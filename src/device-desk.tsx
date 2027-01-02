@@ -1,5 +1,6 @@
 import {DeviceTimelinePanel} from './device-timeline';
 import {TeamDaily} from './team-daily';
+import {useAnnouncementReader} from './announcement-reader';
 import {eventTime,fillVerdicts,quotaDetail,quotaLabel,verdictText} from './account-event-labels';
 import {cleanTokenInput,normalizeServerInput,sanitizeDeviceName} from './server-input';
 import {reasonFor,retryLabel,type RecordStatus,type RetryReply} from './operation-status';
@@ -56,6 +57,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   const [announcementId,setAnnouncementId]=useState<string>();
   const dismissed=useRef<string|undefined>(undefined);
   const space=book?.devices;
+  const announcementReader=useAnnouncementReader(space,generation);
   const publishSession=useMemo<{entries:PublishEvent[]}>(()=>({entries:[]}),[generation,space?.device,enabled,space?.suspended]);
   const schedule=useMemo(()=>new DeviceSyncSchedule(),[generation,enabled,space?.device,space?.server]);
   const active=useRef<Change|null>(null);
@@ -281,7 +283,7 @@ export function useDeviceSync(book:Unlocked|null|undefined,refresh:()=>void,noti
   function batchFinished(message:string,failed:boolean){
     if(currentSchedule.current===schedule)notify(message,failed);
   }
-  return {publishSession,batchFinished,busy,background,submit,pending,edited,failures,dismiss,error:error||syncError||heartbeatError,syncError:syncError||heartbeatError,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id??"history"),closeAnnouncement,refreshAnnouncement:refresh,generation,
+  return {announcementReader,publishSession,batchFinished,busy,background,submit,pending,edited,failures,dismiss,error:error||syncError||heartbeatError,syncError:syncError||heartbeatError,waiting,run,showAnnouncement:()=>setAnnouncementId(announcement?.id??"history"),closeAnnouncement,refreshAnnouncement:refresh,generation,
     announcement:space?.enabled&&!space.suspended&&announcementId&&(space.announcementEpoch!=null||announcement?.id===announcementId)?{id:announcementId}:null};
 }
 
@@ -299,7 +301,7 @@ export function TeamAnnouncement({sync,space}:{sync:Sync;space:DeviceState}){
     return ()=>document.removeEventListener('close',check,true);
   },[]);
   if(blocked||sync.generation===undefined)return null;
-  if(space.announcementEpoch!=null)return <Suspense fallback={null}><AnnouncementCenter generation={sync.generation} space={space} refresh={sync.refreshAnnouncement} close={sync.closeAnnouncement}/></Suspense>;
+  if(sync.announcementReader)return <Suspense fallback={null}><AnnouncementCenter key={sync.generation+':'+space.announcementEpoch} reader={sync.announcementReader} space={space} refresh={sync.refreshAnnouncement} close={sync.closeAnnouncement}/></Suspense>;
   if(!message)return null;
   const publisher=space.devices.find(item=>item.id===message.publisher);
   return <Modal title="团队公告" variant="team-announcement" close={sync.closeAnnouncement}>
