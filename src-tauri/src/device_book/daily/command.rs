@@ -23,7 +23,7 @@ pub(crate) fn report(mode: &str) -> Result<Value> {
         save: false,
     };
     // Fail closed before touching the usage cache if the current role cannot export.
-    build(&s, &input, at)?;
+    validate_scope(&s, &input, at)?;
     input.pool = inventory(&s, &vault.book.accounts, at);
     let (eligible, incomplete) = timeline::eligible_accounts(&s);
     let refresh = matches!(mode, "--team-daily-reconcile" | "--team-daily-trial");
@@ -116,19 +116,11 @@ pub(crate) fn report(mode: &str) -> Result<Value> {
     }
     // Recheck membership and the period if a concurrent desktop sync occurred.
     let check = load(&vault, &path)?.ok_or(CHANGED)?;
-    if check.book != s.book
-        || check.device != s.device
-        || check.version != s.version
-        || check.primary != s.primary
-        || check.parked.is_some()
-        || end_at(now()) != end_at(at)
-        || !check
-            .devices
-            .iter()
-            .any(|d| d.id == s.device && d.primary && !d.suspended)
-    {
+    let finished = now();
+    if check.book != s.book || end_at(finished) != end_at(at) {
         return Err(CHANGED.into());
     }
+    validate_scope(&check, &input, finished)?;
     Ok(result)
 }
 

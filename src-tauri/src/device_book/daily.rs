@@ -181,12 +181,7 @@ fn report_devices(s: &Local, at: u64) -> impl Iterator<Item = &Machine> {
     })
 }
 
-fn with_local(
-    s: &Local,
-    input: &DailyRequest,
-    at: u64,
-    mut local: Option<ClosedDay>,
-) -> Result<Value> {
+fn validate_scope(s: &Local, input: &DailyRequest, at: u64) -> Result<()> {
     let end = end_at(at);
     if !s.primary
         || s.external()
@@ -227,6 +222,17 @@ fn with_local(
         }
     }
 
+    Ok(())
+}
+
+fn with_local(
+    s: &Local,
+    input: &DailyRequest,
+    at: u64,
+    mut local: Option<ClosedDay>,
+) -> Result<Value> {
+    validate_scope(s, input, at)?;
+    let end = end_at(at);
     let mut devices = vec![];
     let mut models = BTreeMap::<String, Counts>::new();
     let mut total = Counts::default();
@@ -241,9 +247,11 @@ fn with_local(
                 .take()
                 .filter(|current| {
                     !synced.as_ref().is_some_and(|old| {
-                        old.end == end
+                        valid_day(old, end, at)
                             && !old.partial
-                            && (current.partial || old.scanned > current.scanned)
+                            && (current.partial
+                                || !valid_day(current, end, at)
+                                || old.scanned > current.scanned)
                     })
                 })
                 .or(synced)
@@ -309,7 +317,14 @@ fn with_local(
 }
 
 #[tauri::command]
-pub(crate) async fn team_daily(app: AppHandle, request: DailyRequest) -> Result<Value> {
+pub(crate) async fn team_daily(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    request: DailyRequest,
+) -> Result<Value> {
+    if window.label() != "main" {
+        return Err("请在主窗口导出日报。".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let read = |v: &mut Vault| {
@@ -461,6 +476,29 @@ mod tests {
                 && !raw.contains(&s.book.to_string())
         );
         assert_eq!(out, build(&s, &input, at).unwrap());
+    }
+
+    #[test]
+    fn recheck_export_scope_and_prefer_valid_complete_daily() {
+        let (mut s, input, at) = setup();
+        s.devices.truncate(1);
+        let complete = build(&s, &input, at).unwrap();
+        let mut invalid = timeline::daily(&s.performance(&s.devices[0]).unwrap()).unwrap();
+        invalid.scanned = at + 1;
+        let out = with_local(&s, &input, at, Some(invalid.clone())).unwrap();
+        assert_eq!(out, complete);
+        let mut valid = invalid.clone();
+        valid.scanned = at - 60;
+        s.devices[0] = machine(&s, s.device, Some(invalid));
+        assert_eq!(with_local(&s, &input, at, Some(valid)).unwrap(), complete);
+        s.last += 1;
+        assert!(validate_scope(&s, &input, at).is_err());
+        s.last = input.last_sync;
+        s.device_pass = false;
+        assert!(validate_scope(&s, &input, at).is_err());
+        s.device_pass = true;
+        s.leave_requested = true;
+        assert!(validate_scope(&s, &input, at).is_err());
     }
 
     #[test]
