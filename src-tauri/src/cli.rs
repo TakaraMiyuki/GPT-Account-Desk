@@ -168,6 +168,31 @@ fn execute(options: Options, announcement: Option<PathBuf>) -> Result<(), String
 pub(crate) fn run() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
     let announce = match args.next()?.to_str()? {
+        mode @ ("--team-daily"
+        | "--team-daily-named"
+        | "--team-daily-check"
+        | "--team-daily-reconcile"
+        | "--team-daily-trial") => {
+            // This subcommand has no path, password, stdin, network or mutation options.
+            let result = if args.next().is_some() {
+                Err("用法：Account Desk.exe --team-daily".to_owned())
+            } else {
+                device_book::daily::command::report(mode)
+            };
+            return Some(match result {
+                Ok(report) => {
+                    if serde_json::to_writer(io::stdout().lock(), &report).is_ok() {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            });
+        }
         COMMAND => false,
         ANNOUNCE => true,
         _ => return None,

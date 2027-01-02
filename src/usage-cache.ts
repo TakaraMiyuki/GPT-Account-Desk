@@ -2,8 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState } from 'react';
 import type { Unlocked } from './domain';
 
-export type Totals = {requests: number; tokens: number; input: number; cachedInput: number; cost: number; pricedRequests: number};
-type Request = {time: number; model: string; accountId: string | null; input: number; cachedInput: number; output: number; estimatedCost: number | null};
+export type Totals = {requests: number; tokens: number; input: number; cachedInput: number; cost: number; pricedRequests: number; weeklyInferred?: number};
+type Request = {time: number; model: string; accountId: string | null; input: number; cachedInput: number; output: number; estimatedCost: number | null; weeklyInferred?: boolean};
 type LocalUsage = {
   totals: Totals; buckets: Record<string, Totals>; accounts: Record<string, Totals>; unassigned: Totals;
   models: Record<string, Totals>; modelOptions: string[]; logs: Request[]; files: number; inaccessible: number; scannedAt: number;

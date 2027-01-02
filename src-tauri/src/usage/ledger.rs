@@ -1,4 +1,4 @@
-use super::{Index, ReceiptSummary, Request, Totals};
+use super::{Identities, Index, ReceiptSummary, Request, Totals};
 use crate::vault::UsageCacheKey;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,6 +20,10 @@ pub(crate) struct Ledger {
     charges: HashMap<String, Charge>,
     #[serde(default)]
     details: HashMap<String, Detail>,
+    // A tentative match never becomes the immutable owner of a charge. Validate
+    // it against current, unique weekly evidence on each read, including restores.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    weekly: HashMap<String, (Uuid, u64)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,10 +89,10 @@ impl Ledger {
         let nanos = request
             .estimated_cost
             .map(|cost| (cost * 1_000_000_000.0).round() as u128);
-        self.upsert(
-            id,
+        let changed = self.upsert(
+            id.clone(),
             Charge(
-                request.account_id,
+                request.account_id.filter(|_| !request.weekly_inferred),
                 request.time,
                 request.input,
                 request.cached_input,
@@ -96,7 +100,27 @@ impl Ledger {
                 nanos,
             ),
             Some(Detail(request.model.clone(), request.cache_write)),
-        )
+        );
+        let charge = &self.charges[&id];
+        if (charge.1, charge.2, charge.3, charge.4)
+            != (
+                request.time,
+                request.input,
+                request.cached_input,
+                request.output,
+            )
+        {
+            return changed;
+        }
+        let proposal = request
+            .account_id
+            .zip(request.inferred_reset)
+            .filter(|_| request.weekly_inferred && charge.0.is_none());
+        changed
+            | match proposal {
+                Some(guess) => self.weekly.insert(id, guess) != Some(guess),
+                None => self.weekly.remove(&id).is_some(),
+            }
     }
 
     pub(crate) fn assigned_accounts(&self) -> std::collections::HashSet<Uuid> {
@@ -114,6 +138,11 @@ impl Ledger {
         let mut changed = false;
         for (id, charge) in backup.charges {
             let detail = backup.details.remove(&id);
+            if !self.charges.contains_key(&id) && charge.0.is_none() {
+                if let Some(guess) = backup.weekly.remove(&id) {
+                    self.weekly.insert(id.clone(), guess);
+                }
+            }
             changed |= self.upsert(id, charge, detail);
         }
         changed
@@ -185,14 +214,29 @@ impl Ledger {
 
     // Never union the live index with the ledger. It has already been posted.
     // Rebuild the same query engine from one canonical row per recorded event.
+    fn inferred(&self, id: &str, charge: &Charge, ids: &Identities) -> Option<Uuid> {
+        if charge.0.is_some() {
+            return None;
+        }
+        let &(owner, week) = self.weekly.get(id)?;
+        let at = u64::try_from(charge.1).ok()? / 1000;
+        (week > at && week - at <= 604860 && ids.week_owner(week) == Some(owner)).then_some(owner)
+    }
+    #[cfg(test)]
     pub fn report_index(&self, live: &Index) -> Index {
-        let row = |charge: &Charge, detail: Option<&Detail>| {
+        self.report_index_for(live, &Identities::default())
+    }
+    pub fn report_index_for(&self, live: &Index, ids: &Identities) -> Index {
+        let row = |id: &str, charge: &Charge, detail: Option<&Detail>| {
             let Charge(owner, time, input, cached, output, cost) = *charge;
+            let guess = self.inferred(id, charge, ids);
             Request {
                 effort: String::new(),
                 ledger_id: [0; 16],
                 time,
-                account_id: owner,
+                account_id: owner.or(guess),
+                weekly_inferred: guess.is_some(),
+                inferred_reset: None,
                 input,
                 cached_input: cached,
                 output,
@@ -203,7 +247,7 @@ impl Ledger {
         };
         let mut requests: Vec<_> = self
             .entries()
-            .map(|(id, c)| row(c, self.details.get(id)))
+            .map(|(id, c)| row(id, c, self.details.get(id)))
             .collect();
         Index::sort_requests(&mut requests);
         Index {
@@ -217,16 +261,23 @@ impl Ledger {
         }
     }
 
+    #[cfg(test)]
     pub fn receipt_summary(&self) -> ReceiptSummary {
+        self.receipt_summary_for(&Identities::default())
+    }
+    pub fn receipt_summary_for(&self, ids: &Identities) -> ReceiptSummary {
         let mut accounts = BTreeMap::<Uuid, Totals>::new();
         let mut unassigned = 0;
-        for (_, &Charge(owner, _, input, cached, output, cost)) in self.entries() {
-            let Some(id) = owner else {
+        for (key, charge) in self.entries() {
+            let Charge(owner, _, input, cached, output, cost) = *charge;
+            let guess = self.inferred(key, charge, ids);
+            let Some(id) = owner.or(guess) else {
                 unassigned += 1;
                 continue;
             };
             accounts.entry(id).or_default().merge(&Totals {
                 requests: 1,
+                weekly_inferred: u64::from(guess.is_some()),
                 tokens: input.saturating_add(output),
                 input,
                 cached_input: cached,
@@ -298,6 +349,30 @@ impl Ledger {
             .fold(0u128, u128::saturating_add);
         (nanos / 1000).min(u64::MAX as u128) as u64
     }
+
+    // Same whole-device scope as the existing badge. No event, owner or model
+    // is added to this summary. Never include activity from before joining.
+    pub(crate) fn device_period(&self, end: u64, joined: u64) -> super::report_day::Counts {
+        use super::report_day::{Counts, DAY};
+        let start = end.saturating_sub(DAY).max(joined);
+        let mut sum = Counts::default();
+        for (_, c) in self.entries() {
+            let at = c.1.div_euclid(1000);
+            if at < start as i64 || at >= end as i64 {
+                continue;
+            }
+            let micros = c.5.map_or(0, |n| {
+                (n.saturating_add(500) / 1000).min(u64::MAX as u128) as u64
+            });
+            sum.merge(Counts(
+                1,
+                c.2.saturating_add(c.4),
+                micros,
+                u64::from(c.5.is_none()),
+            ));
+        }
+        sum
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +384,8 @@ mod tests {
         Request {
             effort: String::new(),
             ledger_id: (time as i128).to_le_bytes(),
+            weekly_inferred: false,
+            inferred_reset: None,
             time,
             model: "fixture".into(),
             account_id: None,
@@ -328,6 +405,48 @@ mod tests {
             ledger.post(&req);
         }
         ledger
+    }
+
+    #[test]
+    fn weekly_guesses_are_reversible_across_rescan_and_backup() {
+        let mut ids = Identities::default();
+        let owner = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        let end = 1798837200;
+        let time = (end as i64 - 30) * 1000;
+        let reset = end + 600;
+        ids.add_week(reset, owner);
+        let mut ledger = Ledger::default();
+        let mut r = entry(time, Some(0.25));
+        assert!(ledger.post(&r));
+        r.infer(Some((owner, reset)));
+        assert!(ledger.post(&r));
+        assert!(!ledger.post(&r));
+        assert_eq!(ledger.charges.len(), 1);
+        assert!(ledger.assigned_accounts().is_empty());
+        assert_eq!(
+            ledger.receipt_summary_for(&ids).accounts[&owner].weekly_inferred,
+            1
+        );
+        let mut restored = Ledger::default();
+        restored
+            .merge_backup(serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap());
+        let view = restored.report_index_for(&Index::default(), &ids);
+        assert!(view.requests[0].weekly_inferred);
+        assert_eq!(view.requests[0].account_id, Some(owner));
+        assert_eq!(restored.device_period(end, end - 60).1, 133);
+        assert_eq!(restored.device_period(end, end - 20).1, 0);
+        ids.add_week(reset, peer);
+        assert_eq!(restored.receipt_summary_for(&ids).unassigned, 1);
+        let mut confirmed = entry(time, Some(0.25));
+        confirmed.account_id = Some(peer);
+        assert!(restored.post(&confirmed));
+        assert!(!restored.post(&r));
+        assert_eq!(
+            restored.receipt_summary_for(&ids).accounts[&peer].weekly_inferred,
+            0
+        );
+        assert_eq!(restored.device_period(end, end - 60).0, 1);
     }
 
     #[test]

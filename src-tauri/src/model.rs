@@ -185,6 +185,9 @@ pub struct Account {
     // quota chart rolls over. Kept under the original encrypted field name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub desktop_windows: Vec<(u64, u64)>,
+    // Verified weekly-only Codex readings. Keep these distinct from exact pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desktop_weeks: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<crate::fingerprint::FingerprintRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -955,6 +958,10 @@ impl AccountInput {
             desktop_windows: existing
                 .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
                 .map(|e| e.desktop_windows.clone())
+                .unwrap_or_default(),
+            desktop_weeks: existing
+                .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
+                .map(|e| e.desktop_weeks.clone())
                 .unwrap_or_default(),
             desktop: existing
                 .filter(|e| e.info.email.eq_ignore_ascii_case(&email))
