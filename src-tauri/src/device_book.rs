@@ -4263,6 +4263,25 @@ pub async fn device_action(
         Action::Sync { background: true } | Action::Heartbeat { .. }
     ) || (syncing && scheduled_retry == Some(true));
     let voluntary = matches!(action, Action::Detach);
+    // Ordinary sync can be 8–12 minutes apart. Reuse the existing presence
+    // exchange for a fresh encrypted badge, even with the window minimized.
+    if checking || syncing {
+        let at = now();
+        let enabled = unlocked(&state, generation, |vault| {
+            Ok(load(vault, &state.path)?.is_some_and(|s| {
+                s.device_pass
+                    && s.parked.is_none()
+                    && !s.leaving
+                    && !s.leave_requested
+                    && s.devices.iter().any(|d| {
+                        d.id == s.device && !d.suspended && d.end.is_none_or(|end| end > at)
+                    })
+            }))
+        });
+        if matches!(enabled, Ok(true)) {
+            crate::usage_commands::refresh_badge(app.clone(), generation, at / 60 * 60).await;
+        }
+    }
     let operation = diagnostics::operation(&action);
     let signal = timeline::action(&action);
     let started = std::time::Instant::now();

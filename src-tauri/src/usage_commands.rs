@@ -38,6 +38,51 @@ pub(crate) fn daily_index(
 }
 
 impl Cache {
+    #[cfg(test)]
+    pub(crate) fn badge_fixture(generation: u64, folder: &Path) -> Self {
+        let selected = vec![usage::Source {
+            id: Uuid::new_v4(),
+            account_id: None,
+            folder: folder.into(),
+        }];
+        let index = usage::Index::scan(&selected, &[], &Default::default());
+        let mut ledger = usage::Ledger::default();
+        ledger.ingest(&index);
+        Self {
+            generation,
+            stored: Arc::new(StoredUsage {
+                sources: Sources {
+                    ownership_version: 7,
+                    selected,
+                    profiles: vec![],
+                    identities: Default::default(),
+                },
+                managed: vec![],
+                index,
+                report: Default::default(),
+            }),
+            ledger: Some(Arc::new(ledger)),
+            persisted: true,
+        }
+    }
+
+    pub(crate) fn rolling_day(
+        &self,
+        generation: u64,
+        eligible: &std::collections::BTreeMap<Uuid, (Uuid, u64)>,
+        end: u64,
+        at: u64,
+    ) -> Option<usage::report_day::ClosedDay> {
+        if self.generation != generation {
+            return None;
+        }
+        let i = &self.stored.index;
+        if end > at || at - end > 120 {
+            return None;
+        }
+        i.window_day(eligible, at, usage::report_day::Window::trailing(end))
+    }
+
     pub(crate) fn closed_day(
         &self,
         generation: u64,
@@ -616,6 +661,21 @@ pub enum UsageRead {
     Cached,
     Refresh,
     Force,
+    // Internal only. A previous-minute scan is too old even if less than 60s old.
+    #[serde(skip)]
+    Badge {
+        generation: u64,
+        end: u64,
+    },
+}
+
+pub(crate) async fn refresh_badge(app: AppHandle, generation: u64, end: u64) {
+    // Use the normal incremental scanner and its single-writer lock. A scan
+    // failure must not prevent the heartbeat or make an old reading look new.
+    let _ = read_usage(app, UsageRead::Badge { generation, end }, |_, _| {
+        Ok(Some(()))
+    })
+    .await;
 }
 
 #[tauri::command]
@@ -674,6 +734,9 @@ async fn read_usage<T: Send + 'static>(
             let mut inner = state.guard()?;
             inner.expire();
             let generation = inner.generation;
+            if matches!(mode, UsageRead::Badge { generation: expected, .. } if generation != expected) {
+                return Err(LOCKED.into());
+            }
             let vault = inner.vault()?;
             (
                 generation,
@@ -729,11 +792,14 @@ async fn read_usage<T: Send + 'static>(
                 managed_sources(&state, &inner.vault()?.book.accounts)
             };
             if let Some(previous) = previous.as_ref().filter(|previous| {
-                matches!(mode, UsageRead::Refresh)
+                (match mode {
+                    UsageRead::Badge { end, .. } => previous.index.scan_second().is_some_and(|t| t >= end),
+                    UsageRead::Refresh => previous.index.is_recent(Duration::from_secs(60)),
+                    _ => false,
+                })
                     && previous.index.has_event_keys()
                     && !ledger_missing
                     && previous.managed == managed
-                    && previous.index.is_recent(Duration::from_secs(60))
             }) {
                 Arc::clone(previous)
             } else {

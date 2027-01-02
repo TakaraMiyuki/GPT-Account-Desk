@@ -1,7 +1,9 @@
 //! User-initiated, local-only team statement. Never serialize a device, account,
 //! timeline or raw log, even to the dialog preview.
 use super::*;
-use crate::usage::report_day::{end_at, public_model, ClosedDay, Counts, DAY};
+use crate::usage::report_day::{
+    end_at, public_model, ClosedDay, Counts, Window as ReportWindow, DAY,
+};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 pub(crate) mod command;
@@ -40,6 +42,10 @@ struct Group {
     expired: u32,
     pending: u32,
     reported: u32,
+    #[serde(default)]
+    estimated: u32,
+    #[serde(default)]
+    estimated_usable: f64,
     remaining: f64,
     usable: f64,
     hours: u32,
@@ -73,7 +79,10 @@ impl Pool {
                 || g.hours != if g.plan == "plus" { 5 } else { 168 }
                 || g.count == 0
                 || g.ready as u64 + g.pending as u64 + g.expired as u64 > g.count as u64
-                || g.reported > g.count
+                || g.reported as u64 + g.estimated as u64 + g.expired as u64 > g.count as u64
+                || g.estimated > g.pending
+                || (g.hours != 5 && g.estimated != 0)
+                || !(0.0..=g.estimated as f64 * 100.0).contains(&g.estimated_usable)
                 || g.ready > g.reported
                 || g.usable > g.ready as f64 * 100.0
                 || !(0.0..=g.reported as f64 * 100.0).contains(&g.remaining)
@@ -101,7 +110,7 @@ fn metrics(c: Counts) -> Value {
     json!({"requests":c.0,"tokens":c.1,"costMicrosUsd":c.2,"unpriced":c.3})
 }
 
-fn activity(s: &Local, end: u64) -> Vec<Value> {
+fn activity(s: &Local, window: ReportWindow) -> Vec<Value> {
     use crate::account_activity::Kind;
     let mut changes = vec![];
     let mut seen = HashSet::new();
@@ -111,7 +120,7 @@ fn activity(s: &Local, end: u64) -> Vec<Value> {
         }
         let alias = index + 1;
         let mut record = |time: u64, event: Uuid, label: &'static str| {
-            if (end - DAY..end).contains(&time) && seen.insert(event) {
+            if window.bounds(1).contains(&time) && seen.insert(event) {
                 changes.push((time, alias, label));
             }
         };
@@ -173,8 +182,8 @@ fn build(s: &Local, input: &DailyRequest, at: u64) -> Result<Value> {
     with_local(s, input, at, None)
 }
 
-fn report_devices(s: &Local, at: u64) -> impl Iterator<Item = &Machine> {
-    let end = end_at(at);
+fn report_devices(s: &Local, at: u64, window: ReportWindow) -> impl Iterator<Item = &Machine> {
+    let end = window.bounds(1).end;
     let mut seen = HashSet::new();
     s.devices.iter().filter(move |d| {
         !d.suspended && d.joined < end && d.end.is_none_or(|t| t > at) && seen.insert(d.id)
@@ -182,7 +191,15 @@ fn report_devices(s: &Local, at: u64) -> impl Iterator<Item = &Machine> {
 }
 
 fn validate_scope(s: &Local, input: &DailyRequest, at: u64) -> Result<()> {
-    let end = end_at(at);
+    validate_window_scope(s, input, at, ReportWindow::closed(at))
+}
+
+fn validate_window_scope(
+    s: &Local,
+    input: &DailyRequest,
+    at: u64,
+    window: ReportWindow,
+) -> Result<()> {
     if !s.primary
         || s.external()
         || !s.device_pass
@@ -200,7 +217,7 @@ fn validate_scope(s: &Local, input: &DailyRequest, at: u64) -> Result<()> {
     if input.device != s.device
         || input.version != s.version
         || input.last_sync != s.last
-        || s.last < end
+        || (!window.rolling && s.last < window.end)
         || s.last > at
         || at - s.last > 1800
     {
@@ -225,23 +242,40 @@ fn validate_scope(s: &Local, input: &DailyRequest, at: u64) -> Result<()> {
     Ok(())
 }
 
-fn with_local(
+fn with_local(s: &Local, input: &DailyRequest, at: u64, local: Option<ClosedDay>) -> Result<Value> {
+    with_window(s, input, at, local, ReportWindow::closed(at))
+}
+
+fn synced_day(s: &Local, d: &Machine, window: ReportWindow) -> Option<ClosedDay> {
+    let report = s.performance(d)?;
+    if window.rolling {
+        timeline::rolling_days(&report).find(|day| day.end == window.end)
+    } else {
+        timeline::daily(&report)
+    }
+}
+
+fn with_window(
     s: &Local,
     input: &DailyRequest,
     at: u64,
     mut local: Option<ClosedDay>,
+    window: ReportWindow,
 ) -> Result<Value> {
-    validate_scope(s, input, at)?;
-    let end = end_at(at);
+    validate_window_scope(s, input, at, window)?;
+    let end = window.end;
+    if end < DAY || end > at || (window.rolling && at - end > 180) {
+        return Err(CHANGED.into());
+    }
     let mut devices = vec![];
     let mut models = BTreeMap::<String, Counts>::new();
     let mut total = Counts::default();
     let mut hours = Some([0u64; 24]);
     let mut covered = 0;
     let mut folded = false;
-    for d in report_devices(s, at) {
+    for d in report_devices(s, at, window) {
         let alias = format!("D-{:02}", devices.len() + 1);
-        let synced = s.performance(d).and_then(|r| timeline::daily(&r));
+        let synced = synced_day(s, d, window);
         let source = if d.id == s.device {
             local
                 .take()
@@ -307,12 +341,17 @@ fn with_local(
         .into_iter()
         .map(|(model, c)| json!({"model":model,"usage":metrics(c)}))
         .collect();
+    let period = if window.rolling {
+        json!({"mode":"rolling24h","startExclusive":stamp(end-DAY),"endInclusive":stamp(end),"timeZone":"Asia/Shanghai"})
+    } else {
+        json!({"start":stamp(end-DAY),"endExclusive":stamp(end),"timeZone":"Asia/Shanghai"})
+    };
     Ok(json!({
         "schemaVersion":2, "scope":"team-accounts", "generatedAt":stamp(at),
-        "period":{"start":stamp(end-DAY),"endExclusive":stamp(end),"timeZone":"Asia/Shanghai"},
+        "period":period,
         "coveredDevices":covered, "expectedDevices":devices.len(), "devices":devices,
         "usage":(covered>0).then(||metrics(total)), "models":rows, "modelsFolded":folded,
-        "hourlyTokens":hours.filter(|_|covered>0),"pool":input.pool,"events":activity(s,end)
+        "hourlyTokens":hours.filter(|_|covered>0),"pool":input.pool,"events":activity(s,window)
     }))
 }
 
@@ -479,6 +518,43 @@ mod tests {
     }
 
     #[test]
+    fn rolling_uses_a_common_fresh_cutoff_and_never_a_legacy_total() {
+        let (mut s, input, at) = setup();
+        let mut day = timeline::daily(&s.performance(&s.devices[0]).unwrap()).unwrap();
+        let latest = command::rolling_cutoff(&s, at + 21, at + 20).unwrap();
+        assert_eq!(latest.end, at + 20);
+        let empty = with_window(&s, &input, at + 21, None, latest).unwrap();
+        assert_eq!(empty["coveredDevices"], 0);
+        assert!(empty["usage"].is_null());
+        assert!(command::rolling_cutoff(&s, at + 181, at).is_err());
+        day.end = at;
+        day.scanned = at;
+        let id = s.devices[2].id;
+        let report = timeline::rolling_fixture(day.clone());
+        assert!(timeline::daily(&report).is_none());
+        s.devices[2].performance = Some(
+            seal(
+                &s.key,
+                &format!("pass/1/{}/{id}", s.book),
+                &serde_json::to_vec(&report).unwrap(),
+            )
+            .unwrap(),
+        );
+        let common = command::rolling_cutoff(&s, at + 21, at + 20).unwrap();
+        assert_eq!(common.end, at);
+        let out = with_window(&s, &input, at + 21, Some(day), common).unwrap();
+        assert_eq!(out["period"]["mode"], "rolling24h");
+        assert_eq!(out["period"]["startExclusive"], stamp(at - DAY));
+        assert_eq!(out["period"]["endInclusive"], stamp(at));
+        assert_eq!(out["coveredDevices"], 2);
+        assert_eq!(out["usage"]["requests"], 6);
+        assert_eq!(
+            command::rolling_cutoff(&s, at + 125, at + 124).unwrap().end,
+            at + 124
+        );
+    }
+
+    #[test]
     fn recheck_export_scope_and_prefer_valid_complete_daily() {
         let (mut s, input, at) = setup();
         s.devices.truncate(1);
@@ -561,9 +637,15 @@ mod tests {
         assert_eq!(events[0]["kind"], "archived");
         assert_eq!(events[1]["kind"], "rebindUpdated");
         assert_eq!(events[3]["kind"], "planEdited");
+        let live = activity(&s, ReportWindow::trailing(end));
+        assert_eq!(live.len(), 4);
+        assert_eq!(live[0]["kind"], "emailUpdated");
+        assert_eq!(live[0]["at"], stamp(end));
+        assert_eq!(live[3]["kind"], "frozen");
+        assert!(activity(&s, ReportWindow::trailing(end + DAY)).is_empty());
         assert!(!out.to_string().contains("private") && !out.to_string().contains(&id.to_string()));
         s.held.insert(id);
-        assert!(activity(&s, end).is_empty());
+        assert!(activity(&s, ReportWindow::closed(at)).is_empty());
         let mut invalid = pool;
         invalid["email"] = json!("private");
         assert!(serde_json::from_value::<Pool>(invalid).is_err());

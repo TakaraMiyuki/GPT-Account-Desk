@@ -1,8 +1,8 @@
 import {isManuallyUnavailable, planGroup, type Account, type Unlocked} from './domain';
 import {accountPool} from './pool-health';
 
-// Return only dashboard counters. Personal rows and estimated reset capacity never
-// contribute. Refuse a partial inventory rather than silently dropping conflicts.
+// Return only shared dashboard counters. Keep reset estimates separate from
+// verified balances. Refuse a partial inventory on conflicts.
 export function dailyPool(book: Pick<Unlocked,'accounts'|'devices'>, at: number) {
   const space = book.devices;
   if (!space?.primary || !space.enabled || space.suspended || space.external || space.error) return null;
@@ -28,6 +28,7 @@ export function dailyPool(book: Pick<Unlocked,'accounts'|'devices'>, at: number)
     return {
       plan:p.plan, count:p.count, ready:p.available, expired:p.expired, pending:p.unverified,
       hours:p.dual ? 5 : 168, reported:window.reported,
+      estimated:window.estimated, estimatedUsable:p.dual ? p.estimatedUsableShort : 0,
       remaining:Math.max(0,window.remaining - 100 * window.estimated),
       usable:p.dual ? p.usableShort : p.usableWeek,
     };

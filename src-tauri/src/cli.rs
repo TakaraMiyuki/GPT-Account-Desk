@@ -172,12 +172,20 @@ pub(crate) fn run() -> Option<i32> {
         | "--team-daily-named"
         | "--team-daily-check"
         | "--team-daily-reconcile"
-        | "--team-daily-trial") => {
+        | "--team-daily-trial"
+        | "--team-daily-rolling"
+        | "--team-daily-scheduled") => {
             // This subcommand has no path, password, stdin, network or mutation options.
-            let result = if args.next().is_some() {
+            let scheduled = mode == "--team-daily-scheduled";
+            let cutoff = if scheduled {
+                args.next().and_then(|s| s.to_str()?.parse::<u64>().ok())
+            } else {
+                None
+            };
+            let result = if args.next().is_some() || (scheduled && cutoff.is_none()) {
                 Err("用法：Account Desk.exe --team-daily".to_owned())
             } else {
-                device_book::daily::command::report(mode)
+                device_book::daily::command::report(mode, cutoff)
             };
             return Some(match result {
                 Ok(report) => {

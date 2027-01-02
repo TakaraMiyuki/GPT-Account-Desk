@@ -1,8 +1,32 @@
-//! Last completed 05:00–05:00 UTC+08 period. Independent of host time zone.
+//! Closed 05:00 statements and trailing 24-hour reports. Independent of host time zone.
 //! No account keys, names, raw event fields or individual timestamps travel with this rollup.
 use super::*;
 
 pub(crate) const DAY: u64 = 86400;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Window {
+    pub end: u64,
+    pub rolling: bool,
+}
+
+impl Window {
+    pub fn closed(at: u64) -> Self {
+        Self {
+            end: end_at(at),
+            rolling: false,
+        }
+    }
+    pub fn trailing(end: u64) -> Self {
+        Self { end, rolling: true }
+    }
+    // Convert GO's (start,end] to a half-open range at the source precision.
+    // Moving a boundary by a whole second would discard fractional requests.
+    pub fn bounds(self, units: u64) -> std::ops::Range<u64> {
+        let shift = u64::from(self.rolling);
+        self.end.saturating_sub(DAY) * units + shift..self.end * units + shift
+    }
+}
 
 pub(crate) fn end_at(now: u64) -> u64 {
     // 05:00 in Beijing is 21:00 UTC on the preceding date.
@@ -71,6 +95,10 @@ pub(crate) struct ClosedDay {
     pub folded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_usage: Option<Counts>,
+    // Whole-device token mix only. Older badges omit it. The four disjoint
+    // counters are ordinary input, cache read, cache write and output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_tokens: Option<[u64; 4]>,
     #[serde(default, skip_serializing_if = "zero")]
     pub weekly_inferred: u64,
 }
@@ -146,8 +174,22 @@ impl Index {
         eligible: &BTreeMap<Uuid, (Uuid, u64)>,
         now: u64,
     ) -> Option<ClosedDay> {
-        let end = end_at(now);
-        let start = end.checked_sub(DAY)?;
+        self.window_day(eligible, now, Window::closed(now))
+    }
+
+    pub(crate) fn scan_second(&self) -> Option<u64> {
+        Some(u64::try_from(self.scanned_at).ok()? / 1000)
+    }
+
+    pub(crate) fn window_day(
+        &self,
+        eligible: &BTreeMap<Uuid, (Uuid, u64)>,
+        now: u64,
+        window: Window,
+    ) -> Option<ClosedDay> {
+        let end = window.end;
+        end.checked_sub(DAY)?;
+        let bounds = window.bounds(1000);
         let scanned = u64::try_from(self.scanned_at).ok()? / 1000;
         if scanned < end || scanned > now {
             return None;
@@ -164,10 +206,10 @@ impl Index {
         for r in self
             .requests
             .iter()
-            .take_while(|r| r.time >= (start * 1000) as i64)
+            .take_while(|r| r.time >= bounds.start as i64)
         {
             let at = r.time as u64 / 1000;
-            if at >= end
+            if r.time >= bounds.end as i64
                 || !r
                     .account_id
                     .and_then(|id| eligible.get(&id))
@@ -177,7 +219,7 @@ impl Index {
             }
             let tokens = r.input.saturating_add(r.output);
             result.weekly_inferred += u64::from(r.weekly_inferred);
-            let hour = &mut hours[((at - start) / 3600) as usize];
+            let hour = &mut hours[((r.time as u64 - bounds.start) / 3_600_000) as usize];
             *hour = hour.saturating_add(tokens);
             let amount = Counts(
                 1,
@@ -248,6 +290,28 @@ mod tests {
         };
         assert!(idx.closed_day(&eligible, end).is_none());
         idx.scanned_at = last;
+        let rolling = idx
+            .window_day(&eligible, end, Window::trailing(end))
+            .unwrap();
+        // Exact start is excluded, sub-second data after it and exact end are included.
+        assert_eq!(rolling.hours.unwrap()[0], 1600);
+        assert_eq!(rolling.hours.unwrap()[23], 200);
+        assert_eq!(rolling.hours.unwrap()[18], 100);
+        let off_hour = idx
+            .window_day(&eligible, end, Window::trailing(end - 123))
+            .unwrap();
+        // The shifted window now contains first - 1 ms, but sharing had not begun yet.
+        assert_eq!(off_hour.hours.unwrap()[0], 1700);
+        let mut shared_earlier = eligible.clone();
+        shared_earlier.insert(id, (id, start - 1));
+        let earlier = idx
+            .window_day(&shared_earlier, end, Window::trailing(end - 123))
+            .unwrap();
+        assert_eq!(earlier.hours.unwrap()[0], 1800);
+        assert_eq!(off_hour.hours.unwrap()[23], 0);
+        assert!(idx
+            .window_day(&eligible, end + 1, Window::trailing(end + 1))
+            .is_none());
         let mut d = idx.closed_day(&eligible, end).unwrap();
         let summary = idx.check_period(start, end, &eligible, &HashSet::from([id, later]), start);
         assert_eq!(summary["counts"]["included"], serde_json::json!([19, 1900]));

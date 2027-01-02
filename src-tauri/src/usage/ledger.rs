@@ -352,13 +352,31 @@ impl Ledger {
 
     // Same whole-device scope as the existing badge. No event, owner or model
     // is added to this summary. Never include activity from before joining.
-    pub(crate) fn device_period(&self, end: u64, joined: u64) -> super::report_day::Counts {
-        use super::report_day::{Counts, DAY};
-        let start = end.saturating_sub(DAY).max(joined);
+    pub(crate) fn device_period(
+        &self,
+        end: u64,
+        joined: u64,
+    ) -> (super::report_day::Counts, [u64; 4]) {
+        self.device_window(
+            super::report_day::Window {
+                end,
+                rolling: false,
+            },
+            joined,
+        )
+    }
+
+    pub(crate) fn device_window(
+        &self,
+        window: super::report_day::Window,
+        joined: u64,
+    ) -> (super::report_day::Counts, [u64; 4]) {
+        use super::report_day::Counts;
+        let bounds = window.bounds(1000);
         let mut sum = Counts::default();
-        for (_, c) in self.entries() {
-            let at = c.1.div_euclid(1000);
-            if at < start as i64 || at >= end as i64 {
+        let mut mix = [0_u64; 4];
+        for (key, c) in self.entries() {
+            if c.1 < 0 || !bounds.contains(&(c.1 as u64)) || (c.1 as u64) / 1000 < joined {
                 continue;
             }
             let micros = c.5.map_or(0, |n| {
@@ -370,8 +388,18 @@ impl Ledger {
                 micros,
                 u64::from(c.5.is_none()),
             ));
+            // Old charges may lack the cache-write field. Their unresolved
+            // input stays outside the split, never counted as ordinary input.
+            let read = c.3.min(c.2);
+            mix[1] = mix[1].saturating_add(read);
+            mix[3] = mix[3].saturating_add(c.4);
+            if let Some(Detail(_, write)) = self.details.get(key) {
+                let write = (*write).min(c.2 - read);
+                mix[0] = mix[0].saturating_add(c.2 - read - write);
+                mix[2] = mix[2].saturating_add(write);
+            }
         }
-        sum
+        (sum, mix)
     }
 }
 
@@ -408,6 +436,38 @@ mod tests {
     }
 
     #[test]
+    fn rolling_device_ledger_uses_exact_millisecond_boundaries() {
+        use crate::usage::report_day::{Window, DAY};
+        let mut book = Ledger::default();
+        let end = 1798888888;
+        let hi = (end * 1000) as i64;
+        let lo = hi - (DAY * 1000) as i64;
+        for t in [lo, lo + 1, hi, hi + 1] {
+            book.post(&entry(t, None));
+        }
+        let (total, mix) = book.device_window(Window::trailing(end), 0);
+        assert_eq!(total.0, 2);
+        assert_eq!(mix, [222, 0, 0, 44]);
+        let (joined, _) = book.device_window(Window::trailing(end), end);
+        assert_eq!(joined.0, 1);
+    }
+
+    #[test]
+    fn device_mix_is_disjoint_and_legacy_input_stays_unclassified() {
+        let mut book = Ledger::default();
+        let mut r = entry(99000, Some(0.25));
+        r.cached_input = 80;
+        r.cache_write = 15;
+        book.post(&r);
+        let (total, mix) = book.device_period(100, 90);
+        assert_eq!(total.1, 133);
+        assert_eq!(mix, [16, 80, 15, 22]);
+        assert_eq!(book.device_period(99, 90).1, [0; 4]);
+        book.details.clear();
+        assert_eq!(book.device_period(100, 90).1, [0, 80, 0, 22]);
+    }
+
+    #[test]
     fn weekly_guesses_are_reversible_across_rescan_and_backup() {
         let mut ids = Identities::default();
         let owner = Uuid::new_v4();
@@ -434,8 +494,8 @@ mod tests {
         let view = restored.report_index_for(&Index::default(), &ids);
         assert!(view.requests[0].weekly_inferred);
         assert_eq!(view.requests[0].account_id, Some(owner));
-        assert_eq!(restored.device_period(end, end - 60).1, 133);
-        assert_eq!(restored.device_period(end, end - 20).1, 0);
+        assert_eq!(restored.device_period(end, end - 60).0 .1, 133);
+        assert_eq!(restored.device_period(end, end - 20).0 .1, 0);
         ids.add_week(reset, peer);
         assert_eq!(restored.receipt_summary_for(&ids).unassigned, 1);
         let mut confirmed = entry(time, Some(0.25));
@@ -446,7 +506,7 @@ mod tests {
             restored.receipt_summary_for(&ids).accounts[&peer].weekly_inferred,
             0
         );
-        assert_eq!(restored.device_period(end, end - 60).0, 1);
+        assert_eq!(restored.device_period(end, end - 60).0 .0, 1);
     }
 
     #[test]

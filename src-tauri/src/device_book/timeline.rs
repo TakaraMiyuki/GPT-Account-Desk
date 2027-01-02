@@ -256,6 +256,13 @@ struct Pulse {
     day: Option<Day>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     daily: Option<crate::usage::report_day::ClosedDay>,
+    // A fixed-period badge cannot be reinterpreted as a trailing snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rolling: Option<crate::usage::report_day::ClosedDay>,
+    // Keep one overlapping minute so a later heartbeat cannot erase the
+    // common cutoff while the primary waits for a slower peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_rolling: Option<crate::usage::report_day::ClosedDay>,
     signals: Vec<Signal>,
     // External members cannot write shared account rows. Their own recent
     // results travel with the pass and never grant write access to the book.
@@ -267,12 +274,40 @@ struct Pulse {
 pub(super) fn daily(report: &DeviceReport) -> Option<crate::usage::report_day::ClosedDay> {
     decode(report)?.daily
 }
+pub(super) fn rolling_days(
+    report: &DeviceReport,
+) -> impl Iterator<Item = crate::usage::report_day::ClosedDay> {
+    let data = decode(report).unwrap_or_default();
+    [data.rolling, data.previous_rolling].into_iter().flatten()
+}
 
 pub(super) fn client_version(report: &DeviceReport) -> Option<String> {
     let version = decode(report)?.version;
     semver::Version::parse(&version)
         .ok()
         .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch))
+}
+
+#[cfg(test)]
+pub(super) fn rolling_fixture(day: crate::usage::report_day::ClosedDay) -> DeviceReport {
+    rolling_pair(day, None)
+}
+
+#[cfg(test)]
+pub(super) fn rolling_pair(
+    day: crate::usage::report_day::ClosedDay,
+    previous: Option<crate::usage::report_day::ClosedDay>,
+) -> DeviceReport {
+    let mut r = DeviceReport::default();
+    fit(
+        Pulse {
+            rolling: Some(day),
+            previous_rolling: previous,
+            ..Default::default()
+        },
+        &mut r,
+    );
+    r
 }
 
 #[cfg(test)]
@@ -306,7 +341,7 @@ fn fit(mut data: Pulse, report: &mut DeviceReport) {
         return;
     };
     let available = PASS_BYTES.saturating_sub(base.len() + r#","timeline":"""#.len());
-    loop {
+    'compress: loop {
         let Ok(raw) = serde_json::to_vec(&data) else {
             return;
         };
@@ -324,14 +359,44 @@ fn fit(mut data: Pulse, report: &mut DeviceReport) {
         // Retain the chart while dropping old detail. Under pressure give it up
         // before dropping the latest activity or folding small model totals.
         if rows <= 4 && data.signals.len() <= 6 && data.tests.len() <= 2 {
-            if let Some(day) = &mut data.daily {
+            // Trim old detail before sacrificing either total on busy devices.
+            for day in [&mut data.previous_rolling, &mut data.rolling]
+                .into_iter()
+                .flatten()
+            {
                 if day.hours.take().is_some() || (day.models.len() > 3 && day.fold()) {
+                    continue 'compress;
+                }
+            }
+            if let Some(day) = &mut data.daily {
+                if day.device_tokens.take().is_some()
+                    || day.hours.take().is_some()
+                    || (day.models.len() > 3 && day.fold())
+                {
                     continue;
                 }
             }
         }
         if data.tests.len() > rows.max(data.signals.len()).max(1) {
             data.tests.pop();
+        } else if rows <= 1
+            && data.signals.len() <= 2
+            && data.tests.len() <= 1
+            && data.previous_rolling.is_some()
+        {
+            let day = data.previous_rolling.as_mut().unwrap();
+            if !day.fold() && day.device_tokens.take().is_none() {
+                data.previous_rolling = None;
+            }
+        } else if rows <= 1
+            && data.signals.len() <= 2
+            && data.tests.len() <= 1
+            && data.rolling.is_some()
+        {
+            let day = data.rolling.as_mut().unwrap();
+            if day.device_tokens.take().is_none() && !day.fold() {
+                data.rolling = None;
+            }
         } else if rows <= 1
             && data.signals.len() <= 2
             && data.tests.len() <= 1
@@ -417,6 +482,8 @@ pub(super) fn view(
     });
     // The daily aggregate has its own access-checked command, not a UI timeline row.
     data.daily = None;
+    data.rolling = None;
+    data.previous_rolling = None;
     json!(data)
 }
 
@@ -516,24 +583,49 @@ pub(super) fn attach(
         item.account.is_none_or(|wire| local_id(s, wire).is_some())
             && now().saturating_sub(item.at) < 7 * 86400
     });
-    if !presence_only {
+    let at = now();
+    let end = at / 60 * 60;
+    if !presence_only || pulse.rolling.as_ref().is_none_or(|day| day.end != end) {
         let (eligible, missing_scope) = eligible_accounts(s);
         if let Ok(cache) = state.usage_cache.lock() {
             if let Some(cache) = cache.as_ref() {
-                if let Some(day) = cache.team_day(g, &eligible) {
-                    pulse.day = Some(day);
-                    pulse.trimmed = false;
+                if !presence_only {
+                    if let Some(day) = cache.team_day(g, &eligible) {
+                        pulse.day = Some(day);
+                        pulse.trimmed = false;
+                    }
+                    if let Some(mut day) = cache.closed_day(g, &eligible, now()) {
+                        if !day.partial {
+                            if let (Some(me), Some(ledger)) =
+                                (s.devices.iter().find(|m| m.id == s.device), cache.ledger(g))
+                            {
+                                let (usage, mix) = ledger.device_period(day.end, me.joined);
+                                day.device_usage = Some(usage);
+                                day.device_tokens = Some(mix);
+                            }
+                        }
+                        day.partial |= missing_scope;
+                        pulse.daily = Some(day);
+                    }
                 }
-                if let Some(mut day) = cache.closed_day(g, &eligible, now()) {
+                let rolling = |cutoff| {
+                    let mut day = cache.rolling_day(g, &eligible, cutoff, at)?;
                     if !day.partial {
                         if let (Some(me), Some(ledger)) =
                             (s.devices.iter().find(|m| m.id == s.device), cache.ledger(g))
                         {
-                            day.device_usage = Some(ledger.device_period(day.end, me.joined));
+                            let window = crate::usage::report_day::Window::trailing(day.end);
+                            let (usage, mix) = ledger.device_window(window, me.joined);
+                            day.device_usage = Some(usage);
+                            day.device_tokens = Some(mix);
                         }
                     }
                     day.partial |= missing_scope;
-                    pulse.daily = Some(day);
+                    Some(day)
+                };
+                if let Some(current) = rolling(end) {
+                    pulse.rolling = Some(current);
+                    pulse.previous_rolling = rolling(end - 60);
                 }
             }
         }
@@ -549,12 +641,65 @@ pub(super) fn attach(
     {
         pulse.daily = None;
     }
+    for item in [&mut pulse.rolling, &mut pulse.previous_rolling] {
+        if item
+            .as_ref()
+            .is_some_and(|d| d.end > at || at - d.end > 120)
+        {
+            *item = None;
+        }
+    }
     fit(pulse, report);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn heartbeat_emits_two_recent_windows_only_from_current_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let mut s = super::super::tests::test_local();
+        s.device_pass = true;
+        let at = now();
+        s.devices = serde_json::from_value(json!([{
+            "id":s.device,"name":"fixture","primary":true,"joined":at-172800,"seen":at
+        }]))
+        .unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let entry = |time: u64| {
+            json!({
+            "timestamp":chrono::DateTime::from_timestamp(time as i64,0).unwrap().to_rfc3339(),
+            "type":"token_usage_record",
+            "payload":{"response_id":format!("fixture-{time}"),"usage":{"input_tokens":20,"output_tokens":5}}
+        }).to_string()
+        };
+        std::fs::write(
+            source.path().join("rollout-fixture.jsonl"),
+            [entry(at - 100000), entry(at - 300)].join("\n"),
+        )
+        .unwrap();
+        *state.usage_cache.lock().unwrap() = Some(crate::usage_commands::Cache::badge_fixture(
+            9,
+            source.path(),
+        ));
+        let mut report = DeviceReport::default();
+        attach(&state, 9, &s, &DeviceReport::default(), &mut report, true);
+        let days = rolling_days(&report).collect::<Vec<_>>();
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0].end, days[1].end + 60);
+        assert_eq!(days[0].end % 60, 0);
+        assert!(daily(&report).is_none());
+        for day in days {
+            let usage = day.device_usage.unwrap();
+            assert_eq!((usage.0, usage.1), (1, 25));
+            assert!(day.models.is_empty());
+        }
+        let mut stale = DeviceReport::default();
+        attach(&state, 10, &s, &DeviceReport::default(), &mut stale, true);
+        assert_eq!(rolling_days(&stale).count(), 0);
+    }
+
     #[test]
     fn external_test_only_appears_for_assigned_account_and_reporting_actor() {
         use super::super::tests::{fingerprint, subscription_account, test_local};
@@ -647,6 +792,8 @@ mod tests {
                 version: env!("CARGO_PKG_VERSION").into(),
                 day: Some(serde_json::from_value(day).unwrap()),
                 daily: None,
+                rolling: Some(Default::default()),
+                previous_rolling: Some(Default::default()),
                 signals: vec![switch, Signal::new(Kind::Connected)],
                 tests: vec![],
                 trimmed: false,
@@ -666,6 +813,8 @@ mod tests {
         machine.performance = Some(encrypted);
         space.devices.push(machine);
         let timeline = space.view()["devices"][0]["timeline"].clone();
+        assert!(timeline.get("rolling").is_none());
+        assert!(timeline.get("previous_rolling").is_none());
         assert_eq!(timeline["day"]["rows"][0]["account"], json!(id));
         assert_eq!(timeline["signals"][0]["account"], json!(id));
         space.held.insert(id);
@@ -700,7 +849,7 @@ mod tests {
             ..Default::default()
         };
         assert!(decode(&report).is_none());
-        let data = Pulse {
+        let mut data = Pulse {
             version: "fixture".into(),
             daily: Some(crate::usage::report_day::ClosedDay {
                 end: 1798837200,
@@ -725,6 +874,15 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
+        let mut rolling = data.daily.clone().unwrap();
+        rolling.end += 120;
+        rolling.scanned += 120;
+        rolling.device_usage = Some(crate::usage::report_day::Counts(12, 1437, 0, 12));
+        rolling.device_tokens = Some([184, 1000, 12, 241]);
+        let mut prior = rolling.clone();
+        prior.end -= 60;
+        data.previous_rolling = Some(prior);
+        data.rolling = Some(rolling);
         fit(data, &mut report);
         let bytes = serde_json::to_vec(&report).unwrap();
         assert!(seal(&random(), "test", &bytes).unwrap().len() <= 2048);
@@ -733,6 +891,11 @@ mod tests {
             usage
         );
         let decoded = decode(&serde_json::from_slice(&bytes).unwrap()).unwrap();
+        let rolling = decoded.rolling.as_ref().unwrap();
+        assert_eq!(decoded.previous_rolling.as_ref().unwrap().end, 1798837260);
+        assert_eq!(rolling.end, 1798837320);
+        assert_eq!(rolling.device_usage.unwrap().1, 1437);
+        assert_eq!(rolling.models.values().map(|c| c.1).sum::<u64>(), 828);
         assert_eq!(
             decoded
                 .daily
