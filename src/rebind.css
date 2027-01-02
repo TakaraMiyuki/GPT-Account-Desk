@@ -96,3 +96,23 @@
 .protocol-list summary { cursor:pointer; width:fit-content; }
 .protocol-list ol { padding-left:24px; margin:8px 0 0; line-height:1.85; }
 .protocol-list [aria-current] { font-weight:650; color:var(--accent); }
+.protocol-mode-note { color:var(--muted); font-size:12px; }
+.protocol-mode-note strong { color:var(--ink); }
+
+.rebind-mode { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.rebind-mode .button { min-height:32px; font-size:12px; }
+.rebind-mode-current { margin-left:auto; color:var(--muted); font-size:12px; }
+.mail-specified { display:grid; gap:8px; min-width:0; }
+.mail-specified textarea {
+  width:100%; min-height:76px; resize:vertical; padding:9px 10px; border:1px solid var(--edge);
+  border-radius:9px; color:var(--ink); background:var(--paper);
+  font:12px/1.55 ui-monospace,Consolas,monospace;
+}
+.mail-specified textarea:focus { outline:2px solid var(--accent-soft); border-color:var(--accent); }
+.mail-specified-preview {
+  display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; padding:8px 10px;
+  border:1px solid var(--edge); border-radius:8px; background:var(--paper);
+  font-size:12px; overflow-wrap:anywhere;
+}
+.mail-specified-preview span { color:var(--muted); }
+.mail-specified-preview strong { color:var(--ink); }

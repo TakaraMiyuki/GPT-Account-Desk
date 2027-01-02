@@ -1621,6 +1621,7 @@ fn main() {
             save_account,
             account_activity::account_history,
             rebind::protocol_rebind_email,
+            rebind::check_protocol_target,
             rebind::cancel_protocol_rebind,
             rebind::confirm_rebind_review,
             rebind::choose_rebind_file,

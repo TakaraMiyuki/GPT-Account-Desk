@@ -1,8 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Check, CircleAlert, Clipboard, ExternalLink, FileUp, Inbox, Shuffle, Cloud, Mail, RefreshCw } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Account, Unlocked } from './domain';
+import { parseSpecifiedMailbox } from './rebind-mailbox';
 import { Button, Modal } from './ui';
 import './rebind.css';
 
@@ -22,6 +23,8 @@ type LocalMailMessage = {
 
 type LocalMailboxResult = { email: string; messages: LocalMailMessage[] };
 type MailboxCheck = { status: 'ok' | 'manual' | 'invalid' | 'unavailable'; message: string };
+type TargetCheck = { status: 'checking' | 'ok' | 'error'; message: string };
+type RebindMode = 'library' | 'specified';
 type ProtocolEvent = {
   id: string; type: string; stage?: string; email?: string; new_email?: string;
   messages?: number; count?: number; scanned?: number; seconds?: number; plan?: string;
@@ -263,6 +266,11 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
   const {options, loading, issue, load} = useLibrary(false, value => {
     if (!userEdited.current) choose(value, false);
   });
+  const [mode, setMode] = useState<RebindMode>('library');
+  const [specifiedText, setSpecifiedText] = useState('');
+  const [targetCheck, setTargetCheck] = useState<TargetCheck | null>(null);
+  const specifiedMode = mode === 'specified';
+  const specified = useMemo(() => parseSpecifiedMailbox(specifiedText), [specifiedText]);
   const [input, setInput] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -284,17 +292,31 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
   const [protocolError, setProtocolError] = useState(account.rebindReview ? rebindReviewMessage(account.rebindReview) : '');
   const [needsReview, setNeedsReview] = useState(!!account.rebindReview);
   const [protocolInboxRefresh, setProtocolInboxRefresh] = useState(0);
-  const email = input.trim();
+  const email = specifiedMode ? (specified.mailbox?.email ?? '') : input.trim();
   const index = options.indexOf(email);
-  const unchanged = email.toLowerCase() === source.email.toLowerCase();
+  const unchanged = !!email && email.toLowerCase() === source.email.toLowerCase();
   const stale = account.id !== source.id || account.editVersion !== source.editVersion;
   const disabled = busy || stale || !email || unchanged;
   const emailLooksValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  const checkReady = mailCheck?.status === 'ok' || mailCheck?.status === 'manual';
+  const checkReady = specifiedMode
+    ? targetCheck?.status === 'ok' && !!specified.mailbox && !unchanged
+    : mailCheck?.status === 'ok' || mailCheck?.status === 'manual';
   const manualDisabled = needsReview || busy || stale || (!!email && (unchanged || !emailLooksValid));
   const startDisabled = manualDisabled || (!!email && (checking || !checkReady));
+  const specifiedReady = !!specified.mailbox && !specified.error && !unchanged && targetCheck?.status === 'ok';
+  const protocolStartDisabled = busy || stale || protocolFinished || (specifiedMode && !specifiedReady);
+  const targetConflict = specifiedMode && unchanged ? '目标邮箱与当前账号的登录邮箱相同，不能换绑。' : '';
   const inLibrary = options.some(address => address.toLowerCase() === email.toLowerCase());
-  const noMailFields = disabled || loading || !inLibrary || mailCheck?.status === 'manual';
+  const noMailFields = specifiedMode || disabled || loading || !inLibrary || mailCheck?.status === 'manual';
+  const steps = specifiedMode
+    ? protocolSteps.map(step => step.key === 'library'
+      ? {...step, label: '校验指定邮箱记录（不读取邮箱库）'}
+      : step.key === 'probe'
+        ? {...step, label: '连接 Microsoft Graph，核对指定邮箱归属与收件箱'}
+        : step.key === 'filter'
+          ? {...step, label: '确认只使用指定地址，不自动改选'}
+          : step)
+    : protocolSteps;
 
   useEffect(() => {
     if (!status) return;
@@ -304,6 +326,7 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
 
   useEffect(() => {
     setMailCheck(null);
+    if (specifiedMode) { setChecking(false); return; }
     if (!email || unchanged || !emailLooksValid) { setChecking(false); return; }
     let active = true;
     setChecking(true);
@@ -318,7 +341,55 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
       }
     }, 450);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [email, unchanged, emailLooksValid, checkNonce]);
+  }, [email, unchanged, emailLooksValid, checkNonce, specifiedMode]);
+
+  useEffect(() => {
+    if (!specifiedMode) { setTargetCheck(null); return; }
+    if (!specified.mailbox || unchanged || !emailLooksValid) { setTargetCheck(null); return; }
+    let active = true;
+    setTargetCheck({status: 'checking', message: '正在校验目标邮箱是否可用…'});
+    const timer = window.setTimeout(async () => {
+      try {
+        await invoke('check_protocol_target', {id: source.id, email: specified.mailbox!.email, vaultGeneration});
+        if (active) setTargetCheck({status: 'ok', message: '目标邮箱可用于本次换绑。'});
+      } catch (reason) {
+        if (active) setTargetCheck({status: 'error', message: String(reason)});
+      }
+    }, 250);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [specifiedMode, specified.mailbox?.email, unchanged, emailLooksValid, source.id, vaultGeneration]);
+
+  const accountRef = useRef(account.id);
+  useEffect(() => {
+    if (accountRef.current === account.id) return;
+    accountRef.current = account.id;
+    setSpecifiedText('');
+    setTargetCheck(null);
+  }, [account.id]);
+
+  function clearSpecified() {
+    setSpecifiedText('');
+    setTargetCheck(null);
+  }
+
+  function switchMode(next: RebindMode) {
+    if (next === mode || busy || protocolRunning) return;
+    setMode(next);
+    clearSpecified();
+    setInput('');
+    setNavigation('');
+    setConfirmed(false);
+    setError('');
+    setStatus('');
+    setMailCheck(null);
+    setChecking(false);
+  }
+
+  function closeModal() {
+    if (busy) return;
+    clearSpecified();
+    close();
+  }
 
   function choose(value: string, byUser = true) {
     if (byUser) userEdited.current = true;
@@ -427,9 +498,13 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
       const stage = String(event.stage || '');
       if (stage === 'prepare_mailboxes') {
         advanceProtocolStep('library');
-        setProtocolDetail('正在读取邮箱库路径，准备可用候选邮箱…');
+        setProtocolDetail(specifiedMode
+          ? '正在校验指定邮箱记录，不读取邮箱库候选…'
+          : '正在读取邮箱库路径，准备可用候选邮箱…');
       } else if (stage === 'login') {
-        setProtocolDetail('候选邮箱已就绪，开始协议登录：先建立 NextAuth 会话…');
+        setProtocolDetail(specifiedMode
+          ? '指定邮箱校验完成，开始协议登录：先建立 NextAuth 会话…'
+          : '候选邮箱已就绪，开始协议登录：先建立 NextAuth 会话…');
       } else if (stage === 'eligibility') {
         advanceProtocolStep('session_read');
         advanceProtocolStep('eligibility');
@@ -480,10 +555,14 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
       advanceProtocolStep('probe');
       setProtocolDetail(event.prechecked
         ? `账号簿已预检候选：${event.email || ''}（收件箱与垃圾箱可读，近期无 OpenAI 邮件）`
-        : `候选邮箱可读：${event.email || ''}（收件箱 ${event.messages ?? 0} 封，正在检查是否含 OpenAI 记录）`);
+        : specifiedMode
+          ? `指定邮箱可读：${event.email || ''}（收件箱 ${event.messages ?? 0} 封），本次只使用该地址`
+          : `候选邮箱可读：${event.email || ''}（收件箱 ${event.messages ?? 0} 封，正在检查是否含 OpenAI 记录）`);
     } else if (event.type === 'mail_candidates') {
       advanceProtocolStep('filter');
-      setProtocolDetail(`筛选完成：扫描 ${event.scanned ?? 0} 行，选出 ${event.count ?? 0} 个可用候选邮箱`);
+      setProtocolDetail(specifiedMode
+        ? '指定邮箱已通过校验：本次只会向该地址发送验证码，不会自动改选。'
+        : `筛选完成：扫描 ${event.scanned ?? 0} 行，选出 ${event.count ?? 0} 个可用候选邮箱`);
     } else if (event.type === 'login_ok') {
       advanceProtocolStep('session_read');
       setProtocolDetail(`协议登录成功（${Number(event.seconds ?? 0).toFixed(1)} 秒，套餐 ${event.plan || '未知'}）`);
@@ -493,7 +572,9 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
       advanceProtocolStep('code');
       setProtocolDetail(`验证码已发送到 ${event.new_email || '新邮箱'}，正在等待邮件到达…`);
     } else if (event.type === 'mailbox_rejected') {
-      setProtocolDetail(`新邮箱 ${event.new_email || ''} 不可用（${event.reason || '未知原因'}），正在换下一个候选…`);
+      setProtocolDetail(specifiedMode
+        ? `指定邮箱 ${event.new_email || ''} 不可用（${event.reason || '未知原因'}），已停止，不会改用其他地址。`
+        : `新邮箱 ${event.new_email || ''} 不可用（${event.reason || '未知原因'}），正在换下一个候选…`);
     } else if (event.type === 'code_found') {
       setProtocolInboxRefresh(n => n + 1);
       setProtocolDetail(`已收到验证码邮件（${event.from || '未知发件人'}）：${event.subject || ''}`);
@@ -511,16 +592,26 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
 
   async function protocolRebind() {
     if (busy || needsReview || protocolFinished || stale) return;
+    if (specifiedMode && !specifiedReady) return;
+    const requestedTarget = specifiedMode ? (specified.mailbox?.email ?? '') : '';
     setBusy(true); setError(''); setStatus('');
     setProtocolRunning(true); setProtocolCancelling(false);
-    setProtocolEmail(''); setProtocolDetail('正在启动协议换绑助手…');
+    setProtocolEmail(requestedTarget);
+    setProtocolDetail(specifiedMode
+      ? '正在校验指定邮箱并启动协议换绑助手…'
+      : '正在启动协议换绑助手…');
     setProtocolError(''); setProtocolFinished(false); setProtocolActive('launch');
     let unlisten: (() => void) | undefined;
     try {
       unlisten = await listen<ProtocolEvent>('protocol-rebind-progress', ({payload}) => {
         if (payload.id === source.id) protocolEvent(payload);
       });
-      const result = await invoke<Unlocked>('protocol_rebind_email', { id: source.id, vaultGeneration });
+      const result = await invoke<Unlocked>('protocol_rebind_email', {
+        id: source.id,
+        vaultGeneration,
+        specifiedMailbox: specifiedMode ? specifiedText : null,
+      });
+      clearSpecified();
       setProtocolFinished(true);
       setProtocolActive('commit');
       setProtocolDetail('换绑成功：邮箱、历史记录与旧会话状态已写回账号簿（密码与 2FA 不变）。');
@@ -532,8 +623,17 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
         setNeedsReview(true);
         setProtocolActive('commit');
         setProtocolError(rebindReviewMessage());
+        if (specifiedMode) {
+          clearSpecified();
+          setMode('library');
+          if (requestedTarget) {
+            userEdited.current = true;
+            setInput(requestedTarget);
+          }
+        }
         reviewUpdated?.();
       } else if (text.includes('取消')) {
+        clearSpecified();
         setProtocolDetail('已取消协议换绑，账号未改动。');
         setStatus('已取消协议换绑。');
       } else {
@@ -585,14 +685,14 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
     }
   }
 
-  const stepIndex = protocolSteps.findIndex(step => step.key === protocolActive);
-  const currentStep = protocolSteps[stepIndex];
+  const stepIndex = steps.findIndex(step => step.key === protocolActive);
+  const currentStep = steps[stepIndex];
   const locked = protocolActive === 'verify' || protocolActive === 'commit';
   const phaseIndex = protocolGroups.indexOf(currentStep?.group);
   const progressState = needsReview ? '待核对' : protocolFinished ? '已完成' : protocolCancelling ? '正在取消'
     : protocolRunning ? '进行中' : protocolError ? '未完成' : currentStep ? '已取消' : '待开始';
 
-  return <Modal title="换绑邮箱" variant="mail-modal" close={() => { if (!busy) close(); }}>
+  return <Modal title="换绑邮箱" variant="mail-modal" close={closeModal}>
     <div className="modal-body small-modal-body mail-body">
       <div className="mail-source"><span>{source.number} · 当前登录邮箱</span><strong>{source.email}</strong></div>
       <div className="mail-choices">
@@ -619,11 +719,17 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
               </Button>
             : needsReview
               ? <Button kind="primary" disabled={busy} onClick={() => void confirmReview()}>我已核对，解除提示</Button>
-              : <Button kind="primary" disabled={busy || stale || protocolFinished} onClick={() => void protocolRebind()}>
+              : <Button kind="primary" disabled={protocolStartDisabled} onClick={() => void protocolRebind()}>
                   {protocolError ? '重新开始' : '开始换绑'}
                 </Button>}
         </div>
-        {!currentStep && <small>自动从邮箱库选择新邮箱并完成验证。登录时可能需要原邮箱验证码。</small>}
+        <div className="protocol-mode-note" role="note">
+          当前模式：<strong>{specifiedMode ? '指定邮箱（仅本次使用）' : '邮箱库'}</strong>
+          {specifiedMode && specified.mailbox ? <> · 目标 <strong>{specified.mailbox.email}</strong></> : null}
+        </div>
+        {!currentStep && <small>{specifiedMode
+          ? '只使用你粘贴的指定邮箱记录完成验证，不读取邮箱库，也不会自动改选其他地址。'
+          : '自动从邮箱库选择新邮箱并完成验证。登录时可能需要原邮箱验证码。'}</small>}
         <ol className="protocol-phases">
           {protocolGroups.map((group, index) => {
             const done = protocolFinished || index < phaseIndex;
@@ -635,15 +741,15 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
           })}
         </ol>
         {currentStep && <div className="protocol-detail" role="status">
-          <strong>{stepIndex + 1} / {protocolSteps.length} · {currentStep.label}</strong>
+          <strong>{stepIndex + 1} / {steps.length} · {currentStep.label}</strong>
           {!protocolError && <div>{protocolDetail}</div>}
         </div>}
         {protocolError && <div className="protocol-error" role="alert"><CircleAlert size={15}/><span>{protocolError}</span></div>}
-        {protocolEmail && <small className="protocol-mail">新邮箱　<strong>{protocolEmail}</strong> · 已关联下方收件箱</small>}
+        {protocolEmail && <small className="protocol-mail">新邮箱　<strong>{protocolEmail}</strong>{specifiedMode ? ' · 本次指定地址' : ' · 已关联下方收件箱'}</small>}
         <details className="protocol-list">
-          <summary>查看全部 {protocolSteps.length} 个步骤</summary>
+          <summary>查看全部 {steps.length} 个步骤</summary>
           <ol>
-            {protocolSteps.map((step, index) =>
+            {steps.map((step, index) =>
               <li key={step.key} aria-current={!protocolFinished && stepIndex === index ? 'step' : undefined}>
                 {step.label}
               </li>)}
@@ -651,33 +757,59 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
         </details>
       </section>
       <div className="mail-choices">
-        <div className="mail-row">
-          <Button disabled={busy || loading} onClick={() => { userEdited.current = false; load(); }}><FileUp size={16}/>{loading ? '读取邮箱库…' : options.length ? '重新选择邮箱库' : '选择邮箱库'}</Button>
-          {options.length > 0 && <>
-            <label className="field"><span className="sr-only">可用邮箱顺位</span>
-              <select disabled={busy} value={index} onChange={e => choose(options[Number(e.target.value)])}>
-                {index < 0 && <option value="-1" disabled>手动输入</option>}
-                {options.map((item,i) => <option value={i} key={item}>第 {i+1} 个 · {item}</option>)}
-              </select>
-            </label>
-            <Button disabled={busy || options.length < 2} onClick={shuffle}><Shuffle size={15}/>随机</Button>
-          </>}
+        <div className="rebind-mode" role="group" aria-label="新邮箱来源">
+          <Button kind={mode === 'library' ? 'primary' : 'ghost'} aria-pressed={mode === 'library'}
+            disabled={busy || protocolRunning} onClick={() => switchMode('library')}>从邮箱库选择</Button>
+          <Button kind={mode === 'specified' ? 'primary' : 'ghost'} aria-pressed={mode === 'specified'}
+            disabled={busy || protocolRunning} onClick={() => switchMode('specified')}>指定邮箱</Button>
+          <span className="rebind-mode-current">当前模式：{specifiedMode ? '指定邮箱' : '邮箱库'}</span>
         </div>
-        <small>{issue || (options.length ? '已记住路径，从 ' + options.length + ' 个可用地址中随机选择，已排除本机已用邮箱。' : '支持 TXT 和 CSV，只使用第一列邮箱。也可以直接输入。')}</small>
-        <div className="mail-row">
-          <label className="field"><span>新邮箱</span><input type="email" value={input} maxLength={320} autoComplete="off"
-            placeholder="输入新邮箱" disabled={busy} onChange={e => choose(e.target.value)}/></label>
-          <Button disabled={disabled} onClick={copy}><Clipboard size={15}/>复制新邮箱</Button>
-        </div>
-        {email && !unchanged && (checking || mailCheck) && (
-          <div className={`mail-preflight ${checking ? 'checking' : mailCheck?.status ?? ''}`}
-            role={!checking && (mailCheck?.status === 'invalid' || mailCheck?.status === 'unavailable') ? 'alert' : 'status'}>
-            <span>{checking ? '正在检查新邮箱能否正常收件…' : mailCheck?.message}</span>
-            {!checking && (mailCheck?.status === 'invalid' || mailCheck?.status === 'unavailable') && (
-              <Button disabled={busy} onClick={() => setCheckNonce(n => n + 1)}>重新检查</Button>
-            )}
+        {!specifiedMode ? <>
+          <div className="mail-row">
+            <Button disabled={busy || loading} onClick={() => { userEdited.current = false; load(); }}><FileUp size={16}/>{loading ? '读取邮箱库…' : options.length ? '重新选择邮箱库' : '选择邮箱库'}</Button>
+            {options.length > 0 && <>
+              <label className="field"><span className="sr-only">可用邮箱顺位</span>
+                <select disabled={busy} value={index} onChange={e => choose(options[Number(e.target.value)])}>
+                  {index < 0 && <option value="-1" disabled>手动输入</option>}
+                  {options.map((item,i) => <option value={i} key={item}>第 {i+1} 个 · {item}</option>)}
+                </select>
+              </label>
+              <Button disabled={busy || options.length < 2} onClick={shuffle}><Shuffle size={15}/>随机</Button>
+            </>}
           </div>
-        )}
+          <small>{issue || (options.length ? '已记住路径，从 ' + options.length + ' 个可用地址中随机选择，已排除本机已用邮箱。' : '支持 TXT 和 CSV，只使用第一列邮箱。也可以直接输入。')}</small>
+          <div className="mail-row">
+            <label className="field"><span>新邮箱</span><input type="email" value={input} maxLength={320} autoComplete="off"
+              placeholder="输入新邮箱" disabled={busy} onChange={e => choose(e.target.value)}/></label>
+            <Button disabled={disabled} onClick={copy}><Clipboard size={15}/>复制新邮箱</Button>
+          </div>
+          {email && !unchanged && (checking || mailCheck) && (
+            <div className={`mail-preflight ${checking ? 'checking' : mailCheck?.status ?? ''}`}
+              role={!checking && (mailCheck?.status === 'invalid' || mailCheck?.status === 'unavailable') ? 'alert' : 'status'}>
+              <span>{checking ? '正在检查新邮箱能否正常收件…' : mailCheck?.message}</span>
+              {!checking && (mailCheck?.status === 'invalid' || mailCheck?.status === 'unavailable') && (
+                <Button disabled={busy} onClick={() => setCheckNonce(n => n + 1)}>重新检查</Button>
+              )}
+            </div>
+          )}
+        </> : <div className="mail-specified">
+          <label className="field">
+            <span>指定邮箱记录（邮箱----邮箱密码----clientId----refreshToken）</span>
+            <textarea value={specifiedText} disabled={busy || protocolRunning} autoComplete="off" spellCheck={false}
+              placeholder="粘贴一条四段式记录：邮箱----邮箱密码----clientId----refreshToken"
+              onChange={e => { setSpecifiedText(e.target.value); setError(''); setStatus(''); setConfirmed(false); }}/>
+          </label>
+          <small>仅本次使用，不保存、不写入邮箱库，也不参与同步；凭据只交给本机协议助手。切换模式、取消或关闭后会清空。</small>
+          {specified.mailbox && <div className="mail-specified-preview"><span>目标邮箱</span><strong>{specified.mailbox.email}</strong></div>}
+          {specified.error && <p className="form-error" role="alert">{specified.error}</p>}
+          {targetConflict && <p className="form-error" role="alert">{targetConflict}</p>}
+          {specified.mailbox && !unchanged && targetCheck && (
+            <div className={`mail-preflight ${targetCheck.status === 'error' ? 'invalid' : targetCheck.status}`}
+              role={targetCheck.status === 'error' ? 'alert' : 'status'}>
+              <span>{targetCheck.message}</span>
+            </div>
+          )}
+        </div>}
       </div>
       <details className="mail-advanced">
         <summary>高级选项<span>逐项复制凭据</span></summary>
@@ -697,23 +829,29 @@ export function RebindEmail({account, vaultGeneration, close, save, protocolRebo
             {copyButton('clientId', 'clientId', '目标新邮箱 clientId', noMailFields)}
             {copyButton('refreshToken', 'refreshToken', '目标新邮箱 refreshToken', noMailFields)}
           </div>
-          {noMailFields && !busy && !loading && <small>选择邮箱库中带四列凭据的可用地址后，可复制其余字段。</small>}
+          {noMailFields && !busy && !loading && <small>{specifiedMode
+            ? '指定邮箱的凭据只在本次换绑中使用，不提供复制。'
+            : '选择邮箱库中带四列凭据的可用地址后，可复制其余字段。'}</small>}
         </div>
         <small>2FA 密钥是验证器原始密钥。复制密钥或 refreshToken 前需确认。剪贴板将在 25 秒后清理。</small>
       </details>
       <div className="mail-choices">
         {status && <p role="status">{status}</p>}
         <p>「打开邮箱设置」会自动填写新邮箱并发送验证邮件。有可用授权时会自动填写验证码并点击「验证」。<br/>「手动换绑」只打开编辑框，请自行填写新邮箱并验证。</p>
-        <LocalInbox email={protocolEmail || email} autoLoad={protocolRunning} refreshKey={protocolInboxRefresh}/>
-        <small>通过 Microsoft Graph 在本机读取收件箱和垃圾箱。协议换绑时会自动读取选中的新邮箱；换绑成功后，OpenAI 会退出所有设备。</small>
+        {specifiedMode
+          ? <small>指定邮箱的收件箱由本次协议换绑助手直接读取，不会保存到邮箱库。</small>
+          : <LocalInbox email={protocolEmail || email} autoLoad={protocolRunning} refreshKey={protocolInboxRefresh}/>}
+        <small>{specifiedMode
+          ? '凭据只通过本机进程输入本次使用；换绑成功后 OpenAI 会退出所有设备，指定凭据不会被保存。'
+          : '通过 Microsoft Graph 在本机读取收件箱和垃圾箱。协议换绑时会自动读取选中的新邮箱；换绑成功后，OpenAI 会退出所有设备。'}</small>
       </div>
       <label className="mail-confirm"><input type="checkbox" checked={confirmed} disabled={disabled}
         onChange={e => setConfirmed(e.target.checked)}/>我已在 ChatGPT 完成换绑，确认新邮箱正确</label>
-      {(stale || unchanged || error) && <p className="form-error" role="alert">
-        {stale ? '账号已更新，请关闭后重新打开换绑。' : unchanged ? '新邮箱与当前邮箱相同。' : error}</p>}
+      {(stale || (unchanged && !specifiedMode) || error) && <p className="form-error" role="alert">
+        {stale ? '账号已更新，请关闭后重新打开换绑。' : (unchanged && !specifiedMode) ? '新邮箱与当前邮箱相同。' : error}</p>}
     </div>
     <div className="modal-footer">
-      <Button disabled={busy} onClick={close}>{requestId ? '关闭' : '取消'}</Button>
+      <Button disabled={busy} onClick={closeModal}>{requestId ? '关闭' : '取消'}</Button>
       <Button kind="primary" disabled={disabled || !confirmed} onClick={() => void run(() => save(source, email))}>更新账号簿</Button>
     </div>
   </Modal>;
