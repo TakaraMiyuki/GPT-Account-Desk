@@ -114,7 +114,10 @@ struct Mock {
     mode: &'static str,
 }
 impl Desktop for Mock {
-    fn pick_auth(&self) -> Result<Option<PathBuf>, String> {
+    fn pick_auth(&self, stem: Option<&str>) -> Result<Option<PathBuf>, String> {
+        if let Some(stem) = stem {
+            return find_numbered_json(&self.home, stem);
+        }
         Ok((self.mode != "cancel_picker").then(|| self.home.join("import.json")))
     }
     fn progress(&self, _: Uuid, _: &str) {}
@@ -298,6 +301,7 @@ impl Fixture {
 
             wait_for_idle: false,
             automatic: false,
+            auto_find_json: false,
         }
     }
     fn job<'a>(&'a self, r: &'a Request) -> Job<'a, Mock> {
@@ -1292,6 +1296,37 @@ async fn repeated_gateway_failure_or_cancelled_recheck_cannot_stop_or_replace_th
         );
         assert_eq!(before, f.current());
     }
+}
+
+#[tokio::test]
+async fn automatic_import_prefers_team_and_never_falls_back_after_mismatch() {
+    let f = Fixture::new("ok");
+    let mut req = f.request(1);
+    req.action = Action::ImportAuth;
+    req.auto_find_json = true;
+    let stem = crate::rebind::json_stem(&f.job(&req).target.number, req.id);
+    let file = f.mock.home.join(format!("{stem}_auth.json"));
+    let team = f.mock.home.join(format!("{stem}_team_auth.json"));
+    let path = cache(&f.state, req.id);
+    let before = fs::read(&path).unwrap();
+    let valid = session("bob", "w2");
+    fs::write(f.mock.home.join(format!("{stem}0_auth.json")), &valid).unwrap();
+    let other = f.mock.home.join("another");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join(format!("{stem}_auth.json")), &valid).unwrap();
+    assert_eq!(find_numbered_json(&f.mock.home, &stem).unwrap(), None);
+    assert!(f.job(&req).run().await.unwrap_err().contains("已取消"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::write(&file, &valid).unwrap();
+    assert_eq!(find_numbered_json(&f.mock.home, &stem).unwrap(), Some(file));
+    fs::write(&team, session("alice", "w1")).unwrap();
+    assert!(f.job(&req).run().await.is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::write(&team, &valid).unwrap();
+    f.job(&req).run().await.unwrap();
+    assert_eq!(&*load(&path, req.id).unwrap(), &valid);
+    assert_eq!(fs::read(team).unwrap(), valid);
+    assert_eq!(&*f.mock.events.lock().unwrap(), &["check"]);
 }
 
 #[tokio::test]

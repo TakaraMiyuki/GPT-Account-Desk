@@ -938,7 +938,7 @@ function JsonDirectory({busy}: {busy: boolean}) {
     <span className="path-info" style={{minWidth:0,flex:1}}>
       <strong>Codex JSON 导入和导出目录</strong>
       <small style={{whiteSpace:'normal',overflowWrap:'anywhere'}}>{path || (pending ? '正在读取…' : '未设置，首次导入或导出时会提示选择。')}</small>
-      <small>仅本机生效，选择后立即保存。请使用私密目录，原文件不会移动。</small>
+      <small>请使用本机私密目录。自动查找只检查这一层，导入时可手选其他位置。更改目录不会移动已有文件。</small>
       {error && <small role="alert">{error}</small>}
     </span>
     {path && <Button disabled={busy || pending} onClick={()=>void update(false)}>打开目录</Button>}

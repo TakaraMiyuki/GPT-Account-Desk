@@ -152,8 +152,11 @@ pub(crate) struct Request {
     fresh: Option<FreshOptions>,
     wait_for_idle: bool,
     automatic: bool,
+    #[serde(default)]
+    auto_find_json: bool,
 }
 struct Target {
+    number: String,
     email: String,
     browser: String,
     proxy: ProxyPlan,
@@ -181,6 +184,7 @@ impl Request {
             }
         };
         Ok(Target {
+            number: row.info.number.clone(),
             email: row.info.email.clone(),
             browser: vault.book.settings.browser.clone(),
             proxy,
@@ -279,6 +283,7 @@ pub(crate) fn reset_target(
         attempt: Uuid::new_v4(),
         wait_for_idle: false,
         automatic: false,
+        auto_find_json: false,
     };
     let auth = Runtime::isolated(state, id).auth();
     if !auth.is_file() {
@@ -764,7 +769,7 @@ impl Runtime {
 }
 
 trait Desktop {
-    fn pick_auth(&self) -> Result<Option<PathBuf>, String>;
+    fn pick_auth(&self, stem: Option<&str>) -> Result<Option<PathBuf>, String>;
     fn progress(&self, attempt: Uuid, stage: &str);
     fn default_runtime(&self, launch: bool) -> Result<Runtime, String>;
     async fn verify(
@@ -781,23 +786,48 @@ trait Desktop {
         proxy: Option<&ProxyPlan>,
     ) -> Result<String, String>;
 }
+fn find_numbered_json(dir: &Path, stem: &str) -> Result<Option<PathBuf>, String> {
+    for suffix in ["_team_auth.json", "_auth.json"] {
+        let path = dir.join(format!("{stem}{suffix}"));
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !meta.is_symlink() => return Ok(Some(path)),
+            Ok(_) => return Err("同名路径不是普通文件，请核对导入目录。".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("无法检查授权文件，请核对目录权限。".into()),
+        }
+    }
+    Ok(None)
+}
+
 impl Desktop for WebviewWindow {
-    fn pick_auth(&self) -> Result<Option<PathBuf>, String> {
+    fn pick_auth(&self, stem: Option<&str>) -> Result<Option<PathBuf>, String> {
         use tauri::Manager;
         use tauri_plugin_dialog::DialogExt;
         let state = self.state::<AppState>();
         let Some(dir) = crate::rebind::ensure_json_dir(self, &state.path, false)? else {
             return Ok(None);
         };
-        crate::selected_path(
-            self.dialog()
-                .file()
-                .set_parent(self)
-                .set_directory(dir)
-                .set_title("选择本人的 Codex auth.json")
-                .add_filter("Codex 授权文件", &["json"])
-                .blocking_pick_file(),
-        )
+        let mut picker = self
+            .dialog()
+            .file()
+            .set_parent(self)
+            .set_directory(&dir)
+            .add_filter("Codex 授权文件", &["json"])
+            .set_title("选择本人的 Codex auth.json");
+        if let Some(stem) = stem {
+            // A number is only a hint. Let the user confirm the file or choose a different folder.
+            picker = match find_numbered_json(&dir, stem)? {
+                Some(path) => picker
+                    .set_file_name(
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .ok_or("文件名无效")?,
+                    )
+                    .set_title("请确认本人的 Codex 授权文件，也可改选其他位置"),
+                None => picker.set_title("当前目录未找到匹配文件，请手动选择"),
+            };
+        }
+        crate::selected_path(picker.blocking_pick_file())
     }
     fn progress(&self, attempt: Uuid, stage: &str) {
         let _ = self.emit("desktop-step", json!({"attempt":attempt,"stage":stage}));
@@ -1502,8 +1532,16 @@ impl<D: Desktop> Job<'_, D> {
         if matches!(self.req.action, Action::Authorize | Action::ImportAuth) {
             let raw = if self.req.action == Action::ImportAuth {
                 self.guard(None)?;
-                self.step("选择 Codex 授权文件");
-                let Some(file) = self.window.pick_auth()? else {
+                let stem = self
+                    .req
+                    .auto_find_json
+                    .then(|| crate::rebind::json_stem(&self.target.number, self.req.id));
+                self.step(if stem.is_some() {
+                    "按账号编号查找授权文件"
+                } else {
+                    "选择 Codex 授权文件"
+                });
+                let Some(file) = self.window.pick_auth(stem.as_deref())? else {
                     return Err("已取消选择，原授权不变。".into());
                 };
                 self.guard(None)?;
@@ -1867,6 +1905,7 @@ fn desktop_request(id: Uuid, vault_generation: u64, edit_version: String) -> Req
         fresh: None,
         wait_for_idle: false,
         automatic: false,
+        auto_find_json: false,
     }
 }
 

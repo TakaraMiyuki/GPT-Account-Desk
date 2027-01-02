@@ -1034,12 +1034,18 @@ if (mode === 'fingerprint') {
   await switchDialog.getByText(/已按原账号的身份 ID 和工作区匹配/).waitFor();
   await switchDialog.getByText('ol***@example.com').waitFor();
   await page.locator('.toast:visible').first().waitFor({state:'hidden'});
+  const autoFind = switchDialog.getByRole('checkbox',{name:'自动查找文件'});
+  assert.equal(await autoFind.isChecked(),false);
+  await autoFind.check();
+  await switchDialog.getByText(/按 GPT-005 查找/).waitFor();
   await switchDialog.screenshot({path:join(output,'confirm-switch.png'),animations:'disabled'});
   await switchDialog.getByRole('button',{name:'取消',exact:true}).click();
   assert.deepEqual(await page.evaluate(()=>window.switchRequests),[]);
   await page.evaluate(()=>{window.qaOutgoing={email:'zz***@example.com',issue:'默认 Codex 的登录与当前账号簿无法匹配。'}});
   await button('一键切换').click();
   await switchDialog.getByText(/当前账号簿无法匹配/).waitFor();
+  assert(await autoFind.isChecked());
+  await autoFind.uncheck();
   assert(await switchDialog.getByRole('button',{name:'确认切换',exact:true}).isDisabled());
   assert(await switchDialog.getByRole('button',{name:'授权并打开独立实例'}).isEnabled());
   await page.evaluate(()=>{delete window.qaOutgoing});
@@ -1810,6 +1816,7 @@ if (mode === 'team') {
   assert.equal(await warning.getByText(/其他成员近期选择或登录过此账号/).count(),0);
   const quick = warning.getByRole('button',{name:'授权 Codex',exact:true});
   await warning.getByText('首次需授权',{exact:true}).waitFor();
+  await warning.getByRole('checkbox',{name:'自动查找文件'}).waitFor();
   await warning.screenshot({path:join(output,'desktop-authorization.png'),animations:'disabled'});
   assert(await quick.isEnabled());
   assert(await warning.getByRole('button',{name:'取消',exact:true}).evaluate(b=>document.activeElement===b));
