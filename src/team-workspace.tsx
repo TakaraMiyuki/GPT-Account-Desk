@@ -1,3 +1,4 @@
+import {estimateReset, teamVerifiedAt, estimateNote} from './quota-estimate';
 import { useEffect, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -723,21 +724,22 @@ export function WorkspacePanel({
                   ]
                     .filter((item): item is { title: string; m: NonNullable<typeof activeMetrics.short> } => !!item.m)
                     .map(({ title, m }) => {
-                      const tone = quotaBarTone(m.remaining, m.expired);
+                      const estimated = estimateReset(m,active.latest?.quota?.status ?? 'unknown',teamVerifiedAt(active.latest),now);
+                      const tone = estimated ? 'estimated' : quotaBarTone(m.remaining, m.expired);
                       return (
-                        <div key={title} className="crew-qcard">
+                        <div key={title} className="crew-qcard" data-hint={estimated ? estimateNote : undefined}>
                           <div className="crew-qcard-top">
                             <span>{title}</span>
-                            <b>{m.expired ? '待核验' : `${m.remaining}%`}</b>
+                            <b>{estimated ? '预估 100%' : m.expired ? '待核验' : `${m.remaining}%`}</b>
                           </div>
                           <span className="crew-qbar-track">
                             <span
                               className={`crew-qbar-fill ${tone}`}
-                              style={{ width: `${m.expired ? 0 : m.remaining}%` }}
+                              style={{ width: `${estimated ? 100 : m.expired ? 0 : m.remaining}%` }}
                             />
                           </span>
                           <span className="crew-qcard-reset">
-                            重置：{formatResetShort(m.resetsAt, now)}
+                            {estimated ? '已重置 · 待核验' : '重置：'+formatResetShort(m.resetsAt, now)}
                           </span>
                         </div>
                       );

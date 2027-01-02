@@ -119,7 +119,7 @@ export const AccountRow = memo(function AccountRow({
       <SubscriptionButton account={row} now={now} queryingId={queryingId} busy={busy}
         refresh={() => actions.current.subscription(row)}/>
     </td>
-    <td className="quota-column"><RowQuota account={row} now={now} compact dials={cardView}/></td>
+    <td className="quota-column"><RowQuota account={row} now={now} compact dials={cardView} skyOnHover={!cardView}/></td>
     <td className="detail-col"><button type="button" data-hint="查看账号详情" aria-label={'查看 ' + row.number + ' 详情'}
       onClick={() => actions.current.open(row.id)}><ChevronRight size={17}/></button></td>
   </tr>;

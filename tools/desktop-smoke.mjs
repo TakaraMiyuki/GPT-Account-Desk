@@ -179,7 +179,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
           [now - 1800,22,now + 8100,43,now + 3 * 86400]];
       }
       // These views used to get their initial data from the removed CLI polling job.
-      if (endpoint === 'Cluster' || (endpoint === 'Compact' && index === 0)) {
+      if (endpoint === 'Cluster' || endpoint === 'Pool' || (endpoint === 'Compact' && index === 0)) {
         const windows = [{durationMinutes:300,usedPercent:settings.short,resetsAt:now+(settings.resetMinutes??135)*60},
           {durationMinutes:10080,usedPercent:settings.week,resetsAt:now+Math.round((settings.weekDays??3)*86400)}];
         Object.assign(link.observation,{state:'connected',plan:settings.plan,userId:'user_fixture_'+index,
@@ -276,13 +276,13 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     {id:randomUUID(),accountId:null,folder:mixed}
   ];
   if (mode === 'store-fixture') for (const account of accounts) account.link = null;
-  if (mode==='team-fixture' || endpoint==='Cluster') {
+  if (mode==='team-fixture' || endpoint==='Cluster' || endpoint==='Pool') {
     await mkdir(join(data,'desktop-local'),{recursive:true});
     for(const [index,row] of accounts.entries()){
       const scenario=scenarios[index];
       if(!scenario.plan || scenario.revoked)continue;
       await writeFile(join(data,'desktop-local',row.id+'.dpapi'),'mock-indicator-only');
-      row.desktop=endpoint==='Cluster'?{...row.link.observation,workspaceId:'fixture-'+index}:
+      row.desktop=mode==='pool-fixture'?{...row.link.observation,workspaceId:'fixture-'+index}:
         {state:'connected',email:row.email,userId:'user_fixture_'+index,
         workspaceId:'fixture-'+index,plan:scenario.plan,checkedAt:now,onlineVerifiedAt:now,lastSuccessAt:now,
         quota:{status:'available',windows:[{durationMinutes:300,usedPercent:0,resetsAt:now+3600},{durationMinutes:10080,usedPercent:0,resetsAt:now+86400}]}};
@@ -1451,12 +1451,12 @@ if (mode === 'team') {
   assert.match(times[0],/^2h [0-9]+m$/);
   assert.match(times[1],/d/);
   assert.doesNotMatch(await skyRow.locator('.quota-dials').innerText(),/每周|5 小时|Skydive/);
-  const checkTracks=async meter=>{
+  const checkTracks=async (meter,count=3)=>{
     const tracks=await meter.locator('.quota-line progress').evaluateAll(els=>els.map(el=>{
       const {x,width}=el.getBoundingClientRect();
       return {x,width};
     }));
-    assert.equal(tracks.length,3);
+    assert.equal(tracks.length,count);
     assert(tracks.every(t=>t.width>0 && Math.abs(t.width-tracks[0].width)<1 && Math.abs(t.x-tracks[0].x)<1),JSON.stringify(tracks));
   };
   const hint=page.locator('.hint-panel[role=tooltip]');
@@ -1672,10 +1672,25 @@ if (mode === 'team') {
     const heights=async()=>listRows.evaluateAll(rows=>rows.map(r=>r.getBoundingClientRect().height));
     const tableHeights=await heights();
     assert.equal(await listRows.locator('.quota-dial').count(),0);
-    assert.deepEqual(await skyRow.locator('.quota-line progress').evaluateAll(els=>els.map(el=>el.value)),[0,77,65.5]);
-    await checkTracks(skyRow);
+    assert.deepEqual(await skyRow.locator('.quota-line progress').evaluateAll(els=>els.map(el=>el.value)),[0,77]);
+    assert.equal(await listRows.locator('.quota-line[data-skydive],.skydive-shared').count(),0);
+    // WebView2 can report fractional CSS pixels at non-integral display scales.
+    const tallest = Math.max(...tableHeights);
+    assert(Math.abs(tallest - 54) < 0.1, `expected 54px table rows at width ${width}, got ${tallest}`);
+    await checkTracks(skyRow,2);
     if(width===1280){
       await skyRow.screenshot({path:join(output,'skydive-table.png'),animations:'disabled'});
+      for(const bar of await skyRow.locator('progress').all()) {
+        await bar.hover();
+        await summary.waitFor({timeout:3000});
+        assert.match(await summary.innerText(),/Skydive 试用[\s\S]*65.5%/);
+      }
+      await summary.screenshot({path:join(output,'skydive-list-hover.png'),animations:'disabled'});
+      await page.mouse.move(0,0);
+      await summary.waitFor({state:'hidden'});
+      await sharedRow.locator('progress').first().hover();
+      await sharedRow.getByRole('tooltip').getByText('Skydive 与 Codex 共享额度和重置时间').waitFor({timeout:3000});
+      await page.keyboard.press('Escape');
       await page.evaluate(()=>window.scrollTo(0,0));
     }
     assert(await shortcutsFit(),'table shortcut sizes, alignment or icons at '+width);
@@ -2729,6 +2744,20 @@ if (mode === 'ranking') {
   assert(await button('刷新 Codex').isDisabled(),'fixture has no saved desktop authorization');
   assert.equal(await plus.getByText('最近有消耗',{exact:true}).count(),0);
   await screenshot('account-value-preview.png');
+  // Let the short windows expire, then skip more than another entire window.
+  await page.clock.fastForward(10 * 3600_000);
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  const projected=plus.filter({hasText:'GPT-009'});
+  await projected.locator('.value-score .rank-estimate').waitFor();
+  assert.deepEqual(await projected.locator('progress').evaluateAll(nodes=>nodes.map(n=>n.value)),[100,30]);
+  assert.equal(await projected.locator('.quota-line[data-estimated]').count(),1);
+  await projected.locator('summary').click();
+  await projected.getByText(/预估可用 100%/).waitFor();
+  await projected.locator('summary').click();
+  await page.getByLabel('查找排行账号').fill('009');
+  await page.getByText('含 1 个预估',{exact:true}).waitFor();
+  await screenshot('account-value-estimate.png');
+  await page.getByLabel('查找排行账号').fill('');
   await button('查看 GPT-001 详情').click();
   await dialog.waitFor();
   await button('关闭').click();

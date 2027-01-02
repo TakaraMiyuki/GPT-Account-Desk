@@ -1,3 +1,4 @@
+import {estimateReset, estimateNote} from './quota-estimate';
 import {useState} from 'react';
 import {createPortal} from 'react-dom';
 import {ChevronRight,Users} from 'lucide-react';
@@ -14,8 +15,9 @@ export function TeamHubRows({rows,candidates,open}:{rows:Resource[];candidates:T
   const selected=rows.find(r=>r.id===id);
   const quota=(r:Resource)=><div className="k-usage">
     {r.quota?.windows.map((w,i)=>{
-      const left=Math.max(0,Math.min(100,100-w.usedPercent));
-      return <span key={i}>{w.durationMinutes===10080?'周':w.durationMinutes===300?'5h':w.durationMinutes?w.durationMinutes+'m':'剩余'} {Math.round(left)}%
+      const estimated=!r.unavailable && estimateReset(w,r.quota?.status??'unknown',r.observedAt,Math.floor(Date.now()/1000));
+      const left=estimated?100:Math.max(0,Math.min(100,100-w.usedPercent));
+      return <span key={i} data-estimated={estimated || undefined} data-hint={estimated ? estimateNote : undefined}>{w.durationMinutes===10080?'周':w.durationMinutes===300?'5h':w.durationMinutes?w.durationMinutes+'m':'剩余'} {estimated?'预估 ':''}{Math.round(left)}%
         <progress value={left} max={100}/></span>;
     })}
     {r.unavailable?'已停用':r.observedAt?date(r.observedAt,true):'暂无核验记录'}
