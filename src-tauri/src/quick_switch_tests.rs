@@ -114,13 +114,6 @@ struct Mock {
     mode: &'static str,
 }
 impl Desktop for Mock {
-    async fn live_temporary(
-        &self,
-        state: &AppState,
-        _exclusive: bool,
-    ) -> Result<Vec<Uuid>, String> {
-        managed_ids(&root(state).join("temporary"), "")
-    }
     fn pick_auth(&self) -> Result<Option<PathBuf>, String> {
         Ok((self.mode != "cancel_picker").then(|| self.home.join("import.json")))
     }
@@ -131,6 +124,13 @@ impl Desktop for Mock {
             home: self.home.clone(),
             profile: DesktopProfile::native_in(Some(self.home.join("roaming")))?,
         })
+    }
+    async fn live_temporary(
+        &self,
+        state: &AppState,
+        _exclusive: bool,
+    ) -> Result<Vec<Uuid>, String> {
+        managed_ids(&root(state).join("temporary"), "")
     }
     async fn verify(
         &self,
