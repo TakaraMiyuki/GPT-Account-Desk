@@ -29,7 +29,7 @@ export function useHistoryRevision(){
   return version;
 }
 type History = {
-  requests?: Record<string,number[]>;
+  requests?: Record<string,{count:number;lastUse?:number}>;
   at: number; warnings: string[]; switches: SwitchRow[]; events: EventRow[]; oldest: number | null;
 };
 
@@ -43,8 +43,8 @@ export function useHistory(generation: number) {
   useEffect(() => {
     let active = true;
     invoke<History>('read_history', {generation, includeLogs: logs,includeUsage:!logs})
-      .then(result => { if (active) setData(result); })
-      .catch(reason => { if (active) setError(String(reason)); });
+      .then(result => { if (active) { setData(result); setError(''); } })
+      .catch(reason => { if (active) { setData(undefined); setError(String(reason)); } });
     return () => { active = false; };
   }, [generation, logs, revision, version]);
 

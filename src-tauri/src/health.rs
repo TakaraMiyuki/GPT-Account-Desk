@@ -298,11 +298,99 @@ pub fn label_history(
     })?
 }
 
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct FollowUp {
+    count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_use: Option<u64>,
+}
+
+// Only send summaries for visible logins, never the full per-account ledger.
+fn follow_ups(
+    switches: &[Switch],
+    times: &BTreeMap<Uuid, Vec<u64>>,
+    at: u64,
+) -> BTreeMap<Uuid, FollowUp> {
+    let mut result = BTreeMap::new();
+    let mut until = BTreeMap::new();
+    let mut rows: Vec<_> = switches
+        .iter()
+        .filter(|s| s.at <= at && matches!(s.result.as_str(), "success" | "cleanup" | "recovered"))
+        .collect();
+    rows.sort_by_key(|s| s.at);
+    for row in rows.into_iter().rev() {
+        let Some(id) = row.target else { continue };
+        let end = until.insert(id, row.at).unwrap_or(at.saturating_add(1));
+        let entries = times.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let first = entries.partition_point(|&t| t < row.at);
+        let last = entries.partition_point(|&t| t < end);
+        let range = &entries[first..last];
+        result.insert(
+            row.id,
+            FollowUp {
+                count: range.len(),
+                last_use: range.last().copied(),
+            },
+        );
+    }
+    result
+}
+
+#[test]
+fn history_counts_exclude_failed_logins_other_accounts_and_future_requests() {
+    let owner = Uuid::new_v4();
+    let row = |at, result: &str| Switch {
+        at,
+        id: Uuid::new_v4(),
+        target: Some(owner),
+        result: result.into(),
+        manual: None,
+        mode: None,
+        team: false,
+        team_number: None,
+        end: None,
+    };
+    let rows = [
+        row(10, "success"),
+        row(16, "failed"),
+        row(20, "success"),
+        row(20, "cleanup"),
+    ];
+    let times = BTreeMap::from([
+        (owner, vec![9, 10, 18, 20, 21, 22]),
+        (Uuid::new_v4(), vec![12]),
+    ]);
+    let counts = follow_ups(&rows, &times, 21);
+    assert_eq!(counts.len(), 3);
+    assert_eq!(
+        counts[&rows[0].id],
+        FollowUp {
+            count: 2,
+            last_use: Some(18)
+        }
+    );
+    assert_eq!(
+        counts[&rows[2].id],
+        FollowUp {
+            count: 0,
+            last_use: None
+        }
+    );
+    assert_eq!(
+        counts[&rows[3].id],
+        FollowUp {
+            count: 2,
+            last_use: Some(21)
+        }
+    );
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
-    requests: Option<BTreeMap<Uuid, Vec<u64>>>,
+    requests: Option<BTreeMap<Uuid, FollowUp>>,
     at: u64,
     warnings: Vec<String>,
     switches: Vec<Switch>,
@@ -344,9 +432,12 @@ pub async fn read_history(
             } else {
                 None
             };
+            let at = now();
             return change_log(&state, generation, |j| Report {
-                requests,
-                at: now(),
+                requests: requests
+                    .as_ref()
+                    .map(|times| follow_ups(&j.switches, times, at)),
+                at,
                 warnings,
                 switches: j.switches.clone(),
                 events: vec![],

@@ -145,11 +145,6 @@ function rangeStart(at:number,days:number){
   date.setDate(date.getDate()+days);
   return date.getTime()/1000;
 }
-function lowerBound(values:number[],at:number){
-  let lo=0,hi=values.length;
-  while(lo<hi){const mid=(lo+hi)>>>1;if(values[mid]<at)lo=mid+1;else hi=mid;}
-  return lo;
-}
 type Change = SwitchRow & {count?:number;lastUse?:number;previous: SwitchRow | undefined};
 function ChangeLine({row, accounts, edit}: {row: Change; accounts: Map<string, Account>; edit: Edit}) {
   function identity(s?: SwitchRow, target = false) {
@@ -292,17 +287,8 @@ export default function HistoryView({accounts, generation}: {accounts: Account[]
     const changes:Change[] = data.switches.map(s => {
       const previous = last;
       if(s.mode!=='independent')last = s.result === 'recovered' || s.result === 'success' || s.result === 'verified' || s.result === 'cleanup' ? s : undefined;
-      return {...s, previous};
+      return {...s, previous, ...data.requests?.[s.id]};
     }).reverse();
-    const until=new Map<string,number>();
-    for(const s of changes){
-      if(!s.target||!successful(s)||!data.requests)continue;
-      const times=data.requests[s.target]??[];
-      const end=lowerBound(times,until.get(s.target)??Infinity);
-      s.count=end-lowerBound(times,s.at);
-      if(s.count)s.lastUse=times[end-1];
-      until.set(s.target,s.at);
-    }
     const search=query.trim().toLowerCase();
     return changes.filter(s=>{
       if(s.at<cutoff||(days===-1&&s.at>=rangeStart(data.at,0)))return false;
