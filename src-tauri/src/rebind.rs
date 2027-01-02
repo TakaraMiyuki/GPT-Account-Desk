@@ -1515,6 +1515,9 @@ fn codex_export_error(value: &Value) -> String {
         "login_challenge_invalid" => "登录要求的邮箱验证码校验未通过。".into(),
         "account_deactivated" => "账号已停用或删除，无法导出 Codex JSON。".into(),
         "rate_limited" => "触发频率限制（429），请稍后再试。".into(),
+        "team_ambiguous" => "检测到多个团队，请在官方授权页选择目标团队后再导出。".into(),
+        "team_missing" => "没有找到可用的团队工作空间，请确认已接受团队邀请。".into(),
+        "team_mismatch" => "返回的授权不属于所选团队，未保存 JSON。".into(),
         "workspace_missing" | "workspace_select_failed" => {
             "账号要求选择工作区，但当前响应没有可用工作区。".into()
         }
@@ -1661,6 +1664,7 @@ pub async fn export_codex_auth(
     let Some(output_dir) = ensure_json_dir(&window, &state.path, false)? else {
         return Ok(Value::Null);
     };
+    let _job = state.codex_jobs.start(crate::CodexJob::Desktop(id))?;
     // Only stage numbers cross the progress channel, never helper payloads.
     let stage = |step: u8| {
         let _ = progress.send(step);
@@ -1672,18 +1676,22 @@ pub async fn export_codex_auth(
         }
         let vault = inner.vault()?;
         let account = get_account(&vault.book.accounts, id)?;
-        if account.archived_at.is_some() {
-            return Err("账号已归档，无法导出 Codex JSON。".into());
-        }
+        check_team_export(vault, &state.path, id)?;
         (
             account.info.email.clone(),
             Zeroizing::new(account.password.to_string()),
             Zeroizing::new(account.totp.to_string()),
             account.info.number.clone(),
-            if matches!(account.info.plan, model::Plan::Team) {
-                "organization"
+            if matches!(
+                account.info.plan,
+                model::Plan::Team
+                    | model::Plan::Business
+                    | model::Plan::Enterprise
+                    | model::Plan::Edu
+            ) {
+                "team_only"
             } else {
-                "personal"
+                "team_first"
             },
             account
                 .owner
@@ -1698,6 +1706,140 @@ pub async fn export_codex_auth(
         .unwrap_or_default();
     stage(1);
 
+    let stem = json_stem(&number, id);
+    stage(2);
+    let can_check = !password.is_empty() && !totp.is_empty();
+    let cached = crate::quick_switch::read_matching_cached_auth(&state, id, &email);
+    let mut require_team = workspace_kind == "team_only";
+    let mut local = None;
+    if let Some((bytes, plan)) = cached {
+        require_team |= team_export_plan(plan.as_deref());
+        local = Some((
+            Zeroizing::new(bytes),
+            "local_cache",
+            team_export_plan(plan.as_deref()),
+        ));
+    }
+    if !local.as_ref().is_some_and(|v| v.2) {
+        stage(3);
+        if let Some(home) = crate::codex::local_home() {
+            if let Ok(bytes) = std::fs::read(home.join("auth.json")) {
+                let bytes = Zeroizing::new(bytes);
+                if let Some(identity) = crate::desktop_monitor::file_identity(&bytes) {
+                    let team = team_export_plan(identity.plan.as_deref());
+                    if identity.email.eq_ignore_ascii_case(&email) && (team || local.is_none()) {
+                        local = Some((bytes, "local_current", team));
+                    }
+                }
+            }
+        }
+    }
+
+    let (auth_bytes, source) = if let Some((bytes, source, _)) =
+        local.filter(|v| v.2 || (!can_check && !require_team))
+    {
+        (bytes, source)
+    } else {
+        stage(4);
+        if !can_check {
+            return Err(
+                "没有可用的目标工作空间授权，请补全密码和 2FA 或先在官方客户端授权。".into(),
+            );
+        }
+        let dir = tempfile::tempdir().map_err(|_| "无法准备导出临时目录")?;
+        let helper_path = dir.path().join("auth.json");
+
+        let request = serde_json::json!({
+            "email": email,
+            "password": password.as_str(),
+            "totp_secret": totp.as_str(),
+            "mail_library_path": library,
+            "proxy": proxy_mode.effective_proxy_url().unwrap_or_default(),
+            "locale": "en-US",
+            "timeout": 40,
+            "code_timeout": 120,
+            "output_path": helper_path.to_string_lossy(),
+            "preferred_workspace_kind": workspace_kind,
+            "preferred_workspace_id": owner_workspace,
+        });
+        let request_text = serde_json::to_string(&request)
+            .map_err(|_| "无法构建 Codex JSON 导出请求。".to_string())?;
+        let result =
+            run_codex_export_helper(proxy_mode, &Zeroizing::new(request_text), &stage).await?;
+        stage(8);
+        let result_email = result.get("email").and_then(Value::as_str).unwrap_or("");
+        if !result_email.eq_ignore_ascii_case(&email) {
+            return Err("导出的 Codex 凭证邮箱与账号当前邮箱不一致。".into());
+        }
+        let bytes = Zeroizing::new(std::fs::read(&helper_path).map_err(|_| "无法读取导出的授权")?);
+        let identity = crate::desktop_monitor::file_identity(&bytes).ok_or("授权格式异常")?;
+        if result.get("account_id").and_then(Value::as_str) != identity.workspace_id.as_deref() {
+            return Err("工作空间核验失败，未保存文件。".into());
+        }
+        (bytes, "protocol")
+    };
+
+    let identity = crate::desktop_monitor::file_identity(&auth_bytes).ok_or("授权格式异常")?;
+    let team = team_export_plan(identity.plan.as_deref());
+    let mut inner = state.guard()?;
+    inner.expire();
+    if inner.generation != vault_generation {
+        return Err(LOCKED.into());
+    }
+    let vault = inner.vault()?;
+    check_team_export(vault, &state.path, id)?;
+    let row = get_account(&vault.book.accounts, id)?;
+    if row.info.email != email
+        || row.info.number != number
+        || !identity.email.eq_ignore_ascii_case(&email)
+        || identity.workspace_id.as_deref().is_none_or(str::is_empty)
+        || (require_team && !team)
+    {
+        return Err("账号或工作空间核验失败，未保存文件。".into());
+    }
+    if let Some(owner) = &row.owner {
+        crate::ownership::compare(
+            Some(&owner.user_id),
+            None,
+            identity.user_id.as_deref(),
+            identity.workspace_id.as_deref(),
+        )?;
+    }
+    let compatible = crate::ownership::validate(
+        &vault.book.accounts,
+        id,
+        identity.user_id.as_deref(),
+        identity.workspace_id.as_deref(),
+    )
+    .is_ok();
+    let path = output_dir.join(if team {
+        format!("{stem}_team_auth.json")
+    } else {
+        format!("{stem}_auth.json")
+    });
+    stage(9);
+    if path.exists() {
+        let old = Zeroizing::new(std::fs::read(&path).map_err(|_| "无法核对同名文件")?);
+        let old_id =
+            crate::desktop_monitor::file_identity(&old).ok_or("同名文件无法核对，已保留原文件")?;
+        if old_id.workspace_id != identity.workspace_id
+            || old_id.user_id != identity.user_id
+            || !old_id.email.eq_ignore_ascii_case(&email)
+        {
+            return Err("同名文件属于其他账号或工作空间，已保留原文件。".into());
+        }
+        crate::vault::write_atomic(&path, &auth_bytes)?;
+    } else {
+        write_new_json(&path, &auth_bytes)?;
+    }
+    let imported = source == "local_cache"
+        || (compatible && crate::quick_switch::import_cached_auth(&state, id, &auth_bytes).is_ok());
+    Ok(
+        serde_json::json!({"source":source,"team":team,"imported":imported,"output_path":path.to_string_lossy()}),
+    )
+}
+
+pub(crate) fn json_stem(number: &str, id: Uuid) -> String {
     let stem: String = number
         .chars()
         .map(|c| {
@@ -1708,95 +1850,24 @@ pub async fn export_codex_auth(
             }
         })
         .collect();
-    let stem = if stem.is_empty() {
+    if stem.is_empty() {
         id.to_string()
     } else {
         stem
-    };
-    let output_path = output_dir.join(format!("{stem}_auth.json"));
-    stage(2);
-    // Prefer an existing local authorization: exporting should not repeat a
-    // protocol login when this account is already authorized on this machine.
-    if let Some((bytes, plan)) = crate::quick_switch::read_matching_cached_auth(&state, id, &email)
-    {
-        stage(9);
-        std::fs::write(&output_path, &bytes)
-            .map_err(|_| "写入 Codex auth.json 失败。".to_string())?;
-        return Ok(serde_json::json!({
-            "type": "result",
-            "ok": true,
-            "code": "codex_auth_exported",
-            "message": "已从本机已保存的 Codex 授权直接导出",
-            "email": email,
-            "plan": plan,
-            "output_path": output_path.to_string_lossy(),
-            "imported": true,
-            "source": "local_cache",
-        }));
     }
-    stage(3);
-    if let Some(home) = crate::codex::local_home() {
-        if let Ok(bytes) = std::fs::read(home.join("auth.json")) {
-            if let Some(identity) = crate::desktop_monitor::file_identity(&bytes) {
-                if identity.email.eq_ignore_ascii_case(&email) {
-                    stage(9);
-                    std::fs::write(&output_path, &bytes)
-                        .map_err(|_| "写入 Codex auth.json 失败。".to_string())?;
-                    let _ = crate::quick_switch::import_cached_auth(&state, id, &bytes);
-                    return Ok(serde_json::json!({
-                        "type": "result",
-                        "ok": true,
-                        "code": "codex_auth_exported",
-                        "message": "已从本机当前 Codex 登录直接导出",
-                        "email": email,
-                        "plan": identity.plan,
-                        "output_path": output_path.to_string_lossy(),
-                        "imported": true,
-                        "source": "local_current",
-                    }));
-                }
-            }
-        }
+}
+
+fn team_export_plan(plan: Option<&str>) -> bool {
+    model::team_plan(plan) || matches!(plan, Some("enterprise" | "edu"))
+}
+fn check_team_export(vault: &crate::vault::Vault, path: &Path, id: Uuid) -> Result<(), String> {
+    let row = get_account(&vault.book.accounts, id)?;
+    if row.archived_at.is_some() || row.is_manually_unavailable() {
+        return Err("账号已归档、冻结或停用".into());
     }
-    stage(4);
-    if password.is_empty() || totp.is_empty() {
-        return Err("账号没有本机 Codex 授权，且缺少密码或 2FA 密钥，无法协议登录导出。".into());
-    }
-    let request = serde_json::json!({
-        "email": email,
-        "password": password.as_str(),
-        "totp_secret": totp.as_str(),
-        "mail_library_path": library,
-        "proxy": proxy_mode.effective_proxy_url().unwrap_or_default(),
-        "locale": "en-US",
-        "timeout": 40,
-        "code_timeout": 120,
-        "output_path": output_path.to_string_lossy(),
-        "preferred_workspace_kind": workspace_kind,
-        "preferred_workspace_id": owner_workspace,
-    });
-    let request_text = serde_json::to_string(&request)
-        .map_err(|_| "无法构建 Codex JSON 导出请求。".to_string())?;
-    let result = run_codex_export_helper(proxy_mode, &Zeroizing::new(request_text), &stage).await?;
-    stage(8);
-    let result_email = result.get("email").and_then(Value::as_str).unwrap_or("");
-    if !result_email.eq_ignore_ascii_case(&email) {
-        return Err("导出的 Codex 凭证邮箱与账号当前邮箱不一致。".into());
-    }
-    stage(9);
-    let auth_bytes =
-        std::fs::read(&output_path).map_err(|_| "导出成功但读取 auth.json 失败。".to_string())?;
-    crate::quick_switch::import_cached_auth(&state, id, &auth_bytes)?;
-    let mut out = result;
-    if let Value::Object(map) = &mut out {
-        map.insert("imported".into(), Value::Bool(true));
-        map.insert("source".into(), Value::String("protocol".into()));
-        map.insert(
-            "output_path".into(),
-            Value::String(output_path.to_string_lossy().into_owned()),
-        );
-    }
-    Ok(out)
+    row.require_stable_link()?;
+    crate::device_book::guard_desktop(vault, path, id)?;
+    Ok(())
 }
 
 fn write_new_json(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1891,21 +1962,7 @@ pub async fn export_codex_auth_file(
     }
     let number = number.clone();
     drop(inner);
-    let stem: String = number
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let stem = if stem.is_empty() {
-        id.to_string()
-    } else {
-        stem
-    };
+    let stem = json_stem(&number, id);
     let output_path = output_dir.join(format!("{stem}_auth.json"));
     if batch.is_some() {
         write_new_json(&output_path, &bytes)?;

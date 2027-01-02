@@ -544,15 +544,17 @@ function App() {
     };
     try {
       const result = await perform('export-codex', () =>
-        invoke<{output_path:string; source?:string} | null>('export_codex_auth',
+        invoke<{output_path:string; source?:string; team?:boolean; imported?:boolean} | null>('export_codex_auth',
           {id: account.id, vaultGeneration: generation, progress}));
       if (!result) { if (epoch.current === started) { setShowExport(false); setExportView(null); } return; }
-      const source = result.source === 'local_cache' ? '本机已保存的授权'
+      const via = result.source === 'local_cache' ? '本机已保存的授权'
         : result.source === 'local_current' ? '本机当前登录' : '协议登录';
+      const workspace = result.team ? '团队工作空间' : '个人授权';
+      const source = workspace + ' · ' + via + (result.imported===false ? ' · 仅导出文件，原本机授权未更改' : ' · 本机已保存');
       const visited = result.source === 'local_cache' ? [0,1,2,9]
         : result.source === 'local_current' ? [0,1,2,3,9] : [0,1,2,3,4,5,6,7,8,9];
       setExportView({...view, step: 10, path: result.output_path, source, visited});
-      if (!panelVisible.current) setNotice({text:'已导出 Codex JSON',folder:{path:result.output_path,source}});
+      if (!panelVisible.current) setNotice({text:'已导出 Codex JSON · '+source,folder:{path:result.output_path,source}});
       void refreshSnapshot();
     } catch (reason) {
       if (epoch.current !== started) return;
@@ -1929,7 +1931,7 @@ createRoot(document.getElementById('root')!).render(<>
 
 function ExportProgress({view,close,openFolder}: {view:ExportView;close:()=>void;openFolder:()=>void}) {
   const {step,path,error,visited} = view;
-  const labels = ['核对账号状态','准备输出目录','检查已保存的授权','检查当前桌面登录','检查导出条件','查找导出助手','启动助手','等待协议登录和导出结果','核对返回的账号','保存文件和本机授权'];
+  const labels = ['核对账号状态','准备输出目录','检查已保存的授权','检查当前桌面登录','检查导出条件','查找导出助手','启动助手','等待协议登录和导出结果','核对账号和工作空间','保存 JSON 并核对本机授权'];
   if (!visited.includes(4)) labels[9] = '写入 JSON 文件';
   const running = !path && !error;
   const groups = ['准备','本机授权','协议登录','保存'];
