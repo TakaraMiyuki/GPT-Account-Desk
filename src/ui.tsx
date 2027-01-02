@@ -923,12 +923,12 @@ function JsonDirectory({busy}: {busy: boolean}) {
     void invoke<string | null>('codex_json_dir', {choose:false}).then(setPath)
       .catch(reason => setError(String(reason))).finally(() => setPending(false));
   }, []);
-  async function update(choose: boolean) {
+  async function update(action: 'open' | 'choose' | 'restore') {
     setPending(true);
     setError('');
     try {
-      if (choose) {
-        const next = await invoke<string | null>('codex_json_dir', {choose:true});
+      if (action !== 'open') {
+        const next = await invoke<string | null>('codex_json_dir', {choose:action==='choose',restore:action==='restore'});
         if (next) setPath(next);
       } else await invoke('open_codex_auth_folder');
     } catch (reason) { setError(String(reason)); }
@@ -937,12 +937,13 @@ function JsonDirectory({busy}: {busy: boolean}) {
   return <div className="settings-row">
     <span className="path-info" style={{minWidth:0,flex:1}}>
       <strong>Codex JSON 导入和导出目录</strong>
-      <small style={{whiteSpace:'normal',overflowWrap:'anywhere'}}>{path || (pending ? '正在读取…' : '未设置，首次导入或导出时会提示选择。')}</small>
-      <small>请使用本机私密目录。自动查找只检查这一层，导入时可手选其他位置。更改目录不会移动已有文件。</small>
+      <small style={{whiteSpace:'normal',overflowWrap:'anywhere'}}>{path || (pending ? '正在读取…' : '当前目录不可用')}</small>
+      <small>默认使用账号簿数据目录下的 JSON 文件夹。仅按编号查找本层文件，更改目录不会移动已有文件。授权文件含登录凭据，请勿共享。</small>
       {error && <small role="alert">{error}</small>}
     </span>
-    {path && <Button disabled={busy || pending} onClick={()=>void update(false)}>打开目录</Button>}
-    <Button disabled={busy || pending} onClick={()=>void update(true)}>{path ? '更改目录' : '选择目录'}</Button>
+    {path && <Button disabled={busy || pending} onClick={()=>void update('open')}>打开目录</Button>}
+    <Button disabled={busy || pending} onClick={()=>void update('choose')}>更改目录</Button>
+    <Button kind="ghost" disabled={busy || pending} onClick={()=>void update('restore')}>恢复专属目录</Button>
   </div>;
 }
 

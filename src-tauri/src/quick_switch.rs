@@ -790,7 +790,11 @@ fn find_numbered_json(dir: &Path, stem: &str) -> Result<Option<PathBuf>, String>
     for suffix in ["_team_auth.json", "_auth.json"] {
         let path = dir.join(format!("{stem}{suffix}"));
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && !meta.is_symlink() => return Ok(Some(path)),
+            Ok(meta) if meta.is_file() && !meta.is_symlink() => {
+                crate::identity::check_profile_path(&path)
+                    .map_err(|_| "授权文件包含链接或无法检查，未导入。")?;
+                return Ok(Some(path));
+            }
             Ok(_) => return Err("同名路径不是普通文件，请核对导入目录。".into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err("无法检查授权文件，请核对目录权限。".into()),
@@ -804,28 +808,18 @@ impl Desktop for WebviewWindow {
         use tauri::Manager;
         use tauri_plugin_dialog::DialogExt;
         let state = self.state::<AppState>();
-        let Some(dir) = crate::rebind::ensure_json_dir(self, &state.path, false)? else {
-            return Ok(None);
-        };
+        let dir = crate::rebind::json_dir(&state.path);
+        if let Some(stem) = stem {
+            return find_numbered_json(&dir?, stem);
+        }
         let mut picker = self
             .dialog()
             .file()
             .set_parent(self)
-            .set_directory(&dir)
             .add_filter("Codex 授权文件", &["json"])
             .set_title("选择本人的 Codex auth.json");
-        if let Some(stem) = stem {
-            // A number is only a hint. Let the user confirm the file or choose a different folder.
-            picker = match find_numbered_json(&dir, stem)? {
-                Some(path) => picker
-                    .set_file_name(
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .ok_or("文件名无效")?,
-                    )
-                    .set_title("请确认本人的 Codex 授权文件，也可改选其他位置"),
-                None => picker.set_title("当前目录未找到匹配文件，请手动选择"),
-            };
+        if let Ok(dir) = dir {
+            picker = picker.set_directory(dir);
         }
         crate::selected_path(picker.blocking_pick_file())
     }
@@ -1542,6 +1536,9 @@ impl<D: Desktop> Job<'_, D> {
                     "选择 Codex 授权文件"
                 });
                 let Some(file) = self.window.pick_auth(stem.as_deref())? else {
+                    if let Some(stem) = stem {
+                        return Err(format!("当前目录没有找到 {stem} 对应的 JSON 文件。请核对目录或点「手动选择文件」，原授权不变。"));
+                    }
                     return Err("已取消选择，原授权不变。".into());
                 };
                 self.guard(None)?;

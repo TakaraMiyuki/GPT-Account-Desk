@@ -1604,42 +1604,64 @@ pub(crate) fn json_stem(number: &str, id: Uuid) -> String {
     }
 }
 
-/// One explicit local directory per vault. Existing files are never moved.
-fn saved_json_dir(vault: &Path) -> Result<Option<PathBuf>, String> {
+fn check_json_dir(dir: &Path) -> Result<(), String> {
+    if !is_local_disk_path(dir) || !dir.is_dir() {
+        return Err("JSON 目录不可用，请在设置 → 账号授权中更改目录或恢复专属目录。".into());
+    }
+    crate::identity::check_profile_path(dir)
+        .map_err(|_| "JSON 目录包含链接或无法检查，请选择本机私密目录。".to_string())
+}
+
+fn default_json_dir(vault: &Path) -> Result<PathBuf, String> {
+    let dir = vault.with_file_name("JSON");
+    if !is_local_disk_path(&dir) || crate::identity::check_profile_path(&dir).is_err() {
+        return Err("请在本机使用不含链接的账号簿数据目录。".into());
+    }
+    // Only create the app-owned directory, never recreate a missing custom path.
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err("无法创建账号簿专属 JSON 目录。".into()),
+    }
+    check_json_dir(&dir)?;
+    Ok(dir)
+}
+
+pub(crate) fn json_dir(vault: &Path) -> Result<PathBuf, String> {
     match std::fs::read_to_string(vault.with_file_name("codex-json-dir.txt")) {
         Ok(raw) => {
             let path = PathBuf::from(raw);
-            Ok((is_local_disk_path(&path) && path.is_dir()).then_some(path))
+            check_json_dir(&path)?;
+            Ok(path)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_json_dir(vault),
         Err(_) => Err("无法读取本机 JSON 目录设置。".into()),
     }
 }
 
-pub(crate) fn ensure_json_dir(
-    window: &WebviewWindow,
-    vault: &Path,
-    change: bool,
-) -> Result<Option<PathBuf>, String> {
-    let current = saved_json_dir(vault)?;
-    if !change && current.is_some() {
-        return Ok(current);
+fn restore_json_dir(vault: &Path) -> Result<PathBuf, String> {
+    let dir = default_json_dir(vault)?;
+    match std::fs::remove_file(vault.with_file_name("codex-json-dir.txt")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("无法恢复专属 JSON 目录。".into()),
     }
-    let initial = current.unwrap_or_else(|| vault.with_file_name("codex-auth"));
+    Ok(dir)
+}
+
+fn choose_json_dir(window: &WebviewWindow, vault: &Path) -> Result<Option<PathBuf>, String> {
     let mut picker = window
         .dialog()
         .file()
         .set_parent(window)
         .set_title("设置 Codex JSON 导入和导出目录（请选择本机私密文件夹）");
-    if initial.is_dir() {
+    if let Ok(initial) = json_dir(vault) {
         picker = picker.set_directory(initial);
     }
     let Some(dir) = selected_path(picker.blocking_pick_folder())? else {
         return Ok(None);
     };
-    if !is_local_disk_path(&dir) || !dir.is_dir() {
-        return Err("请选择有效的本机文件夹。".into());
-    }
+    check_json_dir(&dir)?;
     let path = dir.to_str().ok_or("无法保存该路径，请更换文件夹。")?;
     crate::vault::write_atomic(&vault.with_file_name("codex-json-dir.txt"), path.as_bytes())
         .map_err(|_| "无法保存本机 JSON 目录设置。")?;
@@ -1651,14 +1673,17 @@ pub async fn codex_json_dir(
     window: WebviewWindow,
     state: State<'_, AppState>,
     choose: bool,
+    restore: Option<bool>,
 ) -> Result<Option<PathBuf>, String> {
     if window.label() != "main" {
         return Err("请在主窗口设置 JSON 目录。".into());
     }
-    if choose {
-        ensure_json_dir(&window, &state.path, true)
+    if restore == Some(true) {
+        restore_json_dir(&state.path).map(Some)
+    } else if choose {
+        choose_json_dir(&window, &state.path)
     } else {
-        saved_json_dir(&state.path)
+        json_dir(&state.path).map(Some)
     }
 }
 
@@ -1673,9 +1698,7 @@ pub async fn export_codex_auth(
     if window.label() != "main" {
         return Err("请在主窗口导出 Codex JSON。".into());
     }
-    let Some(output_dir) = ensure_json_dir(&window, &state.path, false)? else {
-        return Ok(Value::Null);
-    };
+    let output_dir = json_dir(&state.path)?;
     // Only stage numbers cross the progress channel, never helper payloads.
     let stage = |step: u8| {
         let _ = progress.send(step);
@@ -1812,9 +1835,7 @@ pub async fn export_codex_auth_file(
     if window.label() != "main" {
         return Err("请在主窗口导出通用 Codex auth.json。".into());
     }
-    let Some(output_dir) = ensure_json_dir(&window, &state.path, false)? else {
-        return Ok(String::new());
-    };
+    let output_dir = json_dir(&state.path)?;
     let _job = state.codex_jobs.start(crate::CodexJob::Desktop(id))?;
     let mut inner = state.guard()?;
     inner.expire();
@@ -1879,7 +1900,7 @@ pub fn open_codex_auth_folder(
     if window.label() != "main" {
         return Err("请在主窗口打开导出文件夹。".into());
     }
-    let output_dir = saved_json_dir(&state.path)?.ok_or("请先设置 JSON 导入和导出目录。")?;
+    let output_dir = json_dir(&state.path)?;
     std::process::Command::new("explorer.exe")
         .arg(&output_dir)
         .spawn()
@@ -1892,17 +1913,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_directory_is_explicit_local_and_rechecked() {
-        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    fn json_directory_defaults_to_vault_and_respects_custom_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let target = root.join("历史 JSON");
         std::fs::create_dir_all(&target).unwrap();
         let vault = root.join("accounts.vault");
-        assert_eq!(saved_json_dir(&vault).unwrap(), None);
+        let default = root.join("JSON");
+        assert_eq!(json_dir(&vault).unwrap(), default);
+        assert!(default.is_dir());
+        assert_eq!(json_dir(&vault).unwrap(), default);
+        std::fs::write(target.join("sample.json"), b"{}").unwrap();
         std::fs::write(root.join("codex-json-dir.txt"), target.to_str().unwrap()).unwrap();
-        assert_eq!(saved_json_dir(&vault).unwrap().as_ref(), Some(&target));
-        std::fs::remove_dir(&target).unwrap();
-        assert_eq!(saved_json_dir(&vault).unwrap(), None);
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(json_dir(&vault).unwrap(), target);
+        let moved = root.join("moved");
+        std::fs::rename(&target, &moved).unwrap();
+        assert!(json_dir(&vault).is_err());
+        assert!(!target.exists());
+        assert_eq!(restore_json_dir(&vault).unwrap(), default);
+        assert_eq!(json_dir(&vault).unwrap(), default);
+        assert!(moved.join("sample.json").is_file());
+        assert!(!default.join("sample.json").exists());
+    }
+
+    #[test]
+    fn json_directory_never_overwrites_a_file_or_uses_a_relative_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("accounts.vault");
+        let file = temp.path().join("JSON");
+        std::fs::write(&file, b"untouched").unwrap();
+        assert!(json_dir(&vault).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"untouched");
+        std::fs::write(temp.path().join("codex-json-dir.txt"), ".").unwrap();
+        assert!(json_dir(&vault).is_err());
     }
 
     #[test]
