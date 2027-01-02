@@ -8,8 +8,6 @@ import { Button, Modal } from './ui';
 import { freshSummary, type FreshPlan } from './global-fresh';
 import './desktop-access.css';
 
-const autoFindKey = 'account-desk.autoFindJson';
-
 type Access = {
   outgoing?: { email:string; number?:string; staleEmail?:boolean; withdrawn?:boolean; issue?:string } | null;
   supported: boolean; current: boolean; defaultMatch?: boolean; saved: boolean; valid: boolean;
@@ -31,13 +29,6 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
   const [access,setAccess] = useState<Access>();
   const [checked,setChecked] = useState(false);
   const [wait,setWait] = useState(false);
-  const [autoFindJson,setAutoFindJson] = useState(()=>{
-    try { return localStorage.getItem(autoFindKey)==='1'; } catch { return false; }
-  });
-  function rememberAutoFind(enabled:boolean) {
-    setAutoFindJson(enabled);
-    try { localStorage.setItem(autoFindKey,enabled?'1':'0'); } catch { /* Keep the current selection. */ }
-  }
   const [automatic,setAutomatic] = useState(target.hasPassword);
   const [progress,setProgress] = useState('');
   const [message,setMessage] = useState('');
@@ -82,7 +73,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
       if (mounted.current) setError(String(e));
     }
   }
-  async function start(action:Action) {
+  async function start(action:Action, fileMode: 'number' | 'manual' = 'number') {
     if (attempt.current || submitted) return;
     const applyFresh = action==='switch' && fresh && access?.supported && !access.current;
     const id=crypto.randomUUID();
@@ -101,7 +92,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
       if (!mounted.current) return;
       const result=await perform(isAuth?'authorize':'switch-desktop',()=>invoke<DesktopReply>('quick_desktop',{request:{
         action, id:target.id, editVersion:target.editVersion, vaultGeneration:generation,
-        autoFindJson: action==='importAuth' && autoFindJson,
+        autoFindJson: action==='importAuth' && fileMode==='number',
         waitForIdle:wait, automatic, attempt:id, fresh:applyFresh ? freshPlan.options : undefined
       }}));
       if (result && mounted.current) {
@@ -173,10 +164,9 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         {access?.supported && !forget && !blocked && <div className="da-file">
           <div className="da-actions">
             <Button disabled={working} onClick={()=>void start('importAuth')}><FileUp size={15}/>{access.saved?'用 auth.json 更新授权':'导入 auth.json'}</Button>
-            <label className="checkbox-text"><input type="checkbox" checked={autoFindJson} disabled={working}
-              onChange={e=>rememberAutoFind(e.target.checked)}/>自动查找文件</label>
+            <Button kind="ghost" disabled={working} onClick={()=>void start('importAuth','manual')}>手动选择文件</Button>
           </div>
-          <p>{autoFindJson ? `在设置的目录中按 ${target.number} 查找，优先预选团队文件。请确认文件，也可改选其他目录。` : '仅选择本人的 Codex 授权文件。'}在线核对邮箱和工作区后，{access.saved?'替换原有本机授权缓存':'在本机加密保存'}。源文件保持不变。</p>
+          <p>导入时按 {target.number} 查找，优先使用团队文件。在线核对邮箱和工作区后，{access.saved?'替换原有本机授权缓存':'在本机加密保存'}。源文件保持不变。</p>
         </div>}
         {canRevoke && !forget && <div className="da-actions da-revoke">
           <Button onClick={()=>setForget('revoke')}><Unlink size={14}/>解除本机授权</Button>

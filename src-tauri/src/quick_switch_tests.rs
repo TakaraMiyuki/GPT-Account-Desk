@@ -1315,7 +1315,12 @@ async fn automatic_import_prefers_team_and_never_falls_back_after_mismatch() {
     fs::create_dir(&other).unwrap();
     fs::write(other.join(format!("{stem}_auth.json")), &valid).unwrap();
     assert_eq!(find_numbered_json(&f.mock.home, &stem).unwrap(), None);
-    assert!(f.job(&req).run().await.unwrap_err().contains("已取消"));
+    assert!(f
+        .job(&req)
+        .run()
+        .await
+        .unwrap_err()
+        .contains("手动选择文件"));
     assert_eq!(fs::read(&path).unwrap(), before);
     fs::write(&file, &valid).unwrap();
     assert_eq!(find_numbered_json(&f.mock.home, &stem).unwrap(), Some(file));

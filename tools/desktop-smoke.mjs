@@ -926,11 +926,27 @@ if (mode === 'archive') {
 }
 if (mode === 'fingerprint') {
   const snapshot=()=>page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('snapshot'));
+  const jsonDir = restore => page.evaluate(restore => window.__TAURI_INTERNALS__.invoke(
+    'codex_json_dir', {choose:false,restore}), restore);
+  const dedicated = join(data,'JSON');
+  assert.equal(await jsonDir(false),dedicated);
+  assert.deepEqual(await readdir(dedicated),[]);
+  const custom = join(data,'custom json');
+  await mkdir(custom,{recursive:true});
+  await writeFile(join(custom,'example.json'),'{}');
+  await writeFile(join(data,'codex-json-dir.txt'),custom);
+  assert.equal(await jsonDir(false),custom);
+  assert.equal(await jsonDir(true),dedicated);
+  assert.equal(await jsonDir(false),dedicated);
+  assert.deepEqual(await readdir(custom),['example.json']);
+  assert.deepEqual(await readdir(dedicated),[]);
+  console.log('PASS: dedicated JSON directory, custom path and restore leave existing files in place');
   await page.evaluate(() => {
     const fetch = window.fetch.bind(window);
     window.fingerprintRequests = [];
     window.subscriptionRequests = [];
     window.switchRequests=[];
+    window.importModes=[];
     window.fetch = async (url, options) => {
       const reply=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
       if(String(url).endsWith('/desktop_authorization'))return reply({supported:true,saved:true,valid:true,current:false,instance:false,outgoing:window.qaOutgoing??{email:'ol***@example.com',number:'GPT-009',staleEmail:true}});
@@ -951,7 +967,12 @@ if (mode === 'fingerprint') {
         return reply(data);
       }
       if(String(url).endsWith('/quick_desktop')){
-        window.switchRequests.push(JSON.parse(options.body).request.action);
+        const request=JSON.parse(options.body).request;
+        if(request.action==='importAuth'){
+          window.importModes.push(request.autoFindJson);
+          return reply(null);
+        }
+        window.switchRequests.push(request.action);
         return reply('模拟切换已完成');
       }
       if (!String(url).endsWith('/run_fingerprint_test')) return fetch(url, options);
@@ -1034,18 +1055,25 @@ if (mode === 'fingerprint') {
   await switchDialog.getByText(/已按原账号的身份 ID 和工作区匹配/).waitFor();
   await switchDialog.getByText('ol***@example.com').waitFor();
   await page.locator('.toast:visible').first().waitFor({state:'hidden'});
-  const autoFind = switchDialog.getByRole('checkbox',{name:'自动查找文件'});
-  assert.equal(await autoFind.isChecked(),false);
-  await autoFind.check();
+  const manual = switchDialog.getByRole('button',{name:'手动选择文件',exact:true});
+  await manual.waitFor();
   await switchDialog.getByText(/按 GPT-005 查找/).waitFor();
   await switchDialog.screenshot({path:join(output,'confirm-switch.png'),animations:'disabled'});
+  assert.deepEqual(await page.evaluate(()=>window.importModes),[]);
+  const autoImport = switchDialog.getByRole('button',{name:'用 auth.json 更新授权',exact:true});
+  for(const [i,button] of [autoImport,manual,autoImport].entries()){
+    await button.click();
+    await page.waitForFunction(n=>window.importModes.length===n,i+1);
+    await manual.waitFor();
+  }
+  assert.deepEqual(await page.evaluate(()=>window.importModes),[true,false,true]);
+  console.log('PASS: automatic numbered import by default, manual selection only on request');
   await switchDialog.getByRole('button',{name:'取消',exact:true}).click();
   assert.deepEqual(await page.evaluate(()=>window.switchRequests),[]);
   await page.evaluate(()=>{window.qaOutgoing={email:'zz***@example.com',issue:'默认 Codex 的登录与当前账号簿无法匹配。'}});
   await button('一键切换').click();
   await switchDialog.getByText(/当前账号簿无法匹配/).waitFor();
-  assert(await autoFind.isChecked());
-  await autoFind.uncheck();
+  assert(await manual.isVisible());
   assert(await switchDialog.getByRole('button',{name:'确认切换',exact:true}).isDisabled());
   assert(await switchDialog.getByRole('button',{name:'授权并打开独立实例'}).isEnabled());
   await page.evaluate(()=>{delete window.qaOutgoing});
@@ -1831,7 +1859,7 @@ if (mode === 'team') {
   assert.equal(await warning.getByText(/其他成员近期选择或登录过此账号/).count(),0);
   const quick = warning.getByRole('button',{name:'授权 Codex',exact:true});
   await warning.getByText('首次需授权',{exact:true}).waitFor();
-  await warning.getByRole('checkbox',{name:'自动查找文件'}).waitFor();
+  await warning.getByRole('button',{name:'手动选择文件',exact:true}).waitFor();
   await warning.screenshot({path:join(output,'desktop-authorization.png'),animations:'disabled'});
   assert(await quick.isEnabled());
   assert(await warning.getByRole('button',{name:'取消',exact:true}).evaluate(b=>document.activeElement===b));
