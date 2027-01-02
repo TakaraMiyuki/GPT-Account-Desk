@@ -1,3 +1,4 @@
+import {teamVerifiedAt} from './quota-estimate';
 import {
   Check, ChevronDown, CircleAlert, Clipboard, Clock3, KeyRound, Link2, Monitor, Radio, RefreshCw, Server, Settings2, Timer,
   ShieldCheck, Trash2, UserRoundPlus, Users,
@@ -102,7 +103,7 @@ function TeamAccountRow({account, team, linked, numbers, now, onDelete}: {accoun
         <Trash2 size={14}/> 从团队删除</Button>}
     </div>
     {quota?.windows.length ? <div className="team-quota">
-      <QuotaReadings quota={quota} now={now} compact stale={stale}
+      <QuotaReadings quota={quota} now={now} compact stale={stale} allowEstimate={!!teamVerifiedAt(observation)}
         source={observation?.sourceUser} verifiedAt={observation?.onlineVerifiedAt}>
         {!!quota.resetCards && <span className="team-quota-cards">
           重置卡 {quota.resetCards} 张{quota.nextCardExpiry ? ' · 最近到期 ' + formatDate(quota.nextCardExpiry, true) : ''}

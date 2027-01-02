@@ -900,3 +900,17 @@ button.radar-day:hover, button.radar-day[aria-pressed="true"] { outline: 1px sol
 .export-progress .protocol-panel {margin-top:10px}
 .export-progress .protocol-error,.export-output {user-select:text}
 .export-output code {display:block;margin:5px 0 10px;color:var(--ink)}
+
+/* A forecast must stay distinct even on compact cards and in dark mode. */
+.k-usage [data-estimated] progress { appearance:none; }
+.k-usage [data-estimated] progress::-webkit-progress-value,
+.quota-meter .quota-line[data-estimated] progress::-webkit-progress-value,
+.pool-gauge .pool-estimate,
+.crew-qbar-track .crew-qbar-fill.estimated {
+  background:repeating-linear-gradient(115deg,#089bb9 0 5px,#74d8e8 5px 8px) !important;
+}
+.quota-meter .quota-line[data-estimated] :is(progress,strong,.quota-reset),
+.quota-dials .quota-dial[data-estimated] .quota-arc { opacity:1; }
+.quota-dials .quota-dial[data-estimated] .quota-arc svg { stroke:#12abc8; }
+
+.pool-gauge .pool-estimate { position:absolute; inset-block:0; }
