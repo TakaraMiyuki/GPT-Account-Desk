@@ -879,6 +879,11 @@ mod tests {
         rolling.scanned += 120;
         rolling.device_usage = Some(crate::usage::report_day::Counts(12, 1437, 0, 12));
         rolling.device_tokens = Some([184, 1000, 12, 241]);
+        rolling.model_cache = rolling
+            .models
+            .keys()
+            .map(|name| (name.clone(), 64))
+            .collect();
         let mut prior = rolling.clone();
         prior.end -= 60;
         data.previous_rolling = Some(prior);
@@ -895,6 +900,7 @@ mod tests {
         assert_eq!(decoded.previous_rolling.as_ref().unwrap().end, 1798837260);
         assert_eq!(rolling.end, 1798837320);
         assert_eq!(rolling.device_usage.unwrap().1, 1437);
+        assert_eq!(rolling.model_cache.values().sum::<u64>(), 512);
         assert_eq!(rolling.models.values().map(|c| c.1).sum::<u64>(), 828);
         assert_eq!(
             decoded

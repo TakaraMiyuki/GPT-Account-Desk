@@ -293,21 +293,9 @@ fn name_devices(result: &mut Value, s: &Local, at: u64, window: ReportWindow) ->
 }
 
 fn partial_evidence(d: &ClosedDay, unreadable: bool, incomplete: bool) -> Option<Value> {
-    let mut totals = Counts::default();
-    let mut models = BTreeMap::<String, Counts>::new();
-    for (name, &count) in &d.models {
-        totals.merge(count);
-        models
-            .entry(public_model(name).to_owned())
-            .or_default()
-            .merge(count);
-    }
-    let mut rows: Vec<_> = models.into_iter().collect();
-    rows.sort_by_key(|(_, c)| std::cmp::Reverse(c.1));
-    let models: Vec<_> = rows
-        .into_iter()
-        .map(|(name, c)| json!({"model":name,"usage":metrics(c)}))
-        .collect();
+    let mut models = ModelTotals::default();
+    let totals = models.add_day(d);
+    let models = models.rows();
     Some(
         json!({"scannedAt":stamp(d.scanned),"incompleteScope":incomplete,"incompleteScan":unreadable,"weeklyInferred":d.weekly_inferred,
         "usage":(totals.0>0).then(||metrics(totals)),"models":models,"hourlyTokens":d.hours,"modelsFolded":d.folded}),
@@ -594,6 +582,7 @@ mod tests {
             scanned: end + 4,
             partial,
             models: BTreeMap::from([("gpt-5.6".into(), Counts(n, n * 80, n, 0))]),
+            model_cache: BTreeMap::from([("gpt-5.6".into(), n * 60)]),
             device_usage: Some(Counts(n, n * 100, n, 0)),
             device_tokens: Some([10 * n, 80 * n, 0, 10 * n]),
             ..Default::default()
@@ -643,6 +632,8 @@ mod tests {
         assert_eq!(out["expectedDevices"], 5);
         assert_eq!(out["coveredDevices"], 3);
         assert_eq!(out["usage"]["requests"], 6);
+        assert_eq!(out["models"][0]["usage"]["tokens"], 480);
+        assert_eq!(out["models"][0]["cacheReadTokens"], 360);
         let rows = out["devices"].as_array().unwrap();
         assert_eq!(
             rows.iter()
@@ -753,8 +744,35 @@ mod tests {
         let out = partial_evidence(&d, false, true).unwrap();
         assert_eq!(out["usage"]["tokens"], 321);
         assert_eq!(out["models"][0]["model"], "other");
+        assert!(out["models"][0].get("cacheReadTokens").is_none());
+        d.model_cache.insert("gpt-internal-alias".into(), 174);
+        assert_eq!(
+            partial_evidence(&d, false, true).unwrap()["models"][0]["cacheReadTokens"],
+            174
+        );
         assert_eq!(out["incompleteScope"], true);
         assert!(!out.to_string().contains("internal"));
+    }
+    #[test]
+    fn model_reads_require_complete_coverage() {
+        let mut day = ClosedDay {
+            models: BTreeMap::from([("gpt-5.6".into(), Counts(1, 100, 1, 0))]),
+            model_cache: BTreeMap::from([("gpt-5.6".into(), 0)]),
+            ..Default::default()
+        };
+        let mut complete = ModelTotals::default();
+        complete.add_day(&day);
+        assert_eq!(complete.rows()[0]["cacheReadTokens"], 0);
+        for missing in [BTreeMap::new(), BTreeMap::from([("gpt-5.6".into(), 101)])] {
+            let mut totals = ModelTotals::default();
+            day.model_cache = missing;
+            totals.add_day(&day);
+            day.model_cache.insert("gpt-5.6".into(), 50);
+            totals.add_day(&day);
+            let rows = totals.rows();
+            assert_eq!(rows[0]["usage"]["tokens"], 200);
+            assert!(rows[0].get("cacheReadTokens").is_none());
+        }
     }
     #[test]
     fn local_inventory_filters_and_groups() {

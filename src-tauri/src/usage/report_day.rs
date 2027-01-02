@@ -89,6 +89,10 @@ pub(crate) struct ClosedDay {
     pub scanned: u64,
     pub partial: bool,
     pub models: BTreeMap<String, Counts>,
+    // Keep the four-field Counts tuple readable by older clients. An absent
+    // entry means the cache read count is unknown, not zero.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_cache: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hours: Option<[u64; 24]>,
     #[serde(default)]
@@ -120,6 +124,15 @@ impl ClosedDay {
             return false;
         };
         let removed = self.models.remove(&name).unwrap();
+        let had_other = self.models.contains_key("other");
+        let other = self
+            .model_cache
+            .remove("other")
+            .or((!had_other).then_some(0));
+        if let (Some(other), Some(read)) = (other, self.model_cache.remove(&name)) {
+            self.model_cache
+                .insert("other".into(), other.saturating_add(read));
+        }
         self.models
             .entry("other".into())
             .or_default()
@@ -227,11 +240,12 @@ impl Index {
                 r.estimated_cost.map_or(0, |n| (n * 1e6).round() as u64),
                 u64::from(r.estimated_cost.is_none()),
             );
-            result
-                .models
-                .entry(public_model(&r.model).into())
-                .or_default()
-                .merge(amount);
+            let model = public_model(&r.model);
+            result.models.entry(model.into()).or_default().merge(amount);
+            if window.rolling {
+                let read = result.model_cache.entry(model.into()).or_default();
+                *read = read.saturating_add(r.cached_input.min(r.input));
+            }
         }
         result.hours = Some(hours);
         while result.models.len() > 8 {
@@ -290,13 +304,20 @@ mod tests {
         };
         assert!(idx.closed_day(&eligible, end).is_none());
         idx.scanned_at = last;
-        let rolling = idx
+        let mut rolling = idx
             .window_day(&eligible, end, Window::trailing(end))
             .unwrap();
         // Exact start is excluded, sub-second data after it and exact end are included.
         assert_eq!(rolling.hours.unwrap()[0], 1600);
         assert_eq!(rolling.hours.unwrap()[23], 200);
         assert_eq!(rolling.hours.unwrap()[18], 100);
+        assert_eq!(rolling.model_cache["gpt-5.6"], 17 * 60);
+        assert_eq!(rolling.model_cache["gpt-6.2-sol"], 60);
+        while rolling.fold() {}
+        assert_eq!(
+            rolling.model_cache,
+            BTreeMap::from([("other".into(), 19 * 60)])
+        );
         let off_hour = idx
             .window_day(&eligible, end, Window::trailing(end - 123))
             .unwrap();
@@ -313,6 +334,7 @@ mod tests {
             .window_day(&eligible, end + 1, Window::trailing(end + 1))
             .is_none());
         let mut d = idx.closed_day(&eligible, end).unwrap();
+        assert!(d.model_cache.is_empty());
         let summary = idx.check_period(start, end, &eligible, &HashSet::from([id, later]), start);
         assert_eq!(summary["counts"]["included"], serde_json::json!([19, 1900]));
         assert_eq!(

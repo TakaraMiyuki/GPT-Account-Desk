@@ -255,6 +255,46 @@ fn synced_day(s: &Local, d: &Machine, window: ReportWindow) -> Option<ClosedDay>
     }
 }
 
+#[derive(Default)]
+struct ModelTotals(BTreeMap<String, (Counts, Option<u64>)>);
+
+impl ModelTotals {
+    fn add_day(&mut self, day: &ClosedDay) -> Counts {
+        let mut subtotal = Counts::default();
+        for (name, &counts) in &day.models {
+            let (sum, read) = self
+                .0
+                .entry(public_model(name).into())
+                .or_insert((Counts::default(), Some(0)));
+            sum.merge(counts);
+            subtotal.merge(counts);
+            // Only show a count when it covers the same requests as the total.
+            let part = day
+                .model_cache
+                .get(name)
+                .copied()
+                .filter(|&n| n <= counts.1);
+            *read = read.zip(part).map(|(a, b)| a.saturating_add(b));
+        }
+        subtotal
+    }
+
+    fn rows(self) -> Vec<Value> {
+        let mut ranked: Vec<_> = self.0.into_iter().collect();
+        ranked.sort_by_key(|(_, (c, _))| std::cmp::Reverse(c.1));
+        ranked
+            .into_iter()
+            .map(|(model, (c, read))| {
+                let mut row = json!({"model":model,"usage":metrics(c)});
+                if let Some(n) = read {
+                    row["cacheReadTokens"] = json!(n);
+                }
+                row
+            })
+            .collect()
+    }
+}
+
 fn with_window(
     s: &Local,
     input: &DailyRequest,
@@ -268,7 +308,7 @@ fn with_window(
         return Err(CHANGED.into());
     }
     let mut devices = vec![];
-    let mut models = BTreeMap::<String, Counts>::new();
+    let mut models = ModelTotals::default();
     let mut total = Counts::default();
     let mut hours = Some([0u64; 24]);
     let mut covered = 0;
@@ -307,14 +347,7 @@ fn with_window(
             devices.push(json!({"alias":alias,"status":status}));
             continue;
         }
-        let mut subtotal = Counts::default();
-        for (model, counts) in day.models {
-            models
-                .entry(public_model(&model).into())
-                .or_default()
-                .merge(counts);
-            subtotal.merge(counts);
-        }
+        let subtotal = models.add_day(&day);
         if let (Some(all), Some(local)) = (
             &mut hours,
             day.hours
@@ -335,12 +368,7 @@ fn with_window(
         }
         devices.push(row);
     }
-    let mut ranked: Vec<_> = models.into_iter().collect();
-    ranked.sort_by_key(|(_, c)| std::cmp::Reverse(c.1));
-    let rows: Vec<_> = ranked
-        .into_iter()
-        .map(|(model, c)| json!({"model":model,"usage":metrics(c)}))
-        .collect();
+    let rows = models.rows();
     let period = if window.rolling {
         json!({"mode":"rolling24h","startExclusive":stamp(end-DAY),"endInclusive":stamp(end),"timeZone":"Asia/Shanghai"})
     } else {

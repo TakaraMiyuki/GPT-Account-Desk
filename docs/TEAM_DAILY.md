@@ -52,7 +52,7 @@ v2.6.0 和 v2.6.1 只提供固定结算摘要。v2.6.2-beta.1 开始，已解锁
 | coveredDevices / expectedDevices | 计入台数、当前应报台数 |
 | usage | requests、tokens、costMicrosUsd、unpriced。总 Token 为输入加输出，缓存命中不重复累加。费用为美元乘一百万的整数 |
 | devices | 代号和状态。ok 带 scannedAt、usage，含周窗口推定时带 weeklyInferred 次数。missing、outOfPeriod、partial、invalid 均不计入团队合计 |
-| models / modelsFolded | 模型名、每模型 usage 及是否因容量合并。按 Token 降序 |
+| models / modelsFolded | 模型名、每模型 usage 及是否因容量合并。按 Token 降序。滚动摘要的可选字段 cacheReadTokens 为该模型的缓存读取 Token 数，已计入 usage.tokens。来自同一范围内已匹配的团队请求，按模型合并时一并累加。任一来源缺少有效分项时省略该模型的缓存数。 |
 | hourlyTokens | 从 05:00 起的 24 个小时增量。缺少完整读数时为 null |
 | pool | at 为 Unix 秒，groups 中 reported × 100 为额度分母，remaining 为账面余量，usable 为核验可用，ready 为核验可用账号数 |
 | events | at、alias 与 kind。无归档原因、邮箱、备注或原始日志 |
