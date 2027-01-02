@@ -133,6 +133,7 @@ enum Action {
     ImportAuth,
     Switch,
     Instance,
+    FreshInstance,
     Forget,
     ForgetInstance,
     Revoke,
@@ -173,9 +174,11 @@ impl Request {
     ) -> Result<Target, String> {
         let (vault, row) = self.validate_locked(inner, path, identity)?;
         let proxy = match self.action {
-            Action::Authorize | Action::ImportAuth | Action::Switch | Action::Instance => {
-                ProxyPlan::resolve(&vault.book, self.id)?
-            }
+            Action::Authorize
+            | Action::ImportAuth
+            | Action::Switch
+            | Action::Instance
+            | Action::FreshInstance => ProxyPlan::resolve(&vault.book, self.id)?,
             Action::Forget | Action::ForgetInstance | Action::Revoke | Action::RevokeFrozen => {
                 ProxyPlan::from_mode(crate::codex_proxy::Mode::Off)?
             }
@@ -247,6 +250,7 @@ pub(crate) fn discard_cache(state: &AppState, id: Uuid) -> Result<(), String> {
 pub(crate) fn has_local_files(state: &AppState, id: Uuid) -> bool {
     cache(state, id).try_exists().unwrap_or(true)
         || instance(state, id).try_exists().unwrap_or(true)
+        || temporary_base(state, id).try_exists().unwrap_or(true)
 }
 
 pub(crate) fn has_saved(state: &AppState, id: Uuid) -> bool {
@@ -746,6 +750,7 @@ impl Runtime {
         .map_err(|_| "无法确认窗口状态。")?;
         let line = std::str::from_utf8(&out.stdout).unwrap_or("").trim();
         match line {
+            _ if line.starts_with("temporary:") && operation.starts_with("scan-") => Ok(line.to_owned()),
             "hidden" | "window" => Err(WINDOW_HIDDEN.into()),
             "launch" => Err(WINDOW_LATE.into()),
             "closed" | "opened" | "running" | "active-task" => Ok(line.to_owned()),
@@ -755,6 +760,7 @@ impl Runtime {
             "identity" => Err("客户端已启动，尚未核对窗口邮箱。请打开侧栏并检查账号。".into()),
             "missing" => Err("未找到 Microsoft Store 版 Codex。".into()),
             "client-updated" => Err("检测到 Codex 客户端已更新，请重启正在运行的 Codex 窗口后再试。".into()),
+            "other-running" => Err("检测到另一个 Codex 窗口或后台实例。请退出普通多开窗口后再临时登录。".into()),
             "ambiguous" => Err(desktop_switch::AMBIGUOUS_DESKTOP.into()),
             "unpackaged" => Err("当前 Codex 窗口没有正确的程序包身份，Skydive 无法启动。请先保存任务并从托盘退出该窗口，再用账号簿重新打开。".into()),
             "changed" => Err("窗口已发生变化，本次未替换授权。".into()),
@@ -767,6 +773,7 @@ trait Desktop {
     fn pick_auth(&self) -> Result<Option<PathBuf>, String>;
     fn progress(&self, attempt: Uuid, stage: &str);
     fn default_runtime(&self, launch: bool) -> Result<Runtime, String>;
+    async fn live_temporary(&self, state: &AppState, exclusive: bool) -> Result<Vec<Uuid>, String>;
     async fn verify(
         &self,
         net: AccountClient<'_>,
@@ -801,6 +808,34 @@ impl Desktop for WebviewWindow {
     }
     fn progress(&self, attempt: Uuid, stage: &str) {
         let _ = self.emit("desktop-step", json!({"attempt":attempt,"stage":stage}));
+    }
+    async fn live_temporary(&self, state: &AppState, exclusive: bool) -> Result<Vec<Uuid>, String> {
+        // Query all live owners in one pass, independent of the number of old folders.
+        let root = root(state).join("temporary");
+        if !exclusive && !root.try_exists().map_err(|_| STORE)? {
+            return Ok(Vec::new());
+        }
+        crate::identity::check_profile_path(&root)?;
+        let scan = Runtime {
+            home: root,
+            profile: DesktopProfile::native()?,
+        };
+        let op = if exclusive {
+            "scan-exclusive"
+        } else {
+            "scan-temporary"
+        };
+        let result = scan.inspect(op, None, "").await?;
+        let list = result.strip_prefix("temporary:").ok_or(CHANGED)?;
+        let mut ids = Vec::new();
+        for value in list.split(',').filter(|s| !s.is_empty()) {
+            let id = Uuid::parse_str(value).map_err(|_| CHANGED)?;
+            if ids.contains(&id) {
+                return Err(desktop_switch::AMBIGUOUS_DESKTOP.into());
+            }
+            ids.push(id);
+        }
+        Ok(ids)
     }
     fn default_runtime(&self, launch: bool) -> Result<Runtime, String> {
         // Fail before stopping a working client or replacing its authorization.
@@ -1311,6 +1346,136 @@ impl<D: Desktop> Job<'_, D> {
         self.guard(Some(id))
     }
 
+    // Inspect every live temporary profile before the first exit. Never close
+    // unrelated multi-open profiles or continue on an unknown process state.
+    async fn close_temporary(&self, id: &Identity) -> Result<(), String> {
+        let mut open = Vec::new();
+        for key in self
+            .window
+            .live_temporary(self.state, self.req.action == Action::FreshInstance)
+            .await?
+        {
+            let runtime = temporary(self.state, key);
+            let status = self
+                .window
+                .window(&runtime, "inspect", None, "", None)
+                .await?;
+            match status.as_str() {
+                "closed" => continue,
+                "active-task" => return Err(BUSY.into()),
+                _ => {
+                    let pid = status
+                        .strip_prefix("open:")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or(CHANGED)?;
+                    open.push((runtime, pid));
+                }
+            }
+        }
+        for (runtime, pid) in open {
+            self.commit(id)?;
+            self.step("退出上次的临时窗口并复查后台");
+            if self
+                .window
+                .window(&runtime, "stop", Some(pid), "", None)
+                .await?
+                != "closed"
+                || self
+                    .window
+                    .window(&runtime, "status", None, "", None)
+                    .await?
+                    != "closed"
+            {
+                return Err("临时窗口仍在后台运行，已停止切换。".into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn fresh_instance(&self) -> Result<String, String> {
+        let account = self.req.id;
+        let saved = cache(self.state, account);
+        let main = self.window.default_runtime(true)?;
+        fs::create_dir_all(&main.home).map_err(|_| STORE)?;
+        let _writer = lock_default_home(&main.home)?;
+        let before = optional_read(&main.auth())?;
+        let current = before.as_ref().filter(|data| {
+            identify(data).is_ok_and(|a| a.email.eq_ignore_ascii_case(&self.target.email))
+        });
+        let mut raw = match current {
+            Some(data) => data.clone(),
+            None if saved.is_file() => load(&saved, account)?,
+            None => return Err("请先保存本机 Codex 授权，再打开临时实例。".into()),
+        };
+        self.guard(Some(&identify(&raw)?))?;
+        self.step("在线核对目标账号和工作区");
+        let id = self.verify(&raw).await?;
+        self.pin_verified(&id)?;
+        let runtime = temporary(self.state, account);
+        self.step("检查主窗口和临时窗口的任务");
+        let pid = self.probe(&main, &id).await?;
+        if optional_read(&main.auth())? != before
+            || (current.is_none() && load(&saved, account)? != raw)
+        {
+            return Err("本机授权发生变化，请重新确认。".into());
+        }
+        self.close_temporary(&id).await?;
+        self.commit(&id)?;
+        if let Some(pid) = pid {
+            self.step("正常退出主窗口并复查后台");
+            match self
+                .window
+                .window(&main, "stop", Some(pid), "", None)
+                .await?
+                .as_str()
+            {
+                "closed" => (),
+                "active-task" => return Err(BUSY.into()),
+                _ => return Err("主窗口尚未退出，未打开临时实例。".into()),
+            }
+        }
+        if self.window.window(&main, "status", None, "", None).await? != "closed"
+            || self
+                .window
+                .window(&runtime, "status", None, "", None)
+                .await?
+                != "closed"
+        {
+            return Err("Codex 仍在后台运行，已停止临时登录。".into());
+        }
+        if current.is_some() {
+            let latest = read(&main.auth())?;
+            if latest != raw {
+                if !same(&id, &identify(&latest)?) || !same(&id, &self.verify(&latest).await?) {
+                    return Err(CHANGED.into());
+                }
+                raw = latest;
+            }
+        } else if load(&saved, account)? != raw {
+            return Err(CHANGED.into());
+        }
+        self.guard(Some(&id))?;
+        self.step("清理上次的临时数据，创建全新实例");
+        clear_temporary(self.state, account)?;
+        let base = temporary_base(self.state, account);
+        fs::create_dir_all(base.parent().ok_or(STORE)?).map_err(|_| STORE)?;
+        fs::create_dir(&base).map_err(|_| "无法创建临时实例。")?;
+        fs::write(base.join(TEMP_MARKER), account.to_string()).map_err(|_| STORE)?;
+        fs::create_dir(&runtime.home).map_err(|_| STORE)?;
+        fs::create_dir(runtime.profile.directory()).map_err(|_| STORE)?;
+        crate::identity::ensure_installation_id(&runtime.home)?;
+        // Windows routes completion toast clicks to the package default profile.
+        // Seed only the newly-created temporary home before its first startup.
+        vault::write_atomic(
+            &runtime.home.join(".codex-global-state.json"),
+            br#"{"notifications-turn-mode":"off"}"#,
+        )?;
+        self.guard(Some(&id))?;
+        persist_if_unchanged(&runtime.auth(), None, &raw)?;
+        self.launch(&runtime, &id).await?;
+        Ok("已用目标账号打开临时实例。退出后可在设置中清理，或下次打开时自动清理。".into())
+    }
+
     async fn independent(&self) -> Result<String, String> {
         let runtime = Runtime::isolated(self.state, self.req.id);
         let path = runtime.auth();
@@ -1449,6 +1614,9 @@ impl<D: Desktop> Job<'_, D> {
         let isolated = self
             .revoke_profile(Runtime::isolated(self.state, self.req.id))
             .await;
+        let temp = self
+            .revoke_profile(temporary(self.state, self.req.id))
+            .await;
         let current = match self.window.default_runtime(false) {
             Ok(runtime) => self.revoke_profile(runtime).await,
             Err(reason) => Err(reason),
@@ -1457,6 +1625,7 @@ impl<D: Desktop> Job<'_, D> {
         for (label, result) in [
             ("换号缓存", saved),
             ("独立实例", isolated),
+            ("临时实例", temp),
             ("默认窗口", current),
         ] {
             if let Err(reason) = result {
@@ -1484,7 +1653,11 @@ impl<D: Desktop> Job<'_, D> {
     async fn run_tracked(&self, phase: &mut SwitchPhase) -> Result<String, String> {
         if matches!(
             self.req.action,
-            Action::Authorize | Action::ImportAuth | Action::Instance | Action::Switch
+            Action::Authorize
+                | Action::ImportAuth
+                | Action::Instance
+                | Action::FreshInstance
+                | Action::Switch
         ) {
             self.upstream().check()?;
         }
@@ -1495,6 +1668,9 @@ impl<D: Desktop> Job<'_, D> {
         }
         if matches!(self.req.action, Action::Revoke | Action::RevokeFrozen) {
             return self.revoke().await;
+        }
+        if self.req.action == Action::FreshInstance {
+            return self.fresh_instance().await;
         }
         if matches!(self.req.action, Action::Instance | Action::ForgetInstance) {
             return self.independent().await;
@@ -1558,15 +1734,14 @@ impl<D: Desktop> Job<'_, D> {
             _ => None,
         };
         let already_active = matches!(previous,Some(SwitchSource::Known(m)) if m.id == self.req.id && !m.stale_email);
-        if already_active && self.req.fresh.is_some() {
-            return Err("目标账号已在主窗口登录，本次没有换新。请重新核对当前账号。".into());
-        }
-        if already_active {
+        let refresh_current = already_active && self.req.fresh.is_some();
+        if already_active && !refresh_current {
             let current = before.as_deref().ok_or(CHANGED)?;
             match self.verify(current).await {
                 Ok(id) => {
                     self.pin_verified(&id)?;
                     self.commit(&id)?;
+                    self.close_temporary(&id).await?;
                     // Opening an already active account is not a switch. Keep
                     // the current installation, including a global reset.
                     if crate::identity::read_installation_id(&runtime.home)?.is_none() {
@@ -1586,10 +1761,22 @@ impl<D: Desktop> Job<'_, D> {
                 Err(e) => return Err(e),
             }
         }
-        if already_active && !path.is_file() && !has_instance(self.state, self.req.id) {
+        if already_active
+            && !refresh_current
+            && !path.is_file()
+            && !has_instance(self.state, self.req.id)
+        {
             return Err(crate::desktop_monitor::REAUTH.into());
         }
-        let (raw, id) = self.prepare(&path).await?;
+        let (mut raw, id) = if refresh_current {
+            let data = before.as_ref().ok_or(CHANGED)?;
+            self.step("核对当前登录，保留本机授权");
+            let verified = self.verify(data).await?;
+            self.pin_verified(&verified)?;
+            (data.clone(), verified)
+        } else {
+            self.prepare(&path).await?
+        };
         if already_active && !same(&id, &identify(before.as_ref().ok_or(CHANGED)?)?) {
             return Err(CHANGED.into());
         }
@@ -1611,6 +1798,7 @@ impl<D: Desktop> Job<'_, D> {
         if optional_read(&auth)? != before {
             return Err("桌面授权已变化，请重新确认。".into());
         }
+        self.close_temporary(&id).await?;
         // Cancellation is accepted up to the first window mutation.
         self.commit(&id)?;
         if let Some(pid) = pid {
@@ -1635,11 +1823,14 @@ impl<D: Desktop> Job<'_, D> {
             let old = before.as_ref().ok_or(CHANGED)?;
             let new = latest.as_ref().ok_or(CHANGED)?;
             if pid.is_none()
-                || already_active
+                || (already_active && !refresh_current)
                 || !same(&identify(old)?, &identify(new)?)
                 || self.outgoing(new)? != previous.ok_or(CHANGED)?
             {
                 return Err("退出期间桌面身份发生变化，已保留最新登录，未切换。".into());
+            }
+            if refresh_current {
+                raw = new.clone();
             }
             latest
         };
@@ -1689,7 +1880,14 @@ impl<D: Desktop> Job<'_, D> {
                 target.as_deref(),
                 self.req.fresh,
             )?);
-            persist_if_unchanged(&auth, before.as_deref().map(Vec::as_slice), &raw)
+            if refresh_current {
+                if optional_read(&auth)? != before {
+                    return Err(CHANGED.into());
+                }
+                Ok(())
+            } else {
+                persist_if_unchanged(&auth, before.as_deref().map(Vec::as_slice), &raw)
+            }
         })();
         if let Err(e) = result {
             if let Some(change) = main_change {
@@ -1707,7 +1905,11 @@ impl<D: Desktop> Job<'_, D> {
             return Err(format!("未替换桌面授权。{e}"));
         }
         *phase = SwitchPhase::Submitted;
-        let cleanup = remove(&path);
+        let cleanup = if refresh_current {
+            Ok(())
+        } else {
+            remove(&path)
+        };
         if let Err(e) = self.launch(&runtime, &id).await {
             // Never silently change auth under a live process, even for rollback.
             if self
@@ -1718,10 +1920,14 @@ impl<D: Desktop> Job<'_, D> {
                 == Ok("closed")
                 && optional_read(&auth)?.as_ref() == Some(&raw)
             {
-                save(&path, self.req.id, &raw)?;
+                if !refresh_current {
+                    save(&path, self.req.id, &raw)?;
+                }
                 if let Some(old) = before.as_ref() {
                     let prior = identify(old)?;
-                    persist_if_unchanged(&auth, Some(&raw), old)?;
+                    if !refresh_current {
+                        persist_if_unchanged(&auth, Some(&raw), old)?;
+                    }
                     *phase = SwitchPhase::Restored;
                     if let Some(change) = main_change {
                         change.restore(&runtime.home)?;
@@ -2058,6 +2264,98 @@ pub(crate) enum ConfirmedCleanup {
     EraseHistory,
 }
 
+const TEMP_MARKER: &str = ".account-desk-temporary-v1";
+fn temporary_base(state: &AppState, id: Uuid) -> PathBuf {
+    root(state).join("temporary").join(id.to_string())
+}
+fn temporary(state: &AppState, id: Uuid) -> Runtime {
+    let base = temporary_base(state, id);
+    Runtime {
+        home: base.join("home"),
+        profile: DesktopProfile::Isolated(base.join("window")),
+    }
+}
+
+// Never accept a path from the webview. Only remove our two dedicated folders.
+// Keep the marker until both are gone, so a locked file can be retried safely.
+fn clear_temporary(state: &AppState, id: Uuid) -> Result<(), String> {
+    let base = temporary_base(state, id);
+    let marker = base.join(TEMP_MARKER);
+    crate::identity::check_profile_path(&marker)?;
+    if !base.try_exists().map_err(|_| STORE)? {
+        return Ok(());
+    }
+    if fs::read_to_string(&marker).ok().as_deref() != Some(&id.to_string()) {
+        return Err("目录缺少临时实例标记，已保留。".into());
+    }
+    let dirs = [base.join("home"), base.join("window")];
+    for path in &dirs {
+        crate::identity::check_profile_path(path)?;
+    }
+    for path in dirs {
+        if path.try_exists().map_err(|_| STORE)? {
+            fs::remove_dir_all(path).map_err(|_| "部分临时文件仍在使用，退出后请重试。")?;
+        }
+    }
+    fs::remove_file(marker).map_err(|_| STORE)?;
+    fs::remove_dir(base).map_err(|_| "临时目录有其他文件，已保留。".into())
+}
+
+#[tauri::command]
+pub async fn clear_temporary_desktops(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    vault_generation: u64,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err(crate::LOCKED.into());
+    }
+    let _job = state.codex_jobs.start(crate::CodexJob::FreshCleanup)?;
+    let _desktop = state
+        .desktop_job
+        .try_lock()
+        .map_err(|_| "桌面操作进行中，请稍后再试。")?;
+    clean_closed(&state, &window, vault_generation).await
+}
+
+async fn clean_closed(
+    state: &AppState,
+    desktop: &impl Desktop,
+    generation: u64,
+) -> Result<String, String> {
+    let check = || -> Result<(), String> {
+        let mut inner = state.guard()?;
+        if inner.generation != generation {
+            return Err(crate::LOCKED.into());
+        }
+        inner.vault()?.activity();
+        Ok(())
+    };
+    check()?;
+    let (mut cleared, mut skipped, mut failed) = (0, 0, 0);
+    for id in managed_ids(&root(state).join("temporary"), "")? {
+        match desktop
+            .window(&temporary(state, id), "status", None, "", None)
+            .await
+            .as_deref()
+        {
+            Ok("closed") => {
+                check()?;
+                if clear_temporary(state, id).is_ok() {
+                    cleared += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            Ok("running") => skipped += 1,
+            _ => failed += 1,
+        }
+    }
+    Ok(format!(
+        "已清理 {cleared} 个临时实例，跳过运行中 {skipped} 个，未能清理 {failed} 个。"
+    ))
+}
+
 fn managed_ids(dir: &Path, suffix: &str) -> Result<Vec<Uuid>, String> {
     crate::identity::check_profile_path(dir)?;
     let entries = match fs::read_dir(dir) {
@@ -2145,6 +2443,13 @@ async fn fresh_closed_window(
             return Err("高档清理仅允许确认后立即执行全部所选项目。".into());
         }
         let mut paths = Vec::new();
+        for id in managed_ids(&root(state).join("temporary"), "")? {
+            let temp = temporary(state, id);
+            if desktop.window(&temp, "status", None, "", None).await? != "closed" {
+                return Err("请先退出所有临时实例，未清理。".into());
+            }
+            local_targets(&temp, cleanup, &mut paths)?;
+        }
         for id in managed_ids(&root(state).join("instances"), "")? {
             let instance = Runtime::isolated(state, id);
             if desktop.window(&instance, "status", None, "", None).await? != "closed" {
@@ -2234,7 +2539,7 @@ pub async fn quick_desktop(
     // Only actions touching the default session need its process/file mutex.
     let uses_default = matches!(
         request.action,
-        Action::Switch | Action::Revoke | Action::RevokeFrozen
+        Action::Switch | Action::FreshInstance | Action::Revoke | Action::RevokeFrozen
     );
     let _desktop = if uses_default {
         Some(
@@ -2251,9 +2556,11 @@ pub async fn quick_desktop(
             Action::Forget | Action::ForgetInstance | Action::Revoke | Action::RevokeFrozen => {
                 crate::CodexJob::Cleanup(request.id)
             }
-            Action::Authorize | Action::ImportAuth | Action::Instance | Action::Switch => {
-                crate::CodexJob::Desktop(request.id)
-            }
+            Action::Authorize
+            | Action::ImportAuth
+            | Action::Instance
+            | Action::FreshInstance
+            | Action::Switch => crate::CodexJob::Desktop(request.id),
         })
         .await?;
     if request.action == Action::Switch {
@@ -2367,6 +2674,7 @@ pub(crate) async fn revoke_frozen(
             if row.info.availability != crate::Availability::Frozen
                 || selection.is_some_and(|(ids, _)| !ids.contains(&id))
                 || (flags(id) == (false, false)
+                    && !temporary(state, id).auth().is_file()
                     && !current
                         .as_ref()
                         .is_some_and(|email| email.eq_ignore_ascii_case(&row.info.email)))

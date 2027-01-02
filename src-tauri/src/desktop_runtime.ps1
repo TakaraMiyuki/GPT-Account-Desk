@@ -85,10 +85,23 @@ function Find-DesktopRuntime {
         }
         $line = [DeskRuntime]::Args($proc.Id)
         if (!$line) { if ($proc.HasExited) {continue}; throw 'unknown profile' }
+        if ($target.operation -in @('scan-temporary','scan-exclusive')) {
+            $kind = Test-DesktopProfile $line $target.profile $target.home
+            if ($kind -eq 'other' -and $target.operation -eq 'scan-exclusive') {
+                Send-Step 'other-running'; exit
+            }
+            if ($kind -is [string] -and $kind -ne 'other') { $kind }
+            continue
+        }
         if (Test-DesktopProfile $line $target.profile) { $proc }
+        elseif ($target.operation -in @('launch','ready') -and
+            $target.profile.isolated -match '\\desktop-local\\temporary\\' -and
+            !([DeskRuntime]::Split($line) -like '--type=*')) {
+            Send-Step 'other-running'; exit
+        }
     }
 }
-function Test-DesktopProfile([string]$line,$profile) {
+function Test-DesktopProfile([string]$line,$profile,[string]$temporaryRoot) {
     if (!$line -or [bool]$profile.native -eq [bool]$profile.isolated) {throw 'unknown profile'}
     $argv = [DeskRuntime]::Split($line)
     if ($argv -like '--type=*') {return $false}
@@ -107,9 +120,15 @@ function Test-DesktopProfile([string]$line,$profile) {
     # Native Windows activations (including notification clicks) have no flag.
     if (!$dir) {return [bool]$profile.native}
     $compare = [StringComparer]::OrdinalIgnoreCase
+    if ($temporaryRoot) {
+        if ($compare.Equals($dir,$profile.native)) {return $false}
+        $pattern = '^' + [regex]::Escape($temporaryRoot) + '\\([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\\window$'
+        if ($dir -match $pattern) { return $Matches[1] }
+        return 'other'
+    }
     if ($profile.isolated) {return $compare.Equals($dir,$profile.isolated)}
     if ($compare.Equals($dir,$profile.native)) {return $true}
-    if ($dir -notmatch '\\desktop-local\\instances\\[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\window$') {throw 'unknown profile'}
+    if ($dir -notmatch '\\desktop-local\\(?:instances|temporary)\\[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\window$') {throw 'unknown profile'}
     return $false
 }
 function Restore-DesktopWindow($proc) {
@@ -139,6 +158,29 @@ function Test-DesktopPackage($proc) {
     # Check the actual profile owner. An activation process may hand off and exit.
     return [DeskRuntime]::PackageName($proc.Id) -eq $package.PackageFullName
 }
+# Capture only this owner's Electron and Codex workers before the tree detaches.
+# Retain process handles so a recycled PID cannot count as the old worker.
+function Get-DesktopWorkers($owner) {
+    $rows = @(Get-CimInstance Win32_Process -Filter "SessionId=$session AND (Name='ChatGPT.exe' OR Name='codex.exe')" -Property ProcessId,ParentProcessId,ExecutablePath -ErrorAction Stop)
+    $seen = @{}
+    $seen[[int]$owner.Id] = $true
+    $appDir = (Split-Path -Parent $image) + '\'
+    do {
+        $added = $false
+        foreach ($row in $rows) {
+            $childId = [int]$row.ProcessId
+            if ($seen[$childId] -or !$seen[[int]$row.ParentProcessId]) {continue}
+            if (!$row.ExecutablePath -or !$row.ExecutablePath.StartsWith($appDir,[StringComparison]::OrdinalIgnoreCase)) {continue}
+            $seen[$childId] = $true
+            $added = $true
+            try {
+                $child = [Diagnostics.Process]::GetProcessById($childId)
+                $null = $child.Handle
+                if (!$child.HasExited) { $child }
+            } catch [ArgumentException] { continue }
+        }
+    } while ($added)
+}
 function Get-SelectedRuntime {
     try {
         $found = @(Find-DesktopRuntime)
@@ -154,6 +196,11 @@ function Get-SelectedRuntime {
     }
     if ($found.Count -gt 1) { Send-Step 'ambiguous'; exit }
     if ($found.Count -eq 1) { $found[0] }
+}
+if ($target.operation -in @('scan-temporary','scan-exclusive')) {
+    $live = @(Find-DesktopRuntime)
+    Send-Step ('temporary:' + ($live -join ','))
+    exit
 }
 $desktop = Get-SelectedRuntime
 if (!$target.operation) {
@@ -181,28 +228,22 @@ if ($target.operation -eq 'stop') {
     if ($desktop.Id -ne $target.pid) { Send-Step 'changed'; exit }
     Assert-NoVisibleTask
     # A window can disappear between Restore, WM_CLOSE and WaitForExit.
-    # Request exit only once. Trust two clean scans, never a return code.
+    # Require a quiet interval after both owner and workers have exited.
+    try { $workers = @(Get-DesktopWorkers $desktop) } catch { Send-Step 'unknown'; exit }
     try { [void](Request-DesktopExit $desktop) } catch { }
     $empty = 0
     for ($poll=0; $poll -le 36; $poll++) {
         if ($poll) { Start-Sleep -Milliseconds 150 }
         try { $owner = Get-SelectedRuntime } catch { Send-Step 'unknown'; exit }
-        if (!$owner) {
+        if (!$owner -and !($workers | Where-Object { !$_.HasExited })) {
             $empty++
-            if ($empty -ge 2) { Send-Step 'closed'; exit }
+            if ($empty -ge 11) { Send-Step 'closed'; exit }
         } else {
-            if ($owner.Id -ne $target.pid) { Send-Step 'changed'; exit }
+            if ($owner -and $owner.Id -ne $target.pid) { Send-Step 'changed'; exit }
             $empty = 0
         }
     }
-    if ($empty -eq 1) {
-        Start-Sleep -Milliseconds 150
-        try {
-            $owner = Get-SelectedRuntime
-            if (!$owner) { Send-Step 'closed'; exit }
-        } catch { Send-Step 'unknown'; exit }
-    }
-    if ($owner) { Send-Step 'still-running' } else { Send-Step 'unknown' }
+    Send-Step 'still-running'
     exit
 }
 if ($target.operation -eq 'launch' -or $target.operation -eq 'ready') {

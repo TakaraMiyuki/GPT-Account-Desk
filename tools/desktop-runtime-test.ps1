@@ -24,6 +24,15 @@ function Assert-Selection([string]$line,[string]$data,[bool]$expected) {
     $script:selections++
 }
 
+$tempProfile=$isolated.Replace('instances','temporary')
+Assert-Selection "ChatGPT.exe --user-data-dir=$tempProfile" '' $false
+Assert-Selection "ChatGPT.exe --user-data-dir=$tempProfile" $tempProfile $true
+Assert-Selection "ChatGPT.exe --user-data-dir=$tempProfile" $isolated $false
+$scanRoot='D:\mock\desktop-local\temporary'
+$scanProfile=@{native=$native}
+if ((& $profileCheck "ChatGPT.exe --user-data-dir=$tempProfile" $scanProfile $scanRoot) -ne '00000000-0000-0000-0000-000000000001') {throw 'temporary owner missed'}
+if ((& $profileCheck "ChatGPT.exe --user-data-dir=$isolated" $scanProfile $scanRoot) -ne 'other') {throw 'ordinary instance misidentified'}
+if ((& $profileCheck "ChatGPT.exe --type=renderer --user-data-dir=$tempProfile" $scanProfile $scanRoot)) {throw 'child process misidentified'}
 Assert-Selection 'ChatGPT.exe' '' $true
 Assert-Selection '"C:\Store Apps\ChatGPT.exe" type=click&tag=37' '' $true
 Assert-Selection 'ChatGPT.exe type=click&tag=37' $isolated $false
@@ -74,6 +83,7 @@ $fixture={
         $global:scan++
         if ($global:scan -gt 1) {
             if ($mode -eq 'scan-error') { throw 'inaccessible' }
+            if ($mode -eq 'respawn' -and $global:scan -gt 5) {return [pscustomobject]@{Id=456}}
             if ($mode -eq 'handover' -and $global:scan -gt 2) {return [pscustomobject]@{Id=456}}
             if ($mode -eq 'slow-exit' -and $global:scan -ge 4) {$global:isVisible=$false}
         }
@@ -86,6 +96,10 @@ $fixture={
         }
     }
     function Restore-DesktopWindow($proc) {return $false}
+    function Get-DesktopWorkers($owner) {
+        if ($mode -eq 'worker-stuck') { [pscustomobject]@{HasExited=$false} }
+        if ($mode -eq 'worker-error') { throw 'unavailable' }
+    }
     function Request-DesktopExit($proc) {
         $global:isVisible=($mode -in 'tray','slow-exit','stuck')
         if ($mode -eq 'exit-race') { throw 'already gone' }
@@ -112,6 +126,9 @@ Assert-Scenario normal probe 'open:123'
 Assert-Scenario busy stop active-task
 Assert-Scenario normal stop changed 321
 Assert-Scenario normal stop closed
+Assert-Scenario respawn stop changed
+Assert-Scenario worker-stuck stop still-running
+Assert-Scenario worker-error stop unknown
 Assert-Scenario tray stop still-running
 Assert-Scenario stuck stop still-running
 Assert-Scenario late-exit stop closed

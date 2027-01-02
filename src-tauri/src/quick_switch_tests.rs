@@ -125,6 +125,13 @@ impl Desktop for Mock {
             profile: DesktopProfile::native_in(Some(self.home.join("roaming")))?,
         })
     }
+    async fn live_temporary(
+        &self,
+        state: &AppState,
+        _exclusive: bool,
+    ) -> Result<Vec<Uuid>, String> {
+        managed_ids(&root(state).join("temporary"), "")
+    }
     async fn verify(
         &self,
         _: AccountClient<'_>,
@@ -167,8 +174,11 @@ impl Desktop for Mock {
         }
         if matches!(runtime.profile, DesktopProfile::Isolated(_)) {
             assert_ne!(runtime.home, self.home);
-            if self.mode == "isolated-open" {
+            if matches!(self.mode, "isolated-open" | "temp-exits") {
                 if op == "status" {
+                    if self.mode == "temp-exits" && events.iter().any(|e| e == "stop") {
+                        return Ok("closed".into());
+                    }
                     return Ok("running".into());
                 }
                 if op == "inspect" {
@@ -618,6 +628,157 @@ async fn preserves_external_rotation_and_restores_after_failed_launch() {
     }
 }
 #[tokio::test]
+async fn fresh_instance_is_signed_in_without_inheriting_sessions_or_touching_default() {
+    let f = Fixture::new("ok");
+    let mut req = f.request(1);
+    req.action = Action::FreshInstance;
+    let normal = Runtime::isolated(&f.state, req.id);
+    vault::write_atomic(&normal.auth(), &session("bob", "w2")).unwrap();
+    let runtime = temporary(&f.state, req.id);
+    f.job(&req).run().await.unwrap();
+    assert_eq!(fs::read(runtime.auth()).unwrap(), session("bob", "w2"));
+    let old = crate::identity::read_installation_id(&runtime.home)
+        .unwrap()
+        .unwrap();
+    fs::write(runtime.home.join("history"), b"old").unwrap();
+    fs::write(runtime.profile.directory().join("cookies"), b"old").unwrap();
+    req = f.request(1);
+    req.action = Action::FreshInstance;
+    f.job(&req).run().await.unwrap();
+    assert_ne!(
+        old,
+        crate::identity::read_installation_id(&runtime.home)
+            .unwrap()
+            .unwrap()
+    );
+    assert!(!runtime.home.join("history").exists());
+    let settings = runtime.home.join(".codex-global-state.json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(settings).unwrap()).unwrap(),
+        json!({"notifications-turn-mode": "off"})
+    );
+    assert!(!normal.home.join(".codex-global-state.json").exists());
+    assert!(!runtime.profile.directory().join("cookies").exists());
+    assert_eq!(fs::read(runtime.auth()).unwrap(), session("bob", "w2"));
+    assert_eq!(f.current(), session("alice", "w1"));
+    assert!(clean_closed(&f.state, &f.mock, 0)
+        .await
+        .unwrap()
+        .contains("已清理 1"));
+    assert!(!runtime.home.exists());
+    assert!(normal.auth().exists());
+    assert!(has_saved(&f.state, req.id));
+    assert_eq!(f.current(), session("alice", "w1"));
+    let events = f.mock.events.lock().unwrap();
+    assert!(
+        events.iter().position(|x| x == "stop").unwrap()
+            < events.iter().position(|x| x == "launch").unwrap()
+    );
+}
+
+#[tokio::test]
+async fn current_login_supports_fresh_restart_without_cache_or_reimport() {
+    for mode in ["ok", "renew-on-exit", "busy"] {
+        let f = Fixture::new(mode);
+        let mut req = f.request(0);
+        req.fresh = Some(FreshOptions {
+            installation: true,
+            ..Default::default()
+        });
+        let old = crate::identity::ensure_installation_id(&f.mock.home).unwrap();
+        let result = f.job(&req).run().await;
+        assert_eq!(result.is_ok(), mode != "busy", "{result:?}");
+        assert_eq!(
+            crate::identity::read_installation_id(&f.mock.home)
+                .unwrap()
+                .unwrap()
+                == old,
+            mode == "busy"
+        );
+        let mut expected = session("alice", "w1");
+        if mode == "renew-on-exit" {
+            expected.push(b' ');
+        }
+        assert_eq!(f.current(), expected);
+        assert!(!has_saved(&f.state, req.id));
+    }
+}
+
+#[tokio::test]
+async fn temporary_login_accepts_current_and_blocks_if_another_temporary_owner_survives() {
+    for mode in ["ok", "isolated-open"] {
+        let f = Fixture::new(mode);
+        let mut req = f.request(0);
+        req.action = Action::FreshInstance;
+        fs::create_dir_all(temporary_base(&f.state, f.ids[1])).unwrap();
+        let result = f.job(&req).run().await;
+        assert_eq!(result.is_ok(), mode == "ok", "{result:?}");
+        assert_eq!(f.current(), session("alice", "w1"));
+        assert_eq!(temporary(&f.state, req.id).auth().exists(), mode == "ok");
+        if mode == "isolated-open" {
+            assert!(!f.mock.events.lock().unwrap().contains(&"launch".to_owned()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_back_waits_for_other_temporary_owner_before_launching() {
+    for mode in ["temp-exits", "isolated-open"] {
+        for index in [0, 1] {
+            let f = Fixture::new(mode);
+            fs::create_dir_all(temporary_base(&f.state, Uuid::new_v4())).unwrap();
+            let result = f.job(&f.request(index)).run().await;
+            let events = f.mock.events.lock().unwrap();
+            assert_eq!(result.is_ok(), mode == "temp-exits", "{result:?}");
+            assert_eq!(events.iter().any(|e| e == "launch"), mode == "temp-exits");
+            assert!(events
+                .windows(3)
+                .any(|es| es == ["inspect", "stop", "status"]));
+            if mode == "isolated-open" {
+                assert_eq!(f.current(), session("alice", "w1"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn temporary_cleanup_preserves_running_and_unmarked_profiles() {
+    for mode in ["isolated-open", "ok"] {
+        let f = Fixture::new(mode);
+        let id = f.ids[1];
+        let base = temporary_base(&f.state, id);
+        fs::create_dir_all(base.join("home")).unwrap();
+        if mode == "isolated-open" {
+            fs::write(base.join(TEMP_MARKER), id.to_string()).unwrap();
+        }
+        assert!(clean_closed(&f.state, &f.mock, 99).await.is_err());
+        assert!(clean_closed(&f.state, &f.mock, 0)
+            .await
+            .unwrap()
+            .contains("已清理 0"));
+        assert!(base.join("home").exists());
+    }
+}
+
+#[tokio::test]
+async fn fresh_instance_refuses_busy_missing_and_mismatched_login() {
+    for mode in ["isolated-open", "missing", "wrong", "busy", "running"] {
+        let f = Fixture::new(mode);
+        let mut r = f.request(1);
+        r.action = Action::FreshInstance;
+        if mode == "missing" {
+            remove(&cache(&f.state, r.id)).unwrap();
+        }
+        if mode == "wrong" {
+            save(&cache(&f.state, r.id), r.id, &session("alice", "w1")).unwrap();
+        }
+        assert!(f.job(&r).run().await.is_err());
+        assert!(!temporary_base(&f.state, r.id).exists());
+        assert!(!f.mock.events.lock().unwrap().contains(&"launch".to_owned()));
+    }
+}
+
+#[tokio::test]
 async fn isolated_launch_and_unlink_leave_both_other_stores_untouched() {
     let f = Fixture::new("ok");
     let mut r = f.request(1);
@@ -789,7 +950,12 @@ fn fixed_egress_policy_preserves_legacy_access_and_local_cleanup() {
     let mut r = f.request(1);
     assert!(!r.check(&f.state, None).unwrap().proxy.is_explicit());
     enable_test_identity(&f, 1);
-    for action in [Action::Authorize, Action::Switch, Action::Instance] {
+    for action in [
+        Action::Authorize,
+        Action::Switch,
+        Action::Instance,
+        Action::FreshInstance,
+    ] {
         r.action = action;
         assert!(r.check(&f.state, None).err().unwrap().contains("固定出口"));
     }

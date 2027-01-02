@@ -904,6 +904,29 @@ function WindowSetting({busy}: {busy: boolean}) {
   </>;
 }
 
+function TemporaryCleanup({busy,generation}:{busy:boolean;generation:number}) {
+  const [confirm,setConfirm]=useState(false);
+  const [pending,setPending]=useState(false);
+  const [notice,setNotice]=useState('');
+  async function clear() {
+    setPending(true);setNotice('');
+    try {setNotice(await invoke<string>('clear_temporary_desktops',{vaultGeneration:generation}));}
+    catch(e){setNotice(String(e));}
+    finally {setPending(false);setConfirm(false);}
+  }
+  return <div className="settings-row">
+    <span className="path-info" style={{minWidth:0,flex:1}}>
+      <strong>Codex 临时实例</strong>
+      <small style={{whiteSpace:'normal'}}>{confirm?'永久删除所有已退出临时实例的本地登录、会话和缓存？云端记录和外部文件会保留。':'再次临时登录同一账号时自动清理上次的数据。手动清理会跳过运行中的实例，保留主窗口和普通多开。'}</small>
+      {notice && <small role="status">{notice}</small>}
+    </span>
+    {confirm && <Button disabled={pending} onClick={()=>setConfirm(false)}>取消</Button>}
+    <Button disabled={busy || pending} kind={confirm?'danger':'ghost'} onClick={()=>confirm?void clear():setConfirm(true)}>
+      {pending?'清理中…':confirm?'确认清理':'清理临时实例'}
+    </Button>
+  </div>;
+}
+
 function JsonDirectory({busy}: {busy: boolean}) {
   const [path, setPath] = useState<string | null>(null);
   const [pending, setPending] = useState(true);
@@ -1028,6 +1051,7 @@ export function SettingsView({quickPreferences, book, onSave, trust, exportBacku
     </section>
     <section id="pref-2" className="settings-card" aria-label="账号授权"><div className="settings-heading"><div className="section-icon"><Code2 size={21}/></div><h3>账号授权</h3></div>
       <JsonDirectory busy={!!busy}/>
+      <TemporaryCleanup busy={!!busy} generation={book.vaultGeneration}/>
       <label className="settings-row"><span className="path-info"><strong>登录浏览器</strong>
         <small>授权时使用无痕窗口。</small></span>
         <span className="select-wrap"><select aria-label="登录浏览器" value={settings.browser} disabled={!!busy}

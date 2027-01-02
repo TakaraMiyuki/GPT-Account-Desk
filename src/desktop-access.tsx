@@ -13,7 +13,7 @@ type Access = {
   supported: boolean; current: boolean; defaultMatch?: boolean; saved: boolean; valid: boolean;
   workspace: string | null; savedAt: number | null; instance: boolean;
 };
-type Action = 'importAuth' | 'authorize' | 'switch' | 'instance' | 'forget' | 'forgetInstance' | 'revoke';
+type Action = 'importAuth' | 'authorize' | 'switch' | 'instance' | 'freshInstance' | 'forget' | 'forgetInstance' | 'revoke';
 type Step = {attempt:string; stage:string};
 
 export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed, exportAuthFile}: {
@@ -25,6 +25,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
   exportAuthFile?:()=>void;
   direct:'switch'|'authorize'|'revoke'|false; updated:()=>void; switched: (message:string,changed:boolean)=>void;
 }) {
+  const [temporary,setTemporary] = useState(false);
   const [fresh,setFresh] = useState(freshPlan.mode !== 'off');
   const [access,setAccess] = useState<Access>();
   const [checked,setChecked] = useState(false);
@@ -51,6 +52,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
       .catch(e => { if (mounted.current) setError(String(e)); });
   };
   useEffect(()=>{
+    setTemporary(false);
     mounted.current = true;
     void reload();
     return ()=>{mounted.current=false; if(attempt.current) void invoke('cancel_codex_login',{attempt:attempt.current}).catch(()=>{});};
@@ -75,7 +77,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
   }
   async function start(action:Action) {
     if (attempt.current || submitted) return;
-    const applyFresh = action==='switch' && fresh && access?.supported && !access.current;
+    const applyFresh = action==='switch' && fresh && access?.supported;
     const id=crypto.randomUUID();
     attempt.current=id;
     const isAuth=action==='authorize'||action==='importAuth';
@@ -111,7 +113,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         if(reconnected)recordStatus(action==='switch'?'桌面换号':'本机授权','已恢复','online');
         if(rechecked)recordStatus(action==='switch'?'桌面换号':'本机授权','已恢复','verified');
         if(action==='revoke') setRevoked(true);
-        if(action==='switch'||isAuth) switched(result,action==='switch');
+        if(action==='switch'||action==='freshInstance'||isAuth) switched(result,action==='switch');
         else setMessage(result);
       }
     }catch(e){
@@ -134,7 +136,9 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
   const revoking=forget==='revoke';
   const source=access?.outgoing;
   const sourceIssue=!revoking&&!needsAuth&&source?.issue;
-  const switching=!!(access?.supported && !needsAuth && !access.current);
+  const switching=!!(access?.supported && !needsAuth);
+  const canTemporary = switching && !sourceIssue && !blocked && !forget && direct!=='authorize' && !!(access?.current || access?.saved);
+  const useTemporary = temporary && canTemporary;
   if(hidden)return null;
   return <Modal title={submitted?'切换结果待核对':revoking||revoked?'解除本机授权':switching?'确认切换 Codex 账号':'自动切换 Codex 账号'} variant="desktop-access" close={()=>void cancel()}
     onPresent={dialog=>{dialog.querySelector<HTMLButtonElement>('[data-cancel]')?.focus(); return undefined;}}>
@@ -157,7 +161,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         <div className="da-title"><ShieldCheck size={16}/> 本机桌面授权 <span>{!access?'读取中…':ready?state:canRevoke?'待核对':state}</span></div>
         {incompatible && <p>当前存储方式不支持快速切换。如使用系统钥匙串，请在 Codex 客户端退出登录。</p>}
         {!revoking && !incompatible && !sourceIssue && <p>{needsAuth?'可通过浏览器登录或导入授权文件。当前桌面登录不变。':
-          access?.current?'已在默认客户端登录。可直接打开并核对账号。':
+          useTemporary?'将退出主窗口和旧临时窗口。请先保存任务并退出普通多开。':access?.current?(fresh?'将正常退出并重启当前窗口，保留本机登录。':'已在默认客户端登录。可直接打开并核对账号。'):
           '切换会重启默认客户端。请先确认其他窗口和后台任务可以中断。'}</p>}
         {!revoking && access?.instance && !access.saved && !access.current && <p>切换会关闭此独立实例，并将其授权转到默认窗口。</p>}
         {access?.supported && !forget && !blocked && <div className="da-file">
@@ -172,9 +176,17 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
         {target.subscriptionUntil && <p>订阅有效至 {formatDate(target.subscriptionUntil,true)}</p>}
       </section>
       {switching && !sourceIssue && !revoking && <label className="da-fresh">
-        <input type="checkbox" checked={fresh} onChange={event=>setFresh(event.target.checked)}/>
-        <span><strong>本次按新设备切换</strong>{freshPlan.mode==='always' && ' · 每次换号'}
-          <small>{fresh ? freshSummary(freshPlan.options) : '使用原有账号设置'}{fresh && freshPlan.options.storage && '，网页草稿可能丢失'}</small>
+        <input type="checkbox" disabled={useTemporary} checked={useTemporary || fresh} onChange={event=>setFresh(event.target.checked)}/>
+        <span><strong>本次按新设备切换</strong>{!useTemporary && freshPlan.mode==='always' && ' · 每次换号'}
+          <small>{useTemporary ? '临时实例自带新设备标识，保留主窗口数据' : fresh ? freshSummary(freshPlan.options) : '使用原有账号设置'}{!useTemporary && fresh && freshPlan.options.storage && '，网页草稿可能丢失'}</small>
+        </span>
+      </label>}
+      {!revoking && direct!=='authorize' && <label className="da-fresh">
+        <input type="checkbox" disabled={!canTemporary} checked={useTemporary}
+          onChange={event=>setTemporary(event.target.checked)}/>
+        <span><strong>本次使用临时空白实例</strong>
+          <small>{!access?.current && !access?.saved ? '请先保存此账号的本机授权。' :
+            '退出主窗口，清除该账号上次的临时数据，再用目标账号登录全新窗口。'}</small>
         </span>
       </label>}
       {revoking && canRevoke && <div role="alert" className="da-card">
@@ -233,8 +245,8 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
     <div className="modal-footer">
       {working && authorizing && <Button onClick={minimize}>转到后台</Button>}
       <Button data-cancel="true" onClick={()=>void cancel()}>{working?'取消操作':revoked||submitted?'关闭':'取消'}</Button>
-      {!working && !revoked && !revoking && !submitted && <Button kind="primary" disabled={!!blocked||!access?.supported||!!forget||!!sourceIssue} onClick={()=>start(needsAuth?'authorize':'switch')}>
-        {!access?'读取中…':needsAuth?(access.saved||access.current||access.instance?'重新授权':'授权 Codex'):access.current?'打开 Codex':'确认切换'}
+      {!working && !revoked && !revoking && !submitted && <Button kind="primary" disabled={!!blocked||!access?.supported||!!forget||!!sourceIssue} onClick={()=>start(needsAuth?'authorize':useTemporary?'freshInstance':'switch')}>
+        {!access?'读取中…':needsAuth?(access.saved||access.current||access.instance?'重新授权':'授权 Codex'):useTemporary?'确认切换':access.current?(fresh?'换新并重启':'打开 Codex'):'确认切换'}
       </Button>}
     </div>
   </Modal>;

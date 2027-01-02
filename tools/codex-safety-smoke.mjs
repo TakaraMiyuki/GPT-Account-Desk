@@ -101,6 +101,12 @@ export async function verify(page,data,master) {
   assert.deepEqual(events('initialize'),[]);
   await button('设置').click();
   await page.getByText(/未选择账号，后台检查为零/).waitFor();
+  const tempRow=page.locator('.settings-row').filter({hasText:'Codex 临时实例'});
+  await button('清理临时实例',tempRow).click();
+  await button('取消',tempRow).click();
+  await button('清理临时实例',tempRow).click();
+  await button('确认清理',tempRow).click();
+  await tempRow.getByText(/已清理 0 个临时实例/).waitFor({timeout:5000});
   const targets = page.getByRole('group',{name:'指定后台检查账号'});
   await targets.getByRole('checkbox',{name:/GPT-001/}).check();
   await saveSettings();
@@ -168,6 +174,7 @@ export async function verify(page,data,master) {
   assert(await button('退出并自动登录',prompt).isDisabled());
   assert(await button('授权 Codex',prompt).isEnabled());
   await prompt.getByText('首次需授权',{exact:true}).waitFor();
+  assert(await prompt.getByRole('checkbox',{name:/本次使用临时空白实例/}).isDisabled());
   assert(await button('导入 auth.json',prompt).isEnabled());
   assert(await button('授权 Codex',prompt).isEnabled());
   await page.screenshot({path:join(data,'prompt.png'),animations:'disabled'});
