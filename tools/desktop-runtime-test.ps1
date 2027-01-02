@@ -12,7 +12,7 @@ if (!('DeskRuntime' -as [type])) { & ([scriptblock]::Create($interop.Extent.Text
 function Read-FunctionBody([string]$name) {
     $fn=$ast.Find({param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true)
     if (!$fn) {throw "Function missing: $name"}
-    [scriptblock]::Create($fn.Extent.Text + [Environment]::NewLine + 'Test-DesktopProfile @args')
+    [scriptblock]::Create($fn.Extent.Text + [Environment]::NewLine + $name + ' @args')
 }
 $profileCheck=Read-FunctionBody 'Test-DesktopProfile'
 $native='D:\mock user\Roaming\Codex\web\Codex'
@@ -57,6 +57,23 @@ foreach ($line in @(
 }
 Write-Output "$selections simulated profile selections passed"
 
+# A child may precede its parent in the snapshot. Ignore sibling instances
+# and lookalike installation paths, even when their executable names match.
+$workerIds=Read-FunctionBody 'Get-DesktopWorkerIds'
+$image='C:\fake\app\ChatGPT.exe'
+$owner=@{Id=123}
+$rows=@(
+    @{ProcessId=3;ParentProcessId=2;ExecutablePath='C:\fake\app\resources\codex.exe'}
+    @{ProcessId=4;ParentProcessId=123;ExecutablePath='C:\fake\app-old\ChatGPT.exe'}
+    @{ProcessId=6;ParentProcessId=999;ExecutablePath=$image}
+    @{ProcessId=2;ParentProcessId=123;ExecutablePath=$image}
+)
+if ((@(& $workerIds $owner $rows) -join ',') -ne '2,3') {throw 'Worker ownership mismatch'}
+try {
+    & $workerIds $owner @(@{ProcessId=5;ParentProcessId=123;ExecutablePath=$null})
+    throw 'Unknown worker path was not protected'
+} catch { if ($_.Exception.Message -ne 'unknown worker path') {throw} }
+
 # Only the decision logic is executed. Never call the installed client.
 $mockSource=$source.Substring($source.IndexOf('function Get-SelectedRuntime'))
 $mockSource=$mockSource.Replace('[void][DeskRuntime]::SetForegroundWindow($desktop.MainWindowHandle)','')
@@ -74,6 +91,7 @@ $fixture={
         $global:scan++
         if ($global:scan -gt 1) {
             if ($mode -eq 'scan-error') { throw 'inaccessible' }
+            if ($mode -eq 'respawn' -and $global:scan -gt 5) {return [pscustomobject]@{Id=456}}
             if ($mode -eq 'handover' -and $global:scan -gt 2) {return [pscustomobject]@{Id=456}}
             if ($mode -eq 'slow-exit' -and $global:scan -ge 4) {$global:isVisible=$false}
         }
@@ -86,6 +104,16 @@ $fixture={
         }
     }
     function Restore-DesktopWindow($proc) {return $false}
+    function Get-DesktopWorkers($owner) {
+        if ($mode -eq 'worker-stuck') { [pscustomobject]@{HasExited=$false} }
+        if ($mode -eq 'worker-error') { throw 'unavailable' }
+        if ($mode -eq 'worker-slow') {
+            $child = [pscustomobject]@{}
+            $child | Add-Member ScriptProperty HasExited { $global:scan -ge 7 }
+            $child
+        }
+    }
+    function Start-Sleep { param($Milliseconds) }
     function Request-DesktopExit($proc) {
         $global:isVisible=($mode -in 'tray','slow-exit','stuck')
         if ($mode -eq 'exit-race') { throw 'already gone' }
@@ -95,6 +123,7 @@ $fixture={
     function Assert-NoVisibleTask { if ($mode -eq 'busy') { Send-Step 'active-task'; exit } }
     function Wait-For($seconds,$action) { & $action }
     $result = & ([scriptblock]::Create($script))
+    if ($mode -eq 'worker-slow' -and $global:scan -lt 17) { throw 'Did not wait for worker exit and settling time' }
     if (!$operation -and $result -is [pscustomobject] -and $result.Id) {"browser:$($result.Id)"} else {$result}
 }
 $script:scenarios=0
@@ -112,6 +141,10 @@ Assert-Scenario normal probe 'open:123'
 Assert-Scenario busy stop active-task
 Assert-Scenario normal stop changed 321
 Assert-Scenario normal stop closed
+Assert-Scenario respawn stop changed
+Assert-Scenario worker-stuck stop still-running
+Assert-Scenario worker-slow stop closed
+Assert-Scenario worker-error stop unknown
 Assert-Scenario tray stop still-running
 Assert-Scenario stuck stop still-running
 Assert-Scenario late-exit stop closed
