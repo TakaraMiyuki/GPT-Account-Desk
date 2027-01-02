@@ -225,3 +225,29 @@ fn encrypted_switch_history_is_local_to_the_unlocked_vault() {
     state.guard().unwrap().lock();
     assert!(change_log(&state, generation, |_| ()).is_err());
 }
+
+#[test]
+fn temporary_history_backfill_is_idempotent_and_preserves_repeated_logins() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(dir.path()).unwrap();
+    let mut inner = state.guard().unwrap();
+    inner.current = Some(Vault::new("History fixture only").unwrap());
+    let g = inner.generation;
+    drop(inner);
+    let id = Uuid::new_v4();
+    let at = crate::model::now() - 500;
+    for mode in ["temporary", "independent", "temporary"] {
+        let entry = crate::health::start_login(&state, g, Some(id), None, Some(mode)).unwrap();
+        crate::health::finish_login(&state, g, entry, "success").unwrap();
+    }
+    for _ in 0..2 {
+        crate::health::recover_login(&state, g, id, at).unwrap();
+    }
+    change_log(&state, g, |j| {
+        assert_eq!(j.switches.len(), 4);
+        assert_eq!(j.switches[0].result, "recovered");
+        assert_eq!(j.switches[2].mode.as_deref(), Some("independent"));
+        assert!(j.has_temporary(id, j.switches[1].at));
+    })
+    .unwrap();
+}

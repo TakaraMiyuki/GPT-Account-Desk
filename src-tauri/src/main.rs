@@ -1552,6 +1552,7 @@ fn main() {
             if let Some(directory) = app.state::<AppState>().path.parent() {
                 window_behavior::register_main(app.handle(), directory);
             }
+            quick_switch::resume_exit_cleanup(app.handle());
             tauri::async_runtime::spawn(disconnect::drain_blocked(app.handle().clone()));
             app.manage(compact_window::CompactWindow::default());
             let price_handle = app.handle().clone();

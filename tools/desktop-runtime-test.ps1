@@ -125,6 +125,9 @@ Assert-Scenario empty probe closed
 Assert-Scenario normal probe 'open:123'
 Assert-Scenario busy stop active-task
 Assert-Scenario normal stop changed 321
+Assert-Scenario hidden watch 'open:123'
+Assert-Scenario empty watch closed
+Assert-Scenario duplicate watch ambiguous
 Assert-Scenario normal stop closed
 Assert-Scenario respawn stop changed
 Assert-Scenario worker-stuck stop still-running

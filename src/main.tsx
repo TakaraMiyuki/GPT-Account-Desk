@@ -425,6 +425,9 @@ function App() {
         }
       });
     });
+    const historyFailure=listen('history-save-failed',()=>{
+      if(alive)setNotice({error:true,text:'本次登录历史未能完整保存，请检查本机历史记录。'});
+    });
     const personalSubscription = listen('personal-changed', () => {
       if (alive && currentPhase.current === 'unlocked') refreshSnapshot();
     });
@@ -432,6 +435,7 @@ function App() {
       alive = false;
       void subscription.then(unlisten => unlisten());
       void disconnected.then(unlisten=>unlisten());
+      void historyFailure.then(off=>off());
       void personalSubscription.then(unlisten => unlisten());
     };
   }, []);

@@ -917,7 +917,7 @@ function TemporaryCleanup({busy,generation}:{busy:boolean;generation:number}) {
   return <div className="settings-row">
     <span className="path-info" style={{minWidth:0,flex:1}}>
       <strong>Codex 临时实例</strong>
-      <small style={{whiteSpace:'normal'}}>{confirm?'永久删除所有已退出临时实例的本地登录、会话和缓存？云端记录和外部文件会保留。':'再次临时登录同一账号时自动清理上次的数据。手动清理会跳过运行中的实例，保留主窗口和普通多开。'}</small>
+      <small style={{whiteSpace:'normal'}}>{confirm?'永久删除所有已退出临时实例的本地登录、会话和缓存？云端记录和外部文件会保留。':'临时实例完全退出后自动清理。若账号簿已关闭或锁定，下次打开并解锁后补清。手动清理跳过运行中的实例。'}</small>
       {notice && <small role="status">{notice}</small>}
     </span>
     {confirm && <Button disabled={pending} onClick={()=>setConfirm(false)}>取消</Button>}

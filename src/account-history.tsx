@@ -4,7 +4,7 @@ import {ArrowRightLeft, Fingerprint, History, KeyRound, Monitor, PencilLine, Use
 import {useEffect, useState} from 'react';
 import {type FingerprintVerdict, type Reading, type Account, type DeviceState, type Unlocked} from './domain';
 import {labels, spaceEvents, type Sync} from './device-desk';
-import type {SwitchRow} from './health-data';
+import {loginLabel,useHistoryRevision,type SwitchRow} from './health-data';
 import {IDLE_OWNER} from './owner-colors';
 
 import {accountActions,eventTime,fillVerdicts,quotaLabel,quotaDetail,verdictText,verdictFromRecord} from './account-event-labels';
@@ -26,6 +26,7 @@ export function AccountHistory({account,book}:{account:Account;book:Unlocked}){
   const [filter,setFilter]=useState('all');
   const [limit,more]=useState(20);
   const version=space?.version;
+  const historyVersion=useHistoryRevision();
   const detected=account.fingerprint?.detectedAt;
   useEffect(()=>{
     let active=true;
@@ -42,12 +43,12 @@ export function AccountHistory({account,book}:{account:Account;book:Unlocked}){
           setSwitchError(false);
           setSwitches(data.switches.filter(row=>row.target===account.id).map(row=>({
             at:row.at,kind:row.result==='verified'?'verified':'switch',
-            detail:row.result==='success'?'邮箱已确认':row.result==='failed'?'未完成':undefined,
+            detail:loginLabel(row),
           })));
         }
       }).catch(()=>{if(active)setSwitchError(true);});
     return ()=>{active=false;};
-  },[account.id,book.vaultGeneration]);
+  },[account.id,book.vaultGeneration,historyVersion]);
   const events:Entry[]=records.map(r=>({...r}));
   for(const row of switches){
     if(row.kind==='verified'&&records.some(e=>e.kind==='desktopVerified'&&(!e.actor||e.actor===space?.device)&&Math.abs(e.at-row.at)<3))continue;

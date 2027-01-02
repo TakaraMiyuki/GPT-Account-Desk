@@ -200,6 +200,23 @@ impl Ledger {
         }
     }
 
+    pub(crate) fn request_times(&self, since: u64) -> BTreeMap<Uuid, Vec<u64>> {
+        let mut result = BTreeMap::<Uuid, Vec<u64>>::new();
+        for (_, &Charge(owner, ms, ..)) in self.entries() {
+            let Some(id) = owner else {
+                continue;
+            };
+            let at = ms.max(0) as u64 / 1000;
+            if at >= since {
+                result.entry(id).or_default().push(at);
+            }
+        }
+        for times in result.values_mut() {
+            times.sort_unstable();
+        }
+        result
+    }
+
     pub fn receipt_summary(&self) -> ReceiptSummary {
         let mut accounts = BTreeMap::<Uuid, Totals>::new();
         let mut unassigned = 0;

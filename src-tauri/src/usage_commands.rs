@@ -147,6 +147,86 @@ fn linked_account(row: &Account) -> Option<&Link> {
     })
 }
 
+fn temporary_sources(state: &AppState, id: Uuid) -> Result<Vec<usage::Source>, String> {
+    let mut items = Vec::new();
+    for name in ["sessions", "archived_sessions"] {
+        let path = crate::quick_switch::temporary_home(state, id).join(name);
+        crate::identity::check_profile_path(&path)?;
+        if path.try_exists().map_err(|_| "无法读取临时会话目录。")? {
+            let folder = path.canonicalize().map_err(|_| "无法确认临时会话目录。")?;
+            items.push(usage::Source {
+                id,
+                account_id: Some(id),
+                folder,
+            });
+        }
+    }
+    Ok(items)
+}
+
+pub(crate) fn recover_temporary(state: &AppState, g: u64) -> Result<(), String> {
+    for (id, at) in crate::quick_switch::temporary_stamps(state)? {
+        if at < crate::model::now().saturating_sub(30 * 86400)
+            || crate::health::temporary_known(state, g, id, at)?
+        {
+            continue;
+        }
+        preserve_temporary(state, g, id)?;
+    }
+    Ok(())
+}
+
+// Before destructive cleanup use the same deduplicating ledger and writer lock
+// as ordinary usage refresh. Never store session text in the history.
+pub(crate) fn preserve_temporary(state: &AppState, g: u64, id: Uuid) -> Result<(), String> {
+    let _scan = state.usage_scan.lock().map_err(|_| "无法锁定消费账本。")?;
+    let at = crate::quick_switch::temporary_stamp(state, id).ok_or("临时实例标记不可用。")?;
+    let folders = temporary_sources(state, id)?;
+    if folders.is_empty() {
+        return Ok(());
+    }
+    let identities = {
+        let mut inner = state.guard()?;
+        inner.expire();
+        if inner.generation != g {
+            return Err(LOCKED.into());
+        }
+        let rows = &inner.vault()?.book.accounts;
+        if !rows.iter().any(|a| a.info.id == id) {
+            return Ok(());
+        }
+        known_identities(rows)
+    };
+    let index = usage::Index::try_scan_with_cache(None, &[], &folders, &identities)
+        .map_err(|_| "临时用量扫描失败，已保留文件。")?;
+    if index.inaccessible != 0 || crate::quick_switch::temporary_stamp(state, id) != Some(at) {
+        return Err("临时会话不完整，已保留文件。".into());
+    }
+    if !index
+        .last_by_account()
+        .get(&id)
+        .is_some_and(|last| *last >= at)
+    {
+        return Ok(());
+    }
+    {
+        let mut inner = state.guard()?;
+        inner.expire();
+        if inner.generation != g {
+            return Err(LOCKED.into());
+        }
+        let vault = inner.vault()?;
+        get_account(&vault.book.accounts, id)?;
+        let (key, path) = vault.ledger_store(&state.path)?;
+        let mut ledger = usage::Ledger::load(&key, &path)?;
+        if ledger.ingest(&index) {
+            key.write(&path, &ledger)?;
+            state.clear_usage_cache();
+        }
+    }
+    crate::health::recover_login(state, g, id, at)
+}
+
 pub fn managed_sources(state: &AppState, accounts: &[Account]) -> Vec<usage::Source> {
     let Ok(profiles_root) = state.profiles.canonicalize() else {
         return Vec::new();
@@ -167,6 +247,13 @@ pub fn managed_sources(state: &AppState, accounts: &[Account]) -> Vec<usage::Sou
                     account_id: Some(row.info.id),
                     folder,
                 });
+            }
+        }
+    }
+    if let Ok(entries) = crate::quick_switch::temporary_stamps(state) {
+        for (id, _) in entries {
+            if accounts.iter().any(|a| a.info.id == id) {
+                sources.extend(temporary_sources(state, id).unwrap_or_default());
             }
         }
     }

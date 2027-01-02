@@ -186,7 +186,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
           onChange={event=>setTemporary(event.target.checked)}/>
         <span><strong>本次使用临时空白实例</strong>
           <small>{!access?.current && !access?.saved ? '请先保存此账号的本机授权。' :
-            '退出主窗口，清除该账号上次的临时数据，再用目标账号登录全新窗口。'}</small>
+            '退出主窗口并登录新窗口。完全退出临时实例后自动删除本次登录、会话和缓存，保留用量统计。任务完成通知默认关闭。'}</small>
         </span>
       </label>}
       {revoking && canRevoke && <div role="alert" className="da-card">
