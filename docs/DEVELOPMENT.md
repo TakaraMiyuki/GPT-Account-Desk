@@ -4,6 +4,8 @@
 
 ## 在本机开始
 
+客户端图标源文件是 `src-tauri/icons/icon.svg`。安装前端依赖后，在仓库根目录运行 `node tools/icon.mjs`，重新生成界面使用的 PNG 和 Windows 各缩放比例使用的 ICO。卡片上的单色标志在 `src/product-mark.tsx`。
+
 本机主工作目录为 `F:\GPT-Account-Desk`。开始前用 `git worktree list` 核对任务所在目录和分支。项目用 React、TypeScript 和 Vite 构建界面，通过 Tauri 2 调用 Rust 后端。
 
 Windows x64 验证环境为 Node.js 24.20.0、Rust 1.100.0、MinGW-w64 与 Edge WebView2 Runtime。Node 的 `argon2Sync` 用于生成测试库。主工作目录已有独立的 `.toolchain`，同一 Git 仓库的 worktree 会自动找到它。在另一台机器上可安装 Rust、rustfmt、Windows C++ 构建工具和 WebView2 Runtime，或者将 `ACCOUNT_DESK_TOOLCHAIN` 指向已有的便携工具链。这个目录应包含 `cargo\bin`、`rustup`、`mingw64\bin`。Node、Git 和 PowerShell 需可在终端中调用。
@@ -55,6 +57,20 @@ git diff --cached --stat
 先确认改动归属。同一文件被不同任务修改时逐块核对，单独暂存本任务的部分。提交前检查 `git diff --cached`，提交后用 `git show --stat` 核对范围。查看其他工作树时，在对应目录重复检查 Git 状态和差异。
 
 在包含本轮全部功能的候选分支上运行 `node tools/change-checklist.mjs --check --details`，记录需要复核的文件和有意暂缓的项目。按下文执行行为测试和共享客户端验收。工作树清理前先核对独有提交和未提交文件的保留位置。
+
+## 团队公告回归
+
+`node tools/announcement-test.mjs` 在 Edge 中使用模拟数据检查 K8 和普通成员的只读视图、历史版本、最小窗口、中文排版、图片放大、外部图片拦截，以及跨批次搜索第 161 条公告。准备好本机调试服务端和桌面候选版后，用以下命令验证 K8 命令行预览和发布、5 MiB 图片分块上传与读取、旧版纯文本、Markdown 和重连。两台模拟设备都会直接调用原来的发布、上传、置顶和撤回命令，确认桌面接口拒绝这些操作。全部使用回环地址和隔离模拟账号。
+
+```powershell
+. ./tools/rust-env.ps1
+cargo build --manifest-path server/Cargo.toml --locked
+./tools/dev.ps1 -Task Build -SkipDeploy
+$env:QA_ANNOUNCEMENT_ONLY='1'
+try { node tools/team-pair-smoke.mjs } finally { Remove-Item Env:QA_ANNOUNCEMENT_ONLY }
+```
+
+在同一个场景中另设 `ACCOUNT_DESK_SMOKE_PEER` 指向 v2.4.4，在 dev.26 及以上服务端核对旧设备能同步账号，但同步和心跳都收不到公告或摘要。脚本随后用新版程序打开同一份模拟库，验证原配对可接收最新图文公告并补看历史。另一次只设 `ACCOUNT_DESK_SMOKE_SERVER` 指向 dev.24，核对纯文本发布与图文升级提示。若同时将 `ACCOUNT_DESK_SMOKE_UPGRADE_SERVER` 指向新版服务端，脚本将在同一个模拟库中升级，核对最后一条公告、已读状态和新公告发布。每次均使用独立模拟库，运行后清除环境变量。
 
 ## 同名账号回归
 

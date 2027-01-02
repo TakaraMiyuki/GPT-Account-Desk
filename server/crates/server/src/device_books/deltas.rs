@@ -62,6 +62,9 @@ impl Head {
     pub fn accepts(&self, version: i64, samples: bool, size: usize) -> bool {
         version == self.version && samples == self.mixed && size <= self.remaining()
     }
+    pub fn checkpoint(&self) -> bool {
+        self.count > 0 && (self.remaining() < 1024 || self.refresh_legacy)
+    }
     pub async fn append(
         &mut self,
         db: &mut SqliteConnection,
@@ -104,7 +107,7 @@ impl Head {
         Ok(json!({
             "snapshot":self.snapshot(), "count":self.count, "entries":entries,
             "samples":self.samples, "mixed":self.mixed, "remaining":self.remaining(),
-            "checkpoint":self.count > 0 && (self.remaining() < 1024 || self.refresh_legacy)
+            "checkpoint":self.checkpoint()
         }))
     }
 }

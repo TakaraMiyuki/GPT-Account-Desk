@@ -1629,7 +1629,6 @@ fn main() {
             rebind::cancel_chatgpt_page,
             rebind::prepare_rebind,
             rebind::copy_rebind_field,
-            rebind::export_rebind_batch,
             rebind::record_rebind,
             rebind::codex_json_dir,
             rebind::export_codex_auth,
@@ -1649,6 +1648,7 @@ fn main() {
             reveal_password,
             read_totp,
             copy_credential,
+            device_book::copy_pair_code,
             copy_mail_code,
             copy_receipt_image,
             autostart::get_autostart,
@@ -1688,6 +1688,7 @@ fn main() {
             usage_commands::account_usage_totals,
             disconnect::disconnect_codex,
             device_book::diagnostics::export_sync_log,
+            device_book::announcement::bulletin,
             device_book::device_action
         ]))
         .build(tauri::generate_context!());

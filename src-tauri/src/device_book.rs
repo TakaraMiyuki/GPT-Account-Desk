@@ -1,6 +1,6 @@
 //! A personal book is enrolled explicitly. Neither this file nor its pairing
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
-mod announcement;
+pub(crate) mod announcement;
 mod delta;
 pub(crate) mod diagnostics;
 mod distribution;
@@ -42,6 +42,8 @@ const SERVICE_BUSY: &str = "同步服务繁忙，请稍后重试。";
 const BUSY: &str = "同步操作太频繁，请稍后重试。";
 const CONFLICT_LIMIT: &str = "团队版本持续变化，本轮同步未完成，本机改动已保留。";
 const PREPARE_STALE: &str = "排队期间团队数据已更新，本次尚未上传。请同步后重试。";
+const PUBLISH_RETRY_LIMIT: usize = 2;
+const PUBLISH_RETRY_WINDOW_SECS: u64 = 180;
 // A full snapshot can take tens of seconds over the current public tunnel.
 // Three sub-second retries keep two devices synchronized on the same phase.
 const SYNC_RETRY_LIMIT: usize = 6;
@@ -59,6 +61,8 @@ struct RoundStats {
     device: Option<Uuid>,
     requests: usize,
     http: Option<u16>,
+    transfer: diagnostics::Transfer,
+    compact_heartbeat: Option<bool>,
     phase: &'static str,
     stage: &'static str,
     lock_ms: u64,
@@ -71,6 +75,7 @@ struct RoundStats {
     conflict_wait_ms: u64,
     queue_ms: u64,
     rebases: usize,
+    resumed_pulls: usize,
     deferred: bool,
     changes: std::collections::BTreeSet<&'static str>,
 }
@@ -335,6 +340,8 @@ struct Local {
     monitor_leases: bool,
     #[serde(default)]
     announcements: bool,
+    #[serde(default, rename = "announcementEpoch")]
+    announcement_epoch: Option<u64>,
     #[serde(default)]
     announcement: Option<announcement::Envelope>,
     #[serde(default, rename = "clearClaims")]
@@ -834,7 +841,7 @@ impl Local {
             .collect();
         json!({"external":self.external(),"externalDevices":self.external_devices,"distribution":self.distribution,"grants":distribution::view(self),"protocol":self.protocol,"deviceRolesV2":self.device_roles_v2,"primaryAccountControl":self.primary_account_control,"enabled":true,"end":self.end(),"server":self.server,"device":self.device,"primary":self.primary,"devices":devices,"retainManager":self.retain_manager,"idleManager":self.idle_manager,"devicePass":self.device_pass,"deviceAccess":self.device_access,"deviceColor":self.device_color,"canRenameDevices":self.can_rename_devices && self.primary,"monitorLeases":self.monitor_leases,"clearClaims":self.clear_claims,
         "clusterLayouts":self.cluster_layouts, "layouts":layout::views(self),
-        "announcements": self.announcements, "announcement":self.announcement.as_ref().and_then(|a| a.view(self)),
+        "announcements": self.announcements, "announcementEpoch":self.announcement_epoch, "announcement":self.announcement.as_ref().and_then(|a| a.view(self)),
         "version":self.version,"expires":self.expires,"last":self.last,"accounts":accounts})
     }
     fn validate_identity(&self, res: &Response) -> Result<()> {
@@ -893,7 +900,10 @@ impl Local {
         self.can_rename_devices = res.can_rename_devices;
         self.monitor_leases = res.monitor_leases;
         self.announcements = res.announcements;
-        self.announcement = res.announcement.clone();
+        if res.announcement_epoch.is_none() || res.announcement_epoch >= self.announcement_epoch {
+            self.announcement_epoch = res.announcement_epoch;
+            self.announcement = res.announcement.clone();
+        }
         self.device_pass = res.device_pass;
         self.primary_account_control = self.primary && res.primary_account_control;
         self.devices = res.devices.clone();
@@ -985,14 +995,29 @@ fn store(vault: &Vault, path: &Path, local: &Local) -> Result<()> {
     let (key, file) = vault.device_store(path)?;
     key.write(&file, local)
 }
+// Only verified server rows may seed a follow-up pull. Keep them separate
+// from the committed local baseline and from the unacknowledged proposal.
+struct VerifiedPull {
+    version: i64,
+    samples: i64,
+    rows: Rows,
+}
+
 fn wire_rows(local: &Local, reply: &Response) -> Result<Rows> {
+    wire_rows_from(local, reply, None)
+}
+
+fn wire_rows_from(local: &Local, reply: &Response, previous: Option<VerifiedPull>) -> Result<Rows> {
     diagnostics::stage("decodeSnapshot");
     if reply.external() {
         return distribution::decode(local, reply);
     }
     let rows = if let Some(head) = &reply.delta_sync {
         diagnostics::stage("restoreDelta");
-        head.restore(local, reply)?
+        head.restore(local, reply, previous)?
+    } else if previous.is_some() && reply.payload.is_none() {
+        // A server losing delta support cannot confirm the previous tail.
+        return Err(BAD.into());
     } else if reply.version == local.version {
         local.on_wire(&local.base)?
     } else {
@@ -1283,7 +1308,16 @@ fn open(key: &Key, aad: &str, cipher: &str) -> Result<Zeroizing<Vec<u8>>> {
         .map_err(|_| BAD.into())
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeartbeatHint {
+    sample_cursor: i64,
+    checkpoint: bool,
+    claims_hash: String,
+}
+
+#[derive(Deserialize)]
 struct Response {
+    heartbeat: Option<HeartbeatHint>,
     #[serde(default, rename = "externalDevices")]
     external_devices: bool,
     #[serde(default)]
@@ -1326,6 +1360,8 @@ struct Response {
     monitor_leases: bool,
     #[serde(default)]
     announcements: bool,
+    #[serde(default, rename = "announcementEpoch")]
+    announcement_epoch: Option<u64>,
     #[serde(default)]
     announcement: Option<announcement::Envelope>,
     #[serde(default, rename = "clearClaims")]
@@ -1349,6 +1385,7 @@ struct Response {
 async fn control_reply(mut response: reqwest::Response) -> Option<Value> {
     let mut body = Vec::new();
     while let Some(part) = response.chunk().await.ok()? {
+        diagnostics::received(part.len());
         if part.len() > 4096 - body.len() {
             return None;
         }
@@ -1444,7 +1481,22 @@ fn forbidden_message(headers: &reqwest::header::HeaderMap, op: Option<&str>) -> 
 }
 
 async fn request(server: &str, token: &str, body: Value) -> Result<Response> {
-    request_with(&crate::team::http_client()?, server, token, body).await
+    request_with(
+        &crate::team::http_client()?,
+        server,
+        token,
+        body,
+        RequestMode::Normal,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum RequestMode {
+    Normal,
+    QueuedPull,
+    Heartbeat,
+    Write(Uuid),
 }
 
 async fn request_with(
@@ -1452,8 +1504,21 @@ async fn request_with(
     server: &str,
     token: &str,
     body: Value,
+    mode: RequestMode,
 ) -> Result<Response> {
-    exchange(client, server, token, body, None).await
+    let res: Response = exchange(client, server, token, body, mode).await?;
+    // A presence-only reply may never be applied as a book or K2 delivery.
+    if let Some(hint) = &res.heartbeat {
+        if !matches!(mode, RequestMode::Heartbeat)
+            || res.external()
+            || !(0..=64).contains(&hint.sample_cursor)
+            || hint.claims_hash.len() != 64
+            || !hint.claims_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(BAD.into());
+        }
+    }
+    Ok(res)
 }
 
 #[derive(Deserialize)]
@@ -1471,21 +1536,27 @@ async fn exchange<T: serde::de::DeserializeOwned>(
     server: &str,
     token: &str,
     mut body: Value,
-    turn: Option<Uuid>,
+    mode: RequestMode,
 ) -> Result<T> {
     let mut req = client
         .post(format!("{server}/v1/device-books"))
         .header("x-account-desk-distribution", "1")
-        .header("x-account-desk-turns", "1")
         .header("x-account-desk-delta", "1");
+    // dev.18+ queues a layout pull behind the current writer when the
+    // fast-read header is absent. Still prepare every subsequent upload.
+    if !matches!(mode, RequestMode::QueuedPull) {
+        req = req.header("x-account-desk-turns", "1");
+    }
     if let Some(Value::String(cursor)) = body
         .as_object_mut()
         .and_then(|b| b.remove("deliveryCursor"))
     {
         req = req.header("x-account-desk-delivery", cursor);
     }
-    if let Some(t) = turn {
-        req = req.header("x-account-desk-turn", t.to_string());
+    match mode {
+        RequestMode::Heartbeat => req = req.header("x-account-desk-heartbeat", "1"),
+        RequestMode::Write(t) => req = req.header("x-account-desk-turn", t.to_string()),
+        RequestMode::Normal | RequestMode::QueuedPull => {}
     }
     if let Some(cursor) = body
         .as_object_mut()
@@ -1504,6 +1575,7 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         stats.requests += 1;
         stats.stage = "send";
         stats.http = None;
+        stats.transfer = Default::default();
         stats.phase = if upload {
             "upload"
         } else {
@@ -1514,43 +1586,55 @@ async fn exchange<T: serde::de::DeserializeOwned>(
             }
         };
     });
-    // Even a small pull can receive an entire encrypted snapshot. Keep the
-    // normal connection deadline and the shorter limits on control operations.
-    if is_sync {
+    // Joining downloads the initial snapshot. Older servers also send it
+    // back to the issuer on pair/cancel. Keep the usual connect timeout.
+    if is_sync
+        || matches!(
+            body["op"].as_str(),
+            Some("bulletin" | "pair" | "cancel" | "join")
+        )
+    {
         req = req.timeout(std::time::Duration::from_secs(180));
     }
-    let mut res = req
+    let req = req
         .bearer_auth(token)
         .header("content-type", "application/json")
-        .body(serde_json::to_vec(&body).map_err(|_| BAD)?)
-        .send()
-        .await
-        .map_err(|err| {
-            diagnostics::stage(if err.is_connect() {
-                "connect"
-            } else if err.is_timeout() {
-                "timeout"
+        .body(serde_json::to_vec(&body).map_err(|_| BAD)?);
+    let sent = std::time::Instant::now();
+    let mut res = req.send().await.map_err(|err| {
+        diagnostics::stage(if err.is_connect() {
+            "connect"
+        } else if err.is_timeout() {
+            "timeout"
+        } else {
+            "send"
+        });
+        if err.is_connect() && (is_sync || body["op"] == "pair") {
+            CONNECT_FAILED
+        } else if !is_sync {
+            OFFLINE
+        } else if err.is_timeout() {
+            if upload {
+                PUSH_TIMEOUT
             } else {
-                "send"
-            });
-            if !is_sync {
-                OFFLINE
-            } else if err.is_connect() {
-                CONNECT_FAILED
-            } else if err.is_timeout() {
-                if upload {
-                    PUSH_TIMEOUT
-                } else {
-                    PULL_TIMEOUT
-                }
-            } else {
-                INTERRUPTED
+                PULL_TIMEOUT
             }
-        })?;
-    let _ = ROUND.try_with(|r| r.borrow_mut().http = Some(res.status().as_u16()));
+        } else {
+            INTERRUPTED
+        }
+    })?;
+    let download = diagnostics::Download::start(sent, &res);
     diagnostics::stage("httpResponse");
     match res.status().as_u16() {
         200 => {}
+        409 if body["op"] == "bulletin" => {
+            return Err("公告已变更或已经提交，请刷新后核对。".into())
+        }
+        403 if body["op"] == "bulletin" => return Err("只有当前 K8 主设备可管理团队公告。".into()),
+        404 if body["op"] == "bulletin" => return Err("公告图片已不可用。".into()),
+        400 | 422 if body["op"] == "bulletin" => {
+            return Err("公告或图片无效，请检查内容及服务端版本。".into())
+        }
         410 => return Err(EXPIRED.into()),
         423 => {
             if let Some(reply) = control_reply(res)
@@ -1597,11 +1681,13 @@ async fn exchange<T: serde::de::DeserializeOwned>(
     diagnostics::stage("readResponse");
     let mut bytes = Vec::new();
     while let Some(part) = res.chunk().await.map_err(|_| INTERRUPTED)? {
+        diagnostics::received(part.len());
         if bytes.len() + part.len() > 5 * 1024 * 1024 + 512 * 1024 {
             return Err(BAD.into());
         }
         bytes.extend_from_slice(&part);
     }
+    drop(download);
     diagnostics::stage("decodeResponse");
     let reply = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
     diagnostics::stage("verifyResponse");
@@ -2998,13 +3084,115 @@ async fn sync(state: &AppState, g: u64, s: &mut Local) -> Result<()> {
     sync_round(state, g, s, false).await
 }
 async fn sync_round(state: &AppState, g: u64, s: &mut Local, background: bool) -> Result<()> {
+    sync_with_retries(state, g, s, SyncPlan::Regular { background }).await
+}
+
+// One connection pool and one reconnect budget for the whole invitation,
+// including a second checkpoint if another desktop wrote after the first.
+struct PairSession {
+    client: reqwest::Client,
+    reconnects: u8,
+}
+
+impl PairSession {
+    async fn request(
+        &mut self,
+        state: &AppState,
+        generation: u64,
+        s: &Local,
+        body: &Value,
+        mode: RequestMode,
+    ) -> Result<Response> {
+        let pull =
+            body["op"] == "sync" && body.get("payload").is_none() && body.get("delta").is_none();
+        if !pull && body["op"] != "pair" {
+            return Err(BAD.into());
+        }
+        loop {
+            let result = request_with(&self.client, &s.server, &s.token, body.clone(), mode).await;
+            let Err(reason) = &result else { return result };
+            // A failed connect precedes sending the request. Once an invitation
+            // might have reached the server, never submit it again on a timeout,
+            // broken response or gateway error. Only a pull may be reread.
+            if self.reconnects >= 2
+                || !(reason == CONNECT_FAILED
+                    || pull && matches!(reason.as_str(), INTERRUPTED | GATEWAY_FAILED))
+            {
+                return result;
+            }
+            self.reconnects += 1;
+            let _ = ROUND.try_with(|r| r.borrow_mut().reconnects += 1);
+            tokio::time::sleep(std::time::Duration::from_secs(self.reconnects.into())).await;
+            unlocked(state, generation, |_| Ok(()))?;
+            self.client = crate::team::http_client()?;
+        }
+    }
+}
+
+enum SyncPlan<'a> {
+    Regular {
+        background: bool,
+    },
+    Publish {
+        selected: &'a BTreeMap<Uuid, String>,
+        batch: Option<&'a mut publish::Batch>,
+    },
+    PairCheckpoint(&'a mut PairSession),
+}
+
+struct RetryState {
+    background: bool,
+    previous: Option<VerifiedPull>,
+    checkpoint_guard: Option<[u8; 32]>,
+}
+
+async fn sync_with_retries(
+    state: &AppState,
+    g: u64,
+    s: &mut Local,
+    mut plan: SyncPlan<'_>,
+) -> Result<()> {
+    let background = matches!(plan, SyncPlan::Regular { background: true });
+    let publishing = matches!(plan, SyncPlan::Publish { .. });
+    let checkpoint = matches!(plan, SyncPlan::PairCheckpoint(_));
+    let empty = BTreeMap::new();
+    let mut round = RetryState {
+        background,
+        previous: None,
+        checkpoint_guard: None,
+    };
     let mut retries = 0;
     let mut reconnected = false;
     let started = std::time::Instant::now();
     loop {
-        let result = sync_selection(state, g, s, &BTreeMap::new(), None, background).await;
+        let (selected, edit) = match &mut plan {
+            SyncPlan::Regular { .. } => (&empty, None),
+            SyncPlan::PairCheckpoint(session) => (&empty, Some(IndexEdit::Checkpoint(session))),
+            SyncPlan::Publish { selected, batch } => {
+                let edit = batch.as_deref_mut().map(|batch| {
+                    batch.decisions.clear();
+                    IndexEdit::PublishBatch(batch)
+                });
+                (*selected, edit)
+            }
+        };
+        let result = sync_selection(state, g, s, selected, edit, Some(&mut round)).await;
         let local_edit = matches!(&result, Err(reason) if reason == LOCAL_EDIT);
         let stale = matches!(&result, Err(reason) if reason == PREPARE_STALE);
+        // Only a refused write turn proves that no checkpoint was uploaded.
+        // Never replay an uncertain upload or issue an invitation in this loop.
+        if checkpoint && !stale {
+            return result;
+        }
+        // A publication is an explicit selection. Retry only a confirmed
+        // preflight miss, never an interrupted upload or a changed selection.
+        if publishing
+            && (!stale
+                || retries >= PUBLISH_RETRY_LIMIT
+                || started.elapsed().as_secs() >= PUBLISH_RETRY_WINDOW_SECS)
+        {
+            return result;
+        }
         let interrupted = matches!(&result, Err(reason) if transport_error(reason));
         let busy = matches!(&result, Err(reason) if reason == SERVICE_BUSY);
         if interrupted {
@@ -3081,7 +3269,7 @@ enum IndexEdit<'a> {
         version: i64,
         edit: String,
     },
-    Checkpoint,
+    Checkpoint(&'a mut PairSession),
     Withdraw(Uuid),
     Renumber(Uuid, String),
     Compact(BTreeMap<Uuid, String>),
@@ -3201,7 +3389,7 @@ pub(crate) async fn compact_team_numbers(
         &BTreeMap::new(),
         Some(IndexEdit::Compact(changes)),
         None,
-        false,
+        None,
     )
     .await
 }
@@ -3211,7 +3399,7 @@ async fn sync_selection(
     s: &mut Local,
     selected: &BTreeMap<Uuid, String>,
     edit: Option<IndexEdit<'_>>,
-    background: bool,
+    round: Option<&mut RetryState>,
 ) -> Result<()> {
     if s.leaving {
         disconnect(state, g, s)?;
@@ -3222,7 +3410,7 @@ async fn sync_selection(
     let result = tokio::select! {
         biased;
         _ = state.device_revoked.notified() => return Err(CHANGED.into()),
-        result = sync_inner(state, g, s, selected, edit, None, background) => result,
+        result = sync_inner(state, g, s, selected, edit, None, round) => result,
     };
     expire_on_error(state, g, s, result)
 }
@@ -3306,14 +3494,23 @@ async fn sync_inner(
     g: u64,
     s: &mut Local,
     selected: &BTreeMap<Uuid, String>,
-    edit: Option<IndexEdit<'_>>,
+    mut edit: Option<IndexEdit<'_>>,
     resolve: Option<&Resolve>,
-    background: bool,
+    mut round: Option<&mut RetryState>,
 ) -> Result<()> {
+    let background = round.as_ref().is_some_and(|r| r.background);
+    let previous = round
+        .as_mut()
+        .and_then(|r| r.previous.take())
+        .filter(|p| !s.external() && s.parked.is_none() && p.version >= s.version);
     let compact = matches!(&edit, Some(IndexEdit::Compact(_)));
-    let checkpoint = matches!(&edit, Some(IndexEdit::Checkpoint));
+    let checkpoint = matches!(&edit, Some(IndexEdit::Checkpoint(_)));
     // A promoted K2 has a subset, never a usable full-book delta baseline.
-    let mut pull = json!({"op":"sync","version":if s.external(){-1}else{s.version},"sampleCursor":s.sample_count});
+    let (version, samples) = previous
+        .as_ref()
+        .map_or((s.version, s.sample_count), |p| (p.version, p.samples));
+    let mut pull =
+        json!({"op":"sync","version":if s.external(){-1}else{version},"sampleCursor":samples});
     if s.cluster_layouts && s.parked.is_none() && !s.leave_requested {
         let layout = unlocked(state, g, |vault| Ok(vault.book.cluster_layout.clone()))?;
         pull["layout"] = layout::offer(s, layout.as_ref());
@@ -3323,10 +3520,20 @@ async fn sync_inner(
     if s.monitor_leases {
         pull["monitor"] = monitor::offer(state, g, s)?;
     }
-    // Reuse the verified TLS connection for this pull + push only. A later
-    // attempt starts fresh and observes any system proxy changes.
-    let client = crate::team::http_client()?;
-    let mut res = request_with(&client, &s.server, &s.token, pull).await?;
+    let mode = if previous.is_some() {
+        let _ = ROUND.try_with(|r| r.borrow_mut().resumed_pulls += 1);
+        RequestMode::QueuedPull
+    } else {
+        RequestMode::Normal
+    };
+    let (client, mut res) = if let Some(IndexEdit::Checkpoint(session)) = &mut edit {
+        let res = session.request(state, g, s, &pull, mode).await?;
+        (session.client.clone(), res)
+    } else {
+        let client = crate::team::http_client()?;
+        let res = request_with(&client, &s.server, &s.token, pull, mode).await?;
+        (client, res)
+    };
     s.update(&res)?;
     if s.external() {
         distribution::receive(state, g, s, &res)?;
@@ -3365,7 +3572,7 @@ async fn sync_inner(
     if s.protocol < 2 && (resolve.is_some() || !selected.is_empty()) {
         return Err("请先升级设备同步服务，再同步本地账号或认领。".into());
     }
-    let wire_remote = wire_rows(s, &res)?;
+    let wire_remote = wire_rows_from(s, &res, previous)?;
     if let Some(index) = res
         .registry
         .as_ref()
@@ -3396,10 +3603,11 @@ async fn sync_inner(
     if s.parked.is_some() {
         park(state, g, s, false)?;
     }
-    let mut edit = edit;
     let mut accepted = BTreeMap::new();
     let ordinary = selected.is_empty() && edit.is_none() && resolve.is_none();
-    let allow_refresh = ordinary || resolve.is_some_and(|a| a.transfer_only(&remote));
+    // Pairing forces a snapshot without selecting or editing any profile.
+    // Preserve fresh observations from the live vault just as in a normal sync.
+    let allow_refresh = ordinary || checkpoint || resolve.is_some_and(|a| a.transfer_only(&remote));
     // Recovery may retire an intent during this very pass. Keep the same
     // snapshot rules on both sides of the network request.
     let reviewed = s.intents.values().map(|intent| intent.id).collect();
@@ -3583,7 +3791,7 @@ async fn sync_inner(
         // Apply the number to the proposed snapshot only. A rejected write must
         // not leave an unsynced number in the local vault.
         match edit {
-            IndexEdit::PublishBatch(_) | IndexEdit::Checkpoint => {}
+            IndexEdit::PublishBatch(_) | IndexEdit::Checkpoint(_) => {}
             IndexEdit::KeepEmail { account, .. } => {
                 let mine = local.get(&account).ok_or(CHANGED)?;
                 keep_email(s, &remote, &mut merged, mine)?;
@@ -3613,6 +3821,14 @@ async fn sync_inner(
             merged.entry(*id).or_insert_with(|| r.clone()).info.number = r.info.number.clone();
         }
         number(&mut merged, &remote);
+    }
+    if checkpoint {
+        // A re-pull must not silently adopt a profile edit made in the queue.
+        if let Some(retry) = round.as_deref_mut() {
+            if *retry.checkpoint_guard.get_or_insert(initial) != initial {
+                return Err(CHANGED.into());
+            }
+        }
     }
     let check = |v: &Vault, s: &Local| -> Result<()> {
         if sync_guard(s, &v.book.accounts, allow_refresh, &reviewed)? != initial {
@@ -3732,15 +3948,7 @@ async fn sync_inner(
             body["registry"] = json!(&index);
             0
         };
-        unlocked(state, g, |v| {
-            check(v, s)?;
-            if !selected.is_empty() {
-                let mut previous = load(v, &state.path)?.ok_or(BAD)?;
-                publish::remember(&mut previous, s, selected);
-                store(v, &state.path, &previous)?;
-            }
-            Ok(())
-        })?;
+        unlocked(state, g, |v| check(v, s))?;
         let mut legacy_group = None;
         if let Some(mut r) = resolution {
             if candidate.is_some() && s.end().is_none() {
@@ -3775,7 +3983,7 @@ async fn sync_inner(
                     &s.server,
                     &s.token,
                     json!({"op":"prepareSync","version":res.version,"deltaCount":count}),
-                    None,
+                    RequestMode::Normal,
                 )
                 .await?;
                 let _ = ROUND
@@ -3784,13 +3992,33 @@ async fn sync_inner(
                     return Err(BAD.into());
                 }
                 if grant.version != res.version || grant.delta_count != count {
+                    if grant.write_turn.is_some() || !(0..=64).contains(&grant.delta_count) {
+                        return Err(BAD.into());
+                    }
+                    if let Some(round) = round {
+                        round.previous = Some(VerifiedPull {
+                            version: res.version,
+                            samples: head.ok_or(BAD)?.cursor(),
+                            rows: wire_remote,
+                        });
+                    }
                     return Err(PREPARE_STALE.into());
                 }
-                unlocked(state, g, |v| check(v, s))?;
                 Some(grant.write_turn.ok_or(BAD)?)
             } else {
                 None
             };
+            // Only a real upload can have a missing acknowledgement. A stale
+            // preflight must not leave a speculative wire ID in the vault.
+            unlocked(state, g, |v| {
+                check(v, s)?;
+                if !selected.is_empty() {
+                    let mut previous = load(v, &state.path)?.ok_or(BAD)?;
+                    publish::remember(&mut previous, s, selected);
+                    store(v, &state.path, &previous)?;
+                }
+                Ok(())
+            })?;
             let _ = ROUND.try_with(|r| {
                 let mut stats = r.borrow_mut();
                 stats.uploads += 1;
@@ -3802,7 +4030,14 @@ async fn sync_inner(
                     stats.upload_bytes += body["payload"].as_str().map_or(0, str::len);
                 }
             });
-            exchange::<Response>(&client, &s.server, &s.token, body, turn).await
+            request_with(
+                &client,
+                &s.server,
+                &s.token,
+                body,
+                turn.map_or(RequestMode::Normal, RequestMode::Write),
+            )
+            .await
         }
         .await;
         if pushed.is_err() {
@@ -3985,6 +4220,29 @@ pub enum Action {
     Detach,
 }
 #[tauri::command]
+pub fn copy_pair_code(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    generation: u64,
+    code: String,
+    expires: u64,
+) -> Result<()> {
+    let code = Zeroizing::new(code);
+    if window.label() != "main" || code.len() != 43 || B64.decode(code.as_bytes()).is_err() {
+        return Err("请在账号簿主窗口复制有效的配对码。".into());
+    }
+    unlocked(&state, generation, |vault| {
+        let local = load(vault, &state.path)?.ok_or(CHANGED)?;
+        if !local.primary || local.expires != Some(expires) || expires <= now() {
+            return Err("配对码已失效，请重新生成。".into());
+        }
+        vault.activity();
+        crate::copy_and_clear(app, &code)
+    })
+}
+
+#[tauri::command]
 pub async fn device_action(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -3993,6 +4251,7 @@ pub async fn device_action(
     scheduled_retry: Option<bool>,
 ) -> Result<Value> {
     let syncing = matches!(action, Action::Sync { .. });
+    let checking = matches!(action, Action::Heartbeat { .. });
     let automatic = matches!(
         action,
         Action::Sync { background: true } | Action::Heartbeat { .. }
@@ -4010,24 +4269,30 @@ pub async fn device_action(
     let reply = result.as_ref().ok();
     let reason = result.as_ref().err().map(String::as_str);
     let duration_ms = started.elapsed().as_millis() as u64;
-    let retry = reason.and_then(retry_kind).filter(|_| automatic);
-    if let Some(device) = stats.device {
+    let retry = match reason {
+        Some(INTERRUPTED) if checking => Some("network"),
+        _ => reason.and_then(retry_kind).filter(|_| automatic),
+    };
+    let quiet = stats.device.is_some_and(|device| {
         state.team_activity.observe(
             generation,
             device,
             signal.filter(|_| reason.is_none()),
             reason.map(|r| timeline::Signal::failure(r, &stats, operation, duration_ms, retry)),
-            stats.requests > 0,
-        );
-    }
+            (stats.requests > 0).then_some(started),
+        )
+    });
     let event = json!({
         "operation":operation, "at":now(), "durationMs":duration_ms,
-        "outcome":diagnostics::outcome(reason),"retry":retry,
+        "outcome":diagnostics::outcome(reason),"retry":retry,"quiet":quiet,
         "phase":stats.phase,"stage":stats.stage, "requests":stats.requests,"lastHttpStatus":stats.http,"lockWaitMs":stats.lock_ms,
+        "responseHeadersMs":stats.transfer.headers_ms,"firstByteMs":stats.transfer.first_byte_ms,
+        "responseBytes":stats.transfer.bytes,"contentLength":stats.transfer.content_length,
+        "downloadMs":stats.transfer.download_ms,"compactHeartbeat":stats.compact_heartbeat,
         "uploads":stats.uploads,"encryptedBytes":stats.upload_bytes,"deltas":stats.deltas,"samples":stats.samples,
         "changes":stats.changes,
         "conflicts":stats.conflicts,"reconnects":stats.reconnects,"deferred":stats.deferred,
-        "conflictWaitMs":stats.conflict_wait_ms,"queueMs":stats.queue_ms,"rebases":stats.rebases,
+        "conflictWaitMs":stats.conflict_wait_ms,"queueMs":stats.queue_ms,"rebases":stats.rebases,"resumedPulls":stats.resumed_pulls,
         "version":reply.and_then(|r|r["version"].as_i64()),
         "protocol":reply.and_then(|r|r["protocol"].as_u64()),
         "skipped":reply.and_then(|r|r["skipped"].as_object()).map(|m|m.len()),
@@ -4066,10 +4331,8 @@ pub async fn device_action(
         _ => {}
     }
     if let Err(reason) = &result {
-        if automatic {
-            if let Some(kind) = retry_kind(reason) {
-                return Ok(json!({"retry":reason, "kind":kind}));
-            }
+        if let Some(kind) = retry {
+            return Ok(json!({"retry":reason, "kind":kind,"quiet":quiet}));
         }
     } else if syncing {
         if let Ok(Value::Object(view)) = &mut result {
@@ -4116,8 +4379,20 @@ fn enrollment(
     Ok((pending, file))
 }
 
-// Use dev.17's pull without publishing account data. The optional cursor is
-// private to the heartbeat loop and is never used to restore the account book.
+impl Response {
+    fn claims_changed(&self, local: &Value) -> Result<bool> {
+        let Some(hint) = &self.heartbeat else {
+            return Ok(self.claims != *local);
+        };
+        // Both sides sort recursively, regardless of serde_json feature flags.
+        let mut canonical = local.clone();
+        canonical.sort_all_objects();
+        Ok(HEXLOWER.encode(&digest(&canonical)?) != hint.claims_hash)
+    }
+}
+
+// Older servers ignore the heartbeat header and send a normal pull. Its
+// cursor is private to this loop and never used to restore the account book.
 async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Result<Value> {
     let read = || unlocked(state, g, |v| load(v, &state.path));
     let Some(s) = read()? else {
@@ -4141,9 +4416,20 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
     if s.monitor_leases {
         pull["monitor"] = monitor::offer(state, g, &s)?;
     }
+    let mode = if s.external() {
+        RequestMode::Normal
+    } else {
+        RequestMode::Heartbeat
+    };
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        request(&s.server, &s.token, pull),
+        request_with(
+            &crate::team::http_client()?,
+            &s.server,
+            &s.token,
+            pull,
+            mode,
+        ),
     )
     .await
     .unwrap_or_else(|_| Err(PULL_TIMEOUT.into()));
@@ -4175,6 +4461,7 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
             return expire_on_error(state, g, &mut latest, Err(reason));
         }
     };
+    let _ = ROUND.try_with(|r| r.borrow_mut().compact_heartbeat = Some(res.heartbeat.is_some()));
     s.validate_identity(&res)?;
     let Some(latest) = read()?.filter(same) else {
         return Ok(Value::Null);
@@ -4215,17 +4502,22 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
     }
     // Presence-only updates would drop the departing device but leave its old
     // claims in the cache. Refresh membership, ownership and history together.
-    if s.claims != res.claims
-        && s.devices
-            .iter()
-            .any(|old| !res.devices.iter().any(|d| d.id == old.id))
+    if s.devices
+        .iter()
+        .any(|old| !res.devices.iter().any(|d| d.id == old.id))
+        && res.claims_changed(&s.claims)?
     {
         return Ok(json!({"resume":true}));
     }
-    let cursor = (
-        res.version,
-        res.delta_sync.as_ref().map_or(0, delta::Head::cursor),
-    );
+    let (samples, checkpoint) = match (&res.heartbeat, &res.delta_sync) {
+        (Some(hint), _) => (hint.sample_cursor, hint.checkpoint),
+        (_, Some(head)) => (head.cursor(), head.checkpoint),
+        _ => (0, false),
+    };
+    let cursor = (res.version, samples);
+    let changed = cursor != (latest.version, latest.sample_count)
+        || checkpoint
+        || res.claims_changed(&latest.claims)?;
     // Never replace membership data written by a concurrent sync or admin action.
     if let Ok(_guard) = state.devices.try_lock() {
         unlocked(state, g, |v| {
@@ -4243,9 +4535,6 @@ async fn heartbeat(state: &AppState, g: u64, cursor: Option<(i64, i64)>) -> Resu
         })?;
     }
     // A hint only. A normal pull still validates and commits the revision.
-    let changed = cursor != (latest.version, latest.sample_count)
-        || res.claims != latest.claims
-        || res.delta_sync.as_ref().is_some_and(|h| h.checkpoint);
     Ok(json!({"cursor":cursor,"changed":changed}))
 }
 
@@ -4396,6 +4685,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 can_rename_devices: res.can_rename_devices,
                 monitor_leases: res.monitor_leases,
                 announcements: res.announcements,
+                announcement_epoch: res.announcement_epoch,
                 announcement: res.announcement,
                 clear_claims: res.clear_claims,
                 idle_manager: res.idle_manager,
@@ -4517,7 +4807,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                             version,
                             edit,
                         }),
-                        false,
+                        None,
                     )
                     .await?;
                     return Ok(s.view());
@@ -4637,8 +4927,16 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         independent,
                         ..Default::default()
                     };
-                    let mode = partial.then_some(IndexEdit::PublishBatch(&mut batch));
-                    sync_selection(state, generation, &mut s, &versions, mode, false).await?;
+                    sync_with_retries(
+                        state,
+                        generation,
+                        &mut s,
+                        SyncPlan::Publish {
+                            selected: &versions,
+                            batch: partial.then_some(&mut batch),
+                        },
+                    )
+                    .await?;
                     let mut reply = s.view();
                     if partial {
                         let assigned: BTreeMap<_, _> = versions
@@ -4662,7 +4960,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         &mut s,
                         &BTreeMap::new(),
                         Some(IndexEdit::Withdraw(account)),
-                        false,
+                        None,
                     )
                     .await?;
                     return Ok(s.view());
@@ -4777,7 +5075,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         &BTreeMap::new(),
                         None,
                         Some(&decision),
-                        false,
+                        None,
                     )
                     .await;
                     if transfer
@@ -4818,7 +5116,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         &mut s,
                         &BTreeMap::new(),
                         Some(IndexEdit::Renumber(account, number.to_owned())),
-                        false,
+                        None,
                     )
                     .await?;
                     return Ok(s.view());
@@ -4895,20 +5193,35 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                 _ => return Err("当前设备状态不支持此操作，请刷新后重试。".into()),
             };
             if let Some(body) = body {
-                let mut response = request(&s.server, &s.token, body.clone()).await;
-                if issued.is_some() && matches!(&response,Err(reason) if reason == PAIR_CHECKPOINT)
-                {
-                    sync_selection(
-                        state,
-                        generation,
-                        &mut s,
-                        &BTreeMap::new(),
-                        Some(IndexEdit::Checkpoint),
-                        false,
-                    )
-                    .await?;
-                    response = request(&s.server, &s.token, body).await;
-                }
+                let response = if issued.is_some() {
+                    let mut session = PairSession {
+                        client: crate::team::http_client()?,
+                        reconnects: 0,
+                    };
+                    // Another writer may append a row between checkpoint and issue.
+                    // Only an explicit refusal permits a new checkpoint.
+                    let mut checkpoints = 0;
+                    loop {
+                        let response = session
+                            .request(state, generation, &s, &body, RequestMode::Normal)
+                            .await;
+                        if checkpoints == 2
+                            || !matches!(&response, Err(reason) if reason == PAIR_CHECKPOINT)
+                        {
+                            break response;
+                        }
+                        checkpoints += 1;
+                        sync_with_retries(
+                            state,
+                            generation,
+                            &mut s,
+                            SyncPlan::PairCheckpoint(&mut session),
+                        )
+                        .await?;
+                    }
+                } else {
+                    request(&s.server, &s.token, body).await
+                };
                 let res = expire_on_error(state, generation, &mut s, response)?;
                 let was_guest = s.external();
                 s.update(&res)?;
@@ -5132,6 +5445,79 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn pairing_accepts_slow_legacy_responses() {
+        use std::time::Duration;
+        // Scale down the normal control deadline. Older servers include the
+        // snapshot even when the issuer only needs the invitation receipt.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        for op in ["pair", "cancel", "join"] {
+            let reply = json!({"payload":"P".repeat(1_277_518)});
+            let (url, worker) = retry_fixture(vec![(200, reply)], |_| {
+                std::thread::sleep(Duration::from_millis(120));
+            });
+            let res: Value = exchange(&client, &url, "qa", json!({"op":op}), RequestMode::Normal)
+                .await
+                .unwrap();
+            assert_eq!(res["payload"].as_str().unwrap().len(), 1_277_518);
+            assert_eq!(worker.join().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_deadline_keeps_partial_response_diagnostics() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            let mut compact = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                compact |= line.eq_ignore_ascii_case("x-account-desk-heartbeat: 1");
+            }
+            assert!(compact);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc")
+                .await
+                .unwrap();
+            // Keep the socket open while the client waits for the other 97 bytes.
+            stream
+        });
+        ROUND.scope(Default::default(), async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let read = request_with(&client, &url, "qa", json!({"op":"sync","version":0}), RequestMode::Heartbeat);
+            let wait_for_body = async {
+                while ROUND.with(|r| r.borrow().transfer.bytes) < 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let mut read = Box::pin(read);
+            tokio::select! {
+                _ = &mut read => panic!("premature end of response"),
+                result = tokio::time::timeout(Duration::from_secs(5), wait_for_body) => result.unwrap()
+            }
+            // Move the future into timeout so cancellation runs the download guard.
+            assert!(tokio::time::timeout(Duration::from_millis(50), read).await.is_err());
+            let stats = ROUND.with(|r|r.take());
+            assert_eq!((stats.http, stats.stage), (Some(200), "readResponse"));
+            assert_eq!(stats.transfer.content_length, Some(100));
+            assert_eq!(stats.transfer.bytes, 3);
+            assert!(stats.transfer.headers_ms.is_some());
+            assert!(stats.transfer.first_byte_ms.is_some());
+            assert!(stats.transfer.download_ms.unwrap() >= 40);
+        }).await;
+        drop(server.await.unwrap());
+    }
+
+    #[tokio::test]
     async fn heartbeat_renews_presence_without_consuming_revisions_or_waiting_for_upload() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path()).unwrap();
@@ -5146,15 +5532,25 @@ pub(crate) mod tests {
                 {"id":peer,"name":"Peer","primary":false,"seen":now()}],
             "version":4
         });
-        let mut departed = reply.clone();
+        let mut compact = reply.clone();
+        compact["version"] = json!(1);
+        compact["claims"] = Value::Null;
+        compact["heartbeat"] = json!({"sampleCursor":2,"checkpoint":false,
+            "claimsHash":HEXLOWER.encode(&digest(&s.claims).unwrap())});
+        let mut checkpoint = compact.clone();
+        checkpoint["heartbeat"]["checkpoint"] = json!(true);
+        let mut departed = compact.clone();
         departed["devices"].as_array_mut().unwrap().pop();
-        departed["claims"] = json!({"original":{"steward":"idle"}});
+        departed["heartbeat"]["claimsHash"] = json!("0".repeat(64));
         let (url, worker) = retry_fixture(
             vec![
                 (200, reply.clone()),
                 (200, reply),
+                (200, compact.clone()),
+                (200, checkpoint),
                 (200, departed),
                 (423, json!({"error":{"code":"suspended"}})),
+                (200, compact),
             ],
             |_| {},
         );
@@ -5190,17 +5586,126 @@ pub(crate) mod tests {
         assert_eq!(after.devices[0].name, "QA");
         assert_eq!((after.version, after.sample_count, after.last), (1, 2, 123));
         assert_eq!(after.claims, s.claims);
+        let (presence, stats) = ROUND
+            .scope(Default::default(), async {
+                let presence = heartbeat(&state, g, None).await.unwrap();
+                (presence, ROUND.with(|r| r.take()))
+            })
+            .await;
+        assert_eq!(presence, json!({"cursor":[1,2],"changed":false}));
+        assert_eq!(stats.compact_heartbeat, Some(true));
+        assert_eq!(
+            stats.transfer.content_length,
+            Some(stats.transfer.bytes as u64)
+        );
+        assert!(stats.transfer.first_byte_ms.is_some() && stats.transfer.download_ms.is_some());
+        assert_eq!(heartbeat(&state, g, None).await.unwrap()["changed"], true);
         assert_eq!(heartbeat(&state, g, None).await.unwrap()["resume"], true);
         assert_eq!(read().devices.len(), 2);
         assert_eq!(read().claims, s.claims);
         assert_eq!(heartbeat(&state, g, None).await.unwrap_err(), SUSPENDED);
         assert!(read().parked.is_some());
+        assert_eq!(
+            request(&s.server, &s.token, json!({"op":"sync","version":1}))
+                .await
+                .err()
+                .as_deref(),
+            Some(BAD)
+        );
         let requests = worker.join().unwrap();
         assert_eq!(requests[0]["version"], 1);
         assert_eq!(requests[1]["version"], 4);
         assert!(requests
             .iter()
             .all(|r| r["payload"].is_null() && r["delta"].is_null() && r["registry"].is_null()));
+    }
+
+    #[tokio::test]
+    async fn publish_retries_only_before_upload_and_bounds_contention() {
+        for dropped_ack in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = AppState::new(dir.path()).unwrap();
+            let mut s = test_local();
+            s.protocol = 2;
+            let account = subscription_account();
+            let id = account.info.id;
+            let mut vault = Vault::new("qa-publish-rebase").unwrap();
+            let selected = BTreeMap::from([(id, vault.edit_version(&account).unwrap())]);
+            vault
+                .commit(
+                    &state.path,
+                    crate::model::Book {
+                        accounts: vec![account],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut replies = Vec::new();
+            for version in 1..=3 {
+                let payload = (version != 1)
+                    .then(|| seal(&s.key, &format!("book/1/{}/{version}", s.book), b"{}").unwrap());
+                replies.push((200, json!({
+                    "book":s.book,"device":s.device,"primary":true,"claims":{},"protocol":2,
+                    "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+                    "version":version,"registry":{},"payload":payload,"writeTurns":true,
+                    "deltaSync":{"snapshot":version,"count":0,"entries":[],"samples":false,"mixed":false}
+                })));
+                let granted = dropped_ack && version == 2;
+                replies.push((200, json!({
+                    "book":s.book,"device":s.device,"version":if granted {version} else {version+1},
+                    "deltaCount":0,"writeTurn":granted.then(Uuid::new_v4)
+                })));
+                if granted {
+                    replies.push((0, Value::Null));
+                    break;
+                }
+            }
+            let (url, worker) = retry_fixture(replies, |_| {});
+            s.server = url;
+            store(&vault, &state.path, &s).unwrap();
+            let g = {
+                let mut inner = state.guard().unwrap();
+                inner.current = Some(vault);
+                inner.generation
+            };
+            let mut batch = publish::Batch::default();
+            let (reason, stats) = ROUND
+                .scope(Default::default(), async {
+                    let error = sync_with_retries(
+                        &state,
+                        g,
+                        &mut s,
+                        SyncPlan::Publish {
+                            selected: &selected,
+                            batch: Some(&mut batch),
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                    (error, ROUND.with(|r| r.take()))
+                })
+                .await;
+            let saved = unlocked(&state, g, |v| load(v, &state.path))
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.version, 1);
+            assert!(saved.base.is_empty());
+            assert_eq!(saved.publishing.contains_key(&id), dropped_ack);
+            assert_eq!(stats.uploads, usize::from(dropped_ack));
+            assert_eq!(stats.resumed_pulls, if dropped_ack { 1 } else { 2 });
+            assert_eq!(stats.rebases, stats.resumed_pulls);
+            if dropped_ack {
+                assert!(transport_error(&reason));
+            } else {
+                assert_eq!(reason, PREPARE_STALE);
+            }
+            let requests = worker.join().unwrap();
+            assert_eq!(requests.len(), if dropped_ack { 5 } else { 6 });
+            assert_eq!(requests[2]["version"], 1);
+            if !dropped_ack {
+                assert_eq!(requests[4]["version"], 2);
+            }
+        }
     }
 
     #[tokio::test]
@@ -5340,6 +5845,20 @@ pub(crate) mod tests {
             digest(&last).unwrap()
         );
         assert!(wire_rows(&s, &tail).is_err());
+        let verified = || VerifiedPull {
+            version: 2,
+            samples: 0,
+            rows: peer.base.clone(),
+        };
+        assert_eq!(
+            digest(&wire_rows_from(&s, &tail, Some(verified())).unwrap()).unwrap(),
+            digest(&last).unwrap()
+        );
+        let mut bad_registry = reply(json!([[2, 2, second]]), None);
+        bad_registry.registry = Some(Registry::new());
+        assert!(wire_rows_from(&s, &bad_registry, Some(verified())).is_err());
+        assert_eq!(s.version, 1);
+        assert_eq!(digest(&s.base).unwrap(), digest(&before).unwrap());
         peer.base.get_mut(&changed).unwrap().info.notes.push('x');
         assert!(wire_rows(&peer, &tail).is_err());
         assert!(wire_rows(&s, &reply(json!([[1, 1, second], [2, 2, first]]), None)).is_err());
@@ -5656,6 +6175,126 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn pairing_checkpoint_keeps_refresh_but_stops_on_profile_edit() {
+        for (edit, stale) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = std::sync::Arc::new(AppState::new(dir.path()).unwrap());
+            let mut s = test_local();
+            s.protocol = 2;
+            s.version = 2;
+            let a = subscription_account();
+            let id = a.info.id;
+            s.base.insert(id, s.portable(&a, None));
+            let group = s.group(&s.base[&id]);
+            let mut vault = Vault::new("qa-pair-checkpoint").unwrap();
+            let mut book = crate::model::Book::default();
+            book.accounts.push(a);
+            vault.commit(&state.path, book).unwrap();
+            let g = {
+                let mut inner = state.guard().unwrap();
+                inner.current = Some(vault);
+                inner.generation
+            };
+            let reply = |version| {
+                json!({
+                    "protocol":2,"book":s.book,"device":s.device,"primary":true,
+                    "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+                    "claims":{(group.clone()):{"steward":s.device}},
+                    "version":version,"registry":s.registry(&s.base)
+                })
+            };
+            let mut pull = reply(2);
+            pull["writeTurns"] = json!(true);
+            pull["deltaSync"] = json!({"snapshot":1,"count":1,"samples":false,"mixed":false});
+            let grant = json!({"book":s.book,"device":s.device,"version":2,
+                "deltaCount":1,"writeTurn":Uuid::new_v4()});
+            let conflict = json!({"error":{"code":"conflict","message":PAIR_CHECKPOINT}});
+            let mut replies = vec![(409, conflict), (200, pull)];
+            if stale {
+                // The other writer already compacted the book. Reuse its
+                // verified snapshot rather than sending our stale proposal.
+                let mut newer = reply(3);
+                newer["writeTurns"] = json!(true);
+                newer["deltaSync"] = json!({"snapshot":3,"count":0,"mixed":false,"samples":false});
+                newer["payload"] = json!(seal(
+                    &s.key,
+                    &format!("book/1/{}/3", s.book),
+                    &serde_json::to_vec(&s.base).unwrap()
+                )
+                .unwrap());
+                replies.push((
+                    200,
+                    json!({"book":s.book,"device":s.device,"version":3,
+                    "deltaCount":0,"writeTurn":null}),
+                ));
+                replies.push((200, newer));
+            } else {
+                replies.extend([(200, grant), (200, reply(3))]);
+            }
+            let expiry = now() + 300;
+            if !edit {
+                let mut invitation = reply(3);
+                invitation["expires"] = json!(expiry);
+                replies.push((200, invitation));
+            }
+            let background = state.clone();
+            let (url, worker) = retry_fixture(replies, move |n| {
+                if n == (if stale { 3 } else { 4 }) {
+                    unlocked(&background, g, |v| {
+                        let mut book = v.book.clone();
+                        book.accounts[0]
+                            .desktop
+                            .as_mut()
+                            .unwrap()
+                            .online_verified_at = Some(200);
+                        if edit {
+                            book.accounts[0].info.notes = "concurrent edit".into();
+                        }
+                        v.commit(&background.path, book)
+                    })
+                    .unwrap();
+                }
+            });
+            s.server = url;
+            unlocked(&state, g, |v| store(v, &state.path, &s)).unwrap();
+            let action = Action::Pair {
+                end: None,
+                primary: false,
+                external: false,
+            };
+            let result = process(&state, action, g).await;
+            if edit {
+                assert_eq!(result.as_ref().err().map(String::as_str), Some(CHANGED));
+            } else {
+                let view = result.unwrap();
+                assert!(view["code"].is_string());
+                assert_eq!(view["expires"], expiry);
+            }
+            let requests = worker.join().unwrap();
+            assert_eq!(requests[0]["op"], "pair");
+            assert_eq!(requests[1]["op"], "sync");
+            assert_eq!(requests[2]["op"], "prepareSync");
+            assert_eq!(requests[3]["op"], "sync");
+            assert_eq!(requests[3]["payload"].is_string(), !stale);
+            if !edit {
+                assert_eq!(requests[0], requests[4]);
+            }
+            unlocked(&state, g, |v| {
+                let saved = load(v, &state.path)?.unwrap();
+                assert_eq!(saved.version, if edit { 2 } else { 3 });
+                assert_eq!(saved.expires, (!edit).then_some(expiry));
+                let a = &v.book.accounts[0];
+                assert_eq!(a.desktop.as_ref().unwrap().online_verified_at, Some(200));
+                if edit {
+                    assert_eq!(a.info.notes, "concurrent edit");
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn refresh_during_upload_commits_without_losing_fresh_observation() {
         refresh_during_upload(false).await;
     }
@@ -5767,6 +6406,145 @@ pub(crate) mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_reconnects_only_before_send_or_on_a_pull() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path()).unwrap();
+        let g = {
+            let mut inner = state.guard().unwrap();
+            inner.current = Some(Vault::new("qa-pair-reconnect").unwrap());
+            inner.generation
+        };
+        let mut s = test_local();
+        let mut session = PairSession {
+            client: crate::team::http_client().unwrap(),
+            reconnects: 0,
+        };
+        let pair = json!({"op":"pair"});
+        let pull = json!({"op":"sync","version":1});
+        let ok = json!({"protocol":2,"book":s.book,"device":s.device,"primary":true,
+            "version":1,"registry":{},"claims":{},"devices":[]});
+        let (server, worker) = retry_fixture(
+            vec![
+                (0, Value::Null),
+                (502, Value::Null),
+                (200, ok),
+                (502, Value::Null),
+                (502, Value::Null),
+            ],
+            |_| {},
+        );
+        s.server = server;
+        // The invitation may have reached the server. A lost reply cannot
+        // spend a retry, but a failed pull can. Both pulls share one budget.
+        assert!(session
+            .request(&state, g, &s, &pair, RequestMode::Normal)
+            .await
+            .is_err());
+        assert_eq!(session.reconnects, 0);
+        session
+            .request(&state, g, &s, &pull, RequestMode::Normal)
+            .await
+            .unwrap();
+        assert_eq!(session.reconnects, 1);
+        assert!(session
+            .request(&state, g, &s, &pull, RequestMode::QueuedPull)
+            .await
+            .is_err());
+        assert_eq!(session.reconnects, 2);
+        let requests = worker.join().unwrap();
+        assert_eq!(
+            requests,
+            vec![pair, pull.clone(), pull.clone(), pull.clone(), pull]
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_bounds_stale_turns_and_never_replays_a_lost_upload() {
+        for lost in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = AppState::new(dir.path()).unwrap();
+            let mut s = test_local();
+            s.protocol = 2;
+            s.version = 2;
+            let mut vault = Vault::new("qa-pair-retry").unwrap();
+            vault
+                .commit(&state.path, crate::model::Book::default())
+                .unwrap();
+            let mut replies = vec![(
+                409,
+                json!({"error":{"code":"conflict","message":PAIR_CHECKPOINT}}),
+            )];
+            for attempt in 0..=SYNC_RETRY_LIMIT {
+                let version = 2 + attempt;
+                let count = version - 1;
+                let mut head = json!({"snapshot":1,"count":count,"samples":false,"mixed":false});
+                if attempt > 0 {
+                    let prev: delta::Head = serde_json::from_value(json!({"snapshot":1,
+                        "count":count-1,"samples":false,"mixed":false,"remaining":524288}))
+                    .unwrap();
+                    let change = prev
+                        .encode(&s, (version - 1) as i64, &s.base, &s.base, 4096)
+                        .unwrap()
+                        .unwrap();
+                    head["entries"] = json!([[count, version - 1, change]]);
+                }
+                replies.push((
+                    200,
+                    json!({
+                        "book":s.book,"device":s.device,"primary":true,"protocol":2,"claims":{},
+                        "devices":[{"id":s.device,"name":"QA","primary":true,"seen":now()}],
+                        "version":version,"registry":{},"writeTurns":true,"deltaSync":head
+                    }),
+                ));
+                if lost && attempt == 1 {
+                    replies.push((
+                        200,
+                        json!({"book":s.book,"device":s.device,"version":version,
+                        "deltaCount":count,"writeTurn":Uuid::new_v4()}),
+                    ));
+                    replies.push((0, Value::Null));
+                    break;
+                }
+                replies.push((
+                    200,
+                    json!({"book":s.book,"device":s.device,"version":version+1,
+                    "deltaCount":count+1,"writeTurn":null}),
+                ));
+            }
+            let (url, worker) = retry_fixture(replies, |_| {});
+            s.server = url;
+            store(&vault, &state.path, &s).unwrap();
+            let g = {
+                let mut inner = state.guard().unwrap();
+                inner.current = Some(vault);
+                inner.generation
+            };
+            let action = Action::Pair {
+                end: None,
+                primary: true,
+                external: false,
+            };
+            let err = process(&state, action, g).await.unwrap_err();
+            if lost {
+                assert!(transport_error(&err), "{err}");
+            } else {
+                assert_eq!(err, CONFLICT_LIMIT);
+            }
+            let requests = worker.join().unwrap();
+            assert_eq!(requests.iter().filter(|r| r["op"] == "pair").count(), 1);
+            assert_eq!(
+                requests.iter().filter(|r| r["payload"].is_string()).count(),
+                usize::from(lost)
+            );
+            let saved = unlocked(&state, g, |v| load(v, &state.path))
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.version, 2);
+            assert_eq!(saved.expires, None);
+        }
     }
 
     #[test]
@@ -6713,6 +7491,7 @@ pub(crate) mod tests {
             can_rename_devices: false,
             monitor_leases: false,
             announcements: false,
+            announcement_epoch: None,
             announcement: None,
             clear_claims: false,
             idle_manager: false,

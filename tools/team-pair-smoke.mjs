@@ -66,7 +66,7 @@ const deltaOnly=process.env.QA_DELTA_ONLY==='1';
 const stabilityOnly=process.env.QA_STABILITY_ONLY==='1';
 let unavailable=false,failedPulls=0,holdNext=false,release;
 const transfers=[];
-let pausePrepare=false,resumePrepare,staleTurns=0,conflictReplies=0;
+let pausePrepare=false,resumePrepare,staleTurns=0,conflictReplies=0,issuedInvitations=0;
 let url=origin,drop='';
 const fixture=createTestServer(async(req,res)=>{
   try{
@@ -74,7 +74,7 @@ const fixture=createTestServer(async(req,res)=>{
     const parts=[];
     for await(const chunk of req)parts.push(chunk);
     const body=Buffer.concat(parts);
-    const {op,payload,delta}=JSON.parse(body);
+    const {op,payload,delta,version,layout}=JSON.parse(body);
     if(holdNext && op==='sync'){
       holdNext=false;
       await new Promise(done=>{release=done;});
@@ -89,17 +89,20 @@ const fixture=createTestServer(async(req,res)=>{
       await new Promise(done=>{resumePrepare=done;});
     }
     const extra={};
-    for(const key of ['x-account-desk-delta','x-account-desk-samples','x-account-desk-turns','x-account-desk-turn']){
+    for(const key of ['user-agent','x-account-desk-delta','x-account-desk-samples','x-account-desk-turns','x-account-desk-turn','x-account-desk-heartbeat']){
       if(req.headers[key])extra[key]=req.headers[key];
     }
     const result=await fetch(origin+'/v1/device-books',{method:'POST',body,
       headers:{...extra,'content-type':'application/json',authorization:req.headers.authorization},redirect:'error'});
     let answer=Buffer.from(await result.arrayBuffer());
     if(result.status===409)conflictReplies++;
+    if(op==='pair'&&result.ok)issuedInvitations++;
     if(op==='prepareSync'&&result.ok&&!JSON.parse(answer).writeTurn)staleTurns++;
     if((deltaOnly||stabilityOnly)&&result.ok&&op==='sync'){
       const reply=JSON.parse(answer);
       transfers.push({snapshot:payload?.length,delta:delta?.length,download:reply.payload?.length,
+        known:version,queued:!!layout&&!req.headers['x-account-desk-turns'],
+        compact:!!reply.heartbeat,registry:!!reply.registry,claims:!!reply.claims,
         received:reply.deltaSync?.entries?.length,version:reply.version});
     }
     if(legacyClaims&&result.ok){
@@ -140,8 +143,8 @@ async function until(check,description) {
   } while (Date.now()<limit);
   throw new Error('Timed out: '+description);
 }
-async function serve(path = config) {
-  const child = launch(server,['--config',path,'serve']);
+async function serve(path = config, program = server) {
+  const child = launch(program,['--config',path,'serve']);
   await until(async()=> (await fetch(origin+'/readyz').catch(()=>null))?.ok,'server');
   return child;
 }
@@ -196,7 +199,7 @@ const snap=p=>invoke(p,'snapshot');
 async function command(p,op,fields={}){
   return invoke(p,'device_action',{action:{op,...fields},generation:(await snap(p)).vaultGeneration});
 }
-async function start(name,resume=false) {
+async function start(name,resume=false,peer=process.env.ACCOUNT_DESK_SMOKE_PEER) {
   const data=join(dir,name);
   const debugPort = await port();
   const endpoint = 'http://127.0.0.1:'+debugPort;
@@ -211,7 +214,7 @@ async function start(name,resume=false) {
     await copyFile(join(dir,'A','accounts.vault'),join(data,'accounts.vault'));
   }
   // Allow a released or earlier build as the second peer, always on synthetic data.
-  const client=name==='B'&&process.env.ACCOUNT_DESK_SMOKE_PEER?resolve(process.env.ACCOUNT_DESK_SMOKE_PEER):desktop;
+  const client=name==='B'&&peer?resolve(peer):desktop;
   if (fixtureDesktop) {
     launch(fixtureDesktop,['--ignored','--exact','pair_fixture_desktop','--nocapture'],
       {...env,ACCOUNT_DESK_PAIR_FIXTURE:'1'});
@@ -258,7 +261,7 @@ console.log(dir);
 exercise: try{
   await writeFile(config,'bind = "'+address+'"\ndatabase = '+JSON.stringify(join(dir,'pair.sqlite'))+
     '\ntoken_pepper = "'+randomBytes(32).toString('hex')+'"\ndevice_setup_hash = "'+hash+'"\n');
-  await serve();
+  const firstServer=await serve();
   if(lostReplies||legacyClaims||deltaOnly||stabilityOnly||process.env.QA_QUEUE_ONLY==='1'){
     fixture.listen(0,'127.0.0.1');
     await once(fixture,'listening');
@@ -352,6 +355,10 @@ exercise: try{
     const post=(device,apply=true)=>promisify(execFile)(desktop,
       ['--announce-team',note,'--data-dir',join(dir,device),...(apply?['--apply']:[])],
       {windowsHide:true,encoding:'utf8',timeout:30000,env:{...process.env,NO_PROXY:'127.0.0.1,localhost'}});
+    const md=join(dir,'notice.md');
+    const postMarkdown=({device='A',apply=true,images=[]}={})=>promisify(execFile)(desktop,
+      ['--announce-team',md,'--data-dir',join(dir,device),...images.flatMap(file=>['--image',file]),...(apply?['--apply']:[])],
+      {windowsHide:true,encoding:'utf8',timeout:30000,env:{...process.env,NO_PROXY:'127.0.0.1,localhost'}});
     for(const p of [a,b])await invoke(p,'trust_device',{trusted:true});
     const initial=(await snap(a)).devices.version;
     const first='周五维护提醒\n请提前保存进度。<b>纯文本</b>';
@@ -359,8 +366,41 @@ exercise: try{
     assert.match((await post('A',false)).stdout,/公告预览/);
     await assert.rejects(()=>post('B'),err=>err.stderr.includes('K8'));
     await pull(b);
-    assert(await b.getByRole('button',{name:'查看公告'}).isDisabled());
+    for(const p of [a,b])assert(await p.getByRole('button',{name:'查看公告'}).isDisabled());
     assert.match((await post('A')).stdout,/团队公告已发布/);
+    if(process.env.ACCOUNT_DESK_SMOKE_PEER){
+      const device=(await snap(b)).devices.device;
+      const noAnnouncement=async()=>{
+        const space=(await snap(b)).devices;
+        assert.equal(space.device,device);
+        assert.equal(space.version,initial);
+        assert.equal(space.announcements,false);
+        assert.equal(space.announcement,null);
+        assert.equal(await dialog(b).count(),0);
+        assert(await b.getByRole('button',{name:'查看公告'}).isDisabled());
+      };
+      await pull(b);
+      await noAnnouncement();
+      await writeFile(md,'# 使用指南\n\n请先**同步**，再查看[说明](https://example.test)。');
+      await postMarkdown();
+      await command(b,'heartbeat');
+      await noAnnouncement();
+      await pull(b);
+      await noAnnouncement();
+      console.log('PASS: older client sync and heartbeat have no text, Markdown summary or popup');
+      // Launch the new executable against the same paired synthetic vault.
+      await stop(children.pop());
+      b=await start('B',true,desktop);
+      await b.evaluate(()=>window.dispatchEvent(new Event('online')));
+      await dialog(b).locator('.ann-rich strong').filter({hasText:'同步'}).waitFor();
+      assert.equal(await dialog(b).locator('.ann-row').count(),2);
+      const upgraded=(await snap(b)).devices;
+      assert.equal(upgraded.device,device);
+      assert.equal(upgraded.version,initial);
+      assert.equal(upgraded.announcementEpoch,2);
+      console.log('PASS: upgraded peer receives latest rich post and both history entries without re-pairing');
+      break exercise;
+    }
     for(const p of [b,a]){
       await click(p,'立即同步');
       await dialog(p).waitFor();
@@ -379,7 +419,7 @@ exercise: try{
     assert.equal(await dialog(b).count(),0);
     await b.screenshot({path:join(dir,'announcement-entry.png'),animations:'disabled'});
     await click(b,'查看公告');
-    await dialog(b).getByText('周五维护提醒',{exact:false}).waitFor();
+    await dialog(b).locator('.announcement-text').filter({hasText:'周五维护提醒'}).waitFor();
     await b.keyboard.press('Escape');
     await dialog(b).waitFor({state:'hidden'});
     await nav(b,'账号枢纽');
@@ -389,14 +429,126 @@ exercise: try{
     await writeFile(note,latest);
     await post('A');
     await b.evaluate(()=>window.dispatchEvent(new Event('online')));
-    await dialog(b).getByText(latest,{exact:true}).waitFor();
+    await dialog(b).locator('.announcement-text').filter({hasText:latest}).waitFor();
     await click(dialog(b),'知道了');
     await desk(b);
     await click(b,'查看公告');
     assert.equal(await dialog(b).locator('.announcement-text').textContent(),latest);
     assert.equal((await snap(b)).devices.version,initial);
     assert(!(await readFile(join(dir,'pair.sqlite'))).includes(Buffer.from(latest)));
-    console.log('PASS: K8-only CLI preview and publish with running desktop, both popups, dismissal across reload, latest only and reconnect');
+    console.log('PASS: K8-only CLI, literal legacy text, local dismissal, single popup after reconnect');
+    if((await snap(a)).devices.announcementEpoch==null){
+      await writeFile(md,'# 测试\n\n**正文**');
+      await assert.rejects(postMarkdown,err=>err.stderr.includes('0.3.0-dev.25'));
+      assert.equal((await snap(b)).devices.announcement.text,latest);
+      console.log('PASS: older server keeps latest text, Markdown requires upgrade');
+      if(process.env.ACCOUNT_DESK_SMOKE_UPGRADE_SERVER){
+        const originalId=(await snap(b)).devices.announcement.id;
+        await click(dialog(b),'知道了');
+        await stop(firstServer);
+        await serve(config,resolve(process.env.ACCOUNT_DESK_SMOKE_UPGRADE_SERVER));
+        await pull(b);
+        assert.equal(await dialog(b).count(),0,'migration does not remind again');
+        const migrated=(await snap(b)).devices;
+        assert.equal(migrated.announcementEpoch,1);
+        assert.equal(migrated.announcement.id,originalId);
+        await click(b,'查看公告');
+        await dialog(b).locator('.ann-row').waitFor();
+        assert.equal(await dialog(b).locator('.announcement-text').textContent(),latest);
+        await click(dialog(b),'知道了');
+        await pull(a);
+        await postMarkdown();
+        await pull(b);
+        await dialog(b).locator('.ann-rich strong').filter({hasText:'正文'}).waitFor();
+        assert.equal(await dialog(b).locator('.ann-row').count(),2);
+        assert.equal((await snap(b)).devices.version,initial);
+        console.log('PASS: in-place upgrade keeps the last legacy item and read state, then appends Markdown without re-pairing');
+      }
+      break exercise;
+    }
+    const reader=p=>dialog(p).locator('.ann-reader');
+    const rows=p=>dialog(p).locator('.ann-row');
+    const byTitle=(p,title)=>rows(p).filter({hasText:title});
+    const confirmVisible=async(p,title)=>reader(p).getByRole('heading',{name:title,exact:true}).waitFor();
+    assert.equal(await rows(b).count(),3);
+    assert.equal(await dialog(b).getByRole('button',{name:'发布公告'}).count(),0);
+    await dialog(b).getByLabel('搜索公告').fill('第二条');
+    assert.equal(await rows(b).count(),1);
+    await byTitle(b,'第二条').click();
+    assert.equal(await reader(b).locator('.announcement-text').textContent(),'第二条公告');
+    await dialog(b).getByLabel('搜索公告').fill('');
+    await click(dialog(b),'知道了');
+    await pull(a);
+    await dialog(a).locator('.announcement-text').filter({hasText:latest}).waitFor();
+    const readOnly=async p=>{
+      assert.equal(await dialog(p).getByRole('button',{name:/^(发布公告|修改|置顶|取消置顶|撤回|编辑公告|确认发布)$/}).count(),0);
+      assert.equal(await dialog(p).locator('textarea,input[type=file],[contenteditable=true]').count(),0);
+    };
+    const bulletin=async(p,action)=>{
+      const {devices,vaultGeneration}=await snap(p);
+      return invoke(p,'bulletin',{device:devices.device,generation:vaultGeneration,action});
+    };
+    await readOnly(a);
+    await click(dialog(a),'知道了');
+    for(const p of [a,b]){
+      const page=await bulletin(p,{kind:'list'});
+      const id=page.latest;
+      assert.equal(page.entries.length,3);
+      for(const action of [
+        {kind:'post',id:randomUUID(),document:{title:'不应发布',text:'test',images:[],icon:'tip'}},
+        {kind:'upload',id:randomUUID(),data:'AA=='},
+        {kind:'pin',id,pinned:true},
+        {kind:'withdraw',id},
+      ]){
+        await assert.rejects(()=>bulletin(p,action),/unknown variant/);
+      }
+      assert.equal((await bulletin(p,{kind:'list'})).epoch,page.epoch);
+    }
+    const title='维护与同步指引';
+    const source='## 设备安排\n\n请 **完成同步** 后再退出。\n\n> 如果邮箱不一致，请先核对本机和团队资料。';
+    await writeFile(md,'# '+title+'\n\n'+source+'\n\n![核对邮箱](image:1)\n\n![提示](icon:tip) 请及时保存进度。');
+    // Both authenticated parts reach the maximum size.
+    const picture=Buffer.alloc(5*1024*1024);
+    (await readFile('docs/screenshots/team-email-review.png')).copy(picture);
+    const file=join(dir,'本机 邮箱.png');
+    await writeFile(file,picture);
+    const images=[file];
+    await assert.rejects(()=>postMarkdown({images,device:'B'}),err=>err.stderr.includes('K8'));
+    await assert.rejects(()=>postMarkdown(),err=>err.stderr.includes('--image'));
+    await assert.rejects(()=>postMarkdown({images:[file,file]}),err=>err.stderr.includes('未被公告正文引用'));
+    assert.match((await postMarkdown({images,apply:false})).stdout,/1 张图片/);
+    assert.equal((await bulletin(a,{kind:'list'})).entries.length,3);
+    assert.match((await postMarkdown({images})).stdout,/团队公告已发布/);
+    for(const p of [a,b]){
+      await pull(p);
+      await confirmVisible(p,title);
+      await readOnly(p);
+      const image=reader(p).locator('.ann-picture img');
+      await image.waitFor();
+      await until(()=>image.evaluate(im=>im.complete&&im.naturalWidth>0),'inline image');
+      assert.equal(await image.evaluate(im=>atob(im.src.split(',')[1]).length),picture.length);
+      assert.equal(await reader(p).locator('.ann-rich strong').textContent(),'完成同步');
+      assert.equal(await reader(p).locator('.ann-symbol').count(),1);
+      assert.equal(await rows(p).count(),4);
+      await p.screenshot({path:join(dir,p===a?'announcement-k8.png':'announcement-member.png'),animations:'disabled'});
+      await dialog(p).locator('.ann-picture').click();
+      await dialog(p).getByRole('group',{name:'图片预览'}).waitFor();
+      await p.keyboard.press('Escape');
+      await dialog(p).locator('.ann-lightbox').waitFor({state:'hidden'});
+      await click(dialog(p),'知道了');
+    }
+    await writeFile(md,'# 周报\n\n**进度**\n\n|设备|状态|\n|---|---|\n|甲|完成|');
+    await postMarkdown();
+    await pull(b);
+    await reader(b).locator('.ann-rich table').waitFor();
+    assert.equal(await reader(b).locator('.ann-rich strong').textContent(),'进度');
+    assert.equal((await snap(b)).devices.version,initial);
+    for(const file of ['pair.sqlite','pair.sqlite-wal']){
+      const bytes=await readFile(join(dir,file)).catch(()=>Buffer.alloc(0));
+      assert(!bytes.includes(Buffer.from(title)));
+      assert(!bytes.includes(Buffer.from('完成同步')));
+    }
+    console.log('PASS: both desktops read-only, write commands rejected, K8 CLI image preview and publication, history, zoom, Markdown table, unchanged book revision');
     break exercise;
   }
   if(issuesOnly){
@@ -940,6 +1092,41 @@ exercise: try{
     assert.equal(transfers.filter(t=>t.delta).length,2);
     assert(!transfers.some(t=>t.snapshot||t.download));
     console.log('PASS: concurrent edits converged with two deltas, one preflight rebase and no 409');
+    if(!process.env.ACCOUNT_DESK_SMOKE_PEER && !process.env.ACCOUNT_DESK_SMOKE_SERVER){
+      // A K8 invitation must compact existing rows. Let B commit another
+      // delta while A is waiting for its turn to write that snapshot.
+      transfers.length=0;
+      const issued=issuedInvitations, missed=staleTurns;
+      resumePrepare=undefined;
+      pausePrepare=true;
+      const pairing=command(a,'pair',{primary:true,end:null});
+      await until(()=>!!resumePrepare,'pairing preflight');
+      try{
+        await command(b,'renumber',{account:other,number:'GPT-916'});
+      }finally{resumePrepare();}
+      assert.equal((await pairing).code.length,43);
+      assert.equal(staleTurns,missed+1);
+      assert.equal(issuedInvitations,issued+1);
+      assert.equal(transfers.filter(t=>t.snapshot).length,1);
+      assert(transfers.some(t=>t.queued&&t.received===1&&!t.download));
+      await command(a,'cancel');
+      await command(b,'sync');
+      for(const book of await Promise.all([snap(a),snap(b)])){
+        assert.equal(book.accounts.find(r=>r.id===other).number,'GPT-916');
+      }
+      console.log('PASS: K8 pairing recovered after a competing write, one snapshot and one invitation');
+      assert.equal((await command(b,'heartbeat')).changed,false,'unchanged claims digest');
+      unavailable=true;
+      try{
+        for(const quiet of [true,true,false]){
+          const missed=await command(b,'heartbeat');
+          assert.equal(missed.kind,'network');
+          assert.equal(missed.quiet,quiet);
+        }
+      }finally{unavailable=false;}
+      assert.equal((await command(b,'heartbeat')).changed,false);
+      console.log('PASS: quiet retries for two missed heartbeats, third warns, connection recovers');
+    }
     transfers.length=0;
     const beforeEdit=await snap(b);
     await command(a,'renumber',{account:id,number:'GPT-918'});
@@ -947,6 +1134,10 @@ exercise: try{
     const afterPulse=await snap(b);
     assert(pulse.cursor[0]>beforeEdit.devices.version);
     if(!process.env.ACCOUNT_DESK_SMOKE_PEER)assert.equal(pulse.changed,true);
+    if(!process.env.ACCOUNT_DESK_SMOKE_PEER && !process.env.ACCOUNT_DESK_SMOKE_SERVER){
+      const heartbeat=transfers.find(t=>t.compact&&t.version===pulse.cursor[0]);
+      assert(heartbeat&&!heartbeat.registry&&!heartbeat.claims&&!heartbeat.download&&heartbeat.received===undefined);
+    }
     assert.equal(afterPulse.devices.version,beforeEdit.devices.version);
     assert.equal(afterPulse.accounts.find(r=>r.id===id).number,beforeEdit.accounts.find(r=>r.id===id).number);
     await command(b,'sync');
@@ -971,6 +1162,37 @@ exercise: try{
     assert(!(await snap(b)).devices.accounts[id]);
     assert.equal((await snap(a)).devices.version,(await snap(b)).devices.version);
     console.log('PASS: issuing a new invitation checkpoints the withdrawal before pairing');
+    if(!process.env.ACCOUNT_DESK_SMOKE_PEER && !process.env.ACCOUNT_DESK_SMOKE_SERVER){
+      // A one-row book is smaller than a patch. Exercise a new snapshot
+      // first, then a two-row book where a retry only needs the last delta.
+      for(const [name,first,last] of [['atlas','GPT-919','GPT-920'],['lumen','GPT-921','GPT-922']]){
+        const local=(await snap(b)).accounts.find(row=>row.email==='second-'+name+'@example.com');
+        const baseline=await command(a,'renumber',{account:other,number:first});
+        transfers.length=0;
+        const missed=staleTurns;
+        resumePrepare=undefined;
+        pausePrepare=true;
+        const publishing=command(b,'publish',{partial:true,versions:{[local.id]:local.editVersion}});
+        await until(()=>!!resumePrepare,'publish preflight');
+        try{
+          await command(a,'renumber',{account:other,number:last});
+        }finally{resumePrepare();}
+        const published=await publishing;
+        assert.equal(published.decisions[local.id],'published');
+        assert.equal(staleTurns,missed+1);
+        assert.equal(transfers.filter(t=>t.delta||t.snapshot).length,2,'one renumber and one publication');
+        const resumed=transfers.find(t=>t.queued&&t.known===baseline.version);
+        assert(resumed,JSON.stringify({baseline:baseline.version,transfers}));
+        if(name==='atlas')assert(resumed.download&&resumed.received===0);
+        else assert(resumed.received===1&&!resumed.download);
+        await command(a,'sync');
+        for(const book of await Promise.all([snap(a),snap(b)])){
+          assert.equal(book.accounts.find(row=>row.id===other).number,last);
+          assert.equal(book.accounts.filter(row=>row.email===local.email&&book.devices.accounts[row.id]).length,1);
+        }
+      }
+      console.log('PASS: one publication per selection despite competing edits, both checkpoint and delta recovery');
+    }
     break exercise;
   }
   assert.equal(before.accounts.filter(r=>r.email==='haven@example.com').length,2);

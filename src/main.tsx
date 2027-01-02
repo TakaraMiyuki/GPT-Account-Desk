@@ -6,7 +6,7 @@ import { clusterModel, type Dispatch as ClusterDispatch, type TaskResult } from 
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck, FileDown, FolderOpen,
+  Archive, History, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, ClipboardCheck, FolderOpen,
   ChartNoAxesCombined, ChartCandlestick, ClipboardPaste, Fingerprint, GripVertical, Hourglass, KeyRound, LayoutDashboard, LockKeyhole, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, ShieldCheck, Monitor, Users, X, ListOrdered, PanelsTopLeft, Table2,
 } from 'lucide-react';
 import { createRoot } from 'react-dom/client';
@@ -259,6 +259,7 @@ function App() {
   const [editing, setEditing] = useState<string | null>(null);
   const [showReminders,setShowReminders] = useState(false);
   const [freezeIds,setFreezeIds] = useState<string[]>([]);
+  const [jsonBatch,setJsonBatch] = useState<{rows:Account[];directory:string;generation:number}|null>(null);
   const [confirmation, setConfirmation] = useState<'remove' | 'disconnect' | 'restore' | 'switch-desktop' | 'rebind' | 'archive' | {ids:Set<string>; checked:Set<string>; manual:Set<string>; total:number; cluster?:Map<string,string>} | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
   const [busy, setBusy] = useState('');
@@ -360,6 +361,7 @@ function App() {
   }
 
   function resetView() {
+    setJsonBatch(null);
     setFreshOpen(false);
     setFreshPlan(loadFreshPlan());
     setBackgroundAuth(false);
@@ -542,15 +544,17 @@ function App() {
     };
     try {
       const result = await perform('export-codex', () =>
-        invoke<{output_path:string; source?:string} | null>('export_codex_auth',
+        invoke<{output_path:string; source?:string; team?:boolean; imported?:boolean} | null>('export_codex_auth',
           {id: account.id, vaultGeneration: generation, progress}));
       if (!result) { if (epoch.current === started) { setShowExport(false); setExportView(null); } return; }
-      const source = result.source === 'local_cache' ? '本机已保存的授权'
+      const via = result.source === 'local_cache' ? '本机已保存的授权'
         : result.source === 'local_current' ? '本机当前登录' : '协议登录';
+      const workspace = result.team ? '团队工作空间' : '个人授权';
+      const source = workspace + ' · ' + via + (result.imported===false ? ' · 仅导出文件，原本机授权未更改' : ' · 本机已保存');
       const visited = result.source === 'local_cache' ? [0,1,2,9]
         : result.source === 'local_current' ? [0,1,2,3,9] : [0,1,2,3,4,5,6,7,8,9];
       setExportView({...view, step: 10, path: result.output_path, source, visited});
-      if (!panelVisible.current) setNotice({text:'已导出 Codex JSON',folder:{path:result.output_path,source}});
+      if (!panelVisible.current) setNotice({text:'已导出 Codex JSON · '+source,folder:{path:result.output_path,source}});
       void refreshSnapshot();
     } catch (reason) {
       if (epoch.current !== started) return;
@@ -562,21 +566,6 @@ function App() {
     } finally {
       progress.onmessage = () => {};
     }
-  }
-
-  async function exportSelectedRebindBatch() {
-    if (!current || page !== 'accounts') return;
-    const ids = visibleRows.filter(row => selected.has(row.id)).map(row => row.id);
-    if (!ids.length) return;
-    await run<{count: number; oldFile: string; newFile: string} | null>(
-      'rebind-batch-export',
-      () => invoke('export_rebind_batch', {ids, vaultGeneration: current.vaultGeneration}),
-      result => {
-        if (!result) return;
-        setSelected(new Set());
-        setNotice({text: `已导出 ${result.count} 组换绑资料，文件保存在 ${result.oldFile}；${result.newFile}`});
-      },
-    );
   }
 
   async function unlock(password: string, remember: boolean) {
@@ -1649,12 +1638,18 @@ function App() {
                 </select><ChevronDown size={13}/></label>}
           </div>
           {selected.size > 0 && <div className="bulk-bar"><strong>已选 {selected.size} 个账号</strong>
-            {page==='accounts' && <Button disabled={!!busy} onClick={() => void exportSelectedRebindBatch()}><FileDown size={15}/>批量换绑导出</Button>}
             {page==='review'&&<Button disabled={batchDisabled} onClick={previewFingerprintBatch}><Fingerprint size={15}/>测试已选</Button>}
             <Button disabled={!!busy} onClick={() => mark([...selected], 'available')}><Check size={15}/> 确认可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'frozen')}>冻结账号</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unavailable')}>标记不可用</Button>
             <Button disabled={!!busy} onClick={() => mark([...selected], 'unchecked')}>标记待核验</Button>
+            {page==='accounts' && <Button disabled={!!busy} onClick={()=>{
+              const rows=accounts.filter(a=>selected.has(a.id));
+              void run('json-directory',async()=>await invoke<string|null>('codex_json_dir',{choose:false}) ??
+                await invoke<string|null>('codex_json_dir',{choose:true}),directory=>{
+                  if(directory)setJsonBatch({rows,directory,generation:current.vaultGeneration});
+                });
+            }}>批量导出 JSON</Button>}
             <Button kind="ghost" onClick={() => setSelected(new Set())}>取消选择</Button></div>}
           <div className="table-scroller" data-cards={showCards}><table>
             <thead><tr><th className="check-col"><input ref={selectAll} type="checkbox" aria-label="选择当前列表所有账号" checked={allChecked} disabled={!visibleRows.length} onChange={toggleAll}/></th>
@@ -1795,6 +1790,7 @@ function App() {
     </Modal>}
     {freezeIds.length>0 && freezeTargets.length===freezeIds.length && <FreezeDialog targets={freezeTargets}
       close={()=>setFreezeIds([])} busy={!!busy} confirm={time=>mark(freezeIds,'frozen',time)}/>}
+    {jsonBatch && jsonBatch.generation===current.vaultGeneration && <JsonBatchDialog {...jsonBatch} close={()=>setJsonBatch(null)}/>}
     {confirmation==='archive'&&active&&<ArchivePrompt key={[active.id,active.archiveScope,active.editVersion].join('/')} account={active} busy={!!busy}
       close={()=>{if(!busy)setConfirmation(null);}} confirm={reason=>archiveAccount(active,reason)}/>}
     {batchPreview&&<Modal title="确认指纹测试" close={()=>setConfirmation(null)} variant="account-prompt">
@@ -1900,7 +1896,7 @@ function App() {
       }}/>}
     {restoreModal}{alert}{fingerprintToastNode}{update.installing && <UpdateInProgress/>}
     {current.devices && deviceSync.announcement && !update.installing &&
-      <TeamAnnouncement key={deviceSync.announcement.id} sync={deviceSync} space={current.devices}/>}
+      <TeamAnnouncement key={current.devices.device} sync={deviceSync} space={current.devices}/>}
     {!deviceSync.announcement && !update.installing && !busy && !active && !receiptOpen && editing === null && !confirmation && !importOpen &&
       <UpdateReminder update={update} view={() => go('settings')}/>}
   </div></NoticeContext.Provider></LocalAccount.Provider>;
@@ -1935,7 +1931,7 @@ createRoot(document.getElementById('root')!).render(<>
 
 function ExportProgress({view,close,openFolder}: {view:ExportView;close:()=>void;openFolder:()=>void}) {
   const {step,path,error,visited} = view;
-  const labels = ['核对账号状态','准备输出目录','检查已保存的授权','检查当前桌面登录','检查导出条件','查找导出助手','启动助手','等待协议登录和导出结果','核对返回的账号','保存文件和本机授权'];
+  const labels = ['核对账号状态','准备输出目录','检查已保存的授权','检查当前桌面登录','检查导出条件','查找导出助手','启动助手','等待协议登录和导出结果','核对账号和工作空间','保存 JSON 并核对本机授权'];
   if (!visited.includes(4)) labels[9] = '写入 JSON 文件';
   const running = !path && !error;
   const groups = ['准备','本机授权','协议登录','保存'];
@@ -1975,4 +1971,52 @@ function ExportProgress({view,close,openFolder}: {view:ExportView;close:()=>void
       </details>
     </section>
   </div></div>;
+}
+
+function JsonBatchDialog({rows,directory,generation,close}:{
+  rows:Account[];directory:string;generation:number;close:()=>void;
+}) {
+  const [results,setResults]=useState<string[]>([]);
+  const [running,setRunning]=useState(false);
+  const [error,setError]=useState('');
+  const stop=useRef(false);
+  useEffect(()=>{stop.current=false;return ()=>{stop.current=true;};},[]);
+  const done=results.length===rows.length;
+  const saved=results.filter(s=>s==='已导出').length;
+  const eligible=(a:Account)=>a.desktopSaved && !a.archivedAt && !isManuallyUnavailable(a)
+    && !a.pendingEmail && !a.pendingDisconnect && !a.rebindReview;
+  const count=rows.filter(eligible).length;
+  async function start(){
+    if(running||done)return;
+    setRunning(true);
+    for(const a of rows){
+      if(stop.current)return;
+      let result=!a.desktopSaved?'未保存本机授权':'账号状态需核对';
+      if(eligible(a)){
+        try{
+          await invoke<string>('export_codex_auth_file',{id:a.id,batch:{vaultGeneration:generation,editVersion:a.editVersion,directory}});
+          result='已导出';
+        }catch(e){result=String(e);}
+      }
+      setResults(prev=>[...prev,result]);
+    }
+    setRunning(false);
+  }
+  return <Modal title="批量导出 JSON" close={()=>{if(!running)close();}} variant="account-prompt">
+    <div className="modal-body">
+      <div className="batch-controls" aria-live="polite"><strong>{done?'已导出 '+saved+' 个，跳过或失败 '+(rows.length-saved)+' 个':
+        running?'正在导出 '+results.length+' / '+rows.length:'已选 '+rows.length+' 个，符合条件 '+count+' 个'}</strong></div>
+      <p style={{overflowWrap:'anywhere'}}>保存到 {directory}</p>
+      <ul className="batch-preview" aria-label="导出清单">{rows.map((a,i)=><li key={a.id} style={{display:'flex',justifyContent:'space-between',gap:16,padding:'9px 12px',fontSize:12}}>
+        <b>{a.number}</b><span>{results[i]??(!a.desktopSaved?'未保存本机授权':eligible(a)?'待导出':'账号状态需核对')}</span>
+      </li>)}</ul>
+      <p>每个账号保存为「编号_auth.json」，同名文件会跳过。仅导出本机已保存的授权，不会登录或解除授权。</p>
+      <p><strong>文件含可直接登录的明文凭据，请勿分享或放入同步目录。</strong></p>
+      {error&&<p role="alert">{error}</p>}
+    </div>
+    <div className="modal-footer"><Button disabled={running} onClick={close}>{done?'完成':'取消'}</Button>
+      {done?saved>0&&<Button kind="primary" onClick={()=>void invoke('open_codex_auth_folder').catch(e=>setError(String(e)))}>打开文件夹</Button>:
+        <Button kind="primary" disabled={!count||running} onClick={()=>void start()}>{running?'导出中…':'确认导出'}</Button>}
+    </div>
+  </Modal>;
 }

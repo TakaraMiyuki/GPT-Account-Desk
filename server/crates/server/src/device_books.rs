@@ -1,3 +1,4 @@
+mod announcements;
 mod deltas;
 mod distribution;
 mod monitors;
@@ -14,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 type Registry = BTreeMap<String, [String; 2]>;
 const IDLE_MANAGER: &str = "idle";
+const PAIR_CODE_LIFETIME_SECS: i64 = 10 * 60;
 #[derive(Default, serde::Serialize, Deserialize)]
 struct Claim {
     steward: Option<String>,
@@ -153,6 +155,9 @@ pub enum Request {
     Color {
         #[serde(default)]
         color: Option<String>,
+    },
+    Bulletin {
+        action: announcements::Action,
     },
     PublishAnnouncement {
         ciphertext: String,
@@ -305,7 +310,11 @@ pub async fn handle(
         }
     }
     let now = now_seconds();
-    let mut tx = crate::db::begin_immediate(&state.pool).await?;
+    let mut tx = if matches!(&action,Request::Bulletin{action} if action.read_only()) {
+        state.pool.begin().await?
+    } else {
+        crate::db::begin_immediate(&state.pool).await?
+    };
     let current: Option<(String, String, bool)> =
         sqlx::query_as("SELECT id,book,principal FROM book_devices WHERE auth=?")
             .bind(&digest)
@@ -434,6 +443,33 @@ pub async fn handle(
             "团队库访问已冻结。",
         ));
     }
+    let supports_announcements = announcements::supported(&headers);
+    if !supports_announcements
+        && matches!(
+            action,
+            Request::Bulletin { .. } | Request::PublishAnnouncement { .. }
+        )
+    {
+        return Err(ApiError::bad_request(
+            "团队公告需要账号簿 v2.5.0 或更高版本。",
+        ));
+    }
+    if let Request::Bulletin { action } = action {
+        if !state.rate_limit.allow(&device) {
+            return Err(ApiError::rate_limited());
+        }
+        let reply = announcements::handle(
+            &mut tx,
+            &book,
+            &device,
+            principal && deadline.is_none() && !restricted,
+            now,
+            action,
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(Json(reply));
+    }
     // Authorization follows the authenticated membership on every operation,
     // including join retries, heartbeats, and requests with a forged cursor.
     // dev.19 used a deadline alone to create restricted invitations.
@@ -530,11 +566,14 @@ pub async fn handle(
         tx.commit().await?;
         return Err(deltas::conflict());
     }
-    let (index, raw, message): (Option<String>, String, Option<String>) =
-        sqlx::query_as("SELECT registry,claims,announcement FROM device_books WHERE id=?")
-            .bind(&book)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (index, raw, message, mut epoch): (Option<String>, String, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT registry,claims,CASE WHEN ? THEN announcement END,announcement_epoch FROM device_books WHERE id=?",
+        )
+        .bind(supports_announcements)
+        .bind(&book)
+        .fetch_one(&mut *tx)
+        .await?;
     let mut registry: Option<Registry> = index
         .map(|s| serde_json::from_str(&s))
         .transpose()
@@ -550,6 +589,8 @@ pub async fn handle(
         .map_err(ApiError::internal)?;
     let mut monitor = None;
     let mut read_layouts = false;
+    let mut heartbeat = false;
+    let invitation = matches!(&action, Request::Pair { .. } | Request::Cancel);
     let sample_cursor = if head.has_rows() { 0 } else { head.count };
     match action {
         Request::Distribute {
@@ -584,11 +625,7 @@ pub async fn handle(
                 "id": Uuid::new_v4().to_string(), "publisher": device,
                 "at": now, "ciphertext": ciphertext
             });
-            sqlx::query("UPDATE device_books SET announcement=? WHERE id=?")
-                .bind(latest.to_string())
-                .bind(&book)
-                .execute(&mut *tx)
-                .await?;
+            epoch = announcements::append(&mut tx, &book, &latest, None, None, &[]).await?;
             announcement = Some(latest);
         }
         Request::Create { .. } if principal => {}
@@ -606,8 +643,9 @@ pub async fn handle(
             if !external && head.has_rows() {
                 return Err(ApiError::conflict("配对前需要合并增量记录。"));
             }
+            let expires = (now + PAIR_CODE_LIFETIME_SECS).min(end.unwrap_or(i64::MAX));
             sqlx::query("INSERT INTO book_invitations(issuer,ticket,wrapped,expires,deadline,principal,external) VALUES(?,?,?,?,?,?,?) ON CONFLICT(issuer) DO UPDATE SET ticket=excluded.ticket,wrapped=excluded.wrapped,expires=excluded.expires,deadline=excluded.deadline,principal=excluded.principal,external=excluded.external")
-                .bind(&device).bind(hash_token(&state.pepper,&ticket)).bind(wrapped).bind(now+300).bind(end).bind(primary).bind(external)
+                .bind(&device).bind(hash_token(&state.pepper,&ticket)).bind(wrapped).bind(expires).bind(end).bind(primary).bind(external)
                 .execute(&mut *tx).await?;
         }
         Request::Cancel if principal => {
@@ -818,6 +856,19 @@ pub async fn handle(
         } => {
             if !restricted {
                 monitor = offer;
+                // Opt in only for a presence pull. Old servers ignore the header.
+                // K2 must still receive any changed or revoked deliveries.
+                heartbeat = capable
+                    && headers
+                        .get("x-account-desk-heartbeat")
+                        .is_some_and(|v| v == "1")
+                    && payload.is_none()
+                    && delta.is_none()
+                    && delta_count.is_none()
+                    && proposed.is_none()
+                    && legacy_managers.is_none()
+                    && resolve.is_none()
+                    && layout.is_none();
             }
             known = version;
             if samples && delta.is_none()
@@ -1086,9 +1137,12 @@ pub async fn handle(
         .bind(now - 30)
         .execute(&mut *tx)
         .await?;
+    // The issuer only updates invitation and device metadata. A joining
+    // device still needs the account data for its initial sync.
+    let include_book = !heartbeat && !restricted && !invitation;
     let (version,payload,changed,expires):(i64,Option<String>,i64,Option<i64>)=sqlx::query_as("SELECT version,CASE WHEN ? AND version>0 THEN payload END,changed,(SELECT expires FROM book_invitations WHERE issuer=?) FROM device_books WHERE id=?")
-        .bind(!restricted && (known < head.snapshot() || known > head.version) && (!head.has_rows() || capable)).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
-    let delta_sync = if capable && !restricted {
+        .bind(include_book && (known < head.snapshot() || known > head.version) && (!head.has_rows() || capable)).bind(&device).bind(&book).fetch_one(&mut *tx).await?;
+    let delta_sync = if capable && include_book {
         let cursor = headers
             .get("x-account-desk-samples")
             .and_then(|v| v.to_str().ok())
@@ -1135,6 +1189,11 @@ pub async fn handle(
             }
         }
     }
+    // Avoid scanning the whole registry once per claim on every heartbeat.
+    let valid_tags: BTreeSet<_> = registry
+        .iter()
+        .flat_map(|r| r.values().map(|[_, tag]| tag))
+        .collect();
     claims.retain(|tag, c| {
         c.pending.retain(|id| eligible(id));
         c.approved.retain(|id| c.pending.contains(id));
@@ -1155,7 +1214,7 @@ pub async fn handle(
             };
             c.return_to(now, target);
         }
-        registry.as_ref().is_some_and(|r| contains(r, tag))
+        valid_tags.contains(tag)
     });
     save_claims(&mut tx, &book, &raw, &claims).await?;
     let leases = if let Some(offer) = monitor {
@@ -1205,13 +1264,34 @@ pub async fn handle(
         // K6 participates in full book sync but cannot inspect or edit K2 grants.
         (Value::Null, Value::Null, Value::Null)
     } else {
-        let (grants, tags) = distribution::manager_view(&mut tx, &book, now).await?;
+        let (grants, tags) = distribution::manager_view(&mut tx, &book, now, !heartbeat).await?;
         (grants, tags, Value::Null)
     };
     tx.commit().await?;
-    Ok(Json(
-        json!({"externalDevices":true,"distribution":true,"deliveryCursor":delivery_cursor,"grants":grants,"copyTags":tags,"deliveries":deliveries,
-        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,"announcements":true,"announcement":announcement,"monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"canRenameDevices":principal && deadline.is_none() && !restricted,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
-        "writeTurns":capable && !restricted,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)}),
-    ))
+    // Claims may change without a book revision. Compare a canonical digest
+    // after releasing the write lock, without sending the entire history.
+    let (claims, hint) = if heartbeat {
+        let mut canonical = json!(claims);
+        canonical.sort_all_objects();
+        let bytes = serde_json::to_vec(&canonical).map_err(ApiError::internal)?;
+        registry = None;
+        (
+            None,
+            Some(
+                json!({"sampleCursor":sample_cursor,"checkpoint":head.checkpoint(),
+                    "claimsHash":hex::encode(Sha256::digest(bytes))}),
+            ),
+        )
+    } else {
+        (Some(claims), None)
+    };
+    let mut reply = json!({"externalDevices":true,"distribution":true,"deliveryCursor":delivery_cursor,"grants":grants,"copyTags":tags,"deliveries":deliveries,
+        "protocol":2,"clusterLayouts":!restricted,"layouts":layouts,
+        "announcements":supports_announcements,"announcementEpoch":supports_announcements.then_some(epoch),"announcement":announcement,
+        "monitorLeases":!restricted,"leases":leases,"directClaim":true,"deviceAccess":true,"devicePass":true,"deviceColor":true,"canRenameDevices":principal && deadline.is_none() && !restricted,"clearClaims":true,"retainManager":true,"idleManager":true,"deviceRolesV2":true,"legacyManagers":true,"primaryAccountControl":principal,"registry":registry,"claims":claims,"book":book,"device":device,"primary":principal,"devices":devices,"version":version,
+        "writeTurns":capable && !restricted,"deltaSync":delta_sync,"wrapped":wrapped,"payload":payload,"changed":changed,"expires":expires.filter(|t|*t>now && principal)});
+    if let Some(hint) = hint {
+        reply["heartbeat"] = hint;
+    }
+    Ok(Json(reply))
 }

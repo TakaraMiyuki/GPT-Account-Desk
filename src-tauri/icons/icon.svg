@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="79 84 352 352" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">账号簿 · A</title>
+  <defs>
+    <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#D0F5FF"/>
+      <stop offset=".065" stop-color="#BBE2FF"/>
+      <stop offset="1" stop-color="#B9DFFF"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" x2="0" y1="121.5" y2="423" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#A6A8FF"/>
+      <stop offset=".1" stop-color="#90A3FF"/>
+      <stop offset=".25" stop-color="#669AFF"/>
+      <stop offset=".36" stop-color="#4893FF"/>
+      <stop offset=".446" stop-color="#3C90FF"/>
+      <stop offset=".5" stop-color="#3C90FF"/>
+      <stop offset=".502" stop-color="#4799FF"/>
+      <stop offset=".565" stop-color="#4A9CFF"/>
+      <stop offset="1" stop-color="#3187FF"/>
+    </linearGradient>
+    <linearGradient id="edges" x1="102" y1="0" x2="408" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3C90FF"/>
+      <stop offset=".032" stop-color="#3C90FF" stop-opacity=".93"/>
+      <stop offset=".086" stop-color="#3C90FF" stop-opacity=".55"/>
+      <stop offset=".14" stop-color="#3C90FF" stop-opacity=".13"/>
+      <stop offset=".19" stop-color="#3C90FF" stop-opacity="0"/>
+      <stop offset=".81" stop-color="#3C90FF" stop-opacity="0"/>
+      <stop offset=".86" stop-color="#3C90FF" stop-opacity=".13"/>
+      <stop offset=".914" stop-color="#3C90FF" stop-opacity=".55"/>
+      <stop offset=".968" stop-color="#3C90FF" stop-opacity=".93"/>
+      <stop offset="1" stop-color="#3C90FF"/>
+    </linearGradient>
+  </defs>
+  <path id="back-page" d="M128 135C142 113 158 97.5 181 97.5H329C352 97.5 368 113 382 135Z" fill="url(#page)"/>
+  <path id="cover" d="M155.5 121.5H354.5C386.5 121.5 411.1 148.2 406.8 180L394.5 272.25L406.8 364.5C411.1 396.3 386.5 423 354.5 423H155.5C123.5 423 98.9 396.3 103.2 364.5L115.5 272.25L103.2 180C98.9 148.2 123.5 121.5 155.5 121.5Z" fill="url(#face)"/>
+  <path id="side-light" d="M155.5 121.5H354.5C386.5 121.5 411.1 148.2 406.8 180L394.5 272.25H115.5L103.2 180C98.9 148.2 123.5 121.5 155.5 121.5Z" fill="url(#edges)"/>
+  <g id="monogram" transform="translate(254 269) scale(1.05) translate(-254 -269)">
+    <path id="letter-A" fill="#FFF" transform="translate(254 269) scale(2.8) translate(-50.4 -47.75)" d="M16.7 73.7 43.9 21.8h14.7l25.5 51.9H67.5l-9-18.3-12.8 4.5-5.1 1.1 5.4-9.5 8.8-5.7-3.6-7.4-19 35.3Z"/>
+    <circle id="dot" cx="321" cy="203" r="16" fill="#FFF"/>
+  </g>
+</svg>

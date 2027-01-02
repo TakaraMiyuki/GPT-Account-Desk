@@ -30,6 +30,7 @@ from curl_cffi import requests as cffi_requests
 
 from engine.chatgpt_ops import token_auth_claims
 from engine.protocol_login import (
+    preferred_workspace,
     AUTH_ORIGIN,
     EMAIL_OTP_VALIDATE_URL,
     ProtocolError,
@@ -132,7 +133,11 @@ def codex_oauth(ps: ProtocolSession, email: str, preferred_kind: str, preferred_
                 workspaces = sess.get("workspaces") if isinstance(sess, dict) else None
                 active = [w for w in (workspaces or []) if isinstance(w, dict) and w.get("id")]
                 chosen = None
-                if preferred_workspace_id:
+                if preferred_kind in ("team_only", "team_first"):
+                    chosen, picked_team = preferred_workspace(active, preferred_workspace_id, preferred_kind == "team_only")
+                    if picked_team:
+                        preferred_kind = "team_only"
+                if chosen is None and preferred_workspace_id:
                     chosen = next((w for w in active if str(w.get("id")) == preferred_workspace_id), None)
                 if chosen is None and preferred_kind:
                     chosen = next(
@@ -205,6 +210,13 @@ def codex_oauth(ps: ProtocolSession, email: str, preferred_kind: str, preferred_
     user_id = str(auth.get("chatgpt_user_id") or auth.get("user_id") or iauth.get("chatgpt_user_id") or "")
     if not account_id:
         raise ProtocolError("token 没有 chatgpt_account_id", code="token_exchange_failed", retryable=False)
+    if preferred_kind == "team_only":
+        plans = {"team", "business", "self_serve_business_prolite", "self_serve_business_usage_based", "enterprise", "edu"}
+        if (workspace_used and workspace_used != account_id) or any(
+            c.get("chatgpt_account_id") != account_id or c.get("chatgpt_plan_type") not in plans
+            for c in (auth, iauth)
+        ):
+            raise ProtocolError("未确认团队授权", code="team_mismatch", retryable=False)
     doc = {
         "auth_mode": "chatgpt",
         "OPENAI_API_KEY": None,
@@ -256,15 +268,26 @@ def main() -> int:
         except Exception as exc:
             raise ProtocolError(f"登录邮箱验证码校验失败：{exc}", code="email_otp_invalid", retryable=False)
 
+    def pick_workspace(workspaces):
+        nonlocal preferred_kind, preferred_workspace_id
+        chosen, team = preferred_workspace(workspaces, preferred_workspace_id, preferred_kind == "team_only")
+        if team:
+            preferred_kind = "team_only"
+            preferred_workspace_id = str(chosen["id"])
+        return chosen
+
     ps = ProtocolSession(proxy=proxy, timeout=timeout, locale=locale, log=lambda _m: None)
     try:
         res = login_with_password(
             email=email, password=password, totp_secret=totp,
             proxy=proxy, timeout=timeout, locale=locale, log=lambda _m: None, session=ps,
+            workspace_picker=pick_workspace if preferred_kind in ("team_only", "team_first") else None,
             stage_cb=lambda _s: None,
             email_otp_handler=handle_login_otp if login_box is not None else None,
         )
     except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "code", "") in {"team_missing", "team_ambiguous"}:
+            return emit_result(False, exc.code, str(exc))
         err = _classify_login_error(exc)
         return emit_result(False, err.code, str(err))
     session = res.session if isinstance(res.session, dict) else {}
