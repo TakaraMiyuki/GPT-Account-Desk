@@ -8,13 +8,14 @@ import { Button, Modal } from './ui';
 import { freshSummary, type FreshPlan } from './global-fresh';
 import './desktop-access.css';
 
+const autoFindKey = 'account-desk.autoFindJson';
+
 type Access = {
   outgoing?: { email:string; number?:string; staleEmail?:boolean; withdrawn?:boolean; issue?:string } | null;
   supported: boolean; current: boolean; defaultMatch?: boolean; saved: boolean; valid: boolean;
   workspace: string | null; savedAt: number | null; instance: boolean;
 };
 type Action = 'importAuth' | 'authorize' | 'switch' | 'instance' | 'forget' | 'forgetInstance' | 'revoke';
-const autoFindKey = 'account-desk.autoFindJson';
 type Step = {attempt:string; stage:string};
 
 export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, generation, dismiss, confirm, perform, switched, direct, updated, recordStatus, failed, exportAuthFile}: {
