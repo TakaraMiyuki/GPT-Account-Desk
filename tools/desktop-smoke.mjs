@@ -1674,7 +1674,9 @@ if (mode === 'team') {
     assert.equal(await listRows.locator('.quota-dial').count(),0);
     assert.deepEqual(await skyRow.locator('.quota-line progress').evaluateAll(els=>els.map(el=>el.value)),[0,77]);
     assert.equal(await listRows.locator('.quota-line[data-skydive],.skydive-shared').count(),0);
-    assert.equal(Math.max(...tableHeights),54);
+    // WebView2 can report fractional CSS pixels at non-integral display scales.
+    const tallest = Math.max(...tableHeights);
+    assert(Math.abs(tallest - 54) < 0.1, `expected 54px table rows at width ${width}, got ${tallest}`);
     await checkTracks(skyRow,2);
     if(width===1280){
       await skyRow.screenshot({path:join(output,'skydive-table.png'),animations:'disabled'});
