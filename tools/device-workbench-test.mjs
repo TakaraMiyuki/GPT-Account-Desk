@@ -145,8 +145,21 @@ window.accountLog=()=>{
   const tests=space.accounts.a2.edits.filter(e=>e.kind==='fingerprint');
   account.fingerprint={model:'gpt-6.2-sol',effort:'high',status:'ok',predictionName:'GPT-6.2 Sol',probability:.973,detectedAt:tests[0].at,usedOutputs:3};
   account.fingerprintHistory=[account.fingerprint,{...account.fingerprint,detectedAt:tests[2].at,predictionName:'早期结果'}];
-  window.__TAURI_INTERNALS__={invoke:async cmd=>cmd==='account_history'?[...tests,
-    {kind:'fingerprint',actor:'d1',at:tests[0].at,id:'other',verdict:{...tests[0].verdict,prediction:'另一台设备'}}]:{switches:[]}};
+  const switches=[];
+  window.__TAURI_INTERNALS__={
+    transformCallback(fn){window.historyChanged=fn;return 1;},
+    async invoke(cmd,args){
+      if(cmd==='plugin:event|listen' && args.event==='history-changed')return 1;
+      if(cmd==='read_history')return {switches};
+      if(cmd==='account_history')return [...tests,
+        {kind:'fingerprint',actor:'d1',at:tests[0].at,id:'other',verdict:{...tests[0].verdict,prediction:'另一台设备'}}];
+      throw Error(cmd);
+    }
+  };
+  window.addLogin=()=>{
+    switches.push({id:'mock-login',at:now,target:'a2',mode:'independent',result:'success'});
+    window.historyChanged();
+  };
   root.render(<AccountHistory account={account} book={{vaultGeneration:11,devices:space,accounts}}/>);
 };
 function SlowServer(){
@@ -207,7 +220,9 @@ for(const grade of [8,7,6,2]){
  const shot=async name=>{await page.waitForTimeout(240);await page.screenshot({path:dir+'/'+grade+'-'+name+'.png'});assert.deepEqual(await page.locator('.wb, .wb-panel, .wb-item, .wb-modes, .wb-machine, .wb-fleet, .wb-profile, .wb-dialog, .wb-tools').evaluateAll(nodes=>nodes.filter(n=>n.scrollWidth>n.clientWidth+1).map(n=>n.className)),[])};
  const close=()=>page.keyboard.press('Escape');
  await btn('设备工作台').waitFor();
- assert.deepEqual(await page.locator('.wb-modes button').allTextContents(),['设备工作台','服务器连接']);
+ const modes=['设备工作台','服务器连接'];
+ if(grade===8)modes.push('团队日报');
+ assert.deepEqual(await page.locator('.wb-modes button').allTextContents(),modes);
  const machine=text=>page.locator('.wb-machine').filter({hasText:text});
  const sortedNames=['安安','主机','a2','A10','办公本','北京','成都','Cobra','Zebra','Alice','alpha','随身电脑'];
  const all=()=>machine('全部设备').click();
@@ -685,6 +700,10 @@ for(const grade of [8,7,6,2]){
    const log=page.locator('.history-panel');
    for(const text of ['早期结果','另一台设备','测试超时','GPT-6.2 Sol'])await log.locator('li').filter({hasText:text}).waitFor();
    assert.equal(await log.locator('li').count(),4);
+   await page.getByLabel('筛选账号历史').selectOption('access');
+   assert.equal(await log.getByText('独立实例',{exact:true}).count(),0);
+   await page.evaluate(()=>window.addLogin());
+   await log.getByText('独立实例',{exact:true}).waitFor();
    console.log('PASS account log merges event IDs, same-second peers and legacy unique results');
  }
  assert.deepEqual(errors,[]);

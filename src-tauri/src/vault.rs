@@ -346,6 +346,7 @@ impl Vault {
             row.link = None;
             row.desktop = None;
             row.desktop_windows.clear();
+            row.desktop_weeks.clear();
         }
         let bytes = self.seal(&(&backup, &ledger), BACKUP_MAGIC, MAX_BACKUP_BYTES)?;
         drop(backup);
@@ -443,6 +444,7 @@ impl Vault {
             row.link = None;
             row.desktop = None;
             row.desktop_windows.clear();
+            row.desktop_weeks.clear();
             if let Some((email, link)) = linked.get(&row.info.id) {
                 if email.eq_ignore_ascii_case(&row.info.email) {
                     row.link = Some((*link).clone());

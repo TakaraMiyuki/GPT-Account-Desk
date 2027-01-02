@@ -2,6 +2,10 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Executable, [ValidateRange(1024,65530)][int]$Port=29851)
 $ErrorActionPreference='Stop'
+if ($env:ACCOUNT_DESK_QA_DESKTOP -notmatch '^DeskQA-[a-f0-9]{32}$') {
+    & (Join-Path $PSScriptRoot 'qa-desktop.ps1') -Entry $PSCommandPath -Options $PSBoundParameters
+    return
+}
 $root=Split-Path -Parent $PSScriptRoot
 $program=(Resolve-Path -LiteralPath $Executable).Path
 $runner=Join-Path $PSScriptRoot 'disconnect-restart-smoke.mjs'

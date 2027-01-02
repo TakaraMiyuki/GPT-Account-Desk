@@ -4,6 +4,10 @@ param(
     [int]$Port = 19730
 )
 $ErrorActionPreference = 'Stop'
+if ($env:ACCOUNT_DESK_QA_DESKTOP -notmatch '^DeskQA-[a-f0-9]{32}$') {
+    & (Join-Path $PSScriptRoot 'qa-desktop.ps1') -Entry $PSCommandPath -Options $PSBoundParameters
+    return
+}
 $exe = (Resolve-Path -LiteralPath $Executable).Path
 $run = Join-Path (Get-Location).Path ('.qa\run-v013-' + (New-Guid).ToString('N'))
 $data = Join-Path $run 'data'

@@ -84,6 +84,13 @@
   font-size:14px;font-weight:550;border:none;border-bottom:3px solid transparent;margin-bottom:-1px;
 }
 .wb-modes{margin-bottom:20px}
+.wb-modes .daily-open{margin-left:auto}
+.daily-open:disabled{opacity:.55;cursor:default}
+.daily-dialog .modal-body{display:grid;gap:14px;font-size:14px;font-variant-numeric:tabular-nums}
+.daily-dialog table{border-collapse:collapse;width:100%;font-size:13px}
+.daily-dialog :is(th,td){text-align:right;border-bottom:1px solid var(--line);padding:8px 0 8px 8px}
+.daily-dialog :is(th,td):first-child{text-align:left;padding-left:0;overflow-wrap:anywhere}
+.daily-dialog th{color:var(--muted);font-weight:500}
 .wb-layout{display:grid;grid-template-columns:clamp(228px,23%,285px) minmax(0,1fr);align-items:start;gap:18px}
 .wb-fleet{display:grid;gap:10px;min-width:0;border-radius:16px;border:1px solid var(--line);background:var(--paper);padding:10px}
 .wb-directory,.wb-machine,.wb-meta,.wb-relations{display:flex;align-items:center;gap:10px;min-width:0}

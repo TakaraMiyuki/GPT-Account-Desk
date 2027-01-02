@@ -1,13 +1,13 @@
 import {
   ArrowLeftRight, ArrowRight, Pencil, CalendarDays, Check, ChevronDown, CircleDashed,
-  Clock3, FileText, FolderClock, Info, ListFilter, RefreshCw, RotateCcw, SearchX,
+  Clock3, Search, FileText, FolderClock, Info, ListFilter, RefreshCw, RotateCcw, SearchX,
   UserRound, UsersRound, type LucideIcon,
 } from 'lucide-react';
 import {Fragment, useMemo, useState, type ReactNode} from 'react';
 import { compareAccountNumbers,type Account} from './domain';
 import {AccountAvatar} from './account-avatar';
 import {Button, Modal, Pill, SelectField} from './ui';
-import {type EventRow, type SwitchRow, useHistory} from './health-data';
+import {type EventRow, type SwitchRow, loginLabel, useHistory} from './health-data';
 import './health.css';
 
 const eventNames: Record<string, string> = {
@@ -24,7 +24,7 @@ const overload = (e: EventRow) => e.kind === 'capacity' || e.kind === 'terminal'
 const kindOf = (e: EventRow) => e.kind in eventNames ? e.kind : e.kind === 'network' ? 'retry' : 'failed';
 
 const stampFormat = new Intl.DateTimeFormat('sv-SE', {dateStyle: 'short', timeStyle: 'medium'});
-const dateFormat = new Intl.DateTimeFormat('zh-CN', {month: 'long', day: 'numeric'});
+const dateFormat = new Intl.DateTimeFormat('zh-CN', {year: 'numeric',month: 'long', day: 'numeric'});
 const weekday = new Intl.DateTimeFormat('zh-CN', {weekday: 'short'});
 const stamp = (at: number) => stampFormat.format(at * 1000);
 const day = (at: number) => stamp(at).slice(0, 10);
@@ -58,7 +58,7 @@ function DayLabel({at, now}: {at: number; now: number}) {
     <CalendarDays size={15} aria-hidden="true"/>
     {relative && <b>{relative}</b>}
     <time dateTime={day(at)} data-hint={day(at)}>
-      {date.getFullYear() !== new Date(now * 1000).getFullYear() && date.getFullYear() + '年'}{dateFormat.format(date)} · {weekday.format(date)}
+      {dateFormat.format(date)} · {weekday.format(date)}
     </time>
   </div>;
 }
@@ -137,7 +137,15 @@ function Usage({label, value}: {label: string; value: number | null}) {
   return <span className="hd-use"><span>{label}</span><span>{value == null ? '未记录' : '已用 ' + value + '%'}</span></span>;
 }
 
-type Change = SwitchRow & {previous: SwitchRow | undefined};
+const successful=(s:SwitchRow)=>['success','cleanup','recovered'].includes(s.result);
+function rangeStart(at:number,days:number){
+  if(days>0)return at-days*86400;
+  const date=new Date(at*1000);
+  date.setHours(0,0,0,0);
+  date.setDate(date.getDate()+days);
+  return date.getTime()/1000;
+}
+type Change = SwitchRow & {count?:number;lastUse?:number;previous: SwitchRow | undefined};
 function ChangeLine({row, accounts, edit}: {row: Change; accounts: Map<string, Account>; edit: Edit}) {
   function identity(s?: SwitchRow, target = false) {
     const account = s?.target ? accounts.get(s.target) : undefined;
@@ -146,24 +154,26 @@ function ChangeLine({row, accounts, edit}: {row: Change; accounts: Map<string, A
     return <Identity account={account} text={text} target={target} team={s?.team}/>;
   }
   const end = row.end;
-  const crossedDay = end != null && day(end) !== day(row.at);
-  return <div className="hd-line hd-switch">
-    <time className="hd-time" data-hint={stamp(row.at)}>{time(row.at)}</time>
-    <div className="hd-path">{row.previous ? identity(row.previous)
+
+  const mode=row.mode==='temporary'?'临时登录':row.mode==='independent'?'独立实例':row.result==='verified'?'身份核验':row.team?'团队切换':'主窗口切换';
+  return <div className="hd-line hd-switch" data-status={successful(row)?'ok':row.result==='verified'?'check':'issue'}>
+    <time className="hd-time" data-hint={stamp(row.at)}>{time(row.at)}<small>{mode}</small></time>
+    <div className="hd-path">{row.mode==='independent'?<span>独立窗口</span>:row.previous ? identity(row.previous)
       : <ManualIdentity row={row} accounts={accounts} edit={edit}/>}<ArrowRight size={16} aria-label="至"/>{identity(row, true)}</div>
     <div className="hd-result">
-      {row.result === 'success' ? <Pill tone="good"><Check size={13}/>邮箱已确认</Pill>
-        : row.result === 'verified' ? <Pill tone="blue" dot>手动核验</Pill>
+      {row.result === 'recovered' ? <Pill tone="blue">{loginLabel(row)}</Pill>
+        : row.result === 'success' ? <Pill tone="good"><Check size={13}/>已成功</Pill>
+        : row.result === 'verified' ? <Pill tone="blue" dot>核验通过</Pill>
         : row.result === 'submitted' ? <Pill tone="warm" dot>已提交，待核验</Pill>
         : row.result === 'restored' ? <Pill tone="neutral" dot>已恢复原授权</Pill>
         : row.result === 'cleanup' ? <Pill tone="good" dot>已切换，待清理</Pill>
         : row.result === 'failed' ? <Pill tone="warm" dot>未完成</Pill>
-        : <Pill tone="neutral" dot>未记录结果</Pill>}
+        : <Pill tone="neutral" dot>{loginLabel(row)??'未记录结果'}</Pill>}
     </div>
-    <span className="hd-end" data-hint={end ? stamp(end) : undefined}>
-      {end ? time(end) : '—'}{end && crossedDay && <small>{day(end)}</small>}
+    <span className="hd-end" data-hint={row.lastUse?stamp(row.lastUse):undefined}>
+      {row.count==null?'—':row.count?<>{row.count} 次<small>最后 {row.lastUse&&day(row.lastUse)!==day(row.at)?day(row.lastUse).slice(5)+' ':''}{row.lastUse&&time(row.lastUse)}</small></>:<span className="hd-no-use">暂无请求</span>}
     </span>
-    <span className="hd-elapsed">{row.result === 'verified' || !end ? '—' : duration(end - row.at)}</span>
+    <span className="hd-elapsed" data-hint={end&&row.result!=='recovered'?'结束于 '+stamp(end):undefined}>{row.result==='verified'||row.result==='recovered'||!end?'—':duration(end-row.at)}</span>
   </div>;
 }
 
@@ -237,16 +247,20 @@ function TurnLine({group, accounts, edit}: {group: Turn; accounts: Map<string, A
 
 export default function HistoryView({accounts, generation}: {accounts: Account[]; generation: number}) {
   const {data, error, loading, logs, read, label} = useHistory(generation);
-  const [days, setDays] = useState(30);
+  const [days, setDays] = useState(0);
+  const [query,setQuery]=useState('');
+  const [status,setStatus]=useState('all');
   const [account, setAccount] = useState('');
   const [kind, setKind] = useState('');
   const [grouped, setGrouped] = useState(true);
   const [editing, edit] = useState<Editable>();
-  const [limit, setLimit] = useState(50);
+  const [limit, setLimit] = useState(100);
   const index = useMemo(() => new Map(accounts.map(a => [a.id, a])), [accounts]);
-  const filtered = days !== (logs ? 7 : 30) || !!account || !!kind;
+  const filtered = days !== (logs ? 7 : 0) || !!account || !!kind || !!query || status!=='all';
   function reset(openLogs: boolean) {
-    setDays(openLogs ? 7 : 30);
+    setDays(openLogs ? 7 : 0);
+    setQuery('');
+    setStatus('all');
     setKind('');
     setAccount('');
     setLimit(50);
@@ -257,9 +271,9 @@ export default function HistoryView({accounts, generation}: {accounts: Account[]
     read(openLogs);
   }
 
-  const rows = useMemo((): (Change | EventRow)[] => {
+  const baseRows = useMemo((): (Change | EventRow)[] => {
     if (!data) return [];
-    const cutoff = data.at - days * 86400;
+    const cutoff = rangeStart(data.at,days);
     if (logs) {
       return data.events.filter(e => {
         if (e.at < cutoff) return false;
@@ -270,13 +284,28 @@ export default function HistoryView({accounts, generation}: {accounts: Account[]
     }
     // Resolve the last confirmed identity in chronological order, before any filtering or sorting.
     let last: SwitchRow | undefined;
-    const changes = data.switches.map(s => {
+    const changes:Change[] = data.switches.map(s => {
       const previous = last;
-      last = s.result === 'success' || s.result === 'verified' || s.result === 'cleanup' ? s : undefined;
-      return {...s, previous};
-    }).filter(s => s.at >= cutoff && (!account || (account === 'team' ? s.team : s.target === account)));
-    return changes.reverse();
-  }, [data, days, logs, account, kind, index]);
+      if(s.mode!=='independent')last = s.result === 'recovered' || s.result === 'success' || s.result === 'verified' || s.result === 'cleanup' ? s : undefined;
+      return {...s, previous, ...data.requests?.[s.id]};
+    }).reverse();
+    const search=query.trim().toLowerCase();
+    return changes.filter(s=>{
+      if(s.at<cutoff||(days===-1&&s.at>=rangeStart(data.at,0)))return false;
+      if(account&&(account==='team'?!s.team:s.target!==account))return false;
+      const number=s.target?index.get(s.target)?.number:s.teamNumber?'GPT-'+String(s.teamNumber).padStart(3,'0'):'';
+      return !search||number?.toLowerCase().includes(search);
+    });
+  }, [data, days, logs, account, kind, index,query]);
+  const groups=[
+    ['all','全部', (s:Change)=>!!s],
+    ['ok','登录成功',successful],
+    ['idle','暂无请求',(s:Change)=>s.count===0],
+    ['issue','未完成',(s:Change)=>!successful(s)&&s.result!=='verified'],
+    ['check','身份核验',(s:Change)=>s.result==='verified'],
+  ] as const;
+  const matches=groups.find(([key])=>key===status)?.[2]??groups[0][2];
+  const rows=logs?baseRows:(baseRows as Change[]).filter(matches);
   const turns = useMemo(() => groupTurns(rows), [rows]);
   const visible = logs && grouped ? turns : rows;
   const batch = useMemo(() => {
@@ -303,13 +332,15 @@ export default function HistoryView({accounts, generation}: {accounts: Account[]
           <button aria-pressed={!logs} onClick={() => selectTab(false)}><ArrowLeftRight size={16}/>切换历史</button>
           <button aria-pressed={logs} onClick={() => selectTab(true)}><FileText size={16}/>Codex 记录</button>
         </div>
-        {data && <span className="hd-count" aria-live="polite">{logs && turns.length + ' 轮 · '}{rows.length} 条记录</span>}
+        {data && <span className="hd-count" aria-live="polite">{logs && turns.length + ' 轮 · '}{rows.length} 条记录{visible.length>limit&&<button className="hd-earlier" onClick={()=>setLimit(limit+100)}> · 显示更早{logs?'轮次':'记录'}（余 {visible.length-limit}）</button>}</span>}
         {logs && <label className="hd-grouping"><input type="checkbox" checked={grouped} onChange={e => {
           setGrouped(e.target.checked); setLimit(50);
         }}/>按轮次合并</label>}
         <div className="hd-filters">
           {filtered && <button className="hd-reset" data-hint="重置筛选" aria-label="重置筛选" onClick={() => reset(logs)}><RotateCcw size={15}/></button>}
+          {!logs&&<label className="hd-search"><Search size={15}/><input type="search" aria-label="搜索账号编号" placeholder="搜索编号" value={query} onChange={e=>{setQuery(e.target.value);setLimit(100);}}/></label>}
           <Filter icon={CalendarDays} label="时间范围" value={days} change={v => {setDays(Number(v)); setLimit(50);}}>
+            {!logs&&<><option value="0">今天</option><option value="-1">昨天</option></>}
             <option value="1">近 24 小时</option><option value="7">近 7 天</option>
             {!logs && <option value="30">近 30 天</option>}
           </Filter>
@@ -325,18 +356,24 @@ export default function HistoryView({accounts, generation}: {accounts: Account[]
           </Filter>}
         </div>
       </div>
+      {!logs&&data&&<div className="hd-summary" role="group" aria-label="按登录结果筛选">
+        {groups.map(([key,title,test])=><button key={key} aria-pressed={status===key} data-kind={key}
+          onClick={()=>{setStatus(status===key?'all':key);setLimit(100);}}>
+          <span>{title}</span><b>{(baseRows as Change[]).filter(test).length}</b>
+        </button>)}
+      </div>}
       {error && <p role="alert" className="hd-message">{error}</p>}
       {data?.warnings.map(w => <p key={w} className="hd-message"><Info size={15}/>{w}</p>)}
       {loading && <div className="hd-empty" role="status"><RefreshCw size={22} className="spin"/>正在读取{logs ? ' Codex 记录' : '切换历史'}…</div>}
       {data && (rows.length ? <div className="hd-grid">
         <div className={'hd-line hd-head ' + (logs ? 'hd-event' : 'hd-switch')}>
-          <span className="hd-time-heading">{logs ? '本地时间' : '发起时间'}</span>
+          <span className="hd-time-heading">{logs ? '本地时间' : '时间 / 方式'}</span>
           {logs ? <>
             <span>账号 / 依据</span><span>模型 / 强度</span><span>事件 / 结果</span>
             <span>计划等待</span><span>当时已用比例</span>
           </> : <>
             <div className="hd-path"><span>上次账号</span><span/><span>本次目标</span></div>
-            <span>结果</span><span>结束时间</span><span>用时</span>
+            <span>结果</span><span>后续请求</span><span>用时</span>
           </>}
         </div>
         {visible.slice(0, limit).map((row, i) => <Fragment key={row.id}>
@@ -349,6 +386,7 @@ export default function HistoryView({accounts, generation}: {accounts: Account[]
       </div> : <div className="hd-empty">
         <Empty size={30} strokeWidth={1.5}/>
         <b>{filtered ? '没有符合筛选条件的记录' : logs ? '暂无 Codex 记录' : '暂无切换历史'}</b>
+        {!logs&&days!==30&&<button onClick={()=>setDays(30)}>查找近 30 天</button>}
         {filtered ? <button onClick={() => reset(logs)}>清除筛选</button>
           : logs ? '本机日志中没有可显示的记录。' : '在账号簿中切换账号或手动核验后，记录会显示在这里。'}
       </div>)}
@@ -359,7 +397,7 @@ export default function HistoryView({accounts, generation}: {accounts: Account[]
           <p>额度取自当时的使用快照，百分比表示该周期内累计已用的比例。</p>
           <p>重试依据同轮前后 2 秒的额度快照匹配。周窗口和新会话身份仅作推定，证据不足或冲突时保留未归属。</p>
           {data?.oldest && <p>当前重试日志始于 {stamp(data.oldest)}，日志轮换可能导致记录不全。</p>}
-        </> : <p>仅记录本机账号簿发起的切换和手动核验。黄色描边表示手动指定，点击头像可改选或清除。打开「Codex 记录」时才读取本机 Codex 日志。</p>}</div>
+        </> : <p>后续请求按本机账本统计，截止到同一账号下次成功登录，可能包含其他窗口。暂无请求表示账本尚无记录。黄色描边表示手动指定，点击头像可改选或清除。</p>}</div>
       </footer>
     </section>
     {editing && <AssignmentDialog row={editing} accounts={accounts} candidates={batch.ids} hidden={batch.hidden} close={() => edit(undefined)}

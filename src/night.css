@@ -64,7 +64,7 @@
   .button-primary:hover:not(:disabled),.id-file-content .connection-actions .button-primary:hover:not(:disabled) {
     background:var(--accent-hover);color:#0c1b32;
   }
-  .button-secondary,[data-page=review] .review-action .button-secondary:first-child {
+  .button-secondary {
     color:var(--ink);background:var(--paper);border-color:var(--stroke);
   }
   .button-secondary:hover:not(:disabled),.button-ghost:hover:not(:disabled),

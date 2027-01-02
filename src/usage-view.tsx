@@ -135,6 +135,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
         '接入 Codex 会话目录后可统计历史请求。多个账号混用的目录可保留为未归属。'}</p>
       <p className="usage-note">统计来自本机加密账本。{connected ? '删除日志或移除目录后，已入账的用量仍会保留。' : '当前未接入日志，仍可查看历史用量。'}</p>
       {!!data?.unassigned.requests && <p className="usage-note">无法匹配账号的请求已计入总量。可在<button type="button" className="usage-link" onClick={() => setManage(true)}>日志设置</button>中查看来源。</p>}
+      {!!data?.totals.weeklyInferred && <p className="usage-note">其中 {integer.format(data.totals.weeklyInferred)} 次请求由唯一匹配的周额度重置时间推定归属。出现冲突后会重新核对。</p>}
       {!book.usageSources.length && <div className="usage-toolbar usage-setup">
         <Button kind="primary" disabled={!!busy} onClick={() => void addSource(null, true)}><FolderPlus size={16}/> 接入默认 Codex 日志</Button>
         <Button disabled={!!busy} onClick={() => setManage(true)}>选择其他目录</Button>
@@ -190,7 +191,7 @@ export function UsageView({book, busy, cache, connected, addSource, assignSource
           {data?.logs.length ? <div className="usage-table-scroll"><table className="usage-table" aria-label="请求日志">
             <thead><tr><th>时间</th><th>账号</th><th>模型</th><th>输入</th><th>缓存读取</th><th>输出</th><th>估算成本</th></tr></thead>
             <tbody>{data.logs.map((log, index) => <tr key={index}>
-              <td>{requestTime.format(log.time)}</td><td>{name(log.accountId)}</td><td>{log.model}</td>
+              <td>{requestTime.format(log.time)}</td><td>{name(log.accountId)}{log.weeklyInferred&&<small> · 周窗口推定</small>}</td><td>{log.model}</td>
               <td>{format(log.input)}</td><td>{format(log.cachedInput)}</td><td>{format(log.output)}</td><td>{format(log.estimatedCost, 'cost')}</td>
             </tr>)}</tbody>
           </table></div> : <p className="usage-empty">{loading ? '正在读取请求记录…' : '所选范围暂无请求记录。'}</p>}

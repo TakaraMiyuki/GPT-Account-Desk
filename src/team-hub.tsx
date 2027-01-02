@@ -3,7 +3,7 @@ import {createPortal} from 'react-dom';
 import {ChevronRight,Users} from 'lucide-react';
 import {plans,statusFilterLabels,type Plan,type TeamCandidate,type StatusFilter} from './domain';
 import {date,numberOf,type Resource} from './grades';
-import {Button,Modal} from './ui';
+import {AccountGroupToggle,Button,Modal} from './ui';
 
 export const teamPlan=(r:Resource):Plan=>Object.hasOwn(plans,r.plan)?r.plan as Plan:'unknown';
 export const teamStatus=(r:Resource):StatusFilter=>r.unavailable?'unavailable':!r.quota||r.quota.status==='unknown'?'unchecked':r.quota.status;
@@ -23,10 +23,8 @@ export function TeamHubRows({rows,candidates,open}:{rows:Resource[];candidates:T
   if(!rows.length)return null;
   return <tbody aria-label="团队账号" data-slots={Math.min(3,rows.length)}>
     <tr className="account-plan-heading"><th scope="rowgroup" colSpan={8}>
-      <button className="account-plan-toggle" aria-expanded={expanded} onClick={()=>expand(!expanded)}>
-        <span className="pill good">团队</span><span className="account-plan-count">{rows.length} 个账号</span>
-        <span className="account-plan-action">{expanded?'收起':'展开'}</span>
-      </button>
+      <AccountGroupToggle label="团队" pillClass="good" count={rows.length}
+        expanded={expanded} onToggle={()=>expand(!expanded)}/>
     </th></tr>{expanded&&rows.map(r=>{
     const label='团队 '+numberOf(r.number);
     const local=candidates.find(c=>r.sources.includes(c.source));

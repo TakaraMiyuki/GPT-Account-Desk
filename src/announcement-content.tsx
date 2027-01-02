@@ -1,4 +1,4 @@
-import {createContext, useContext, useEffect, useMemo, useState, type ReactNode} from 'react';
+import {createContext, useContext, useEffect, useState, type ReactNode} from 'react';
 import Markdown, {type Components} from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
@@ -18,7 +18,7 @@ type ReadAction={kind:'list';before?:number|null}|{kind:'image';root:string;id:s
 export type Request=<T>(action:ReadAction)=>Promise<T>;
 const attachment=/^attachment:([0-9a-f-]{36})$/;
 
-type Reading={images:string[]; load:(id:string)=>Promise<string>;open:(id:string)=>void;link:(url:string)=>void};
+type Reading={images:string[]; load:(id:string,retry?:boolean)=>Promise<string>;open:(id:string)=>void;link:(url:string)=>void};
 const ReadingContext=createContext<Reading|null>(null);
 function Picture({id,alt,full=false}:{id:string;alt:string;full?:boolean}){
   const {load,open,images}=useContext(ReadingContext)!;
@@ -29,7 +29,7 @@ function Picture({id,alt,full=false}:{id:string;alt:string;full?:boolean}){
     setData(undefined);
     if(!allowed)return;
     let current=true;
-    load(id).then(value=>{if(current)setData(value)},()=>{if(current)setData('')});
+    load(id,tryAgain>0).then(value=>{if(current)setData(value)},()=>{if(current)setData('')});
     return ()=>{current=false};
   },[id,load,allowed,tryAgain]);
   if(!allowed)return <span className="ann-failed"><ImageOff/>图片未添加</span>;
@@ -81,19 +81,7 @@ export function Content({doc,load,request}:{doc:Doc;load:Reading['load'];request
   const [url,link]=useState<string>();
   const [error,setError]=useState('');
   const idx=doc.images.indexOf(image??'');
-  // Repeated references in the same render share an in-flight download.
-  // Subsequent opens still recheck the device's permission on the server.
-  const loadOnce=useMemo(()=>{
-    const flights=new Map<string,Promise<string>>();
-    return (id:string)=>{
-      const existing=flights.get(id);
-      if(existing)return existing;
-      const task=load(id).finally(()=>flights.delete(id));
-      flights.set(id,task);
-      return task;
-    };
-  },[load]);
-  return <ReadingContext.Provider value={{images:doc.images,load:loadOnce,open,link}}>
+  return <ReadingContext.Provider value={{images:doc.images,load,open,link}}>
     <div className="ann-rich">
       <Markdown skipHtml remarkPlugins={plugins} components={components} urlTransform={safeUrl}>{doc.text}</Markdown>
     </div>

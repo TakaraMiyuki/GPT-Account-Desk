@@ -197,6 +197,10 @@ pub fn pin(row: &mut Account, verified: &Observation) {
             if !row.desktop_windows.contains(&pair) {
                 row.desktop_windows.push(pair);
             }
+        } else if let Some(week) = crate::usage::weekly_reading(verified) {
+            if !row.desktop_weeks.contains(&week) {
+                row.desktop_weeks.push(week);
+            }
         }
     }
 }
@@ -222,6 +226,9 @@ pub fn retain_usage_windows(row: &mut Account) {
     row.desktop_windows.extend(crate::usage::reset_pair(obs));
     row.desktop_windows.sort_unstable();
     row.desktop_windows.dedup();
+    row.desktop_weeks.extend(crate::usage::weekly_reading(obs));
+    row.desktop_weeks.sort_unstable();
+    row.desktop_weeks.dedup();
 }
 
 // Migrate legacy encrypted records in memory. Do not write until the user

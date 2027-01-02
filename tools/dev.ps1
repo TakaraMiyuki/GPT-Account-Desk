@@ -96,6 +96,8 @@ try {
             Assert-Exit 'Cargo dependency fetch'
         }
         'Check' {
+            node --check ./tools/desktop-smoke.mjs
+            Assert-Exit 'Desktop smoke script syntax'
             npm.cmd run build
             Assert-Exit 'Frontend build'
             cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
@@ -138,6 +140,8 @@ try {
             }
             npm.cmd run tauri -- build --no-bundle
             Assert-Exit 'Tauri release build'
+            node ./tools/verify-icon.mjs $program
+            Assert-Exit 'Windows icon verification'
             if ($deploy) {
                 $hash = (Get-FileHash -LiteralPath $program).Hash
                 $candidate = Join-Path $root ('.qa/client-delivery/build-' + [guid]::NewGuid().ToString('N'))

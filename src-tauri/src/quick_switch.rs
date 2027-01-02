@@ -2281,11 +2281,19 @@ pub async fn quick_desktop(
         sample: Default::default(),
         attempt,
     };
-    let record = (request.action == Action::Switch)
-        .then(|| {
-            crate::health::start_switch(&state, request.vault_generation, Some(request.id), None)
-        })
-        .flatten();
+    let record = match request.action {
+        Action::Switch | Action::Instance => Some(crate::health::start_login(
+            &state,
+            request.vault_generation,
+            Some(request.id),
+            None,
+            match request.action {
+                Action::Instance => Some("independent"),
+                _ => None,
+            },
+        )),
+        _ => None,
+    };
     let mut phase = SwitchPhase::default();
     let result = job.run_tracked(&mut phase).await;
     if let Err(reason) = &result {
@@ -2324,8 +2332,16 @@ pub async fn quick_desktop(
             }
         }
     }
-    if record.is_some() {
-        crate::health::finish_switch_as(&state, request.vault_generation, record, outcome)
+    if let Some(record) = record {
+        if record
+            .and_then(|id| {
+                crate::health::finish_login(&state, request.vault_generation, id, outcome)
+            })
+            .is_err()
+        {
+            let _ = window.emit("history-save-failed", ());
+        }
+        let _ = window.emit("history-changed", ());
     }
     match result {
         Ok(message) => Ok(json!(message)),

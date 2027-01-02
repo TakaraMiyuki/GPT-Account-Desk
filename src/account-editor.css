@@ -189,13 +189,10 @@ dialog.studio-editor:has(.creating) {width:min(710px,calc(100vw - 32px));}
 /* Text-only shortcuts in tables and narrower card lists. */
 .table-scroller[data-cards=false] :is(.fingerprint-column,.subscription-column) {width:62px;padding-inline:4px;}
 .table-scroller[data-cards=false] td.identity-col {min-width:209px;}
-[data-page=review] .review-action {flex-wrap:wrap;padding-block:5px;}
 @media(max-width:1150px){
   .account-hub .table-scroller[data-cards=false] :is(td,th):not(.check-col,.detail-col) {padding-inline:5px;}
   .account-hub .table-scroller[data-cards=false] :is(.fingerprint-column,.subscription-column) {width:62px;}
   .account-hub .table-scroller[data-cards=false] .quota-column {min-width:122px;width:139px;}
-  .account-hub .table-scroller[data-cards=false] .review-action {gap:3px;}
-  .account-hub .table-scroller[data-cards=false] .review-action .button {padding-inline:6px;}
 }
 
 /* At the smallest window size keep the detail action in view. */

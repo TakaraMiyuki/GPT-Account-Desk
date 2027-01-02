@@ -1,5 +1,5 @@
 import { ChevronDown, ListFilter } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { isShortTag } from './account-labels';
 import { type Account, localAuthState, effectiveStatus, fingerprintFilterKey, planGroup, localAuthLabels, plans, rebindLabels, statusFilterLabels, type DetailedFilters } from './domain';
 import { Button } from './ui';
@@ -31,8 +31,6 @@ export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
   filters: DetailedFilters; tags: string[]; active: boolean; onOpen: () => void;
   onChange: (filters: DetailedFilters) => void;
 }) {
-  const details = useRef<HTMLDetailsElement>(null);
-  const summary = useRef<HTMLElement>(null);
   const groups: {key: keyof DetailedFilters; label: string; options: Record<string, string>}[] = [
     {key: 'planGroups', label: '套餐', options: plans},
     {key: 'statuses', label: '状态', options: statusFilterLabels},
@@ -42,29 +40,7 @@ export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
     {key: 'fingerprints', label: '指纹', options: fingerprintOptions},
   ];
 
-  useEffect(() => {
-    const closeOutside = (event: PointerEvent) => {
-      const menu = details.current;
-      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
-    };
-    document.addEventListener('pointerdown', closeOutside);
-    return () => document.removeEventListener('pointerdown', closeOutside);
-  }, []);
-
-  return <details ref={details} className={`detailed-filters ${active ? 'detailed-filters-active' : ''}`}
-    onToggle={event => { if (event.currentTarget.open) onOpen(); }}
-    onBlur={event => {
-      if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
-    }}
-    onKeyDown={event => {
-      if (event.key !== 'Escape' || !event.currentTarget.open) return;
-      event.preventDefault();
-      event.currentTarget.open = false;
-      summary.current?.focus();
-    }}>
-    <summary ref={summary} className="button button-secondary"><ListFilter size={16}/> 详细筛选 <ChevronDown size={13}/></summary>
-    <section className="detailed-filter-panel" aria-label="详细筛选">
-      <header><h3>详细筛选</h3><Button kind="ghost" onClick={() => onChange(defaultDetailedFilters)}>恢复默认</Button></header>
+  return <FilterPopover active={active} onOpen={onOpen} reset={()=>onChange(defaultDetailedFilters)}>
       <div className="detailed-filter-groups">{groups.map(({key, label, options}) => {
         const entries = Object.entries(options);
         const selected: string[] | null = filters[key];
@@ -79,6 +55,38 @@ export function DetailedFilterPanel({filters, tags, active, onOpen, onChange}: {
           </label>)}
         </fieldset>;
       })}</div>
+  </FilterPopover>;
+}
+
+export function FilterPopover({active,onOpen,reset,children}:{
+  active:boolean; onOpen?:()=>void; reset:()=>void; children:ReactNode;
+}) {
+  const details = useRef<HTMLDetailsElement>(null);
+  const summary = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const closeOutside = (event: PointerEvent) => {
+      const menu = details.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    };
+    document.addEventListener('pointerdown', closeOutside);
+    return () => document.removeEventListener('pointerdown', closeOutside);
+  }, []);
+
+  return <details ref={details} className={`detailed-filters ${active ? 'detailed-filters-active' : ''}`}
+    onToggle={event => { if (event.currentTarget.open) onOpen?.(); }}
+    onBlur={event => {
+      if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+    }}
+    onKeyDown={event => {
+      if (event.key !== 'Escape' || !event.currentTarget.open) return;
+      event.preventDefault();
+      event.currentTarget.open = false;
+      summary.current?.focus();
+    }}>
+    <summary ref={summary} className="button button-secondary"><ListFilter size={16}/> 详细筛选 <ChevronDown size={13}/></summary>
+    <section className="detailed-filter-panel" aria-label="详细筛选">
+      <header><h3>详细筛选</h3><Button kind="ghost" onClick={reset}>恢复默认</Button></header>
+      {children}
     </section>
   </details>;
 }

@@ -1628,7 +1628,6 @@ fn main() {
             rebind::cancel_chatgpt_page,
             rebind::prepare_rebind,
             rebind::copy_rebind_field,
-            rebind::export_rebind_batch,
             rebind::record_rebind,
             rebind::codex_json_dir,
             rebind::export_codex_auth,
@@ -1688,6 +1687,7 @@ fn main() {
             usage_commands::account_usage_totals,
             disconnect::disconnect_codex,
             device_book::diagnostics::export_sync_log,
+            device_book::daily::team_daily,
             device_book::announcement::bulletin,
             device_book::device_action
         ]))

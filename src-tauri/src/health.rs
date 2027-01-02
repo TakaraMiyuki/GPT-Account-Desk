@@ -11,6 +11,8 @@ const DAY: u64 = 86400;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 struct Switch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
     id: Uuid,
     // An annotation for the previous account only. Never use it as a confirmed switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,10 +106,20 @@ pub(crate) fn start_switch(
     target: Option<Uuid>,
     team_number: Option<u64>,
 ) -> Option<Uuid> {
+    start_login(state, generation, target, team_number, None).ok()
+}
+pub(crate) fn start_login(
+    state: &AppState,
+    generation: u64,
+    target: Option<Uuid>,
+    team_number: Option<u64>,
+    mode: Option<&str>,
+) -> Result<Uuid, String> {
     change_log(state, generation, |j| {
         let id = Uuid::new_v4();
         j.switches.push(Switch {
             id,
+            mode: mode.map(str::to_owned),
             manual: None,
             at: now(),
             end: None,
@@ -118,7 +130,6 @@ pub(crate) fn start_switch(
         });
         id
     })
-    .ok()
 }
 pub(crate) fn finish_switch(state: &AppState, generation: u64, id: Option<Uuid>, success: bool) {
     finish_switch_as(
@@ -134,13 +145,26 @@ pub(crate) fn finish_switch_as(
     id: Option<Uuid>,
     outcome: &'static str,
 ) {
-    let Some(id) = id else { return };
-    let _ = change_log(state, generation, |j| {
-        if let Some(row) = j.switches.iter_mut().find(|r| r.id == id) {
-            row.end = Some(now());
-            row.result = outcome.into();
-        }
-    });
+    if let Some(id) = id {
+        let _ = finish_login(state, generation, id, outcome);
+    }
+}
+pub(crate) fn finish_login(
+    state: &AppState,
+    generation: u64,
+    id: Uuid,
+    outcome: &str,
+) -> Result<(), String> {
+    change_log(state, generation, |j| {
+        let row = j
+            .switches
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or("未找到登录记录")?;
+        row.end = Some(now());
+        row.result = outcome.into();
+        Ok(())
+    })?
 }
 pub(crate) fn verified(state: &AppState, generation: u64, id: Uuid) {
     let _ = change_log(state, generation, |j| {
@@ -152,6 +176,7 @@ pub(crate) fn verified(state: &AppState, generation: u64, id: Uuid) {
         }
         j.switches.push(Switch {
             id: Uuid::new_v4(),
+            mode: None,
             manual: None,
             at: now(),
             end: Some(now()),
@@ -182,11 +207,16 @@ impl Journal {
         let manual = match target {
             HistoryTarget::Previous(id) => {
                 let i = self.switches.iter().position(|s| s.id == id).ok_or(GONE)?;
-                if i > 0
-                    && matches!(
-                        self.switches[i - 1].result.as_str(),
-                        "success" | "verified" | "cleanup"
-                    )
+                if self.switches[..i]
+                    .iter()
+                    .rev()
+                    .find(|s| s.mode.as_deref() != Some("independent"))
+                    .is_some_and(|s| {
+                        matches!(
+                            s.result.as_str(),
+                            "success" | "verified" | "cleanup" | "recovered"
+                        )
+                    })
                     && account.is_some()
                 {
                     return Err("上次账号已有确认记录。".into());
@@ -268,9 +298,99 @@ pub fn label_history(
     })?
 }
 
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct FollowUp {
+    count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_use: Option<u64>,
+}
+
+// Only send summaries for visible logins, never the full per-account ledger.
+fn follow_ups(
+    switches: &[Switch],
+    times: &BTreeMap<Uuid, Vec<u64>>,
+    at: u64,
+) -> BTreeMap<Uuid, FollowUp> {
+    let mut result = BTreeMap::new();
+    let mut until = BTreeMap::new();
+    let mut rows: Vec<_> = switches
+        .iter()
+        .filter(|s| s.at <= at && matches!(s.result.as_str(), "success" | "cleanup" | "recovered"))
+        .collect();
+    rows.sort_by_key(|s| s.at);
+    for row in rows.into_iter().rev() {
+        let Some(id) = row.target else { continue };
+        let end = until.insert(id, row.at).unwrap_or(at.saturating_add(1));
+        let entries = times.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let first = entries.partition_point(|&t| t < row.at);
+        let last = entries.partition_point(|&t| t < end);
+        let range = &entries[first..last];
+        result.insert(
+            row.id,
+            FollowUp {
+                count: range.len(),
+                last_use: range.last().copied(),
+            },
+        );
+    }
+    result
+}
+
+#[test]
+fn history_counts_exclude_failed_logins_other_accounts_and_future_requests() {
+    let owner = Uuid::new_v4();
+    let row = |at, result: &str| Switch {
+        at,
+        id: Uuid::new_v4(),
+        target: Some(owner),
+        result: result.into(),
+        manual: None,
+        mode: None,
+        team: false,
+        team_number: None,
+        end: None,
+    };
+    let rows = [
+        row(10, "success"),
+        row(16, "failed"),
+        row(20, "success"),
+        row(20, "cleanup"),
+    ];
+    let times = BTreeMap::from([
+        (owner, vec![9, 10, 18, 20, 21, 22]),
+        (Uuid::new_v4(), vec![12]),
+    ]);
+    let counts = follow_ups(&rows, &times, 21);
+    assert_eq!(counts.len(), 3);
+    assert_eq!(
+        counts[&rows[0].id],
+        FollowUp {
+            count: 2,
+            last_use: Some(18)
+        }
+    );
+    assert_eq!(
+        counts[&rows[2].id],
+        FollowUp {
+            count: 0,
+            last_use: None
+        }
+    );
+    assert_eq!(
+        counts[&rows[3].id],
+        FollowUp {
+            count: 2,
+            last_use: Some(21)
+        }
+    );
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requests: Option<BTreeMap<Uuid, FollowUp>>,
     at: u64,
     warnings: Vec<String>,
     switches: Vec<Switch>,
@@ -283,17 +403,42 @@ pub async fn read_history(
     app: AppHandle,
     generation: u64,
     include_logs: bool,
+    include_usage: Option<bool>,
 ) -> Result<Report, String> {
     if window.label() != "main" {
         return Err("请在主窗口查看历史记录".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        // Opening switch history never touches the Codex directory.
+        // Read the local ledger only on request. Never scan log directories here.
+        let mut warnings = Vec::new();
         if !include_logs {
+            let requests = if include_usage == Some(true) {
+                let (key, file) = {
+                    let mut inner = state.guard()?;
+                    inner.expire();
+                    if inner.generation != generation {
+                        return Err(LOCKED.into());
+                    }
+                    inner.vault()?.ledger_store(&state.path)?
+                };
+                match crate::usage::Ledger::load(&key, &file) {
+                    Ok(ledger) => Some(ledger.request_times(now().saturating_sub(30 * DAY))),
+                    Err(_) => {
+                        warnings.push("用量账本读取失败，暂不展示请求数。".into());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let at = now();
             return change_log(&state, generation, |j| Report {
-                at: now(),
-                warnings: vec![],
+                requests: requests
+                    .as_ref()
+                    .map(|times| follow_ups(&j.switches, times, at)),
+                at,
+                warnings,
                 switches: j.switches.clone(),
                 events: vec![],
                 oldest: None,
@@ -314,7 +459,7 @@ pub async fn read_history(
         };
         let time = now();
         let (enabled, owners) = snapshot()?;
-        let mut warnings = vec![];
+
         let mut oldest = None;
         let mut events = BTreeMap::new();
         if !enabled {
@@ -373,6 +518,7 @@ pub async fn read_history(
             };
             events.sort_by_key(|e| std::cmp::Reverse(e.event.at));
             Report {
+                requests: None,
                 at: time,
                 warnings,
                 switches: j.switches.clone(),

@@ -1,6 +1,7 @@
 //! A personal book is enrolled explicitly. Neither this file nor its pairing
 //! keys are part of a portable backup. Device passes share encrypted aggregates only.
 pub(crate) mod announcement;
+pub(crate) mod daily;
 mod delta;
 pub(crate) mod diagnostics;
 mod distribution;
@@ -211,6 +212,7 @@ impl Portable {
             owner: None,
             desktop: None,
             desktop_windows: vec![],
+            desktop_weeks: vec![],
             fingerprint,
             fingerprint_history: Vec::new(),
         }
@@ -1759,7 +1761,7 @@ fn sync_guard(
                 &a.fingerprint,
                 &a.fingerprint_history,
                 a.owner.as_ref().map(|o| (&o.user_id, &o.workspace_id)),
-                a.desktop_windows.is_empty(),
+                a.desktop_windows.is_empty() && a.desktop_weeks.is_empty(),
                 a.desktop.as_ref().map(identity),
                 a.link.as_ref().map(|l| {
                     (
@@ -2479,7 +2481,11 @@ fn fold_local(
     Ok(hidden)
 }
 fn protected(a: &Account) -> bool {
-    a.owner.is_some() || a.link.is_some() || a.desktop.is_some() || !a.desktop_windows.is_empty()
+    a.owner.is_some()
+        || a.link.is_some()
+        || a.desktop.is_some()
+        || !a.desktop_windows.is_empty()
+        || !a.desktop_weeks.is_empty()
 }
 struct SyncResult {
     merged: Rows,
@@ -4841,6 +4847,7 @@ async fn process(state: &AppState, action: Action, generation: u64) -> Result<Va
                         updated.totp = incoming.totp.clone();
                         updated.desktop = None;
                         updated.desktop_windows.clear();
+                        updated.desktop_weeks.clear();
                         s.held.remove(&account);
                         s.pending.remove(&account);
                         let mut prev = load(v, &state.path)?.ok_or(BAD)?;

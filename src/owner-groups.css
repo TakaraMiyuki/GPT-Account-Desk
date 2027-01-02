@@ -1,28 +1,25 @@
-/* Owner-grouped accounts: first by claiming/managing device, then by plan kind.
-   The owner color is a local visual cue; borders and headers share it. */
+/* The same owner header controls both layouts. Only tables show plan subgroups. */
 
 .account-owner-heading th {
   height: auto;
   padding: 0;
-  background: color-mix(in srgb, var(--owner-color, var(--accent)) 8%, var(--paper));
-  border-top: 1px solid color-mix(in srgb, var(--owner-color, var(--accent)) 38%, var(--line));
-  border-bottom: 1px solid color-mix(in srgb, var(--owner-color, var(--accent)) 28%, var(--line));
+  background: color-mix(in srgb, var(--owner-color) 5%, var(--paper));
+  border-bottom: 1px solid var(--edge);
 }
 .account-owner-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 4px 12px 4px 10px;
+  gap: 4px;
+  padding: 2px 8px;
 }
 .account-owner-toggle {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
-  flex: 1 1 auto;
+  flex: 1;
   min-width: 0;
   min-height: 32px;
-  padding: 3px 4px;
+  padding: 4px 6px;
   border: 0;
   border-radius: 7px;
   background: none;
@@ -31,44 +28,18 @@
   text-align: left;
   cursor: pointer;
 }
-.account-owner-toggle:hover {
-  background: color-mix(in srgb, var(--owner-color, var(--accent)) 10%, transparent);
-}
+.account-owner-toggle:hover { background: var(--accent-soft); }
 .account-owner-toggle:focus-visible {
-  outline: 2px solid var(--owner-color, var(--accent));
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 .account-owner-toggle strong {
+  color: color-mix(in srgb, var(--owner-color) 30%, var(--ink));
   font-size: 13px;
   font-weight: 680;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.account-owner-toggle small {
-  color: var(--muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-.account-owner-toggle .account-plan-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 11px;
-}
-.account-owner-toggle[aria-expanded="false"] .account-plan-action svg {
-  transform: rotate(-90deg);
-}
-.owner-color-dot {
-  flex: 0 0 auto;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, #000 16%, transparent),
-    0 0 0 2px color-mix(in srgb, var(--owner-color, var(--accent)) 22%, transparent);
 }
 
 /* Table view: colored owner headers and a matching left marker on every row. */
@@ -81,7 +52,7 @@
 }
 .account-subplan-heading .account-plan-toggle {
   min-height: 30px;
-  padding: 3px 15px 3px 24px;
+  padding-block: 3px;
 }
 .account-subplan-heading .pill {
   padding: 3px 6px;
@@ -95,38 +66,20 @@
 [data-page="accounts"] .table-scroller[data-cards="true"] .account-owner-heading,
 [data-page="accounts"] .table-scroller[data-cards="true"] .account-owner-heading th {
   display: block;
+  grid-column: 1 / -1;
+  min-width: 0;
   background: transparent;
   border: 0;
   padding: 0;
 }
 [data-page="accounts"] .table-scroller[data-cards="true"] .account-owner-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 8px;
-  min-height: 28px;
-  padding: 0 4px;
+  padding: 0;
 }
-[data-page="accounts"] .table-scroller[data-cards="true"] .account-owner-bar::after {
+[data-page="accounts"] .table-scroller[data-cards="true"] .account-owner-toggle::after {
   content: "";
-  flex: 1;
+  flex: 1 0 0;
   height: 1px;
   background: var(--edge);
-}
-.account-owner-bar > strong {
-  font-size: 13px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.account-owner-bar > small {
-  color: var(--muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-.account-owner-bar > .owner-color-dot {
-  width: 8px;
-  height: 8px;
 }
 
 /* Owner group drag handles and drop markers. */

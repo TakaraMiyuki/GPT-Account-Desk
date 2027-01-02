@@ -11,6 +11,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { chromium } from 'playwright-core';
 
+// windowsHide only affects startup. Keep later dialogs and restarts on a separate desktop too.
+if (process.platform === 'win32' && !/^DeskQA-[a-f0-9]{32}$/.test(process.env.ACCOUNT_DESK_QA_DESKTOP ?? '')) {
+  execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-File', join(import.meta.dirname, 'qa-desktop.ps1'),
+    '-Entry', import.meta.filename, '-Node', process.execPath], {stdio:'inherit', windowsHide:true});
+  process.exit(0);
+}
+
 const server = resolve(process.env.ACCOUNT_DESK_SMOKE_SERVER ?? 'server/target/debug/account-desk-server.exe');
 const desktop = resolve(process.env.ACCOUNT_DESK_SMOKE_CLIENT ?? 'src-tauri/target/release/account-desk.exe');
 const dir = resolve('.qa', 'pair-' + randomUUID());
@@ -533,8 +540,18 @@ exercise: try{
       await p.screenshot({path:join(dir,p===a?'announcement-k8.png':'announcement-member.png'),animations:'disabled'});
       await dialog(p).locator('.ann-picture').click();
       await dialog(p).getByRole('group',{name:'图片预览'}).waitFor();
+      await until(()=>dialog(p).locator('.ann-lightbox img').evaluate(im=>im.complete&&im.naturalWidth>0),'full image');
       await p.keyboard.press('Escape');
       await dialog(p).locator('.ann-lightbox').waitFor({state:'hidden'});
+      await click(dialog(p),'知道了');
+      await dialog(p).waitFor({state:'hidden'});
+      const start=Date.now();
+      await click(p,'查看公告');
+      await confirmVisible(p,title);
+      await image.waitFor();
+      await until(()=>image.evaluate(im=>im.complete&&im.naturalWidth>0),'reopened image');
+      console.log('PASS: reopened 5 MiB announcement on '+(p===a?'K8':'member')+' in '+(Date.now()-start)+' ms (loopback)');
+      assert.equal(await image.evaluate(im=>atob(im.src.split(',')[1]).length),picture.length);
       await click(dialog(p),'知道了');
     }
     await writeFile(md,'# 周报\n\n**进度**\n\n|设备|状态|\n|---|---|\n|甲|完成|');

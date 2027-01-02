@@ -34,7 +34,7 @@ const domain = load('domain.ts');
 }
 const deps = {'./domain':domain};
 const {accountPool} = load('pool-health.ts',deps);
-const {accountValue} = load('account-value.ts',deps);
+const {accountValue} = load('account-value.ts',{...deps,'./owner-colors':load('owner-colors.ts')});
 const now = Math.floor(Date.now()/1000);
 const quota = usedPercent => ({
   windows:[300,10080].map(durationMinutes=>({durationMinutes,usedPercent,resetsAt:now+3600})),
