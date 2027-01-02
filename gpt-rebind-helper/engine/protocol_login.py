@@ -764,7 +764,22 @@ def _find_workspaces(obj: Any, depth: int = 0) -> list[Any] | None:
     return None
 
 
-def _select_workspace_if_needed(ps: ProtocolSession, payload: dict[str, Any], *, log: Callable[[str], None]) -> dict[str, Any]:
+def preferred_workspace(workspaces, preferred_id="", require_team=False):
+    active = [w for w in (workspaces or []) if isinstance(w, dict) and w.get("id")
+              and not w.get("disabled") and not w.get("is_deactivated")]
+    def kind(w):
+        return str(w.get("structure") or w.get("kind") or w.get("type") or "").lower()
+    teams = {str(w["id"]): w for w in active if kind(w) in {"organization", "team", "business", "enterprise", "edu"}}
+    if preferred_id in teams:
+        return teams[preferred_id], True
+    if len(teams) == 1:
+        return next(iter(teams.values())), True
+    if not teams and not require_team and len(active) == 1 and kind(active[0]) == "personal":
+        return active[0], False
+    raise ProtocolError("请核对团队工作空间", code="team_ambiguous" if teams else "team_missing", retryable=False)
+
+
+def _select_workspace_if_needed(ps: ProtocolSession, payload: dict[str, Any], *, log: Callable[[str], None], workspace_picker=None) -> dict[str, Any]:
     """Team accounts stop on workspace selection; choose an active workspace.
 
     New auth responses may use page.type ``workspace`` instead of the older
@@ -784,7 +799,9 @@ def _select_workspace_if_needed(ps: ProtocolSession, payload: dict[str, Any], *,
     if not workspaces:
         workspaces = _find_workspaces(ps.auth_session_cookie_payload())
     workspace_id = ""
-    if isinstance(workspaces, list) and workspaces:
+    if workspace_picker:
+        workspace_id = str(workspace_picker(workspaces)["id"])
+    elif isinstance(workspaces, list) and workspaces:
         active = [
             w
             for w in workspaces
@@ -872,6 +889,7 @@ def fetch_session(ps: ProtocolSession, *, log: Callable[[str], None] | None = No
 
 def login_with_password(
     *,
+    workspace_picker=None,
     email: str,
     password: str,
     totp_secret: str,
@@ -1051,7 +1069,7 @@ def login_with_password(
 
     # 8. Workspace choice for team accounts, then walk to the callback
     stage("等待授权回调")
-    verified_payload = _select_workspace_if_needed(ps, verified_payload, log=emit)
+    verified_payload = _select_workspace_if_needed(ps, verified_payload, log=emit, workspace_picker=workspace_picker)
     hop = next_hop_url(verified_payload, password_payload)
     if not hop:
         raise ProtocolError(

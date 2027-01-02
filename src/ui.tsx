@@ -679,7 +679,7 @@ export function Detail({account, conflictPeer, resolveEmail, syncBusy, syncError
           </Button>
           <Button disabled={busyAny} onClick={()=>switchDesktop(false)}><ShieldCheck size={15}/>管理本机授权</Button>
           <Button aria-expanded={!!exportPanel} aria-controls={exportPanel ? "export-details" : undefined} disabled={!exportRunning && (busyAny || !!account.archivedAt || ((!account.hasPassword || !account.hasTotp) && !account.desktopSaved && !account.desktopCurrent && !account.instanceReady))} onClick={exportCodex}
-            title="已有本机 Codex 授权时直接导出；没有时才通过协议登录导出，并写入本机授权缓存">
+            title="优先导出团队工作空间。已有团队授权时直接复用，只有个人授权时会尝试协议登录核对。">
             <ArrowDownToLine size={15}/> {exportRunning ? (exportPanel ? '收起进度' : '查看进度') : '协议导出'}
           </Button>
           {(desktopLogin || account.desktopCurrent || savedDesktop || account.desktopRevokePending) &&

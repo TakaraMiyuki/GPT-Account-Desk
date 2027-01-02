@@ -179,7 +179,7 @@ export function SwitchPrompt({freshPlan, usedFresh, hidden,minimize,target, gene
       </label>}
       {revoking && canRevoke && <div role="alert" className="da-card">
         <strong>解除该账号的本机桌面授权？</strong>
-        <p>请先保存任务。将尝试退出该账号的默认窗口和独立实例，删除对应登录文件和换号缓存。保留会话记录和其他设备的登录。</p>
+        <p>请先保存任务。将尝试退出该账号的默认窗口和独立实例，删除对应登录文件和换号缓存。保留会话记录、已导出的 JSON 文件和其他设备的登录。</p>
         <div className="da-actions">
           <Button onClick={()=>setForget(undefined)}>返回</Button>
           <Button kind="danger" onClick={()=>start('revoke')}>确认解除</Button>

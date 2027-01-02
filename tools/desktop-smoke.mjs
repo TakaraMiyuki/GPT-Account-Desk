@@ -1206,6 +1206,28 @@ if (mode === 'rebind') {
   await page.evaluate(() => {window.realRandom = Math.random; Math.random = () => 0.88;});
   await button('查看 GPT-001 详情').click();
   await button('发送指纹测试').waitFor();
+  assert.equal(await button('导出团队 JSON').count(),0);
+  await button('协议导出').waitFor();
+  await page.evaluate(()=>{
+    const fetch=window.fetch.bind(window);
+    window.exportModes=[];
+    window.fetch=async(url,options)=>{
+      if(!String(url).endsWith('/export_codex_auth')) return fetch(url,options);
+      const teamOnly=window.exportModes.length===0;
+      window.exportModes.push(teamOnly);
+      return new Response(JSON.stringify({team:teamOnly,imported:!teamOnly,source:teamOnly?'protocol':'local_cache',output_path:'mock.json'}),
+        {headers:{'Content-Type':'application/json','Tauri-Response':'ok'}});
+    };
+  });
+  await button('协议导出').click();
+  const progress=page.getByRole('region',{name:'协议导出进度'});
+  await progress.getByText(/团队工作空间 · 协议登录 · 仅导出文件/).waitFor();
+  await screenshot('team-export.png');
+  await progress.getByRole('button',{name:'收起'}).click();
+  await button('协议导出').click();
+  await progress.getByText(/个人授权 · 本机已保存的授权/).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.exportModes),[true,false]);
+  await progress.getByRole('button',{name:'收起'}).click();
   await button('换绑').click();
   const email = page.getByLabel('新邮箱',{exact:true});
   // Invalid requests must reach the actual command and fail before any clipboard write.
